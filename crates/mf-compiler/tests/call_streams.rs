@@ -241,11 +241,16 @@ fn router_forwards_a_live_child_stream_independently_of_its_terminal_envelope() 
         json!({"update":{"context":{"request":17},"value":0}})
     );
     std::fs::write(&gate, []).unwrap();
-    assert_eq!(
-        next(),
-        json!({"update":{"context":{"request":17},"value":1}})
+    // Terminal and incremental records are delivered by independent message domains.
+    let remaining = [next(), next()];
+    assert!(
+        remaining.contains(&json!({"update":{"context":{"request":17},"value":1}})),
+        "{remaining:?}"
     );
-    assert_eq!(next(), json!({"result":{"outputs":{"count":2}}}));
+    assert!(
+        remaining.contains(&json!({"result":{"outputs":{"count":2}}})),
+        "{remaining:?}"
+    );
     assert!(instance.recv().unwrap().is_none());
     instance.join().unwrap();
 }
