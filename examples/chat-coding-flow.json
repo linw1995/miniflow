@@ -31,9 +31,6 @@
     },
     "agent": {
       "builtin": "mfn-llm.agent"
-    },
-    "finish": {
-      "path": "agent-coding/finish.json"
     }
   },
   "nodes": [
@@ -46,10 +43,6 @@
             "type": {
               "list": "object"
             }
-          },
-          "context": {
-            "type": "object",
-            "default": {}
           },
           "workspace_root": {
             "type": "string"
@@ -135,48 +128,12 @@
       }
     },
     {
-      "id": "compact_policy",
-      "kind": "builtin.constant",
-      "config": {
-        "type": "flow",
-        "value": {
-          "path": "agent-coding/compact.json"
-        },
-        "inputs": {
-          "history": {
-            "$ref": "params.messages"
-          },
-          "context": {
-            "$ref": "params.context"
-          },
-          "workspace_root": {
-            "$ref": "params.workspace_root"
-          },
-          "instructions": {
-            "$ref": "instructions.messages"
-          },
-          "model": {
-            "$ref": "params.model"
-          },
-          "base_url": {
-            "$ref": "params.base_url"
-          },
-          "api_key": {
-            "$ref": "params.api_key"
-          }
-        }
-      }
-    },
-    {
       "id": "agent",
       "kind": "workflow.call",
       "config": {
         "flow": "agent"
       },
       "inputs": {
-        "params.compact": {
-          "$ref": "compact_policy.value"
-        },
         "params.tools": {
           "$ref": "workspace_tools.tools"
         },
@@ -198,52 +155,58 @@
       }
     },
     {
-      "id": "finish",
-      "kind": "workflow.call",
+      "id": "stamp_workspace",
+      "kind": "builtin.code",
       "config": {
-        "flow": "finish"
+        "language": "cel",
+        "inputs": {
+          "messages": {
+            "list": "object"
+          },
+          "root": "string"
+        },
+        "code": {
+          "messages": "size(messages) == 0 ? messages : [messages[0] + {'metadata': (has(messages[0].metadata) ? messages[0].metadata : {}) + {'coding_workspace': root}}] + messages.slice(1, size(messages))"
+        }
       },
       "inputs": {
-        "params.history": {
-          "$ref": "params.messages"
-        },
-        "params.context": {
-          "$ref": "params.context"
-        },
-        "params.workspace_root": {
-          "$ref": "params.workspace_root"
-        },
-        "params.model": {
-          "$ref": "params.model"
-        },
-        "params.base_url": {
-          "$ref": "params.base_url"
-        },
-        "params.api_key": {
-          "$ref": "params.api_key"
-        },
-        "params.generated": {
+        "messages": {
           "$ref": "agent.messages"
         },
-        "params.checkpoint": {
-          "$ref": "agent.checkpoint"
-        },
-        "params.status": {
+        "root": {
+          "$ref": "params.workspace_root"
+        }
+      }
+    },
+    {
+      "id": "result",
+      "kind": "builtin.object",
+      "config": {
+        "fields": {
+          "status": "string",
+          "messages": {
+            "list": "object"
+          },
+          "usages": {
+            "list": "object"
+          },
+          "error": "string"
+        }
+      },
+      "inputs": {
+        "status": {
           "$ref": "agent.status"
         },
-        "params.usages": {
+        "messages": {
+          "$ref": "stamp_workspace.messages"
+        },
+        "usages": {
           "$ref": "agent.usages"
         },
-        "params.error": {
+        "error": {
           "$ref": "agent.error"
         }
       }
-    }
-  ],
-  "edges": [
-    {
-      "from_node": "instructions",
-      "to_node": "compact_policy"
     }
   ],
   "outputs": [
@@ -267,15 +230,8 @@
     },
     {
       "name": "append",
-      "node": "finish",
-      "port": "append",
-      "optional": true
-    },
-    {
-      "name": "replace_context",
-      "node": "finish",
-      "port": "replace_context",
-      "optional": true
+      "node": "result",
+      "port": "value"
     }
   ]
 }

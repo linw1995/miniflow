@@ -14,7 +14,6 @@ use std::{
     io::{Read, Write},
     path::Path,
     process::{Command, Stdio},
-    sync::{Arc, atomic::AtomicBool},
     thread,
     time::{Duration, Instant},
 };
@@ -194,28 +193,8 @@ fn tool_call(id: &str, name: &str, arguments: serde_json::Value) -> Reply {
     reply
 }
 
-fn gated(mut reply: Reply, prefix: String) -> (Reply, Arc<AtomicBool>) {
-    let tail = reply
-        .body
-        .strip_prefix(&prefix)
-        .unwrap()
-        .as_bytes()
-        .to_owned();
-    let release = Arc::new(AtomicBool::new(false));
-    reply.fragments = Some(vec![prefix.into_bytes(), tail]);
-    reply.release_after_prefix = Some(release.clone());
-    (reply, release)
-}
-
 fn next_completion(
     controller: &mf_tui::chat::ChatController,
-) -> mf_chat::contract::ReconciledCompletion {
-    observe_completion(controller, |_| {})
-}
-
-fn observe_completion(
-    controller: &mf_tui::chat::ChatController,
-    mut observe: impl FnMut(&mf_tui::chat::ChatEvent),
 ) -> mf_chat::contract::ReconciledCompletion {
     use mf_tui::chat::ChatEvent;
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -224,11 +203,7 @@ fn observe_completion(
             Instant::now() < deadline,
             "context conversation did not complete"
         );
-        let event = controller.try_event();
-        if let Some(event) = &event {
-            observe(event);
-        }
-        match event {
+        match controller.try_event() {
             Some(ChatEvent::Finished {
                 resolution,
                 status,

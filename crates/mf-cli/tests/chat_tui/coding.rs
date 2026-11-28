@@ -12,9 +12,6 @@ use mfn_llm::test_support::{Reply, Request, Server};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, fs, path::Path};
 
-#[path = "compaction.rs"]
-mod compaction;
-
 fn call(id: &str, name: &str, arguments: Value) -> Value {
     json!({"id":id, "type":"function", "function":{"name":name, "arguments":arguments.to_string()}})
 }
@@ -268,6 +265,83 @@ fn coding_rules_follow_the_active_workspace_without_entering_the_saved_transcrip
 }
 
 #[test]
+fn coding_chat_compacts_only_after_the_agent_returns_its_complete_tool_exchange() {
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("workspace");
+    fs::create_dir(&work).unwrap();
+    // Two complete read results exceed the host's retained tail, but each fits a single page.
+    let files = [
+        ("first", "a".repeat(44_000)),
+        ("second", "b".repeat(44_000)),
+    ];
+    for (name, content) in &files {
+        fs::write(work.join(name), content).unwrap();
+    }
+    let calls: Vec<_> = files
+        .iter()
+        .map(|(name, _)| call(name, "read", json!({"path":name})))
+        .collect();
+    // Even the fixture's three-token usage must cross the threshold on the final reply.
+    let window = mf_chat::CompactionConfig::default().reserve_tokens + 1;
+    let server = Server::start_with_models(
+        vec![
+            streamed_tool_calls(json!(calls)),
+            Reply::stream_text("Checked both files."),
+            Reply::text("Both files were inspected."),
+        ],
+        vec![Reply::models(
+            json!([{"id":"example-model","context_window":window}]),
+        )],
+    );
+    let binary = compiled(root.path(), &server, CODING_AGENT);
+    let path = root.path().join("chat.sqlite");
+    let id = ChatDatabase::open(&path)
+        .unwrap()
+        .create_session("coding", None, Some("Manual title".into()))
+        .unwrap()
+        .id;
+    let result = submit(
+        &binary,
+        &path,
+        &id,
+        json!({"params.workspace_root":work}),
+        "Inspect both files.",
+    );
+    assert_eq!(result.final_text(), Some("Checked both files."));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    for (name, content) in &files {
+        assert_eq!(
+            tool_result(&requests[1], name)["content"].as_str(),
+            Some(content.as_str())
+        );
+    }
+    assert!(requests[2].body.get("tools").is_none());
+    let MessageUpdate::ReplaceContext {
+        context_messages,
+        display_messages,
+    } = &result.update
+    else {
+        panic!("expected host-managed compaction at settlement")
+    };
+    let db = ChatDatabase::open(&path).unwrap();
+    assert_eq!(db.model_context(&id).unwrap().messages, *context_messages);
+    assert!(context_messages.iter().any(|message| matches!(message,
+        mfn_llm::ChatMessage::User { content, metadata: Some(meta) }
+            if meta.get("compaction").is_some() && content.contains("Both files were inspected.")
+    )));
+    let audit: Vec<_> = db
+        .messages(&id, 10, None)
+        .unwrap()
+        .messages
+        .into_iter()
+        .map(|r| r.message.payload)
+        .collect();
+    assert_eq!(audit.len(), 5);
+    assert_eq!(&audit[1..], display_messages);
+}
+
+#[test]
 fn command_output_reaches_the_terminal_before_exit_and_only_the_tail_reaches_the_model() {
     let root = tempfile::tempdir().unwrap();
     let work = root.path().join("working copy");
@@ -423,6 +497,10 @@ fn coding_agent_repairs_a_failing_workspace_and_reopens_its_tool_transcript() {
         },
     };
     let launch = ChatLaunch::prepare(&binary, options).unwrap();
+    assert_eq!(
+        launch.contract.alternatives,
+        mf_chat::ResultAlternatives::Append
+    );
     assert!(launch.contract.answer_stream && launch.contract.tool_call_delta_stream);
     let controller = ChatController::open(launch).unwrap();
     controller
