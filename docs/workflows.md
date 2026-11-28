@@ -563,7 +563,8 @@ projects a model definition with a CEL `builtin.code` node. Three assertions val
 catalog before any model request, including when no tools are called: each tool has exactly one startup
 node with a terminal interface and no stdin, its only permitted stream is a string named `progress`,
 only declared inputs are documented, and no public input
-is runtime-only. Dispatch consumes original calls and the same properties map.
+is runtime-only. Dispatch consumes original calls and the same properties map. It tags each `progress`
+update with the model call ID, tool call ID, and tool name before forwarding it as `tool_output`.
 
 `mfn-llm.tool-uses` is an ordinary composed Flow. Per call it classifies the request with CEL, then a
 `builtin.if_else` activates an explicitly authored `builtin.router` or a small CEL error producer.
@@ -750,7 +751,7 @@ fixes its full static branch set. The `route` input selects **one** eligible chi
 provides its flat input object. `enables` is an allowed subset, not a list of branches to execute.
 Omission enables all routes; `"enables": []` disables all. Unknown or disabled selections return an
 error result without invoking any child. Blank, reserved `else`, and duplicate routes are rejected,
-as are duplicate or unknown names in `enables`. The output is always the same `result: Object`,
+as are duplicate or unknown names in `enables`. The terminal output is always the same `result: Object`,
 independent of the number of branches.
 
 `workflow.assign` with `{"variable":"%choose.enables"}` replaces the router's enabled array. The
@@ -793,11 +794,12 @@ business results. Recovery is fail-closed: explicit ordinary node execution fail
 Call wrappers, are recoverable. Providers may also return a typed
 `NodeExecutionError::BusinessFailed` retaining their own domain-error source. Unknown plugin errors
 are not assumed to be business failures.
-By default, the Router exposes no stream ports. Set `config.forward_stream` to a child stream name
-to forward each matching emission on the optional `update` port as `{context, value}`; other child
-emissions are ignored. `stream_context` is an optional object input (default `{}`), not a child
-argument. A route without the stream still returns its normal terminal envelope. The Agent uses this
-to tag `progress` with the model call, tool call and tool name. Ordinary `workflow.call` is unchanged.
+
+By default the Router exposes no stream ports. Set `config.forward_stream` to the name of a public
+child stream to forward each matching value on the optional `update` port as `{context, value}`.
+`stream_context` is an optional object input (default `{}`), not a child argument. Other emissions
+are ignored. A route without a matching stream still returns its normal terminal envelope. A private
+route selection keeps its updates private, just like the terminal result.
 
 ## Node clusters
 
