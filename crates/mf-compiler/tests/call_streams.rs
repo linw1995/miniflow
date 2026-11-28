@@ -208,6 +208,96 @@ fn call_prefixes_arrive_before_completion_and_cancellation_remains_fatal() {
     );
 }
 
+fn routed_counter(config: Value, forward_stream: &str, tagged: bool) -> mf_runtime::PreparedStream {
+    let mut inputs = json!({"flows":{"$ref":"routes.value"},"route":{"$ref":"params.route"},
+        "arguments":{"$ref":"params.arguments"}});
+    if tagged {
+        inputs["stream_context"] = json!({"$ref":"params.tag"});
+    }
+    let source = json!({"version":"2026-11-28","nodes":[
+        {"id":"params","kind":"builtin.parameters","config":{"parameters":{
+            "route":{"type":"string","default":"count","secret":false},
+            "arguments":{"type":"object","default":{}},"tag":{"type":"object","default":{"request":17}}}}},
+        {"id":"counter","kind":"builtin.constant","config":{"type":"flow","value":child(config),"inputs":{"count":2}}},
+        {"id":"routes","kind":"builtin.object","config":{"fields":{"count":"flow"}},"inputs":{"count":{"$ref":"counter.value"}}},
+        {"id":"choose","kind":"builtin.router","config":{"routes":[],"forward_stream":forward_stream},"inputs":inputs}
+    ],"outputs":[{"name":"update","node":"choose","port":"update","optional":true},
+                 {"name":"result","node":"choose","port":"result"}]});
+    let registry = NodeRegistry::from_inventory().unwrap();
+    let plan = compile_definition(&serde_json::from_value(source).unwrap(), &registry).unwrap();
+    instantiate_stream(&plan, &registry).unwrap()
+}
+
+#[test]
+fn router_forwards_a_live_child_stream_independently_of_its_terminal_envelope() {
+    let root = tempfile::tempdir().unwrap();
+    let gate = root.path().join("continue");
+    let instance = routed_counter(json!({"wait_path":gate}), "increment", true)
+        .start()
+        .unwrap();
+    let next = || serde_json::to_value(instance.recv().unwrap().unwrap().outputs).unwrap();
+    assert_eq!(
+        next(),
+        json!({"update":{"context":{"request":17},"value":0}})
+    );
+    std::fs::write(&gate, []).unwrap();
+    assert_eq!(
+        next(),
+        json!({"update":{"context":{"request":17},"value":1}})
+    );
+    assert_eq!(next(), json!({"result":{"outputs":{"count":2}}}));
+    assert!(instance.recv().unwrap().is_none());
+    instance.join().unwrap();
+}
+
+#[test]
+fn router_returns_only_the_terminal_envelope_when_no_child_stream_matches() {
+    for (route, result) in [
+        ("count", json!({"outputs":{"count":2}})),
+        ("missing", json!({"error":"unknown or disabled route"})),
+    ] {
+        let instance = routed_counter(json!({}), "other", false)
+            .start_with_options(StreamOptions {
+                arguments: json!({"params.route":route}).try_into().unwrap(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(instance.recv().unwrap().unwrap().outputs).unwrap(),
+            json!({"result":result})
+        );
+        assert!(instance.recv().unwrap().is_none());
+        instance.join().unwrap();
+    }
+}
+
+#[test]
+fn cancelling_after_a_router_update_is_not_a_recoverable_child_error() {
+    let root = tempfile::tempdir().unwrap();
+    let instance = routed_counter(
+        json!({"wait_path":root.path().join("unreleased")}),
+        "increment",
+        false,
+    )
+    .start()
+    .unwrap();
+    let first = instance.recv().unwrap().unwrap();
+    assert_eq!(first.outputs["update"], json!({"context":{},"value":0}));
+    instance.cancellation().cancel(
+        mf_runtime::StreamExecutionSnafu {
+            message: "stop routed child",
+        }
+        .build(),
+    );
+    assert!(
+        instance
+            .join()
+            .unwrap_err()
+            .to_string()
+            .contains("stop routed child")
+    );
+}
+
 #[test]
 fn public_stream_requiredness_is_preserved_independently_of_the_source_port() {
     struct Accept;
