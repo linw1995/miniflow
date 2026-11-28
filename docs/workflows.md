@@ -733,7 +733,7 @@ fixes its full static branch set. The `route` input selects **one** eligible chi
 provides its flat input object. `enables` is an allowed subset, not a list of branches to execute.
 Omission enables all routes; `"enables": []` disables all. Unknown or disabled selections return an
 error result without invoking any child. Blank, reserved `else`, and duplicate routes are rejected,
-as are duplicate or unknown names in `enables`. The output is always the same `result: Object`,
+as are duplicate or unknown names in `enables`. The terminal output is always the same `result: Object`,
 independent of the number of branches.
 
 `workflow.assign` with `{"variable":"%choose.enables"}` replaces the router's enabled array. The
@@ -776,8 +776,12 @@ business results. Recovery is fail-closed: explicit ordinary node execution fail
 Call wrappers, are recoverable. Providers may also return a typed
 `NodeExecutionError::BusinessFailed` retaining their own domain-error source. Unknown plugin errors
 are not assumed to be business failures.
-Invocation drains incremental emissions terminally without exposing Router stream ports. Ordinary
-`workflow.call` syntax and topology are unchanged.
+
+By default the Router exposes no stream ports. Set `config.forward_stream` to the name of a public
+child stream to forward each matching value on the optional `update` port as `{context, value}`.
+`stream_context` is an optional object input (default `{}`), not a child argument. Other emissions
+are ignored. A route without a matching stream still returns its normal terminal envelope. A private
+route selection keeps its updates private, just like the terminal result.
 
 ## Node clusters
 
