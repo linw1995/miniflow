@@ -504,3 +504,108 @@ fn execute(flow: &Flow, context: &mut ExecutionContext) -> Result<FlowOutputs, W
     }
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hard_boundary_remeasures_the_suffix_after_joining_a_busy_summary() {
+        use serde_json::json;
+        let registry = NodeRegistry::from_inventory().unwrap();
+        let plan = crate::flows::conversation::plan(&registry).unwrap();
+        let compact = &plan.graph.children[&mf_runtime::DefinitionId::from("compact")]["body"];
+        let programs = Boundaries::bind(compact, &registry, &mut Default::default())
+            .unwrap()
+            .programs;
+        let prefix = ValueRef::from(json!([{"role":"user", "content":"x".repeat(400)}]));
+        let summary = ValueRef::from(json!([{"role":"user", "content":"checkpoint"}]));
+        let projected = summary.clone();
+        let invocation = FlowInvocation::start_body(
+            Arc::new(move |_, sink| {
+                // The single-slot stream cannot finish before join drains it. This
+                // exercises the busy path without relying on network or thread timing.
+                for _ in 0..2 {
+                    sink.send(FlowOutputs::new().into()).unwrap();
+                }
+                Ok([
+                    ("messages".into(), projected.clone()),
+                    ("compacted".into(), true.into()),
+                    ("usages".into(), ValueRef::array([])),
+                ]
+                .into())
+            }),
+            Default::default(),
+        )
+        .unwrap();
+        let mut state = State {
+            runner: CompactFlow {
+                programs,
+                parent: Default::default(),
+                observer: Observer::stderr(0),
+                parameters: Default::default(),
+            },
+            admitted: prefix.clone(),
+            hard: 40,
+            background: 0,
+            last_request: Some(prefix.clone()),
+            checkpoint: None,
+            pending: Some(Pending {
+                raw: prefix.clone(),
+                invocation,
+            }),
+            ambiguous: false,
+            usages: vec![],
+        };
+        let suffix = [ValueRef::from(
+            json!({"role":"assistant", "content":"later answer"}),
+        )];
+        let raw = concat(&prefix, &suffix);
+        let cancel = Default::default();
+        assert_eq!(
+            state.project(&raw, &ValueRef::array([]), &cancel).unwrap(),
+            concat(&summary, &suffix)
+        );
+        assert!(state.pending.is_none());
+        // A sibling diverging from the submitted prefix must not receive it or authorize a retry.
+        assert_eq!(
+            state
+                .project(&summary, &ValueRef::array([]), &cancel)
+                .unwrap(),
+            summary
+        );
+        assert!(!state.recover(&raw, &cancel).unwrap());
+    }
+
+    #[test]
+    fn reentrant_context_callbacks_return_the_original_input_without_waiting() {
+        let slot = Slot::default();
+        let messages =
+            ValueRef::from(serde_json::json!([{"role":"user", "content":"private prefix"}]))
+                .into_secret();
+        let args = WorkflowArguments(
+            [
+                ("params.messages".into(), messages.clone()),
+                ("params.outcome".into(), "context_overflow".into()),
+            ]
+            .into(),
+        );
+        let project = || {
+            slot.call(PROJECT, &args, &Default::default())
+                .unwrap()
+                .delivered()
+        };
+        assert!(project()["messages"].ptr_eq(&messages));
+        let guard = slot.state.lock().unwrap();
+        assert!(project()["messages"].ptr_eq(&messages));
+        drop(guard);
+        assert!(slot.overlapping.load(Ordering::Acquire));
+        assert_eq!(
+            slot.call(RECOVER, &args, &Default::default())
+                .unwrap()
+                .delivered()["outcome"]
+                .as_str(),
+            Some("context_overflow")
+        );
+    }
+}

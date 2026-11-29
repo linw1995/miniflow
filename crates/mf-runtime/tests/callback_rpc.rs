@@ -125,6 +125,30 @@ fn hosted_events_and_pulled_inputs_do_not_consume_callback_ids() {
 }
 
 #[test]
+fn business_frame_grants_must_be_a_unique_subset_of_the_granted_callbacks() {
+    let sites = [
+        ("data".into(), vec!["site".into()]),
+        ("other".into(), vec!["unused".into()]),
+    ]
+    .into();
+    for names in [vec!["other".into()], vec!["data".into(), "data".into()]] {
+        let grant = Grant {
+            parent: std::process::id(),
+            socket: "/unused".into(),
+            bindings: vec!["data".into()],
+            data_bindings: names,
+            io: Default::default(),
+        };
+        assert!(matches!(
+            connect(grant, &sites, &Default::default()),
+            Err(CallbackError::Protocol {
+                reason: "unknown or duplicate data binding"
+            })
+        ));
+    }
+}
+
+#[test]
 fn only_a_granted_data_binding_can_exchange_business_sized_frames() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let path = dir.path().join("rpc");
@@ -201,6 +225,13 @@ fn preauthenticated_sessions_also_reject_oversized_startup_inputs() {
     ));
 }
 
+fn finish_rejected_request(peer: &UnixStream) {
+    // The host can reject the frame and close before the peer half-closes on Darwin.
+    if let Err(error) = peer.shutdown(Shutdown::Write) {
+        assert_eq!(error.kind(), std::io::ErrorKind::NotConnected, "{error}");
+    }
+}
+
 #[test]
 fn ungranted_or_incomplete_io_fails_without_replaying_any_event() {
     fn output() -> HostSession {
@@ -265,7 +296,7 @@ fn ungranted_or_incomplete_io_fails_without_replaying_any_event() {
         for line in lines {
             writeln!(peer, "{line}").unwrap();
         }
-        peer.shutdown(Shutdown::Write).unwrap();
+        finish_rejected_request(&peer);
         let error = worker.join().unwrap().unwrap_err();
         assert!(error.to_string().contains(diagnostic), "{error}");
     }
@@ -398,7 +429,7 @@ fn malformed_partials_unknown_bindings_and_reused_ids_do_not_dispatch() {
             )
         });
         peer.write_all(input.as_bytes()).unwrap();
-        peer.shutdown(Shutdown::Write).unwrap();
+        finish_rejected_request(&peer);
         let error = worker.join().unwrap().unwrap_err();
         assert!(error.to_string().contains(expected), "{error}");
     }

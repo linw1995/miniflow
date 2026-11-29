@@ -18,6 +18,14 @@ fn held(mut reply: Reply) -> (Reply, Arc<AtomicBool>) {
     (reply, release)
 }
 
+fn overflow_reply() -> Reply {
+    let mut reply = Reply::json(
+        json!({"error":{"code":"context_length_exceeded", "message":"input too long"}}),
+    );
+    reply.status = 400;
+    reply
+}
+
 fn tool_call(id: &str, operation: &str, left: f64, right: f64) -> Reply {
     metered_tool_call(id, operation, left, right, 3)
 }
@@ -235,12 +243,52 @@ fn a_failed_boundary_summary_keeps_the_unmodified_request_and_records_its_usage_
 }
 
 #[test]
+fn overflow_reuses_the_speculative_summary_and_never_resubmits_its_prefix() {
+    for summarized in [true, false] {
+        let main = Server::start(vec![overflow_reply(), Reply::stream_text("Five")]);
+        let reply = if summarized {
+            Reply::text("Pending checkpoint")
+        } else {
+            overflow_reply()
+        };
+        let (slow, release) = held(reply);
+        let summary = Server::start(vec![slow]);
+        let root = tempfile::tempdir().unwrap();
+        let (host, id) = budget_host(&root.path().join("chat.sqlite"), &main, &summary, 150, 0);
+        let job = host.submit(&id, &"Calculate a sum. ".repeat(12)).unwrap();
+        let call = job.invocation().call_id.clone();
+        summary.wait_for_requests(1);
+        main.wait_for_requests(1);
+        release.store(true, Ordering::Release);
+        assert_eq!(job.join().is_ok(), summarized);
+        let saved = host
+            .database()
+            .call(&call)
+            .unwrap()
+            .terminal_result
+            .unwrap();
+        assert_eq!(summary.requests().len(), 1);
+        assert_eq!(main.requests().len(), if summarized { 2 } else { 1 });
+        assert_eq!(saved.usages.len(), main.requests().len() + 1);
+        assert_eq!(
+            host.database().model_context(&id).unwrap().revision,
+            i64::from(summarized)
+        );
+        if summarized {
+            assert!(
+                messages(&main.requests()[1])[0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Pending checkpoint")
+            );
+        }
+    }
+}
+
+#[test]
 fn provider_context_overflow_retries_only_the_rejected_request_once() {
     for reject_again in [false, true] {
-        let mut overflow = Reply::json(
-            json!({"error":{"code":"context_length_exceeded","message":"input too long"}}),
-        );
-        overflow.status = 400;
+        let overflow = overflow_reply();
         let main = Server::start(vec![
             tool_call("addition", "add", 2.0, 3.0),
             overflow.clone(),
