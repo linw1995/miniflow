@@ -259,7 +259,11 @@ fn factory(
     config: Value,
     bodies: BTreeMap<String, PreparedSubgraph>,
 ) -> Result<PreparedNode, NodeBuildError> {
-    let Config { flow, body } = Config::from_config(config, bodies)?;
+    let Config { flow, mut body } = Config::from_config(config, bodies)?;
+    if let Some(repeat) = body.repeat.take() {
+        ensure!(!flow.trim().is_empty(), BlankFlowSnafu);
+        return crate::loop_declaration::prepare_repeat(id, *repeat, body);
+    }
     let input_bindings: BTreeMap<_, _> = body
         .inputs
         .inputs
@@ -291,7 +295,7 @@ inventory::submit! {
     NodeRegistration {
         kind: mf_runtime::CALL_KIND,
         factory: NodeFactory::Subgraph {
-            scope: Some(mf_runtime::SubgraphScope::Host),
+            scope: Some(mf_runtime::SubgraphScope::Call),
             flow_parameters,
             plain,
             prepared: factory,

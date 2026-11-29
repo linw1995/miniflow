@@ -65,13 +65,15 @@ mod tests {
             .iter()
             .find(|node| node.id.as_str() == "repeat")
             .unwrap();
-        assert!(repeat.config.get("max_iterations").is_none());
-        let loop_inputs = repeat.config["inputs"].as_object().unwrap();
+        assert_eq!(repeat.kind, mf_runtime::CALL_KIND);
+        let policy = &repeat.config["body"]["repeat"];
+        assert!(policy.get("max_iterations").is_none());
+        let loop_inputs = policy["inputs"].as_object().unwrap();
         assert_eq!(loop_inputs.len(), 7);
         assert_eq!(loop_inputs["prefix"], json!({"list":"object"}));
         assert_eq!(loop_inputs["tools"], json!({"map":"flow"}));
         assert_eq!(loop_inputs["tool_properties"], json!({"map":"object"}));
-        let variables = repeat.config["variables"].as_array().unwrap();
+        let variables = policy["variables"].as_array().unwrap();
         assert_eq!(variables.len(), 5);
         assert!(
             variables
@@ -125,7 +127,7 @@ mod tests {
             definition
                 .nodes
                 .iter()
-                .any(|node| node.kind == mf_runtime::LOOP_KIND)
+                .all(|node| node.kind != mf_runtime::LOOP_KIND)
         );
     }
 

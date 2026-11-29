@@ -240,6 +240,31 @@ fn factory(
         until,
         stream_outputs,
     } = Config::from_config(config, bodies)?;
+    prepare_repeat(
+        id,
+        mf_runtime::RepeatDefinition {
+            max_iterations,
+            inputs,
+            variables,
+            until,
+            stream_outputs,
+        },
+        body,
+    )
+}
+
+pub fn prepare_repeat(
+    id: &str,
+    repeat: mf_runtime::RepeatDefinition,
+    body: PreparedSubgraph,
+) -> Result<mf_runtime::PreparedNode, NodeBuildError> {
+    let mf_runtime::RepeatDefinition {
+        max_iterations,
+        inputs,
+        variables,
+        until,
+        stream_outputs,
+    } = repeat;
     let types = validate_options(
         max_iterations,
         &variables,

@@ -358,13 +358,15 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
         "mfn-llm.tool-catalog"
     );
     let repeat = node("repeat");
-    let shared_inputs = repeat["config"]["inputs"].as_object().unwrap();
+    assert_eq!(repeat["kind"], mf_runtime::CALL_KIND);
+    let body = &repeat["config"]["body"];
+    let shared_inputs = body["repeat"]["inputs"].as_object().unwrap();
     assert_eq!(shared_inputs.len(), 7);
     assert_eq!(shared_inputs["prefix"], json!({"list":"object"}));
     assert_eq!(shared_inputs["tools"], json!({"map":"flow"}));
     assert_eq!(shared_inputs["tool_properties"], json!({"map":"object"}));
     assert_eq!(shared_inputs["tool_definitions"], json!({"list":"object"}));
-    let variables = repeat["config"]["variables"].as_array().unwrap();
+    let variables = body["repeat"]["variables"].as_array().unwrap();
     assert_eq!(
         variables
             .iter()
@@ -379,7 +381,6 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
         ]
     );
     assert!(variables.iter().all(|variable| variable["type"] != "flow"));
-    let body = &repeat["config"]["body"];
     assert_eq!(body["outputs"].as_array().unwrap().len(), 5);
     assert!(
         body["nodes"]

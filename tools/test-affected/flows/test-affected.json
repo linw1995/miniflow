@@ -1,5 +1,5 @@
 {
-  "version": "2026-11-28",
+  "version": "2026-11-29",
   "execution": {
     "limits": {
       "max_pending_messages": 2,
@@ -929,50 +929,53 @@
     },
     {
       "id": "search",
-      "kind": "loop.run",
+      "kind": "workflow.call",
       "config": {
-        "max_iterations": 100,
-        "variables": [
-          {
-            "name": "repository",
-            "type": "string"
-          },
-          {
-            "name": "token",
-            "type": {
-              "nullable": "string"
-            }
-          },
-          {
-            "name": "deadline",
-            "type": "uint"
-          },
-          {
-            "name": "current",
-            "type": "object"
-          },
-          {
-            "name": "remaining",
-            "type": {
-              "list": "object"
-            }
-          },
-          {
-            "name": "comparison",
-            "type": "object"
-          },
-          {
-            "name": "done",
-            "type": "bool"
-          }
-        ],
-        "until": {
-          "variable": "done",
-          "operator": "eq",
-          "value": true
-        },
+        "flow": "search",
         "body": {
-          "version": "2026-11-28",
+          "version": "2026-11-29",
+          "repeat": {
+            "max_iterations": 100,
+            "variables": [
+              {
+                "name": "repository",
+                "type": "string"
+              },
+              {
+                "name": "token",
+                "type": {
+                  "nullable": "string"
+                }
+              },
+              {
+                "name": "deadline",
+                "type": "uint"
+              },
+              {
+                "name": "current",
+                "type": "object"
+              },
+              {
+                "name": "remaining",
+                "type": {
+                  "list": "object"
+                }
+              },
+              {
+                "name": "comparison",
+                "type": "object"
+              },
+              {
+                "name": "done",
+                "type": "bool"
+              }
+            ],
+            "until": {
+              "variable": "done",
+              "operator": "eq",
+              "value": true
+            }
+          },
           "dependencies": {},
           "nodes": [
             {
@@ -1484,42 +1487,26 @@
                   ]
                 }
               }
+            }
+          ],
+          "outputs": [
+            {
+              "name": "remaining",
+              "node": "advance",
+              "port": "remaining",
+              "optional": true
             },
             {
-              "id": "assign_remaining",
-              "kind": "workflow.assign",
-              "config": {
-                "variable": "remaining"
-              },
-              "inputs": {
-                "value": {
-                  "$ref": "advance.remaining"
-                }
-              }
+              "name": "comparison",
+              "node": "advance",
+              "port": "comparison",
+              "optional": true
             },
             {
-              "id": "assign_comparison",
-              "kind": "workflow.assign",
-              "config": {
-                "variable": "comparison"
-              },
-              "inputs": {
-                "value": {
-                  "$ref": "advance.comparison"
-                }
-              }
-            },
-            {
-              "id": "assign_done",
-              "kind": "workflow.assign",
-              "config": {
-                "variable": "done"
-              },
-              "inputs": {
-                "value": {
-                  "$ref": "advance.done"
-                }
-              }
+              "name": "done",
+              "node": "advance",
+              "port": "done",
+              "optional": true
             }
           ],
           "edges": [
@@ -1930,54 +1917,57 @@
     },
     {
       "id": "graph_search",
-      "kind": "loop.run",
+      "kind": "workflow.call",
       "config": {
-        "max_iterations": 100,
-        "variables": [
-          {
-            "name": "slug",
-            "type": "string"
-          },
-          {
-            "name": "token",
-            "type": {
-              "nullable": "string"
-            }
-          },
-          {
-            "name": "directory",
-            "type": "string"
-          },
-          {
-            "name": "profile",
-            "type": "string"
-          },
-          {
-            "name": "policy",
-            "type": "object"
-          },
-          {
-            "name": "remaining",
-            "type": {
-              "list": "object"
-            }
-          },
-          {
-            "name": "descriptor",
-            "type": "object"
-          },
-          {
-            "name": "done",
-            "type": "bool"
-          }
-        ],
-        "until": {
-          "variable": "done",
-          "operator": "eq",
-          "value": true
-        },
+        "flow": "graph_search",
         "body": {
-          "version": "2026-11-28",
+          "version": "2026-11-29",
+          "repeat": {
+            "max_iterations": 100,
+            "variables": [
+              {
+                "name": "slug",
+                "type": "string"
+              },
+              {
+                "name": "token",
+                "type": {
+                  "nullable": "string"
+                }
+              },
+              {
+                "name": "directory",
+                "type": "string"
+              },
+              {
+                "name": "profile",
+                "type": "string"
+              },
+              {
+                "name": "policy",
+                "type": "object"
+              },
+              {
+                "name": "remaining",
+                "type": {
+                  "list": "object"
+                }
+              },
+              {
+                "name": "descriptor",
+                "type": "object"
+              },
+              {
+                "name": "done",
+                "type": "bool"
+              }
+            ],
+            "until": {
+              "variable": "done",
+              "operator": "eq",
+              "value": true
+            }
+          },
           "dependencies": {},
           "nodes": [
             {
@@ -2268,42 +2258,26 @@
                   "$ref": "%loop.descriptor"
                 }
               }
+            }
+          ],
+          "outputs": [
+            {
+              "name": "descriptor",
+              "node": "advance",
+              "port": "descriptor",
+              "optional": true
             },
             {
-              "id": "assign_descriptor",
-              "kind": "workflow.assign",
-              "config": {
-                "variable": "descriptor"
-              },
-              "inputs": {
-                "value": {
-                  "$ref": "advance.descriptor"
-                }
-              }
+              "name": "remaining",
+              "node": "advance",
+              "port": "remaining",
+              "optional": true
             },
             {
-              "id": "assign_remaining",
-              "kind": "workflow.assign",
-              "config": {
-                "variable": "remaining"
-              },
-              "inputs": {
-                "value": {
-                  "$ref": "advance.remaining"
-                }
-              }
-            },
-            {
-              "id": "assign_done",
-              "kind": "workflow.assign",
-              "config": {
-                "variable": "done"
-              },
-              "inputs": {
-                "value": {
-                  "$ref": "advance.done"
-                }
-              }
+              "name": "done",
+              "node": "advance",
+              "port": "done",
+              "optional": true
             }
           ],
           "edges": [

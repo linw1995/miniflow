@@ -1414,6 +1414,7 @@ mod tests {
         let graph = mf_runtime::CompiledGraph {
             definition: WorkflowDefinition {
                 version: mf_runtime::WorkflowDefinitionVersion::V2026_09_26,
+                repeat: None,
                 execution: None,
                 dependencies: BTreeMap::new(),
                 flows: BTreeMap::new(),

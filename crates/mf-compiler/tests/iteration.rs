@@ -863,12 +863,10 @@ fn loop_and_iteration_share_a_workflow_in_memory_and_generated_runners() {
         serde_json::from_str(include_str!("../../../examples/loop.json")).unwrap();
     nested["dependencies"] = flow["dependencies"].clone();
     nested["nodes"][0]["config"]["value"] = json!([1, 2, 3]);
-    nested["nodes"][1]["config"]["max_iterations"] = json!(2);
-    nested["nodes"][1]["config"]["variables"] = json!([{"name": "items", "type": "array"}]);
-    nested["nodes"][1]["config"]["until"] = Value::Null;
     let mut nested_iteration = iteration["nodes"][1].clone();
     nested_iteration["inputs"]["items"] = json!({"$ref":"%loop.items"});
     nested["nodes"][1]["config"]["body"] = json!({"version":nested["version"], "dependencies":{},
+        "repeat": {"max_iterations":2, "variables":[{"name":"items", "type":"array"}]},
         "nodes": [
             nested_iteration,
             {"id": "assign", "kind": "workflow.assign", "config": {"variable": "items"},

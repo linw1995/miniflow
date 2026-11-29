@@ -133,17 +133,21 @@ fn loop_forwards_child_emissions_in_order_and_completes_once_with_its_summary() 
 #[test]
 fn body_output_updates_advance_state_without_collecting_stream_deltas() {
     let registry = NodeRegistry::from_inventory().unwrap();
-    let mut value = definition();
-    value["version"] = json!("2026-11-13");
-    value["nodes"][0]["config"]["until"] = json!({"variable":"count", "operator":"gte", "value":4});
-    let body = &mut value["nodes"][0]["config"]["body"];
-    body["version"] = json!("2026-11-13");
-    body["nodes"].as_array_mut().unwrap().push(json!({
-        "id":"advance", "kind":"builtin.code", "config":{
-            "language":"cel", "inputs":{"total":"int"}, "code":{"next":"total + 1"}
-        }, "inputs":{"total":{"$ref":"step.total"}}
-    }));
-    body["outputs"] = json!([{"name":"count", "node":"advance", "port":"next"}]);
+    let mut value = json!({
+        "version":"2026-11-29",
+        "repeat": {
+            "variables":[{"name":"count", "type":"usize"}],
+            "until":{"variable":"count", "operator":"gte", "value":4},
+            "stream_outputs":{"increment":{"node":"step", "port":"delta"}}
+        },
+        "nodes":[
+            {"id":"step", "kind":"fixture.task_stream", "inputs":{"count":{"$ref":"%loop.count"}}},
+            {"id":"advance", "kind":"builtin.code", "config":{
+                "language":"cel", "inputs":{"total":"int"}, "code":{"next":"total + 1"}
+            }, "inputs":{"total":{"$ref":"step.total"}}}
+        ],
+        "outputs":[{"name":"count", "node":"advance", "port":"next"}]
+    });
     let plan =
         compile_definition(&serde_json::from_value(value.clone()).unwrap(), &registry).unwrap();
     let instance = instantiate_stream(&plan, &registry)
@@ -172,7 +176,10 @@ fn body_output_updates_advance_state_without_collecting_stream_deltas() {
             .collect::<Vec<_>>(),
         vec![json!(4)]
     );
-    value["outputs"] = json!([{"name":"count", "node":"repeat", "port":"count"}]);
+    value["repeat"]
+        .as_object_mut()
+        .unwrap()
+        .remove("stream_outputs");
     let plan = compile_definition(&serde_json::from_value(value).unwrap(), &registry).unwrap();
     let terminal = instantiate_compiled(&plan, &registry)
         .unwrap()

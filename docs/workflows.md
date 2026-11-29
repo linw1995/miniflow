@@ -2,7 +2,7 @@
 
 ## JSON format
 
-Use version `2026-11-28` for new workflows. Each node has a unique nonblank `id`, a registered `kind`, optional
+Use version `2026-11-29` for new workflows. Each node has a unique nonblank `id`, a registered `kind`, optional
 `config`, and optional `inputs`. Inputs reference producer outputs; `edges` declare execution prerequisites. An
 `outputs` entry selects a node port and names the executable's JSON result. Version `2026-10-23` also supports
 display-only [node clusters](#node-clusters).
@@ -58,7 +58,7 @@ Scope values are available without declaring a source node in `nodes`:
 | Reference source | Declared by | Available values |
 | --- | --- | --- |
 | `%root` | The Flow's definition-level `variables` | That invocation's mutable variables |
-| `%loop` | The enclosing `loop.run` node's `config.variables` and `config.inputs` | Loop variables, read-only inputs, and `index` |
+| `%loop` | The Flow's `repeat.variables` and `repeat.inputs` | Loop variables, read-only inputs, and `index` |
 | `%iteration` | The enclosing `builtin.iteration` node | Current `item`, `key`, `index`, and read-only `config.inputs` |
 
 For example, `{"$ref": "%loop.count"}` reads a Loop variable directly;
@@ -228,7 +228,7 @@ versions. A declared field accepts a local path, a built-in name, or an inline d
 This fragment assumes a provider registering `my-provider.dispatch` with `NodeFactory::Subgraph`
 and `Config::flow_parameters` extracting a `body: Flow` field; it is not a new core built-in. The
 receiver also declares a `scope` (`Some(SubgraphScope::Loop)`, `Some(SubgraphScope::Iteration)`,
-`Some(SubgraphScope::Host)`, or `None`), and the compiler derives Loop frames, item frames, and
+`Some(SubgraphScope::Host)`, `Some(SubgraphScope::Call)`, or `None`), and the compiler derives Loop frames, item frames, and
 host selectors from that declaration rather than from the kind string. Alternatively, use
 `"body": {"path": "./worker.json"}` or `"body": {"builtin": "my-provider.worker"}`. Relative paths
 belong to the source file that declares them. Providers decide their own input ports, selection,
@@ -851,7 +851,7 @@ The required `dependencies` object maps aliases to node packages. Aliases identi
 Each entry requires `package` and exactly one source: a crates.io `version`, a `git` URL with a full commit `rev`, or a local `path`. Features default to empty and default features are enabled. Unknown fields and incomplete or conflicting sources are rejected. The package names above are illustrative.
 
 Built-in nodes and subgraph declarations are provided by node packages. Include `mfn-core` for the
-Loop declaration; its assignment and exit controls are supplied by the engine. For example,
+Call that drives a repeating Flow; its assignment and exit controls are supplied by the engine. For example,
 [the CEL scalar Flow](../examples/cel-scalar.json) declares both packages it uses (these paths are
 relative to the definition in `examples/`):
 
@@ -899,7 +899,7 @@ Declare the package for each built-in kind you use. `mfn-core` provides the basi
 | `mfn-core` | [`builtin.assert`](#assertions) | Required structured `condition` and static failure `message` | None; reads explicit upstream outputs from context | None; false fails execution |
 | `mfn-core` | `builtin.iteration` | Body graph, mode, and item error policy | Required `items`: array or object | `results`: collected array |
 | `mfn-core` | [`builtin.batch`](#batch-collection) | Positive `max_items` and `max_wait_ms`; streaming mode | Required `item`: `T` | `items`: whole ordered `List(T)` batches |
-| `mfn-core` | [`loop.run`](#structured-loop) | `variables`, full Flow `body`, and at least one of `until` or `max_iterations` | One initial-value input per variable (required without `initial`) | One required final-value output per variable |
+| `mfn-core` | [`workflow.call`](#reusable-flows) | A Flow selector and optional `body`, or a dynamic callable signature | Arguments of the selected Flow | Terminal and stream outputs of that Flow |
 | `mfn-code` | `builtin.code` | Required `language`, `inputs`, and `code` | Required ports named and typed by `inputs` | Required ports named by `code`, with inferred types |
 | `mfn-deepseek` | [`builtin.deepseek.search`](#deepseek-web-search-and-fetch) | Endpoint, credential reference, and deadline | Required `query`; optional search controls | `results`: complete structured search results |
 | `mfn-deepseek` | [`builtin.deepseek.fetch`](#deepseek-web-search-and-fetch) | Endpoint, credential reference, and deadline | Required `url` | `title` and Markdown `content` |
@@ -907,8 +907,7 @@ Declare the package for each built-in kind you use. `mfn-core` provides the basi
 | `mfn-llm` | [`llm.model_info`](#read-only-model-discovery-and-metadata-lookup) | Model, endpoint, credential reference, deadline, and `capture_errors` | None | Required `status`, `model`, and `info`; optional `context_window`, `max_output_tokens`, and `error` |
 | `mfn-llm` | [`llm.list_models`](#read-only-model-discovery-and-metadata-lookup) | Endpoint, credential reference, deadline, and `capture_errors` | None | Required `status` and `models`; optional `error` |
 
-The built-in Loop is registered as `loop.run`. Its settings belong in the node's ordinary `config`
-object, including the complete Flow definition in `config.body`. See [Structured Loop](#structured-loop) for its body and control kinds.
+To repeat a Flow, declare [`repeat`](#structured-loop) on its definition. The caller does not need a dedicated Loop node.
 
 `mfn-core` registers `builtin.iteration` for explicit dependency selection. The compiler and runtime orchestrate its
 body because an ordinary node invocation does not schedule a subgraph. Body nodes can use other linked packages
@@ -1301,7 +1300,7 @@ be forcibly preempted. Workflow concurrency limits bound invocations; waiting on
 workflow thread. Async hosts use a blocking thread for synchronous workflow entry points.
 
 The [terminal example](../examples/llm-terminal.json) accepts a complete startup `messages` list.
-The [Loop example](../examples/llm-loop.json) explicitly builds requests and accumulates replies for two turns.
+The [two-turn example](../examples/llm-loop.json) declares `repeat` at the root. It builds each request from the prompt and the previous history, without a caller node.
 Choose an available model in each example's configuration and set `OPENAI_API_KEY` in the execution environment.
 An OpenAI-compatible endpoint can be selected with `base_url`. Compilation does not need the key:
 
@@ -1313,7 +1312,7 @@ mf compile examples/llm-loop.json --output ./conversation
 ```
 
 To continue, append the returned `message` and the next user message to your own list, then pass that list
-as `chat.messages`. The Loop example expresses these operations explicitly with code and assignment nodes.
+as `chat.messages`. The repeating Flow selects the updated history and answer as its end-of-pass outputs.
 
 ### DeepSeek web search and fetch
 
@@ -1662,31 +1661,25 @@ require `mfn-core`.
 
 ## Structured Loop
 
-The complete [Loop output example](../examples/loop-outputs.json) below returns `{"count":3}` with
-its default step size. It uses `mfn-core` for parameters and the Loop declaration, and `mfn-code`
-for the body transformation. `count` starts at zero, `step` is a read-only input, and the body selects
-the next `count` at the end of each pass.
-The compiler replaces the Loop declaration with an engine-prepared executor. `workflow.assign`,
-`loop.exit`, and the synthetic `%loop` source remain engine controls that plugins cannot
-register. The outer graph and every Loop body remain acyclic. The engine repeats a body's fixed
-execution order instead of adding a graph back edge.
+Declare `repeat` next to `nodes` on the Flow that should run more than once. Its graph is one pass.
+The complete [counter example](../examples/loop-outputs.json) returns `{"count":3}`: the child
+starts `count` at zero, adds `step`, and tests the updated value after each pass. Running another
+pass neither adds a graph back edge nor recursively calls the Flow.
 
-A Loop node's `config` requires a nonempty `variables` list, a `body` using the same Flow definition
-grammar, and at least one of `until` or `max_iterations`. Read-only `inputs` are optional. The body's
-`version` may inherit the root, and empty `dependencies` may be omitted. The old top-level `loop`
-field is not supported. Each variable creates a Loop input and a required Loop output for its final
-value; the input is optional when the variable declares an `initial` literal. Loop returns its
-variables rather than a second set of child results. A body using version `2026-11-13` or later may select
-terminal `outputs` as end-of-pass variable updates; older bodies require empty terminal outputs. The
-body reads current values, read-only inputs, and a zero-based `index` through the implicit `%loop`
-source. The compiler supplies it; do not declare a `%loop` node in the body. Every body node ID is local
-to that body; `%loop` and `index` are reserved there. Cross-scope
-edges and implicit reads of outer outputs are rejected. Import an outer value through a Loop input,
-including when initializing a nested Loop.
+The same definition can be inline, loaded from a file, or supplied by a built-in Flow. A static
+`workflow.call` drives its passes at that call site. Its inputs are the named read-only inputs and
+initial values of the variables; its terminal outputs are the final variables. A root repeating
+Flow needs no authored call: its startup arguments are qualified as `repeat.<name>`. A Flow passed
+as a callable value has that same startup interface. Include `mfn-core` for the Call implementation.
+
+`repeat` requires a nonempty `variables` list and at least one of `until` or `max_iterations`.
+Read-only `inputs` are optional. Within the pass, read variables, inputs, and the zero-based
+`index` through the implicit `%loop` source. Do not declare a source node or reference a node in
+the caller. The Flow's `outputs` select end-of-pass updates by variable name.
 
 ```json
 {
-  "version": "2026-11-28",
+  "version": "2026-11-29",
   "dependencies": {
     "core": {"package": "mfn-core", "path": "../crates/builtin-nodes/core"}
   },
@@ -1702,13 +1695,17 @@ including when initializing a nested Loop.
     },
     {
       "id": "repeat",
-      "kind": "loop.run",
+      "kind": "workflow.call",
       "config": {
-        "max_iterations": 5,
-        "inputs": {"step": "int"},
-        "variables": [{"name": "count", "type": "int", "initial": 0}],
-        "until": {"variable": "count", "operator": "gte", "value": 3},
+        "flow": "repeat",
         "body": {
+          "version": "2026-11-29",
+          "repeat": {
+            "max_iterations": 5,
+            "inputs": {"step": "int"},
+            "variables": [{"name": "count", "type": "int", "initial": 0}],
+            "until": {"variable": "count", "operator": "gte", "value": 3}
+          },
           "dependencies": {
             "code": {"package": "mfn-code", "path": "../crates/builtin-nodes/code"}
           },
@@ -1740,13 +1737,15 @@ including when initializing a nested Loop.
 ```
 
 This example is a complete workflow, not a node or body fragment. Its dependency paths assume the
-file is saved under `examples/` in this checkout. The body inherits version `2026-11-28` from the
-root and declares its own code dependency. Its `outputs` update Loop state; the root `outputs`
+file is saved under `examples/` in this checkout. The child declares its own code dependency. Its `outputs` update Loop state; the root `outputs`
 select the final result after the Loop completes. With `params.step` set to `2`,
 the result is `{"count":4}`: the updated count is checked against `until` after each pass.
 
-Read-only `config.inputs` and per-variable `initial` defaults are supported from version `2026-11-11`.
-Read-only inputs must be bound on the Loop node, as `step` is above, and are shared by every pass.
+Earlier schema versions retain the legacy `loop.run` kind. To migrate, change the caller to `workflow.call`,
+keep the body as its own Flow, and move the former Loop options onto that Flow under `repeat`. Set
+the effective version of the repeated Flow to `2026-11-29`; input bindings and output references keep their names.
+
+Read-only inputs must be supplied to the call, as `step` is above, and are shared by every pass.
 The body reads them through `%loop`; they produce no Loop outputs, and neither `workflow.assign` nor `until` can target them. A variable's `initial` literal supplies its first value, makes that Loop
 input optional, and must match the declared type; an explicit input binding overrides the default.
 
@@ -1756,7 +1755,7 @@ Variable types use the shared port descriptor grammar: `any`, `null`, `bool`, `n
 declared type; a broad source is checked at runtime when necessary.
 
 For immediate writes within a pass, `workflow.assign` remains supported; the
-[legacy Loop example](../examples/loop.json) demonstrates that form with an explicitly bound initial
+[immediate assignment example](../examples/loop.json) demonstrates that form with an explicitly bound initial
 value. It takes one required `value` input and produces a `done` control output. A reached assignment
 overwrites its target variable; a skipped assignment leaves it unchanged. A later body step that
 must read the new value needs an explicit data or control dependency on the assignment.
@@ -1765,7 +1764,7 @@ Loop and can also update [workflow variables](#workflow-variables) in a callable
 
 `loop.exit` has no data ports; when activated by a control dependency, it ends the nearest
 Loop immediately and leaves the rest of that pass unvisited. A skipped exit has no effect.
-`workflow.assign` and exit steps are invalid outside a Loop.
+Exit steps are invalid outside a Loop.
 
 An active Loop runs at least one pass. Each pass starts with fresh body outputs and skip markers
 while variable values persist. After a complete pass, `until` compares a declared scalar variable
@@ -1788,9 +1787,9 @@ conversation variables, parallel execution, and error-continue modes are separat
 
 ### End-of-pass variable updates
 
-With body definition version `2026-11-13`, select terminal outputs by variable name instead of adding
-assignment nodes. The complete example above selects `increment.next` as `count` in
-`config.body.outputs`; it does not also assign `count` with `workflow.assign`.
+Select terminal outputs by variable name to update state without an assignment node. The counter
+above selects `increment.next` as `count` in the repeated Flow's `outputs`. Legacy Loop bodies
+support the same mechanism starting with body definition version `2026-11-13`.
 
 The receiving Loop must declare each selected name as a mutable variable. After each complete successful
 pass, all selected values are validated and applied together, before evaluating `until`. Body reads in that
@@ -1811,8 +1810,8 @@ nodes are needed in its body. Streaming `answer` remains independent of those te
 
 ### Forwarding child streams
 
-Version `2026-10-28` adds an optional `config.stream_outputs` map. Each key is a stream port on the Loop;
-its value selects a TaskStream output from a node in that body's local scope:
+The optional `repeat.stream_outputs` map names the stream ports of the repeating Flow. Each
+value selects a TaskStream output from a node in that body's local scope:
 
 ```json
 {
@@ -1845,7 +1844,7 @@ any child. Generated runners freeze the selected port contracts and reject decla
 
 ## Validation
 
-The CLI checks node IDs, edge endpoints, selected output names, reserved Loop controls, and cycles in every scope before generating runner code. The compiled runner requires a registered Loop declaration and validates ordinary kinds, configuration, ports, type compatibility, required input connections, and Loop state contracts before installation. Every failure returns a nonzero status and preserves an existing output executable.
+The CLI checks node IDs, edge endpoints, selected output names, reserved Loop controls, and cycles in every scope before generating runner code. The compiled runner validates registered node kinds, configuration, ports, type compatibility, required input connections, and Loop state contracts before installation. Every failure returns a nonzero status and preserves an existing output executable.
 
 Port connections are statically safe when the source type fits the target, such as `Int64` to `Number` or `List(Int64)` to
 `Array`. A constant's configured value determines its output type, and `builtin.identity` carries known type and value

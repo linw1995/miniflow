@@ -668,6 +668,8 @@ impl Resolver {
         mut context: ScopeContext,
     ) -> Result<Scope, FlowResolutionError> {
         context.lower_scope(definition).context(LoweringSnafu)?;
+        // The receiver only learns whether this is a call or a pass after loading the Flow.
+        let depth = depth - usize::from(definition.repeat.is_some());
         ensure!(
             depth <= MAX_CALL_DEPTH,
             InvalidSnafu {

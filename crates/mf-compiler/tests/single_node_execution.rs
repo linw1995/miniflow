@@ -244,7 +244,7 @@ fn selected_loops_keep_pass_and_stop_rules() {
     let value: Value = serde_json::from_str(include_str!("../../../examples/loop.json")).unwrap();
     for (maximum, exit, expected) in [(5, false, 3), (1, false, 1), (5, true, 1)] {
         let mut value = value.clone();
-        value["nodes"][1]["config"]["max_iterations"] = json!(maximum);
+        value["nodes"][1]["config"]["body"]["repeat"]["max_iterations"] = json!(maximum);
         if exit {
             value["nodes"][1]["config"]["body"]["nodes"]
                 .as_array_mut()

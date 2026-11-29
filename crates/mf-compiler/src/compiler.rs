@@ -1238,7 +1238,7 @@ pub fn structural_order(
     definition: &WorkflowDefinition,
 ) -> Result<Vec<DefinitionId>, WorkflowCompileError> {
     let mut definition = definition.clone();
-    crate::lowering::lower_scope(&mut definition, &mut GraphRelations::default())?;
+    crate::lowering::ScopeContext::default().lower_scope(&mut definition)?;
     crate::validate_execution(&definition).context(StreamConstructionSnafu)?;
     structural_order_graph(&definition)
 }
@@ -1611,6 +1611,7 @@ fn canonical_definition(
 
     WorkflowDefinition {
         version: definition.version,
+        repeat: definition.repeat.clone(),
         execution: definition.execution.clone(),
         flows: definition.flows.clone(),
         variables: definition.variables.clone(),
@@ -1843,6 +1844,21 @@ fn validate_relations(
             message: "host bindings require a callable graph and a nonblank Flow name"
         }
     );
+    if let Some(repeat) = &graph.definition.repeat {
+        ensure!(
+            graph.definition.version.supports_repeat()
+                && graph
+                    .relations
+                    .scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.is_stateful())
+                && graph.relations.streams == repeat.stream_outputs,
+            InvalidScopeSnafu {
+                path: crate::loops::path_label(path),
+                message: "a repeating Flow requires its compiled pass frame and stream selections"
+            }
+        );
+    }
     for (name, reference) in &graph.relations.streams {
         if name.trim().is_empty()
             || reference.port.trim().is_empty()
@@ -1972,8 +1988,7 @@ fn canonical_host_definition(
     definition: &WorkflowDefinition,
     shape: &mf_runtime::CompiledGraph,
     root_version: mf_runtime::WorkflowDefinitionVersion,
-    relations: GraphRelations,
-    subgraphs: &BTreeMap<String, mf_runtime::SubgraphScope>,
+    mut context: crate::lowering::ScopeContext,
     depth: usize,
 ) -> Result<WorkflowDefinition, WorkflowCompileError> {
     ensure!(
@@ -1986,8 +2001,6 @@ fn canonical_host_definition(
     let mut definition = definition.clone();
     // Registered executors may retain canonical sources from an earlier lowering pass.
     // Recompute and validate their relationships rather than trusting the stored shape.
-    let mut context = crate::lowering::ScopeContext::resolved().with_subgraphs(subgraphs.clone());
-    context.relations = relations;
     context.lower_scope(&mut definition)?;
     ensure!(
         context.relations == shape.relations,
@@ -2023,18 +2036,10 @@ fn canonical_host_definition(
                 .context(NodeConfigurationSnafu {
                     definition_id: node.id.clone(),
                 })?;
-            let child_relations =
-                crate::lowering::child_relations(definition.version, node, name, subgraphs)?;
+            let child_context = context.child(definition.version, node, name)?;
             node.set_node_flow(
                 name,
-                canonical_host_definition(
-                    &raw,
-                    child,
-                    root_version,
-                    child_relations,
-                    subgraphs,
-                    depth + 1,
-                )?,
+                canonical_host_definition(&raw, child, root_version, child_context, depth + 1)?,
             )
             .context(FlowParametersSnafu {
                 definition_id: node.id.clone(),
@@ -2061,16 +2066,12 @@ pub fn validate_host_flow_binding(
         static_binding: graph.relations.static_binding,
         ..GraphRelations::default()
     };
+    let mut context = crate::lowering::ScopeContext::resolved().with_subgraphs(subgraphs.clone());
+    context.relations = relations;
+    context.root_version = Some(root_version);
     ensure!(
         project_graph_definition(graph)?
-            == canonical_host_definition(
-                &registered.definition,
-                graph,
-                root_version,
-                relations,
-                subgraphs,
-                0
-            )?,
+            == canonical_host_definition(&registered.definition, graph, root_version, context, 0)?,
         InvalidGraphSnafu {
             definition_id: node.id.clone(),
             message: "host Flow binding differs from the frozen call definition",
@@ -2496,7 +2497,7 @@ fn prepare_subgraph_body(
         builder
     };
     let builder = builder.with_root_scope(graph.relations.root.clone());
-    let prepared = if scheduled {
+    let mut prepared = if scheduled {
         ensure!(
             body.version.supports_child_streams(),
             InvalidGraphSnafu {
@@ -2544,6 +2545,7 @@ fn prepare_subgraph_body(
             })?;
         PreparedSubgraph::from_flow(flow, identities)
     };
+    prepared.repeat.clone_from(&body.repeat);
     let prepared = prepared
         .with_relations(graph.relations.clone())
         .with_origin_source(

@@ -261,6 +261,36 @@ pub fn root_scope(root: &mf_runtime::RootScopeRelations) -> TokenStream {
     })
 }
 
+pub fn repeat_policy(repeat: &mf_runtime::RepeatDefinition) -> TokenStream {
+    let inputs = value_types(&repeat.inputs);
+    let variables = repeat.variables.iter().map(|variable| {
+        let name = &variable.name;
+        let value_type = json(&variable.value_type);
+        let initial = option(variable.initial.as_ref(), json);
+        quote!(mf_runtime::LoopVariableDefinition { name: #name.into(), value_type: #value_type, initial: #initial })
+    });
+    let until = option(repeat.until.as_ref(), |condition| {
+        let variable = &condition.variable;
+        let operator = condition.operator;
+        let operator = format_ident!("{operator:?}");
+        let value = json(&condition.value);
+        quote!(mf_runtime::LoopConditionDefinition { variable: #variable.into(), operator: mf_runtime::LoopComparisonOperator::#operator, value: #value })
+    });
+    let maximum = option(repeat.max_iterations.as_ref(), |n| quote!(#n));
+    let streams = stream_references(&repeat.stream_outputs);
+    quote!(mf_runtime::RepeatDefinition { inputs: #inputs, variables: vec![#(#variables),*], max_iterations: #maximum, until: #until, stream_outputs: #streams })
+}
+
+fn stream_references(
+    streams: &std::collections::BTreeMap<String, mf_runtime::OutputReferenceDefinition>,
+) -> TokenStream {
+    let entries = streams.iter().map(|(name, output)| {
+        let node = output.node.as_str(); let port = &output.port;
+        quote!((#name.into(), mf_runtime::OutputReferenceDefinition { node: #node.into(), port: #port.into() }))
+    });
+    quote!(std::collections::BTreeMap::from([#(#entries),*]))
+}
+
 pub fn relations(relations: &mf_runtime::GraphRelations) -> TokenStream {
     let root = option(relations.root.as_ref(), root_scope);
     let scope = option(relations.scope.as_ref(), |scope| {
@@ -285,10 +315,7 @@ pub fn relations(relations: &mf_runtime::GraphRelations) -> TokenStream {
             exits: std::collections::BTreeSet::from([#(#exits),*]),
         })
     });
-    let streams = relations.streams.iter().map(|(name, output)| {
-        let node = output.node.as_str(); let port = &output.port;
-        quote!((#name.into(), mf_runtime::OutputReferenceDefinition { node: #node.into(), port: #port.into() }))
-    });
+    let streams = stream_references(&relations.streams);
     let routers = relations.router_writes.iter().map(|(id, write)| {
         let id = id.as_str(); let router = write.router.as_str(); let routes = &write.routes; let enables = &write.enables;
         quote!((#id.into(), mf_runtime::RouterWrite { router: #router.into(), routes: vec![#(#routes.into()),*], enables: vec![#(#enables.into()),*] }))
@@ -298,7 +325,7 @@ pub fn relations(relations: &mf_runtime::GraphRelations) -> TokenStream {
     let static_binding = relations.static_binding;
     quote!(mf_runtime::GraphRelations {
         scope: #scope, root: #root,
-        streams: std::collections::BTreeMap::from([#(#streams),*]),
+        streams: #streams,
         router_writes: std::collections::BTreeMap::from([#(#routers),*]),
         host: #host, key: #key, static_binding: #static_binding,
     })

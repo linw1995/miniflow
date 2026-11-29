@@ -45,6 +45,7 @@ impl fmt::Display for DefinitionId {
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkflowDefinition {
     pub version: WorkflowDefinitionVersion,
+    pub repeat: Option<Box<RepeatDefinition>>,
     pub execution: Option<crate::StreamExecution>,
     pub dependencies: BTreeMap<String, NodeDependency>,
     pub flows: BTreeMap<String, FlowSource>,
@@ -63,6 +64,12 @@ mod wire;
 #[serde(remote = "WorkflowDefinition", deny_unknown_fields)]
 struct DefinitionFields {
     pub version: WorkflowDefinitionVersion,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_repeat"
+    )]
+    pub repeat: Option<Box<RepeatDefinition>>,
     #[serde(
         default,
         deserialize_with = "deserialize_execution",
@@ -90,6 +97,12 @@ struct DefinitionFields {
     pub order_edges: Vec<OrderEdgeDefinition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clusters: Vec<ClusterDefinition>,
+}
+
+fn deserialize_repeat<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Box<RepeatDefinition>>, D::Error> {
+    Box::deserialize(deserializer).map(Some)
 }
 
 fn deserialize_execution<'de, D: serde::Deserializer<'de>>(
@@ -173,10 +186,16 @@ pub enum WorkflowDefinitionVersion {
     V2026_11_13,
     #[serde(rename = "2026-11-28")]
     V2026_11_28,
+    #[serde(rename = "2026-11-29")]
+    V2026_11_29,
 }
 
 impl WorkflowDefinitionVersion {
-    pub const CURRENT: Self = Self::V2026_11_28;
+    pub const CURRENT: Self = Self::V2026_11_29;
+
+    pub fn supports_repeat(self) -> bool {
+        self >= Self::V2026_11_29
+    }
 
     pub fn supports_child_streams(self) -> bool {
         self >= Self::V2026_10_28
@@ -351,6 +370,21 @@ pub struct LoopDefinition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<LoopConditionDefinition>,
     pub body: Box<WorkflowDefinition>,
+}
+
+/// The pass contract of a repeating Flow. The definition's own graph is the pass body.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepeatDefinition {
+    pub variables: Vec<LoopVariableDefinition>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: BTreeMap<String, crate::ValueType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_iterations: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<LoopConditionDefinition>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stream_outputs: BTreeMap<String, OutputReferenceDefinition>,
 }
 
 /// Engine-owned declaration of one Flow-level mutable variable.

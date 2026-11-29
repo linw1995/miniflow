@@ -211,35 +211,26 @@ fn generated_loop_runner_exports_complete_per_pass_observations() {
     let definition = root.path().join("loop.json");
     let executable = root.path().join("loop-runner");
     let build_dir = root.path().join("build");
-    fs::write(&definition, json!({
-        "version": "2026-09-29",
-        "dependencies": {
-            "core": {"package": "mfn-core", "path": crates_dir().join("builtin-nodes/core")},
-            "code": {"package": "mfn-code", "path": crates_dir().join("builtin-nodes/code")}
-        },
-        "nodes": [
-            {"id": "seed", "kind": "builtin.constant", "config": {"value": 0}},
-            {"id": "repeat", "kind": "loop.run", "config": {
-                "max_iterations": 5,
-                "variables": [{"name": "count", "type": "int"}],
-                "until": {"variable": "count", "operator": "gte", "value": 3},
-                "body": {
-                    "version": "2026-09-29",
-                    "dependencies": {},
-                    "nodes": [
-                        {"id": "increment", "kind": "builtin.code", "config": {
-                            "language": "cel", "inputs": {"count": "int"},
-                            "code": {"next": "count + 1"}
-                        },
-                        "inputs":{"count":{"$ref":"%loop.count"}}},
-                        {"id": "assign", "kind": "workflow.assign", "config": {"variable": "count"}, "inputs":{"value":{"$ref":"increment.next"}}}
-                    ]
-                }
+    fs::write(
+        &definition,
+        json!({
+            "version": "2026-11-29",
+            "dependencies": {
+                "core": {"package": "mfn-core", "path": crates_dir().join("builtin-nodes/core")},
+                "code": {"package": "mfn-code", "path": crates_dir().join("builtin-nodes/code")}
             },
-            "inputs":{"count":{"$ref":"seed.value"}}}
-        ],
-        "outputs": [{"name": "count", "node": "repeat", "port": "count"}]
-    }).to_string()).unwrap();
+            "repeat": {
+                "variables": [{"name":"count", "type":"int", "initial":0}],
+                "until": {"variable":"count", "operator":"gte", "value":3}
+            },
+            "nodes": [{"id":"increment", "kind":"builtin.code", "config": {
+                "language":"cel", "inputs":{"count":"int"}, "code":{"next":"count + 1"}
+            }, "inputs":{"count":{"$ref":"%loop.count"}}}],
+            "outputs": [{"name":"count", "node":"increment", "port":"next"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
     compile_project(&CompileRequest {
         definition: &definition,
         output: &executable,

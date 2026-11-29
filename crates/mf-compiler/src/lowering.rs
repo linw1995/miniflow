@@ -9,6 +9,14 @@ use serde_json::json;
 use snafu::{ResultExt, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RepeatBoundary {
+    #[default]
+    Independent,
+    DirectCall,
+    Wrapped,
+}
+
 /// Lowering-only traversal state. Only `relations` crosses a phase boundary;
 /// ancestry and diagnostic paths are carried explicitly during source lowering.
 #[derive(Clone, Debug, Default)]
@@ -18,6 +26,7 @@ pub struct ScopeContext {
     /// The original authored root, unchanged by explicit child version overrides.
     pub root_version: Option<WorkflowDefinitionVersion>,
     inside_items: bool,
+    repeat_boundary: RepeatBoundary,
     /// Resolved-definition adapters may receive sources inserted by an earlier lowering pass.
     lowered_sources: bool,
     /// Provider-declared child-frame semantics; empty when no provider metadata is loaded.
@@ -77,11 +86,25 @@ impl ScopeContext {
                 .scope
                 .as_ref()
                 .is_some_and(|scope| !scope.is_stateful());
+        let direct =
+            binding == "body" && self.subgraphs.get(&owner.kind) == Some(&SubgraphScope::Call);
+        ensure!(
+            self.repeat_boundary != RepeatBoundary::Wrapped || direct,
+            crate::compiler::InvalidScopeSnafu {
+                path: crate::loops::path_label(&path),
+                message: "the selected Call provider cannot drive a repeating Flow",
+            }
+        );
         Ok(Self {
             relations,
             path,
             root_version: self.root_version,
             inside_items,
+            repeat_boundary: if direct {
+                RepeatBoundary::DirectCall
+            } else {
+                RepeatBoundary::Independent
+            },
             lowered_sources: self.lowered_sources,
             subgraphs: self.subgraphs.clone(),
         })
@@ -92,6 +115,31 @@ impl ScopeContext {
         definition: &mut WorkflowDefinition,
     ) -> Result<(), WorkflowCompileError> {
         self.root_version.get_or_insert(definition.version);
+        if let Some(repeat) = &definition.repeat {
+            ensure!(
+                definition.version.supports_repeat()
+                    && self.relations.scope.is_none()
+                    && !self.inside_items,
+                crate::compiler::InvalidScopeSnafu {
+                    path: crate::loops::path_label(&self.path),
+                    message: "repeat requires a callable Flow at version 2026-11-29 or later, outside an item scope",
+                }
+            );
+            if self.repeat_boundary == RepeatBoundary::DirectCall
+                && self.relations.callback_name().is_none()
+            {
+                self.relations.scope = Some(pass_frame(
+                    &repeat.variables,
+                    repeat.inputs.clone(),
+                    &self.path,
+                )?);
+                self.relations.host = None;
+                self.relations.streams.clone_from(&repeat.stream_outputs);
+            } else {
+                wrap_repeating_flow(definition)?;
+                self.repeat_boundary = RepeatBoundary::Wrapped;
+            }
+        }
         lower_scope_at(
             definition,
             &mut self.relations,
@@ -102,7 +150,8 @@ impl ScopeContext {
     }
 }
 
-pub fn child_relations(
+#[cfg(test)]
+fn child_relations(
     version: WorkflowDefinitionVersion,
     owner: &NodeDefinition,
     binding: &str,
@@ -140,37 +189,7 @@ pub fn child_relations_at(
                     message: "Loop inputs and variable defaults require definition version 2026-11-11",
                 }
             );
-            let variables = mf_runtime::loop_variable_types(&config.variables).context(
-                crate::compiler::ScopeVariablesSnafu {
-                    path: crate::loops::path_label(&owner_path),
-                },
-            )?;
-            ensure!(
-                config.inputs.keys().all(|name| !name.trim().is_empty()
-                    && name != "index"
-                    && !variables.contains_key(name)),
-                crate::compiler::InvalidScopeSnafu {
-                    path: crate::loops::path_label(&owner_path),
-                    message: "Loop inputs must be nonblank, distinct from variables, and not index",
-                }
-            );
-            let state_outputs = variables
-                .keys()
-                .map(|name| (name.clone(), name.clone()))
-                .collect();
-            let mut values = config.inputs;
-            values.extend(
-                variables
-                    .iter()
-                    .map(|(name, value_type)| (name.clone(), value_type.clone())),
-            );
-            relations.scope = Some(ScopeRelations {
-                input: mf_runtime::LOOP_SOURCE_ID.into(),
-                values,
-                state_outputs,
-                writes: BTreeMap::new(),
-                exits: BTreeSet::new(),
-            });
+            relations.scope = Some(pass_frame(&config.variables, config.inputs, &owner_path)?);
             relations.streams = config.stream_outputs;
             relations.key = Some(owner.id.to_string());
         }
@@ -197,7 +216,7 @@ pub fn child_relations_at(
             relations.streams = config.stream_outputs;
             relations.key = Some(owner.id.to_string());
         }
-        Some(SubgraphScope::Host) => {
+        Some(SubgraphScope::Host | SubgraphScope::Call) => {
             #[derive(Deserialize)]
             struct Selector {
                 flow: String,
@@ -222,16 +241,85 @@ pub fn child_relations_at(
     Ok(relations)
 }
 
-/// Lower only the current authored scope. Executable children are selected by
-/// receiving callbacks and enter this boundary with their own relationship record.
-pub fn lower_scope(
-    definition: &mut WorkflowDefinition,
-    relations: &mut GraphRelations,
-) -> Result<(), WorkflowCompileError> {
-    lower_scope_at(definition, relations, &[], &BTreeMap::new(), false)
+fn pass_frame(
+    variables: &[mf_runtime::LoopVariableDefinition],
+    mut values: BTreeMap<String, ValueType>,
+    path: &[DefinitionId],
+) -> Result<ScopeRelations, WorkflowCompileError> {
+    let state = mf_runtime::loop_variable_types(variables).context(
+        crate::compiler::ScopeVariablesSnafu {
+            path: crate::loops::path_label(path),
+        },
+    )?;
+    ensure!(
+        values
+            .keys()
+            .all(|name| !name.trim().is_empty() && name != "index" && !state.contains_key(name)),
+        crate::compiler::InvalidScopeSnafu {
+            path: crate::loops::path_label(path),
+            message: "Loop inputs must be nonblank, distinct from variables, and not index",
+        }
+    );
+    let state_outputs = state
+        .keys()
+        .map(|name| (name.clone(), name.clone()))
+        .collect();
+    values.extend(state);
+    Ok(ScopeRelations {
+        input: mf_runtime::LOOP_SOURCE_ID.into(),
+        values,
+        state_outputs,
+        writes: BTreeMap::new(),
+        exits: BTreeSet::new(),
+    })
 }
 
-pub fn lower_scope_at(
+/// A root or a Flow-valued field has no invoking node to own its pass frame. Give
+/// it the same Call boundary as a direct invocation, including its startup ports.
+fn wrap_repeating_flow(definition: &mut WorkflowDefinition) -> Result<(), WorkflowCompileError> {
+    let repeat = definition.repeat.as_ref().expect("repeat declaration");
+    let id = DefinitionId::from_static("repeat");
+    let outputs = repeat
+        .variables
+        .iter()
+        .map(|variable| (&variable.name, false))
+        .chain(repeat.stream_outputs.keys().map(|name| (name, true)))
+        .map(|(name, optional)| mf_runtime::WorkflowOutputDefinition {
+            name: name.clone().into(),
+            node: id.clone(),
+            port: name.clone().into(),
+            optional,
+        })
+        .collect();
+    let wrapper = WorkflowDefinition {
+        version: definition.version,
+        repeat: None,
+        execution: definition.execution.take(),
+        dependencies: std::mem::take(&mut definition.dependencies),
+        flows: BTreeMap::new(),
+        variables: Vec::new(),
+        nodes: Vec::new(),
+        edges: Vec::new(),
+        control_edges: Vec::new(),
+        order_edges: Vec::new(),
+        clusters: Vec::new(),
+        outputs,
+    };
+    let pass = std::mem::replace(definition, wrapper);
+    let mut call = NodeDefinition {
+        id: id.clone(),
+        kind: mf_runtime::CALL_KIND.into(),
+        config: json!({"flow":"repeat"}),
+    };
+    call.set_node_flow("body", pass)
+        .context(crate::compiler::FlowParametersSnafu { definition_id: id })?;
+    definition.nodes.push(call);
+    Ok(())
+}
+
+/// Lower only the current authored scope. Executable children are selected by
+/// receiving callbacks and enter this boundary with their own relationship record.
+fn lower_scope_at(
     definition: &mut WorkflowDefinition,
     relations: &mut GraphRelations,
     path: &[DefinitionId],
