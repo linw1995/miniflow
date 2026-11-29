@@ -125,6 +125,63 @@ fn hosted_events_and_pulled_inputs_do_not_consume_callback_ids() {
 }
 
 #[test]
+fn only_a_granted_data_binding_can_exchange_business_sized_frames() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let path = dir.path().join("rpc");
+    let listener = UnixListener::bind(&path).unwrap();
+    let echo = HostCallback::new(|args, _| Ok(args.0.clone().into()));
+    let session = HostSession {
+        callbacks: [
+            ("data".into(), echo.clone().with_data_frames()),
+            ("control".into(), echo),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let server = thread::spawn(move || {
+        serve_session(listener.accept().unwrap().0, session, &Default::default())
+    });
+    let client = connect(
+        Grant {
+            parent: std::process::id(),
+            socket: path,
+            bindings: vec!["data".into(), "control".into()],
+            data_bindings: vec!["data".into()],
+            io: Default::default(),
+        },
+        &[
+            ("data".into(), vec!["data".into()]),
+            ("control".into(), vec!["control".into()]),
+        ]
+        .into(),
+        &Default::default(),
+    )
+    .unwrap();
+    let callbacks = client.callbacks();
+    let args = WorkflowArguments(
+        [(
+            "payload".into(),
+            mf_runtime::ValueRef::from("x".repeat(MAX_CALLBACK_FRAME)).into_secret(),
+        )]
+        .into(),
+    );
+    let result = callbacks["data"]
+        .call(&args, &Default::default())
+        .unwrap()
+        .delivered();
+    assert_eq!(result, args.0);
+    assert!(result["payload"].is_secret());
+    assert!(
+        callbacks["control"]
+            .call(&args, &Default::default())
+            .is_err()
+    );
+    drop(callbacks);
+    drop(client);
+    server.join().unwrap().unwrap();
+}
+
+#[test]
 fn preauthenticated_sessions_also_reject_oversized_startup_inputs() {
     let (server, peer) = UnixStream::pair().unwrap();
     drop(peer);
@@ -240,6 +297,7 @@ fn event_sinks_must_drain_before_exit_and_cannot_fall_back_after_disconnect() {
                 parent: std::process::id(),
                 socket: path,
                 bindings: vec![],
+                data_bindings: vec![],
                 io: IoGrant {
                     output: true,
                     ..Default::default()
@@ -407,6 +465,7 @@ fn a_failed_or_abandoned_client_reply_permanently_poisons_the_grant() {
                 parent: std::process::id(),
                 socket: path,
                 bindings: vec!["lookup".into()],
+                data_bindings: vec![],
                 io: Default::default(),
             },
             &[("lookup".into(), vec!["site".into()])].into(),

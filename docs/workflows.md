@@ -434,7 +434,10 @@ For example, the runner writes `{"id":1,"binding":"lookup","args":{"values":{"qu
 and the host replies `{"id":1,"value":{"values":{"value":"b42"}}}`. Calls are serial, with one
 shared sequence starting at 1 per connection. Both envelopes preserve sensitivity using optional
 `private` paths inside `args` or `value` (lists of keys or decimal array indices); native handles
-cannot cross the socket. Each message is bounded to 2 MiB including LF. A broken granted connection,
+cannot cross the socket. Requests and replies are bounded to 2 MiB including LF by default. A host
+can opt individual bindings into the 32 MiB business frame limit with `HostCallback::with_data_frames`;
+only these names appear in the optional `data_bindings` subset of `bindings`. This does not raise
+any other binding's limit or the startup input budget. A broken granted connection,
 malformed message, wrong ID, or failed handler fails the invocation without fallback or replay.
 A host delivery receipt means the complete response was written, not that the workflow committed.
 
@@ -465,7 +468,7 @@ same JSON representation as stdout, not native privacy labels. For example, a ch
 Neither is a callback, a model-context commit, or an OTLP record.
 
 Consumers run in wire order. A slow consumer backpressures the writer; events do not consume callback
-IDs or require per-record responses. Control frames are limited to 2 MiB and output frames to 32 MiB,
+IDs or require per-record responses. Control frames are limited to 2 MiB and business frames to 32 MiB,
 including LF. With output or diagnostics granted, the runner ends the exchange with `{"flush":{}}`;
 the host replies `{"flushed":true}` only after all prior events have been accepted. This one drain
 receipt prevents child exit racing a delayed or failed sink. EOF alone is not a receipt. The host
@@ -630,9 +633,9 @@ model requests tools or a [steering message](chat.md#queuing-and-steering) arriv
 reply boundary, without a fixed round limit. `callback:steering` is a finite, zero-argument
 host-bindable Call, not a transport endpoint or model tool. After a completed reply or a completed
 tool batch, the Agent calls it with no arguments to pull any pending `messages: List(Object)`. It
-skips the call on failed outcomes and never sends or lets the callback rewrite its transcript.
-A completed text answer continues only on nonempty input; a failed outcome never continues. Without
-a caller source the local default returns an empty list, leaving the suffix unchanged. The
+skips steering on failed outcomes and never sends its transcript to that callback.
+A completed text answer continues only on nonempty input. Without a caller source the local
+steering body returns an empty list, leaving the suffix unchanged. The
 [request Flow](../crates/builtin-nodes/llm/workflows/agent-request.json) forwards the prefix unchanged
 when the suffix is empty, avoiding CEL conversion of the request history on the first model request.
 After a completed tool round, it joins the prefix and the generated messages with CEL, while the
@@ -640,6 +643,13 @@ append steps update only the generated suffix. The Agent invokes `mfn-llm.agent-
 and `mfn-llm.tool-uses` for tool-call batches. The latter uses native parallel Iteration for ordered
 tool results. Generated assistant call batches precede their tool results, and the terminal assistant
 is included in the exported `messages` additions. Request history is not echoed.
+
+`callback:project_context` takes the assembled request and prior Agent usages; its local body
+forwards `messages` unchanged. A host can return a compacted working copy without altering the
+Loop's prefix or generated records. The separate `callback:recover_context` defaults to forwarding
+a `context_overflow` outcome unchanged. Only a bound handler returning `continue` can retry the
+rejected request, at most once; tools and steering are not replayed. See [chat compaction](chat.md#automatic-and-reusable-compaction-mf-chatchat-compact).
+
 Completion also returns `status`, final `text`, `usages`, and `error`, while `answer` streams assistant
 text, including tool-call preambles. Captured provider failures retain completed rounds and their
 usages with failed status; an unresolved batch is permitted only at the end of a failed prefix.
@@ -1436,13 +1446,14 @@ The `message` output contains the current assistant response. Two required proje
 | Output | Meaning |
 | --- | --- |
 | `tool_calls` | Ordered calls, each with `id`, `name`, JSON `arguments`; `[]` when absent |
-| `outcome` | `completed`, `tool_calls`, `truncated`, `refused`, `incomplete`, or `failed` |
+| `outcome` | `completed`, `tool_calls`, `truncated`, `refused`, `incomplete`, `context_overflow`, or `failed` |
 
 `status: succeeded` means the request produced a valid response, including a tool request. Only
 `outcome: tool_calls` identifies a complete batch for caller-managed dispatch. Tool-only responses
 have empty `text`. `truncated` represents the output length limit, `refused` represents provider
 content filtering, and `incomplete` represents no usable answer or an unrecognized finish reason
-without tool calls. `failed` accompanies `capture_errors` failures. Plain requests without tools
+without tool calls. With `capture_errors`, a provider error with code `context_length_exceeded`
+returns `context_overflow`; other captured failures return `failed`. Both have failed status. Plain requests without tools
 retain their existing rejection of empty text and unsolicited tool calls.
 
 The returned `message` contains only the current assistant response. Its `content` is a string,

@@ -139,6 +139,10 @@ fn registered_title_dependencies_match_the_chat_cargo_manifest() {
     let registry = mf_runtime::BuiltinFlowRegistry::from_inventory().unwrap();
     for (flow_name, source) in [
         (
+            "mf-chat.chat-compact-budget",
+            include_str!("../workflows/compact-budget.json"),
+        ),
+        (
             "mf-chat.chat-compact-run",
             include_str!("../workflows/compact-run.json"),
         ),

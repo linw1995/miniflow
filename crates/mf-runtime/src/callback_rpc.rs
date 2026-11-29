@@ -42,6 +42,8 @@ pub struct Grant {
     pub parent: u32,
     pub socket: PathBuf,
     pub bindings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_bindings: Vec<String>,
     #[serde(default, skip_serializing_if = "IoGrant::is_empty")]
     pub io: IoGrant,
 }
@@ -136,7 +138,12 @@ fn dispatch(
 ) -> Result<(), CallbackError> {
     let mut channel = Channel::new(socket)?;
     let io = session.grant();
-    let limit = if io.output {
+    let limit = if io.output
+        || session
+            .callbacks
+            .values()
+            .any(HostCallback::uses_data_frames)
+    {
         MAX_OUTPUT_FRAME
     } else {
         MAX_CALLBACK_FRAME
@@ -145,7 +152,8 @@ fn dispatch(
         let message: Incoming = crate::decode_unique_json(&bytes).context(CodecSnafu)?;
         ensure!(
             bytes.len() < MAX_CALLBACK_FRAME
-                || matches!(message, Incoming::Event(Event::Output(_))),
+                || matches!(message, Incoming::Event(Event::Output(_)))
+                || matches!(&message, Incoming::Call(call) if session.callbacks.get(&call.binding).is_some_and(HostCallback::uses_data_frames)),
             ProtocolSnafu {
                 reason: "control message exceeds limit"
             }
@@ -213,7 +221,7 @@ fn dispatch(
                         id,
                         value: WireValues::encode(&reply.outputs),
                     },
-                    MAX_CALLBACK_FRAME,
+                    binding_limit(handler.uses_data_frames()),
                     false,
                     cancel,
                 )?;
@@ -259,9 +267,18 @@ impl Link {
     }
 }
 
+fn binding_limit(data_frames: bool) -> usize {
+    if data_frames {
+        MAX_OUTPUT_FRAME
+    } else {
+        MAX_CALLBACK_FRAME
+    }
+}
+
 pub struct Client {
     link: Link,
     bindings: Vec<String>,
+    data_bindings: Vec<String>,
     io: IoGrant,
 }
 
@@ -275,6 +292,7 @@ impl Client {
             .iter()
             .map(|name| {
                 let binding = name.clone();
+                let limit = binding_limit(self.data_bindings.contains(name));
                 let link = self.link.clone();
                 let backpressured = self.io.events();
                 (
@@ -288,11 +306,11 @@ impl Client {
                                     binding: binding.clone(),
                                     args: WireValues::encode(&args.0),
                                 },
-                                MAX_CALLBACK_FRAME,
+                                limit,
                                 backpressured,
                                 cancel,
                             )?;
-                            let reply: Response = channel.reply(cancel)?;
+                            let reply: Response = channel.reply(limit, cancel)?;
                             ensure!(
                                 reply.id == id,
                                 ProtocolSnafu {
@@ -321,7 +339,7 @@ impl Client {
         self.link.exchange(|channel| {
             let cancel = &self.link.execution;
             channel.send(&Event::GetInputs {}, MAX_CALLBACK_FRAME, false, cancel)?;
-            let reply: Startup = channel.reply(cancel)?;
+            let reply: Startup = channel.reply(MAX_CALLBACK_FRAME, cancel)?;
             let inputs = WorkflowArguments(reply.inputs.decode()?);
             inputs.check_encoded_size()?;
             Ok(Some(inputs))
@@ -367,7 +385,7 @@ impl Client {
             self.link.exchange(|channel| {
                 let cancel = &self.link.execution;
                 channel.send(&Event::Flush {}, MAX_CALLBACK_FRAME, true, cancel)?;
-                let ack: Flushed = channel.reply(cancel)?;
+                let ack: Flushed = channel.reply(MAX_CALLBACK_FRAME, cancel)?;
                 ensure!(
                     ack.flushed,
                     ProtocolSnafu {
@@ -397,6 +415,16 @@ pub fn connect(
             reason: "empty, unknown or duplicate callback binding"
         }
     );
+    let mut data = std::collections::BTreeSet::new();
+    ensure!(
+        grant
+            .data_bindings
+            .iter()
+            .all(|name| seen.contains(name) && data.insert(name)),
+        ProtocolSnafu {
+            reason: "unknown or duplicate data binding"
+        }
+    );
     ensure!(
         grant.socket.is_absolute(),
         ProtocolSnafu {
@@ -410,6 +438,7 @@ pub fn connect(
             execution: execution.clone(),
         },
         bindings: grant.bindings,
+        data_bindings: grant.data_bindings,
         io: grant.io,
     })
 }

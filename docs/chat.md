@@ -89,6 +89,7 @@ model-context revision, and compaction policy:
     "enabled": true,
     "context_window": 128000,
     "reserve_tokens": 16384,
+    "background_tokens": 32768,
     "keep_recent_tokens": 20000,
     "custom_instructions": ""
   }
@@ -479,8 +480,8 @@ different business pipeline when explicit transcript budgets or truncation polic
 three compaction modes—mirroring session title generation:
 
 1. **Host-managed built-in compaction:** When `HostConfig::automatic_compaction.enabled` is true
-   (default: `context_window = None`, `reserve_tokens = 16384`, `keep_recent_tokens = 20000`,
-   `custom_instructions = ""`), the chatflow only declares `append` (not `replace_context`), and
+   (default: `context_window = None`, `reserve_tokens = 16384`, `background_tokens = 32768`,
+   `keep_recent_tokens = 20000`, `custom_instructions = ""`), the chatflow only declares `append` (not `replace_context`), and
    unique resolved `model`, `base_url`, and `api_key` inputs exist, the host composes
    `mf-chat.chat-compact` inside `workflows/conversation.json` after optional title generation and
    before atomic settlement. When `context_window` is `None`, the host queries `GET {base_url}/models`
@@ -504,8 +505,28 @@ three compaction modes—mirroring session title generation:
    `attribution.purpose == "compaction"`, or overrides `builtin_compaction_parameters` to return
    `None`, suppresses host-managed compaction.
 
-Internally `mf-chat.chat-compact` delegates compaction execution to `mf-chat.chat-compact-run`
-(`workflows/compact-run.json`), which composes `mf-chat.chat-compact-plan`
+**Inside a tool loop.** For an eligible append-only Agent, the host also binds `project_context`
+(before each model request) and `recover_context` (on a provider context overflow). The Agent
+keeps its original transcript. Only the messages sent to the model change:
+
+- Above `context_window - reserve_tokens - background_tokens`, the host starts one finite summary
+  Flow on the current prefix. Model requests and tool rounds can continue without waiting.
+  `background_tokens = 0` disables this early start, not the hard threshold.
+- Above `context_window - reserve_tokens`, the next request waits for a summary attempt. A finished
+  summary replaces only its exact input prefix; subsequent tool results, steering messages and the
+  final answer are preserved. A failed summary leaves the working context unchanged.
+- A captured provider `context_length_exceeded` can trigger one retry of that rejected request, only
+  after installing a different projection. Completed tools are not called again; both model attempts
+  and completed summary usages remain in the audit. Other errors and output truncation do not retry.
+
+The summary belongs to the admitted turn, not to a detached queue. Successful settlement waits for
+an outstanding summary and commits context, display and usage together. Cancelling the turn cancels
+its child Flow; a process restart does not resume an in-flight summary. Older runners and flows
+without both unambiguous callback sites keep settlement-only compaction. Declaring `replace_context`
+still opts out of both host paths.
+
+Internally `mf-chat.chat-compact` shares its `mf-chat.chat-compact-budget` measurement Flow with the
+Agent request boundary and delegates summarization to `mf-chat.chat-compact-run`, which composes `mf-chat.chat-compact-plan`
 (`workflows/compact-plan.json`) and the shared `mf-chat.chat-compact-summarize`
 (`workflows/compact-summarize.json`) Flow:
 

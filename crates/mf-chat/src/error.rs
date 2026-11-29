@@ -46,6 +46,8 @@ pub enum ChatError {
     },
     #[snafu(display("this turn is not accepting steering input"))]
     SteeringClosed,
+    #[snafu(display("invalid Agent context projection: {source}"))]
+    ContextValue { source: mf_runtime::TypeMismatch },
     #[snafu(display("invalid steering callback value: {source}"))]
     SteeringValue { source: mf_runtime::TypeMismatch },
     #[snafu(transparent)]

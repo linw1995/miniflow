@@ -1000,6 +1000,10 @@ impl PreparedStream {
 }
 
 impl StreamInstance {
+    pub(super) fn is_finished(&self) -> bool {
+        self.shared.state.lock().unwrap().done
+    }
+
     pub fn cancellation(&self) -> crate::StreamCancellation {
         self.shared.cancellation.clone()
     }

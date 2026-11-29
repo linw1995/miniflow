@@ -74,7 +74,10 @@ type Handler = dyn Fn(&WorkflowArguments, &StreamCancellation) -> Result<Callbac
     + Sync;
 
 #[derive(Clone)]
-pub struct HostCallback(Arc<Handler>);
+pub struct HostCallback {
+    handler: Arc<Handler>,
+    data_frames: bool,
+}
 
 impl fmt::Debug for HostCallback {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -89,8 +92,23 @@ impl HostCallback {
         + Sync
         + 'static,
     ) -> Self {
-        Self(Arc::new(f))
+        Self {
+            handler: Arc::new(f),
+            data_frames: false,
+        }
     }
+
+    /// Opt this binding into business-record-sized RPC arguments and results.
+    /// Control messages and all other bindings retain their smaller limit.
+    pub fn with_data_frames(mut self) -> Self {
+        self.data_frames = true;
+        self
+    }
+
+    pub fn uses_data_frames(&self) -> bool {
+        self.data_frames
+    }
+
     pub fn call(
         &self,
         args: &WorkflowArguments,
@@ -99,7 +117,7 @@ impl HostCallback {
         if let Some(error) = cancellation.failure() {
             return Err(error.into());
         }
-        (self.0)(args, cancellation)
+        (self.handler)(args, cancellation)
     }
 }
 

@@ -115,6 +115,11 @@
             "initial": ""
           },
           {
+            "name": "recovered",
+            "type": "bool",
+            "initial": false
+          },
+          {
             "name": "error",
             "type": "string",
             "initial": ""
@@ -156,6 +161,51 @@
               }
             },
             {
+              "id": "project_context",
+              "kind": "workflow.call",
+              "config": {
+                "flow": "callback:project_context",
+                "body": {
+                  "nodes": [
+                    {
+                      "id": "params",
+                      "kind": "builtin.parameters",
+                      "config": {
+                        "parameters": {
+                          "messages": {
+                            "type": {
+                              "list": "object"
+                            }
+                          },
+                          "usages": {
+                            "type": {
+                              "list": "object"
+                            },
+                            "secret": false
+                          }
+                        }
+                      }
+                    }
+                  ],
+                  "outputs": [
+                    {
+                      "name": "messages",
+                      "node": "params",
+                      "port": "messages"
+                    }
+                  ]
+                }
+              },
+              "inputs": {
+                "params.messages": {
+                  "$ref": "request.messages"
+                },
+                "params.usages": {
+                  "$ref": "%loop.usages"
+                }
+              }
+            },
+            {
               "id": "turn",
               "kind": "workflow.call",
               "config": {
@@ -163,7 +213,7 @@
               },
               "inputs": {
                 "params.messages": {
-                  "$ref": "request.messages"
+                  "$ref": "project_context.messages"
                 },
                 "params.tools": {
                   "$ref": "%loop.tool_definitions"
@@ -211,15 +261,20 @@
               "config": {
                 "language": "cel",
                 "inputs": {
-                  "outcome": "string"
+                  "outcome": "string",
+                  "recovered": "bool"
                 },
                 "code": {
-                  "active": "outcome == 'tool_calls' || outcome == 'completed'"
+                  "active": "outcome == 'tool_calls' || outcome == 'completed'",
+                  "recover": "outcome == 'context_overflow' && !recovered"
                 }
               },
               "inputs": {
                 "outcome": {
                   "$ref": "turn.outcome"
+                },
+                "recovered": {
+                  "$ref": "%loop.recovered"
                 }
               }
             },
@@ -460,6 +515,77 @@
               }
             },
             {
+              "id": "can_recover",
+              "kind": "builtin.if_else",
+              "config": {
+                "branches": [
+                  {
+                    "id": "overflow",
+                    "condition": {
+                      "source": {
+                        "output": "can_steer_check.recover",
+                        "path": ""
+                      },
+                      "operator": "eq",
+                      "value": true
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "terminal_failure",
+              "kind": "builtin.identity",
+              "inputs": {
+                "input": {
+                  "$ref": "turn.outcome"
+                }
+              }
+            },
+            {
+              "id": "recover_context",
+              "kind": "workflow.call",
+              "config": {
+                "flow": "callback:recover_context",
+                "body": {
+                  "nodes": [
+                    {
+                      "id": "params",
+                      "kind": "builtin.parameters",
+                      "config": {
+                        "parameters": {
+                          "outcome": {
+                            "type": "string",
+                            "secret": false
+                          },
+                          "messages": {
+                            "type": {
+                              "list": "object"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ],
+                  "outputs": [
+                    {
+                      "name": "outcome",
+                      "node": "params",
+                      "port": "outcome"
+                    }
+                  ]
+                }
+              },
+              "inputs": {
+                "params.outcome": {
+                  "$ref": "turn.outcome"
+                },
+                "params.messages": {
+                  "$ref": "request.messages"
+                }
+              }
+            },
+            {
               "id": "failed_reply",
               "kind": "builtin.parameters",
               "config": {
@@ -481,7 +607,14 @@
                   "$ref": "append_assistant.generated"
                 },
                 "outcome": {
-                  "$ref": "turn.outcome"
+                  "exclusive": [
+                    {
+                      "$ref": "recover_context.outcome"
+                    },
+                    {
+                      "$ref": "terminal_failure.value"
+                    }
+                  ]
                 }
               }
             },
@@ -524,6 +657,50 @@
                   ]
                 }
               }
+            },
+            {
+              "id": "recovery_state",
+              "kind": "builtin.code",
+              "config": {
+                "language": "cel",
+                "inputs": {
+                  "outcome": "string",
+                  "decision": "string"
+                },
+                "code": {
+                  "recovered": "outcome == 'context_overflow' && decision == 'continue'"
+                }
+              },
+              "inputs": {
+                "outcome": {
+                  "$ref": "turn.outcome"
+                },
+                "decision": {
+                  "$ref": "step_result.outcome"
+                }
+              }
+            },
+            {
+              "id": "step_error",
+              "kind": "builtin.code",
+              "config": {
+                "language": "cel",
+                "inputs": {
+                  "outcome": "string",
+                  "error": "string"
+                },
+                "code": {
+                  "error": "outcome == 'continue' ? '' : error"
+                }
+              },
+              "inputs": {
+                "outcome": {
+                  "$ref": "step_result.outcome"
+                },
+                "error": {
+                  "$ref": "turn.error"
+                }
+              }
             }
           ],
           "edges": [
@@ -539,7 +716,17 @@
             {
               "from_node": "can_steer",
               "from_output": "else",
-              "to_node": "failed_reply"
+              "to_node": "can_recover"
+            },
+            {
+              "from_node": "can_recover",
+              "from_output": "overflow",
+              "to_node": "recover_context"
+            },
+            {
+              "from_node": "can_recover",
+              "from_output": "else",
+              "to_node": "terminal_failure"
             },
             {
               "from_node": "route",
@@ -567,6 +754,7 @@
               "annotation": "Append the assistant message and decide whether to dispatch tools.",
               "collapsed": true,
               "nodes": [
+                "project_context",
                 "can_steer_check",
                 "can_steer",
                 "route",
@@ -586,7 +774,12 @@
                 "steered_generated",
                 "steered_outcome",
                 "failed_reply",
-                "step_result"
+                "step_result",
+                "can_recover",
+                "terminal_failure",
+                "recover_context",
+                "recovery_state",
+                "step_error"
               ]
             }
           ],
@@ -612,8 +805,13 @@
               "port": "outcome"
             },
             {
+              "name": "recovered",
+              "node": "recovery_state",
+              "port": "recovered"
+            },
+            {
               "name": "error",
-              "node": "turn",
+              "node": "step_error",
               "port": "error",
               "optional": true
             }

@@ -86,6 +86,8 @@ pub enum CallOutcome {
     Refused,
     #[value(rename = "incomplete")]
     Incomplete,
+    #[value(rename = "context_overflow")]
+    ContextOverflow,
     #[value(rename = "failed")]
     Failed,
 }

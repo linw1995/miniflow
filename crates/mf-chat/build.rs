@@ -45,6 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "title.json",
         "conversation.json",
         "compact.json",
+        "compact-budget.json",
         "compact-run.json",
         "compact-plan.json",
         "compact-summarize.json",

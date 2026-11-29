@@ -2,15 +2,89 @@ use mf_chat::{ChatDatabase, ChatHost, HostConfig, MessageUpdate, WorkflowProfile
 use mf_runtime::WorkflowArguments;
 use mfn_llm::test_support::{Reply, Server, messages};
 use serde_json::json;
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+fn held(mut reply: Reply) -> (Reply, Arc<AtomicBool>) {
+    let release = Arc::new(AtomicBool::new(false));
+    let (first, rest) = reply.body.as_bytes().split_at(1);
+    reply.fragments = Some(vec![first.to_vec(), rest.to_vec()]);
+    reply.release_after_prefix = Some(release.clone());
+    (reply, release)
+}
 
 fn tool_call(id: &str, operation: &str, left: f64, right: f64) -> Reply {
+    metered_tool_call(id, operation, left, right, 3)
+}
+
+fn metered_tool_call(id: &str, operation: &str, left: f64, right: f64, total: u64) -> Reply {
     let mut reply = Reply::stream_text("");
     let arguments = json!({"operation":operation,"left":left,"right":right}).to_string();
     let chunk = json!({"id":"response","object":"chat.completion.chunk","created":0,"model":"fixture-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":"calculator","arguments":arguments}}]},"finish_reason":null}]});
-    let finish = json!({"id":"response","object":"chat.completion.chunk","created":0,"model":"fixture-model","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}});
+    let finish = json!({"id":"response","object":"chat.completion.chunk","created":0,"model":"fixture-model","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":total - 1,"completion_tokens":1,"total_tokens":total}});
     reply.body = format!("data: {chunk}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
     reply
+}
+
+fn budget_host(
+    path: &Path,
+    main: &Server,
+    summary: &Server,
+    background: i64,
+    keep: i64,
+) -> (ChatHost, String) {
+    let mut source: serde_json::Value =
+        serde_json::from_str(include_str!("../../../examples/chat-calculator-flow.json")).unwrap();
+    // Independent endpoints let the fixture hold a summary open while generation proceeds.
+    for node in source["nodes"].as_array_mut().unwrap() {
+        match node["id"].as_str() {
+            Some("params") => {
+                node["config"]["parameters"]["conversation_url"] =
+                    json!({"type":"string", "secret":false})
+            }
+            Some("agent") => {
+                node["inputs"]["params.base_url"] = json!({"$ref":"params.conversation_url"})
+            }
+            Some("calculator") => node["config"]["value"] = json!({"path":"calculator.json"}),
+            _ => (),
+        }
+    }
+    let dir = path.parent().unwrap();
+    std::fs::write(
+        dir.join("calculator.json"),
+        include_str!("../../../examples/agent-calculator/calculator.json"),
+    )
+    .unwrap();
+    let flow = dir.join("agent.json");
+    std::fs::write(&flow, source.to_string()).unwrap();
+    let profile = WorkflowProfile::from_path(
+        "agent",
+        flow,
+        WorkflowArguments::try_from(json!({
+            "params.model":"fixture-model", "params.base_url":summary.base_url,
+            "params.conversation_url":main.base_url, "params.api_key":"synthetic-key"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut config = HostConfig::new(profile);
+    config.automatic_titles = false;
+    config.automatic_compaction.context_window = Some(200);
+    config.automatic_compaction.reserve_tokens = 20;
+    config.automatic_compaction.background_tokens = background;
+    config.automatic_compaction.keep_recent_tokens = keep;
+    let host = ChatHost::open(path, config).unwrap();
+    let id = host
+        .database()
+        .create_session("agent", None, Some("Manual".into()))
+        .unwrap()
+        .id;
+    (host, id)
 }
 
 fn host(path: &Path, server: &Server, compact: bool) -> ChatHost {
@@ -18,6 +92,205 @@ fn host(path: &Path, server: &Server, compact: bool) -> ChatHost {
         "params.model":"fixture-model","params.base_url":server.base_url,"params.api_key":"synthetic-key","params.compact":compact
     })).unwrap()).unwrap();
     ChatHost::open(path, HostConfig::new(profile)).unwrap()
+}
+
+#[test]
+fn agent_hard_boundary_compacts_before_the_next_model_request_without_losing_the_tool_audit() {
+    let main = Server::start(vec![
+        metered_tool_call("addition", "add", 2.0, 3.0, 190),
+        Reply::stream_text("Five"),
+    ]);
+    let summary = Server::start(vec![Reply::text("The calculator returned five.")]);
+    let root = tempfile::tempdir().unwrap();
+    let (host, id) = budget_host(&root.path().join("chat.sqlite"), &main, &summary, 0, 0);
+    let completion = host.submit(&id, "Calculate a sum").unwrap().join().unwrap();
+    let model_input = messages(&main.requests()[1]);
+    assert_eq!(model_input.len(), 1);
+    assert!(
+        model_input[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("calculator returned five")
+    );
+    assert_eq!(summary.requests().len(), 1);
+    assert_eq!(completion.result.usages.len(), 3);
+    assert_eq!(completion.result.display_messages().len(), 3);
+    assert!(matches!(
+        &completion.result.display_messages()[1],
+        mf_chat::ChatMessage::ToolResult { .. }
+    ));
+    let stored = host.database().model_context(&id).unwrap();
+    assert_eq!(stored.messages.len(), 2);
+    assert!(
+        matches!(&stored.messages[1], mf_chat::ChatMessage::Assistant { content, .. } if content == "Five")
+    );
+}
+
+#[test]
+fn soft_summary_does_not_block_tool_rounds_and_only_replaces_its_own_prefix() {
+    let main = Server::start(vec![
+        tool_call("addition", "add", 2.0, 3.0),
+        Reply::stream_text("Five"),
+    ]);
+    let (slow, release) = held(Reply::text("Original request checkpoint"));
+    let summary = Server::start(vec![slow]);
+    let root = tempfile::tempdir().unwrap();
+    let (host, id) = budget_host(&root.path().join("chat.sqlite"), &main, &summary, 150, 0);
+    let prompt = "Calculate a sum. ".repeat(12);
+    let mut job = host.submit(&id, &prompt).unwrap();
+    summary.wait_for_requests(1);
+    main.wait_for_requests(2);
+    assert!(!job.poll());
+    assert_eq!(host.database().model_context(&id).unwrap().revision, 0);
+    assert!(
+        main.requests()[1].body["messages"][0]
+            .to_string()
+            .contains(&prompt)
+    );
+    release.store(true, Ordering::Release);
+    let completion = job.join().unwrap();
+    assert_eq!(completion.result.usages.len(), 3);
+    assert_eq!(summary.requests().len(), 1);
+    let stored = host.database().model_context(&id).unwrap();
+    assert!(
+        matches!(&stored.messages[0], mf_chat::ChatMessage::User { content, .. } if content.contains("Original request checkpoint"))
+    );
+    assert_eq!(&stored.messages[1..], completion.result.display_messages());
+}
+
+#[test]
+fn a_pending_summary_preserves_the_later_tool_batch_and_steering_in_the_next_request() {
+    let (tool, allow_tool) = held(metered_tool_call("addition", "add", 2.0, 3.0, 190));
+    let main = Server::start(vec![tool, Reply::stream_text("Five")]);
+    let (slow, allow_summary) = held(Reply::text("Find the sum."));
+    let summary = Server::start(vec![slow]);
+    let root = tempfile::tempdir().unwrap();
+    let (host, id) = budget_host(&root.path().join("chat.sqlite"), &main, &summary, 100, 0);
+    let prompt = "Calculate the sum. ".repeat(24);
+    let job = host.submit(&id, &prompt).unwrap();
+    main.wait_for_requests(1);
+    summary.wait_for_requests(1);
+    job.steer("Include units").unwrap();
+    allow_tool.store(true, Ordering::Release);
+    allow_summary.store(true, Ordering::Release);
+    let completion = job.join().unwrap();
+    let request = &main.requests()[1].body["messages"];
+    assert_eq!(request.as_array().unwrap().len(), 4);
+    assert!(request[0]["content"].to_string().contains("Find the sum."));
+    assert_eq!(request[1]["tool_calls"][0]["id"], "addition");
+    assert_eq!(request[2]["tool_call_id"], "addition");
+    assert_eq!(request[3]["role"], "user");
+    assert!(request[3]["content"].to_string().contains("Include units"));
+    assert_eq!(summary.requests().len(), 1);
+    assert_eq!(
+        &host.database().model_context(&id).unwrap().messages[1..],
+        completion.result.display_messages()
+    );
+}
+
+#[test]
+fn cancelling_during_a_hard_boundary_does_not_send_the_request_or_publish_a_checkpoint() {
+    let main = Server::start(vec![metered_tool_call("addition", "add", 2.0, 3.0, 190)]);
+    let (slow, _hold) = held(Reply::text("Should not be installed"));
+    let summary = Server::start(vec![slow]);
+    let root = tempfile::tempdir().unwrap();
+    let (host, id) = budget_host(&root.path().join("chat.sqlite"), &main, &summary, 0, 0);
+    let job = host.submit(&id, "Calculate a sum").unwrap();
+    let invocation = job.invocation().clone();
+    summary.wait_for_requests(1);
+    job.cancel();
+    assert!(job.join().is_err());
+    assert_eq!(main.requests().len(), 1);
+    assert_eq!(
+        host.database().turn(&invocation.turn_id).unwrap().state,
+        "cancelled"
+    );
+    assert_eq!(host.database().model_context(&id).unwrap().revision, 0);
+}
+
+#[test]
+fn a_failed_boundary_summary_keeps_the_unmodified_request_and_records_its_usage_once() {
+    let main = Server::start(vec![
+        metered_tool_call("addition", "add", 2.0, 3.0, 190),
+        Reply::stream_text("Five"),
+    ]);
+    let mut failure = Reply::json(json!({"error": {"message": "summary unavailable"}}));
+    failure.status = 400;
+    let summary = Server::start(vec![failure]);
+    let root = tempfile::tempdir().unwrap();
+    let (host, id) = budget_host(&root.path().join("chat.sqlite"), &main, &summary, 0, 0);
+    let completion = host.submit(&id, "Calculate a sum").unwrap().join().unwrap();
+    assert!(matches!(
+        completion.result.update,
+        MessageUpdate::Append { .. }
+    ));
+    assert_eq!(
+        main.requests()[1].body["messages"][2]["tool_call_id"],
+        "addition"
+    );
+    assert_eq!(summary.requests().len(), 1);
+    assert_eq!(completion.result.usages.len(), 3);
+    assert!(completion.result.usages.iter().any(|u| u.error.is_some()
+        && u.attribution.as_ref().and_then(|a| a.purpose.as_deref()) == Some("compaction")));
+}
+
+#[test]
+fn provider_context_overflow_retries_only_the_rejected_request_once() {
+    for reject_again in [false, true] {
+        let mut overflow = Reply::json(
+            json!({"error":{"code":"context_length_exceeded","message":"input too long"}}),
+        );
+        overflow.status = 400;
+        let main = Server::start(vec![
+            tool_call("addition", "add", 2.0, 3.0),
+            overflow.clone(),
+            if reject_again {
+                overflow
+            } else {
+                Reply::stream_text("Five")
+            },
+        ]);
+        let summary = Server::start(vec![Reply::text("The calculator returned five.")]);
+        let root = tempfile::tempdir().unwrap();
+        let (host, id) = budget_host(&root.path().join("chat.sqlite"), &main, &summary, 0, 0);
+        let job = host.submit(&id, "Calculate a sum").unwrap();
+        let call = job.invocation().call_id.clone();
+        let outcome = job.join();
+        assert_eq!(
+            outcome.is_err(),
+            reject_again,
+            "{outcome:?}; model requests: {}, summary requests: {}",
+            main.requests().len(),
+            summary.requests().len()
+        );
+        assert_eq!(main.requests().len(), 3);
+        assert_eq!(summary.requests().len(), 1);
+        assert_eq!(
+            host.database().model_context(&id).unwrap().revision,
+            i64::from(!reject_again)
+        );
+        let result = host
+            .database()
+            .call(&call)
+            .unwrap()
+            .terminal_result
+            .unwrap();
+        assert_eq!(
+            result
+                .display_messages()
+                .iter()
+                .filter(|m| matches!(m, mf_chat::ChatMessage::ToolResult { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(result.usages.len(), 4);
+        assert!(
+            messages(&main.requests()[2])[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("calculator returned five")
+        );
+    }
 }
 
 #[test]

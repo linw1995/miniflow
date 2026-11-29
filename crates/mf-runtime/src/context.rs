@@ -786,6 +786,16 @@ impl ExecutionContext {
         child
     }
 
+    /// Starts a separately observed root Flow on the caller's execution services
+    /// and step budget, without inheriting its arguments, scope path, or variables.
+    pub fn fork_run(&self, observation: Option<RunObservation>) -> Self {
+        let mut child = self.fork_body(None);
+        child.scope_prefix.clear();
+        child.remaining_steps = self.remaining_steps.clone();
+        child.observation = observation;
+        child
+    }
+
     /// Isolates a call's values and loop control while charging work to the caller's budget.
     pub fn run_call<T>(
         &mut self,

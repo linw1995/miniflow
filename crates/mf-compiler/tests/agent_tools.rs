@@ -375,12 +375,13 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
             &json!("usages"),
             &json!("text"),
             &json!("outcome"),
+            &json!("recovered"),
             &json!("error")
         ]
     );
     assert!(variables.iter().all(|variable| variable["type"] != "flow"));
     let body = &repeat["config"]["body"];
-    assert_eq!(body["outputs"].as_array().unwrap().len(), 5);
+    assert_eq!(body["outputs"].as_array().unwrap().len(), variables.len());
     assert!(
         body["nodes"]
             .as_array()

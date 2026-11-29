@@ -155,8 +155,8 @@ fn compiled(root: &Path, server: &Server, example: &str) -> std::path::PathBuf {
     if let Some(code) = value["dependencies"].get_mut("code") {
         code["path"] = crates.join("builtin-nodes/code").to_str().unwrap().into();
     }
+    let examples = crates.parent().unwrap().join("examples");
     if example == "chat-context-flow.json" {
-        let examples = crates.parent().unwrap().join("examples");
         let mut conversation: serde_json::Value =
             serde_json::from_slice(&fs::read(examples.join("chat-calculator-flow.json")).unwrap())
                 .unwrap();
@@ -166,6 +166,11 @@ fn compiled(root: &Path, server: &Server, example: &str) -> std::path::PathBuf {
             serde_json::to_vec(&conversation).unwrap(),
         )
         .unwrap();
+    }
+    if matches!(
+        example,
+        "chat-context-flow.json" | "chat-calculator-flow.json"
+    ) {
         fs::create_dir(root.join("agent-calculator")).unwrap();
         for entry in fs::read_dir(examples.join("agent-calculator")).unwrap() {
             let source = entry.unwrap().path();
@@ -206,6 +211,11 @@ fn compiled(root: &Path, server: &Server, example: &str) -> std::path::PathBuf {
     fs::remove_dir_all(build).unwrap();
     if example == "chat-context-flow.json" {
         fs::remove_file(root.join("chat-calculator-flow.json")).unwrap();
+    }
+    if matches!(
+        example,
+        "chat-context-flow.json" | "chat-calculator-flow.json"
+    ) {
         fs::remove_dir_all(root.join("agent-calculator")).unwrap();
     }
     binary
@@ -261,6 +271,92 @@ fn next_completion(
             _ => thread::sleep(Duration::from_millis(10)),
         }
     }
+}
+
+#[test]
+fn compiled_agent_recovers_overflow_through_the_granted_context_boundaries() {
+    use mf_chat::{MessageUpdate, contract::CompletionState};
+    use mf_tui::chat::{ChatCommand, ChatController, ChatLaunch, ChatOptions};
+    use mf_tui::run::RunOptions;
+    use serde_json::json;
+
+    let mut overflow =
+        Reply::json(json!({"error":{"code":"context_length_exceeded","message":"input too long"}}));
+    overflow.status = 400;
+    let server = Server::start(vec![
+        Reply::stream_text("Prior answer"),
+        overflow,
+        Reply::text("Prior turn checkpoint"),
+        Reply::stream_text("Final answer"),
+    ]);
+    let root = tempfile::tempdir().unwrap();
+    let binary = compiled(root.path(), &server, "chat-calculator-flow.json");
+    let path = root.path().join("chat.sqlite");
+    let id = ChatDatabase::open(&path)
+        .unwrap()
+        .create_session("agent", None, Some("Manual name".into()))
+        .unwrap()
+        .id;
+    let launch = ChatLaunch::prepare(
+        &binary,
+        ChatOptions {
+            database_path: path.clone(),
+            profile: "agent".into(),
+            run: RunOptions {
+                inputs: Some(
+                    json!({"params.model":"fixture-model","params.api_key":"synthetic-key"})
+                        .to_string(),
+                ),
+                ..Default::default()
+            },
+        },
+    )
+    .unwrap();
+    let controller = ChatController::open(launch).unwrap();
+    // The current prompt must fill the default recent-token budget, leaving
+    // the first turn eligible for summarization without changing host settings.
+    let recent = "x".repeat(80_000);
+    for prompt in ["Prior question", &recent] {
+        controller
+            .send(ChatCommand::Submit {
+                session_id: Some(id.clone()),
+                prompt: prompt.into(),
+            })
+            .unwrap();
+        let CompletionState::Committed(saved) = next_completion(&controller).state else {
+            panic!("expected a committed turn")
+        };
+        if prompt == recent {
+            assert!(matches!(
+                saved.result.update,
+                MessageUpdate::ReplaceContext { .. }
+            ));
+            assert_eq!(saved.result.usages.len(), 3);
+            assert_eq!(saved.result.display_messages().len(), 1);
+            assert_eq!(saved.result.final_text(), Some("Final answer"));
+        }
+    }
+    controller.close().unwrap();
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4);
+    let retried = messages(&requests[3]);
+    assert_eq!(retried.len(), 2);
+    assert!(
+        retried[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Prior turn checkpoint")
+    );
+    assert_eq!(retried[1]["content"], recent);
+    assert_eq!(
+        ChatDatabase::open(path)
+            .unwrap()
+            .model_context(&id)
+            .unwrap()
+            .messages
+            .len(),
+        3
+    );
 }
 
 #[test]
