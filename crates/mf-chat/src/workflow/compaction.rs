@@ -40,7 +40,14 @@ impl Boundaries {
         // Use the same authored children as the outer compaction Flow, but give
         // these independent invocations their own observation roots.
         let program = |id: &str| -> Result<Program, ChatError> {
-            let child = &compact.children[&mf_runtime::DefinitionId::from(id)]["body"];
+            let child = compact
+                .children
+                .get(&mf_runtime::DefinitionId::from(id))
+                .and_then(|children| children.get("body"))
+                .context(InvalidSnafu {
+                    field: "Agent compaction",
+                    reason: "requires the shared budget and summary children",
+                })?;
             let plan = CompiledWorkflow {
                 graph: child.clone(),
             };
@@ -97,7 +104,7 @@ impl Boundaries {
                 .into(),
             ),
         };
-        *self.slot.state.lock().unwrap() = Some(State {
+        *self.slot.state.lock().map_err(|_| poisoned())? = Some(State {
             runner,
             admitted,
             hard: settings.context_window - settings.reserve_tokens,
@@ -171,9 +178,12 @@ impl Active<'_> {
             .0
             .state
             .lock()
-            .unwrap()
+            .map_err(|_| poisoned())?
             .take()
-            .expect("active context callbacks");
+            .context(InvalidSnafu {
+                field: "Agent context callback",
+                reason: "missing active projection state",
+            })?;
         let owns_context = !state.ambiguous
             && !self.0.overlapping.load(Ordering::Acquire)
             && matches!(result.update, MessageUpdate::Append { .. })
@@ -186,7 +196,10 @@ impl Active<'_> {
                 (&state.checkpoint, &result.update)
             {
                 let additions = messages.clone().encode().context(ContextValueSnafu)?;
-                let raw = concat(&state.admitted, list(&additions)?);
+                let raw = concat(&state.admitted, list(&additions)?).context(InvalidSnafu {
+                    field: "Agent compaction",
+                    reason: "requires the admitted message list",
+                })?;
                 if let Some(projected) = checkpoint.project(&raw) {
                     result.update = MessageUpdate::ReplaceContext {
                         context_messages: mf_runtime::InputValue::decode(projected)
@@ -207,7 +220,7 @@ impl Drop for Active<'_> {
     fn drop(&mut self) {
         // Dropping the native invocation cancels and joins it, including on
         // backend failure or an abandoned callback reply. Never detach a job.
-        let abandoned = self.0.state.lock().unwrap().take();
+        let abandoned = self.0.state.lock().ok().and_then(|mut state| state.take());
         drop(abandoned);
     }
 }
@@ -226,15 +239,17 @@ fn list(value: &ValueRef) -> Result<&[ValueRef], ChatError> {
     })
 }
 
-fn concat(prefix: &ValueRef, suffix: &[ValueRef]) -> ValueRef {
-    ValueRef::array(
-        prefix
-            .as_array()
-            .expect("validated messages")
-            .iter()
-            .chain(suffix)
-            .cloned(),
-    )
+fn poisoned() -> ChatError {
+    InvalidSnafu {
+        field: "Agent context callback",
+        reason: "projection state poisoned",
+    }
+    .build()
+}
+
+fn concat(prefix: &ValueRef, suffix: &[ValueRef]) -> Option<ValueRef> {
+    let prefix = prefix.as_array()?;
+    Some(ValueRef::array(prefix.iter().chain(suffix).cloned()))
 }
 
 struct Checkpoint {
@@ -245,7 +260,7 @@ struct Checkpoint {
 impl Checkpoint {
     fn project(&self, raw: &ValueRef) -> Option<ValueRef> {
         let suffix = raw.as_array()?.strip_prefix(self.raw.as_array()?)?;
-        Some(concat(&self.projected, suffix).inherit_secrets([raw]))
+        Some(concat(&self.projected, suffix)?.inherit_secrets([raw]))
     }
 }
 
@@ -344,7 +359,8 @@ impl State {
         // not guess which working copy to compact if its raw history diverges.
         self.ambiguous |= !messages.starts_with(list(&self.admitted)?)
             || self.last_request.as_ref().is_some_and(|last| {
-                !messages.starts_with(last.as_array().expect("validated request"))
+                last.as_array()
+                    .is_none_or(|last| !messages.starts_with(last))
             });
         if self.ambiguous {
             return Ok(raw.clone());
@@ -560,11 +576,11 @@ mod tests {
         let suffix = [ValueRef::from(
             json!({"role":"assistant", "content":"later answer"}),
         )];
-        let raw = concat(&prefix, &suffix);
+        let raw = concat(&prefix, &suffix).unwrap();
         let cancel = Default::default();
         assert_eq!(
             state.project(&raw, &ValueRef::array([]), &cancel).unwrap(),
-            concat(&summary, &suffix)
+            concat(&summary, &suffix).unwrap()
         );
         assert!(state.pending.is_none());
         // A sibling diverging from the submitted prefix must not receive it or authorize a retry.

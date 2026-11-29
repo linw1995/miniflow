@@ -1000,7 +1000,7 @@ impl PreparedStream {
 }
 
 impl StreamInstance {
-    pub(super) fn is_finished(&self) -> bool {
+    pub fn is_finished(&self) -> bool {
         self.shared.state.lock().unwrap().done
     }
 

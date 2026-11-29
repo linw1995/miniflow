@@ -494,7 +494,7 @@ impl mf_runtime::EmissionSink for ConversationSink<'_> {
     }
 }
 
-pub(super) fn has_context_boundaries(sites: &mf_runtime::callback::CallbackSites) -> bool {
+pub(crate) fn has_context_boundaries(sites: &mf_runtime::callback::CallbackSites) -> bool {
     let parent = |site| {
         sites
             .get(site)
@@ -1414,7 +1414,10 @@ pub fn run_observed_conversation(
         .transpose()?;
     let target = if let Some((manifest, parameters)) = registered {
         InvocationTarget::Runner {
-            contract: contract.expect("registered contract"),
+            contract: contract.context(InvalidSnafu {
+                field: "conversation",
+                reason: "a registered backend requires a contract",
+            })?,
             input_schema: manifest.descriptor.input_schema.clone(),
             parameters: parameters.clone(),
         }
@@ -1428,7 +1431,10 @@ pub fn run_observed_conversation(
             body: Box::new(mf_compiler::prepare_call_body(
                 &plan, &registry, "workflow",
             )?),
-            contract: contract.expect("embedded contract"),
+            contract: contract.context(InvalidSnafu {
+                field: "conversation",
+                reason: "an embedded backend requires a contract",
+            })?,
             parameters: parameters.clone(),
         }
     } else {
