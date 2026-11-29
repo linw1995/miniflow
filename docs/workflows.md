@@ -543,8 +543,9 @@ A Flow owns its own callable properties. `builtin.constant` with `type: "flow"` 
 native capability (`value`) and its interface as plain JSON (`properties`), derived from the prepared
 body: `callable`, `startup`, `parameters`, `allowed`, `required`, `plain`, `outputs`, `streams` and
 `stdin`. Nothing is inferred from the source JSON, re-declared in a tool record, or exposed as a
-separate projection node. `callable` is true only for a body with exactly one startup node, no stdin and
-no incremental outputs; such a body also publishes `allowed` (unconfigured, non-secret input names
+separate projection node. `callable` requires exactly one startup node and no stdin. A Flow may have
+incremental outputs alongside its terminal interface, but a stream-only result is not callable.
+A callable body publishes `allowed` (unconfigured, non-secret input names
 mapped to JSON Schema) and `required` (effective required names, already excluding configured inputs
 and inputs with an environment or default). `plain` reports the sole required string `content` output that encodes as plain text.
 
@@ -560,8 +561,10 @@ native `Map(Flow)`. The matching properties map is JSON and can be assembled wit
 CEL. A fixed catalog Iteration visits the properties map, using each business key as the tool name, and
 projects a model definition with a CEL `builtin.code` node. Three assertions validate the whole
 catalog before any model request, including when no tools are called: each tool has exactly one startup
-node with a terminal interface and no stdin, only declared inputs are documented, and no public input
-is runtime-only. Dispatch consumes original calls and the same properties map.
+node with a terminal interface and no stdin, its only permitted stream is a string named `progress`,
+only declared inputs are documented, and no public input
+is runtime-only. Dispatch consumes original calls and the same properties map. It tags each `progress`
+update with the model call ID, tool call ID, and tool name before forwarding it as `tool_output`.
 
 `mfn-llm.tool-uses` is an ordinary composed Flow. Per call it classifies the request with CEL, then a
 `builtin.if_else` activates an explicitly authored `builtin.router` or a small CEL error producer.
@@ -632,7 +635,7 @@ host-bindable Call, not a transport endpoint or model tool. After a completed re
 tool batch, the Agent calls it with no arguments to pull any pending `messages: List(Object)`. It
 skips the call on failed outcomes and never sends or lets the callback rewrite its transcript.
 A completed text answer continues only on nonempty input; a failed outcome never continues. Without
-a caller source the local default returns an empty list, leaving the suffix unchanged. The
+a host binding the local default returns an empty list, leaving the suffix unchanged. The
 [request Flow](../crates/builtin-nodes/llm/workflows/agent-request.json) forwards the prefix unchanged
 when the suffix is empty, avoiding CEL conversion of the request history on the first model request.
 After a completed tool round, it joins the prefix and the generated messages with CEL, while the

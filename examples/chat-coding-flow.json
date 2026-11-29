@@ -1,0 +1,237 @@
+{
+  "version": "2026-11-28",
+  "dependencies": {
+    "core": {
+      "package": "mfn-core",
+      "path": "../crates/builtin-nodes/core"
+    },
+    "code": {
+      "package": "mfn-code",
+      "path": "../crates/builtin-nodes/code"
+    },
+    "llm": {
+      "package": "mfn-llm",
+      "path": "../crates/builtin-nodes/llm"
+    }
+  },
+  "execution": {
+    "limits": {
+      "workers": 1
+    }
+  },
+  "flows": {
+    "instructions": {
+      "path": "agent-coding/instructions.json"
+    },
+    "request": {
+      "path": "agent-coding/request.json"
+    },
+    "workspace_tools": {
+      "path": "agent-coding/tools.json"
+    },
+    "agent": {
+      "builtin": "mfn-llm.agent"
+    }
+  },
+  "nodes": [
+    {
+      "id": "params",
+      "kind": "builtin.parameters",
+      "config": {
+        "parameters": {
+          "messages": {
+            "type": {
+              "list": "object"
+            }
+          },
+          "workspace_root": {
+            "type": "string"
+          },
+          "load_instructions": {
+            "type": "bool",
+            "default": true
+          },
+          "user_instruction_dir": {
+            "type": "string",
+            "default": ""
+          },
+          "instruction_boundary": {
+            "type": "string",
+            "default": ""
+          },
+          "model": {
+            "type": "string",
+            "default": "your-model",
+            "secret": false
+          },
+          "base_url": {
+            "type": "string",
+            "default": "https://api.openai.com/v1",
+            "secret": false
+          },
+          "api_key": {
+            "type": "string",
+            "env": "OPENAI_API_KEY"
+          }
+        }
+      }
+    },
+    {
+      "id": "instructions",
+      "kind": "workflow.call",
+      "config": {
+        "flow": "instructions"
+      },
+      "inputs": {
+        "params.workspace_root": {
+          "$ref": "params.workspace_root"
+        },
+        "params.enabled": {
+          "$ref": "params.load_instructions"
+        },
+        "params.user_dir": {
+          "$ref": "params.user_instruction_dir"
+        },
+        "params.boundary": {
+          "$ref": "params.instruction_boundary"
+        }
+      }
+    },
+    {
+      "id": "request",
+      "kind": "workflow.call",
+      "config": {
+        "flow": "request"
+      },
+      "inputs": {
+        "params.instructions": {
+          "$ref": "instructions.messages"
+        },
+        "params.workspace_root": {
+          "$ref": "params.workspace_root"
+        },
+        "params.messages": {
+          "$ref": "params.messages"
+        }
+      }
+    },
+    {
+      "id": "workspace_tools",
+      "kind": "workflow.call",
+      "config": {
+        "flow": "workspace_tools"
+      },
+      "inputs": {
+        "params.workspace_root": {
+          "$ref": "params.workspace_root"
+        }
+      }
+    },
+    {
+      "id": "agent",
+      "kind": "workflow.call",
+      "config": {
+        "flow": "agent"
+      },
+      "inputs": {
+        "params.tools": {
+          "$ref": "workspace_tools.tools"
+        },
+        "params.tool_properties": {
+          "$ref": "workspace_tools.tool_properties"
+        },
+        "params.messages": {
+          "$ref": "request.messages"
+        },
+        "params.model": {
+          "$ref": "params.model"
+        },
+        "params.base_url": {
+          "$ref": "params.base_url"
+        },
+        "params.api_key": {
+          "$ref": "params.api_key"
+        }
+      }
+    },
+    {
+      "id": "stamp_workspace",
+      "kind": "builtin.code",
+      "config": {
+        "language": "cel",
+        "inputs": {
+          "messages": {
+            "list": "object"
+          },
+          "root": "string"
+        },
+        "code": {
+          "messages": "size(messages) == 0 ? messages : [messages[0] + {'metadata': (has(messages[0].metadata) ? messages[0].metadata : {}) + {'coding_workspace': root}}] + messages.slice(1, size(messages))"
+        }
+      },
+      "inputs": {
+        "messages": {
+          "$ref": "agent.messages"
+        },
+        "root": {
+          "$ref": "params.workspace_root"
+        }
+      }
+    },
+    {
+      "id": "result",
+      "kind": "builtin.object",
+      "config": {
+        "fields": {
+          "status": "string",
+          "messages": {
+            "list": "object"
+          },
+          "usages": {
+            "list": "object"
+          },
+          "error": "string"
+        }
+      },
+      "inputs": {
+        "status": {
+          "$ref": "agent.status"
+        },
+        "messages": {
+          "$ref": "stamp_workspace.messages"
+        },
+        "usages": {
+          "$ref": "agent.usages"
+        },
+        "error": {
+          "$ref": "agent.error"
+        }
+      }
+    }
+  ],
+  "outputs": [
+    {
+      "name": "tool_output",
+      "node": "agent",
+      "port": "tool_output",
+      "optional": true
+    },
+    {
+      "name": "tool_call_delta",
+      "node": "agent",
+      "port": "tool_call_delta",
+      "optional": true
+    },
+    {
+      "name": "answer",
+      "node": "agent",
+      "port": "answer",
+      "optional": true
+    },
+    {
+      "name": "append",
+      "node": "result",
+      "port": "value"
+    }
+  ]
+}
