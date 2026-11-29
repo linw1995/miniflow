@@ -18,6 +18,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "chat_tui/coding.rs"]
+mod coding;
+#[path = "support/examples.rs"]
+mod example_support;
 #[path = "chat_tui/steering.rs"]
 mod steering;
 #[path = "support/terminal.rs"]
@@ -143,50 +147,10 @@ fn supplied_title_workflow_runs_inside_the_application_lifecycle() {
 
 fn compiled(root: &Path, server: &Server, example: &str) -> std::path::PathBuf {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let definition = root.join("flow.json");
-    let mut value: serde_json::Value = serde_json::from_slice(
-        &fs::read(crates.parent().unwrap().join("examples").join(example)).unwrap(),
-    )
-    .unwrap();
-    value["dependencies"]["llm"]["path"] =
-        crates.join("builtin-nodes/llm").to_str().unwrap().into();
-    value["dependencies"]["core"]["path"] =
-        crates.join("builtin-nodes/core").to_str().unwrap().into();
-    if let Some(code) = value["dependencies"].get_mut("code") {
-        code["path"] = crates.join("builtin-nodes/code").to_str().unwrap().into();
-    }
-    let examples = crates.parent().unwrap().join("examples");
-    if example == "chat-context-flow.json" {
-        let mut conversation: serde_json::Value =
-            serde_json::from_slice(&fs::read(examples.join("chat-calculator-flow.json")).unwrap())
-                .unwrap();
-        conversation["dependencies"] = value["dependencies"].clone();
-        fs::write(
-            root.join("chat-calculator-flow.json"),
-            serde_json::to_vec(&conversation).unwrap(),
-        )
-        .unwrap();
-    }
-    if matches!(
-        example,
-        "chat-context-flow.json" | "chat-calculator-flow.json"
-    ) {
-        fs::create_dir(root.join("agent-calculator")).unwrap();
-        for entry in fs::read_dir(examples.join("agent-calculator")).unwrap() {
-            let source = entry.unwrap().path();
-            let mut tool: serde_json::Value =
-                serde_json::from_slice(&fs::read(&source).unwrap()).unwrap();
-            for (alias, dependency) in tool["dependencies"].as_object_mut().unwrap() {
-                dependency["path"] = value["dependencies"][alias]["path"].clone();
-            }
-            fs::write(
-                root.join("agent-calculator")
-                    .join(source.file_name().unwrap()),
-                serde_json::to_vec(&tool).unwrap(),
-            )
-            .unwrap();
-        }
-    }
+    let sources = tempfile::tempdir_in(root).unwrap();
+    let definition = example_support::stage_example(sources.path(), example);
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&definition).unwrap()).unwrap();
     let parameters = &mut value["nodes"][0]["config"]["parameters"];
     parameters["model"]["default"] = "wrong-default-model".into();
     parameters["base_url"]["default"] = server.base_url.clone().into();
@@ -207,17 +171,7 @@ fn compiled(root: &Path, server: &Server, example: &str) -> std::path::PathBuf {
         &RunnerOptions { telemetry: true },
     )
     .unwrap();
-    fs::remove_file(&definition).unwrap();
     fs::remove_dir_all(build).unwrap();
-    if example == "chat-context-flow.json" {
-        fs::remove_file(root.join("chat-calculator-flow.json")).unwrap();
-    }
-    if matches!(
-        example,
-        "chat-context-flow.json" | "chat-calculator-flow.json"
-    ) {
-        fs::remove_dir_all(root.join("agent-calculator")).unwrap();
-    }
     binary
 }
 
@@ -1005,6 +959,10 @@ struct ChatTerminal {
 
 impl ChatTerminal {
     fn open(binary: &Path, database: &Path) -> Self {
+        Self::with_args(binary, database, &[])
+    }
+
+    fn with_args(binary: &Path, database: &Path, args: &[&str]) -> Self {
         let size = Winsize {
             ws_row: 40,
             ws_col: 160,
@@ -1020,6 +978,7 @@ impl ChatTerminal {
             .arg(database)
             .arg(binary)
             .args(["--params.model", "fixture-model"])
+            .args(args)
             .stdin(Stdio::from(pty.slave.try_clone().unwrap()))
             .stderr(Stdio::from(pty.slave))
             .stdout(Stdio::null())
@@ -1072,6 +1031,8 @@ impl ChatTerminal {
         self.send(b"\x11");
         let deadline = Instant::now() + Duration::from_secs(10);
         while self.child.try_wait().unwrap().is_none() {
+            // A final repaint must not block terminal restoration on a full PTY.
+            let _ = self.master.read(&mut [0; 16384]);
             assert!(Instant::now() < deadline, "chat did not quit");
             thread::sleep(Duration::from_millis(10));
         }
