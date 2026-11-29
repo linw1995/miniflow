@@ -28,20 +28,33 @@ fn cargo_manifest_output(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=migrations");
     let manifest = Path::new(&env::var("CARGO_MANIFEST_DIR")?).join("Cargo.toml");
-    let package = serde_json::from_slice(&cargo_manifest_output("read-manifest", &manifest, &[])?)?;
-    let workspace: serde_json::Value = serde_json::from_slice(&cargo_manifest_output(
-        "locate-project",
-        &manifest,
-        &["--workspace"],
-    )?)?;
     println!("cargo:rerun-if-changed={}", manifest.display());
-    println!(
-        "cargo:rerun-if-changed={}",
-        workspace["root"]
-            .as_str()
-            .expect("Cargo workspace manifest")
-    );
+    let out = std::path::PathBuf::from(env::var("OUT_DIR")?);
+    let metadata_manifest = title::metadata_manifest(&manifest, &out)?;
+    let package = serde_json::from_slice(&cargo_manifest_output(
+        "read-manifest",
+        &metadata_manifest,
+        &[],
+    )?)?;
+    if metadata_manifest == manifest {
+        let workspace: serde_json::Value = serde_json::from_slice(&cargo_manifest_output(
+            "locate-project",
+            &manifest,
+            &["--workspace"],
+        )?)?;
+        println!(
+            "cargo:rerun-if-changed={}",
+            workspace["root"]
+                .as_str()
+                .expect("Cargo workspace manifest")
+        );
+    }
     for workflow in [
+        "agent.json",
+        "agent-request.json",
+        "agent-turn.json",
+        "tool-catalog.json",
+        "tool-uses.json",
         "title.json",
         "conversation.json",
         "compact.json",
@@ -54,10 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("cargo:rerun-if-changed={}", source.display());
         let mut definition = serde_json::from_slice(&fs::read(&source)?)?;
         title::bind_dependencies(&mut definition, &package)?;
-        fs::write(
-            Path::new(&env::var("OUT_DIR")?).join(workflow),
-            serde_json::to_vec(&definition)?,
-        )?;
+        fs::write(out.join(workflow), serde_json::to_vec(&definition)?)?;
     }
     mf_compiler::embed_workflows(&[mf_compiler::EmbedRequest::new(
         "conversation",

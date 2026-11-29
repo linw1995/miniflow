@@ -37,6 +37,10 @@ serde_json.workspace = true
 snafu.workspace = true
 
 [dev-dependencies]
+# Workspace-only integration fixtures exercise the compiler's consumer. A versioned
+# dev-dependency would make publishing the compiler require publishing mf-chat first.
+mf-chat = { path = "../mf-chat" }
+
 # Built-in nodes and test node registration.
 inventory.workspace = true
 mfn-code.workspace = true

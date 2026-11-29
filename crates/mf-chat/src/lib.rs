@@ -1,5 +1,6 @@
 //! Persistent chat operations shared by direct APIs and the application Flow.
 
+mod agent_loop;
 mod call_events;
 mod context;
 pub mod contract;

@@ -121,7 +121,7 @@ nix develop --command target/coding-read --params.workspace_root "$PWD" \
 ## Run the coding Agent
 
 The [coding chat Flow](../examples/chat-coding-flow.json) builds the [model request](../examples/agent-coding/request.json),
-passes it and the workspace tools to `mfn-llm.agent`, and returns the generated messages in `append`.
+passes it and the workspace tools to `mf-chat.agent`, and returns the generated messages in `append`.
 The [`workspace_tools` Flow](../examples/agent-coding/tools.json) binds `read`, `edit`, `write`, and `bash`
 to the same `params.workspace_root`. Its `tools` output carries the executable Flows; `tool_properties`
 pairs their prepared interfaces with the text in `descriptions` for the model.

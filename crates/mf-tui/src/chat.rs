@@ -1026,10 +1026,6 @@ struct ExternalBackend {
 }
 
 impl mf_chat::ConversationBackend for ExternalBackend {
-    fn supports_context_boundaries(&self) -> bool {
-        self.launch.contract.supports_context_boundaries
-    }
-
     fn supports_steering(&self) -> bool {
         self.launch.contract.supports_steering
     }

@@ -228,7 +228,53 @@ fn next_completion(
 }
 
 #[test]
-fn compiled_agent_recovers_overflow_through_the_granted_context_boundaries() {
+fn standalone_agent_can_checkpoint_the_final_round_without_a_chat_host() {
+    use serde_json::{Value, json};
+    let server = Server::start(vec![
+        Reply::stream_text("Hello"),
+        Reply::text("Greeting checkpoint"),
+    ]);
+    let root = tempfile::tempdir().unwrap();
+    let binary = compiled(root.path(), &server, "chat-calculator-flow.json");
+    // The prompt fits; the final round's metered three tokens cross the hard limit.
+    let args = json!({
+        "params.model":"fixture-model", "params.api_key":"synthetic-key",
+        "params.messages":[{"role":"user", "content":"Hi"}],
+        "params.context":{"compaction":{"enabled":true, "context_window":2, "reserve_tokens":0, "background_tokens":0, "keep_recent_tokens":0, "custom_instructions":""}}
+    });
+    let output = Command::new(binary)
+        .env_remove("MF_RUNNER_RPC_V1")
+        .args(["--inputs", &args.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let records = serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter::<Value>()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(records.iter().all(|record| record.get("append").is_none()));
+    let result = &records.last().unwrap()["replace_context"];
+    assert_eq!(
+        result["display_messages"],
+        json!([{"role":"assistant","content":"Hello"}])
+    );
+    assert!(
+        result["context_messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Greeting checkpoint")
+    );
+    assert_eq!(result["usages"].as_array().unwrap().len(), 2);
+    assert_eq!(result["usages"][1]["attribution"]["purpose"], "compaction");
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[test]
+fn compiled_agent_recovers_overflow_without_a_host_context_callback() {
     use mf_chat::{MessageUpdate, contract::CompletionState};
     use mf_tui::chat::{ChatCommand, ChatController, ChatLaunch, ChatOptions};
     use mf_tui::run::RunOptions;

@@ -1,3 +1,5 @@
+pub mod agent;
+
 mf_compiler::embed_workflow!(pub mod conversation);
 
 pub fn conversation_definition()

@@ -212,8 +212,6 @@ pub struct ChatContract {
     pub parameters: WorkflowInputSchema,
     /// The user workflow declares an unambiguous Agent reply callback.
     pub supports_steering: bool,
-    /// The same Agent body declares both unambiguous working-context callbacks.
-    pub supports_context_boundaries: bool,
     pub answer_stream: bool,
     pub tool_call_delta_stream: bool,
     pub tool_output_stream: bool,
@@ -351,9 +349,6 @@ impl ChatContract {
             tool_call_delta_stream,
             tool_output_stream,
             streaming,
-            supports_context_boundaries: crate::workflow::has_context_boundaries(
-                &manifest.descriptor.callbacks,
-            ),
             supports_steering: manifest
                 .descriptor
                 .callbacks
@@ -673,7 +668,6 @@ mod output_tests {
             tool_output_stream: false,
             streaming: true,
             supports_steering: false,
-            supports_context_boundaries: false,
             inputs: Default::default(),
         })
     }
@@ -852,7 +846,6 @@ mod output_tests {
             tool_output_stream: false,
             streaming: false,
             supports_steering: false,
-            supports_context_boundaries: false,
             inputs: BTreeMap::new(),
             alternatives: ResultAlternatives::Append,
         };

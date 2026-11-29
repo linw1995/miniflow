@@ -9,6 +9,7 @@ mod tool_values;
 extern crate mfn_code as _;
 extern crate mfn_core as _;
 
+use mf_chat::flows::agent::{agent_definition, agent_turn_definition};
 use mf_compiler::{
     NodeRegistry, WorkflowDefinition, compile_definition, instantiate_compiled, instantiate_stream,
     resolve_flows,
@@ -17,10 +18,7 @@ use mf_runtime::{
     CompiledGraph, ExecutionContext, FlowOutputs, FlowRuntime, SnapshotOutcome, StreamOptions,
     WorkflowArguments, WorkflowRunError,
 };
-use mfn_llm::{
-    flows::{agent_definition, agent_turn_definition},
-    test_support::{Reply, Server, messages},
-};
+use mfn_llm::test_support::{Reply, Server, messages};
 use serde_json::{Value, json};
 use snapshots::Snapshots;
 use std::collections::BTreeMap;
@@ -46,6 +44,7 @@ fn local_dependencies(definition: &mut WorkflowDefinition) {
         }
     }
     let dependencies = json!({
+        "chat": {"package":"mf-chat", "path":common::crates_dir().join("mf-chat")},
         "core": {"package":"mfn-core", "path":common::crates_dir().join("builtin-nodes/core")},
         "code": {"package":"mfn-code", "path":common::crates_dir().join("builtin-nodes/code")},
         "llm": {"package":"mfn-llm", "path":common::crates_dir().join("builtin-nodes/llm")}
@@ -342,7 +341,8 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
             .unwrap()
     };
     let parameters = node("params")["config"]["parameters"].as_object().unwrap();
-    assert_eq!(parameters.len(), 6);
+    assert_eq!(parameters.len(), 7);
+    assert_eq!(parameters["context"]["default"], json!({}));
     assert_eq!(parameters["tools"]["type"], json!({"map":"flow"}));
     assert_eq!(
         parameters["tool_properties"]["type"],
@@ -355,12 +355,11 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
     let catalog_flow = node("catalog")["config"]["flow"].as_str().unwrap();
     assert_eq!(
         value["flows"][catalog_flow]["builtin"],
-        "mfn-llm.tool-catalog"
+        "mf-chat.tool-catalog"
     );
     let repeat = node("repeat");
     let shared_inputs = repeat["config"]["inputs"].as_object().unwrap();
-    assert_eq!(shared_inputs.len(), 7);
-    assert_eq!(shared_inputs["prefix"], json!({"list":"object"}));
+    assert_eq!(shared_inputs.len(), 6);
     assert_eq!(shared_inputs["tools"], json!({"map":"flow"}));
     assert_eq!(shared_inputs["tool_properties"], json!({"map":"object"}));
     assert_eq!(shared_inputs["tool_definitions"], json!({"list":"object"}));
@@ -370,18 +369,11 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
             .iter()
             .map(|variable| &variable["name"])
             .collect::<Vec<_>>(),
-        [
-            &json!("generated"),
-            &json!("usages"),
-            &json!("text"),
-            &json!("outcome"),
-            &json!("recovered"),
-            &json!("error")
-        ]
+        [&json!("messages")]
     );
     assert!(variables.iter().all(|variable| variable["type"] != "flow"));
     let body = &repeat["config"]["body"];
-    assert_eq!(body["outputs"].as_array().unwrap().len(), variables.len());
+    assert_eq!(body["outputs"].as_array().unwrap().len(), 5);
     assert!(
         body["nodes"]
             .as_array()
@@ -396,7 +388,7 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
         .find(|node| node["id"] == "dispatch")
         .unwrap();
     let dispatch_flow = dispatch["config"]["flow"].as_str().unwrap();
-    assert_eq!(body["flows"][dispatch_flow]["builtin"], "mfn-llm.tool-uses");
+    assert_eq!(body["flows"][dispatch_flow]["builtin"], "mf-chat.tool-uses");
     assert_eq!(
         dispatch["inputs"]
             .as_object()
@@ -413,7 +405,7 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
     );
     assert_eq!(
         dispatch["inputs"]["params.model_call_id"],
-        json!({"$ref":"collect_usages.model_call_id"})
+        json!({"$ref":"call_id.value"})
     );
     assert!(dispatch["config"].get("body").is_none());
 

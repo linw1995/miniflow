@@ -192,8 +192,8 @@ Shutdown SHALL stop accepting requests, cancel or complete active workflows, fin
 ### Requirement: Export previews independently of settlement
 
 The application-owned conversation Flow SHALL export provisional previews from the backend call's
-incremental port. Hosts MUST NOT forward model deltas around the graph. Title, compaction, and
-settlement SHALL depend on a validated terminal result from a normally completed backend call,
+incremental port. Hosts MUST NOT forward model deltas around the graph. Host-managed titles,
+compaction, and settlement SHALL depend on a validated terminal result from a normally completed backend call,
 not on preview delivery or acknowledgment.
 
 #### Scenario: Receive previews during a pending call
@@ -205,6 +205,26 @@ not on preview delivery or acknowledgment.
 
 - **WHEN** the backend fails before producing a valid final result
 - **THEN** no settlement inputs are published and no partial assistant message is saved
+
+### Requirement: Own working context within each Agent invocation
+
+`mf-chat.agent` SHALL own its working context and any pending summary for the lifetime of a
+single invocation. Applying its resolved compaction policy MUST NOT require a chat host or a
+transcript callback. The full generated display records SHALL remain independent of the working
+context. A successful invocation SHALL join outstanding work before returning its result;
+cancellation MUST NOT publish a checkpoint.
+
+#### Scenario: Complete tools while a summary is running
+
+- **WHEN** a request crosses the background threshold but not the hard threshold
+- **THEN** tool rounds can proceed while one summary of that prefix is running
+- **AND** a later request or the terminal result may adopt the summary only for that prefix, retaining subsequent tool and steering records in order
+
+#### Scenario: Recover a rejected request
+
+- **WHEN** the provider explicitly rejects a request for exceeding its context window
+- **THEN** the Agent may retry that request at most once and only with a different projection
+- **AND** completed tools and steering are not replayed; both attempts and completed summary usages are accounted for
 
 ### Requirement: Drain native previews without waiting for subscribers
 

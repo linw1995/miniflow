@@ -434,10 +434,7 @@ For example, the runner writes `{"id":1,"binding":"lookup","args":{"values":{"qu
 and the host replies `{"id":1,"value":{"values":{"value":"b42"}}}`. Calls are serial, with one
 shared sequence starting at 1 per connection. Both envelopes preserve sensitivity using optional
 `private` paths inside `args` or `value` (lists of keys or decimal array indices); native handles
-cannot cross the socket. Requests and replies are bounded to 2 MiB including LF by default. A host
-can opt individual bindings into the 32 MiB business frame limit with `HostCallback::with_data_frames`;
-only these names appear in the optional `data_bindings` subset of `bindings`. This does not raise
-any other binding's limit or the startup input budget. A broken granted connection,
+cannot cross the socket. Requests and replies are bounded to 2 MiB including LF. A broken granted connection,
 malformed message, wrong ID, or failed handler fails the invocation without fallback or replay.
 A host delivery receipt means the complete response was written, not that the workflow committed.
 
@@ -552,7 +549,7 @@ A callable body publishes `allowed` (unconfigured, non-secret input names
 mapped to JSON Schema) and `required` (effective required names, already excluding configured inputs
 and inputs with an environment or default). `plain` reports the sole required string `content` output that encodes as plain text.
 
-`mfn-llm.agent` accepts a fixed `params.tools: Map(Flow)` plus `params.tool_properties: Map(Object)`
+`mf-chat.agent` accepts a fixed `params.tools: Map(Flow)` plus `params.tool_properties: Map(Object)`
 holding, per business name, the caller-owned `description`, optional `parameters` documentation, and
 the constant's `interface`. Supplying more tools changes only those collections, not the Agent
 definition, Loop variables, catalog nodes, or dispatch ports. The Rust `agent_definition()`,
@@ -569,7 +566,7 @@ only declared inputs are documented, and no public input
 is runtime-only. Dispatch consumes original calls and the same properties map. It tags each `progress`
 update with the model call ID, tool call ID, and tool name before forwarding it as `tool_output`.
 
-`mfn-llm.tool-uses` is an ordinary composed Flow. Per call it classifies the request with CEL, then a
+`mf-chat.tool-uses` is an ordinary composed Flow. Per call it classifies the request with CEL, then a
 `builtin.if_else` activates an explicitly authored `builtin.router` or a small CEL error producer.
 The router owns the caller's statically bound tool branches and selects one enabled child at runtime,
 reusing Call's invocation implementation rather than generating Call nodes. An `exclusive` input joins the selected result for
@@ -630,28 +627,26 @@ workflow's directory. There is no runtime JSON catalog override or lexical `flow
 dispatch remains terminal-only; native dynamic Calls and existing observed-item nested-scope limits are
 unchanged.
 
-The Agent accepts complete `params.messages` as a read-only Loop prefix and calls `mfn-llm.tool-catalog`
-once before the first request. The Loop carries only the generated suffix and continues while the
+`mf-chat.agent` accepts complete `params.messages` and calls `mf-chat.tool-catalog` once before the
+first request. Its `chat.agent_loop` node retains the generated records and continues while the
 model requests tools or a [steering message](chat.md#queuing-and-steering) arrives at a complete
 reply boundary, without a fixed round limit. `callback:steering` is a finite, zero-argument
 host-bindable Call, not a transport endpoint or model tool. After a completed reply or a completed
 tool batch, the Agent calls it with no arguments to pull any pending `messages: List(Object)`. It
 skips steering on failed outcomes. The steering callback never receives or rewrites the transcript.
 A completed text answer continues only if steering returns messages. Without a host binding, the
-default returns an empty list, leaving the suffix unchanged. The
-[request Flow](../crates/builtin-nodes/llm/workflows/agent-request.json) forwards the prefix unchanged
-when the suffix is empty, avoiding CEL conversion of the request history on the first model request.
-After a completed tool round, it joins the prefix and the generated messages with CEL, while the
-append steps update only the generated suffix. The Agent invokes `mfn-llm.agent-turn` for each request
-and `mfn-llm.tool-uses` for tool-call batches. The latter uses native parallel Iteration for ordered
+default returns an empty list. The [round body](../crates/mf-chat/workflows/agent.json) appends
+steering messages after the completed exchange. The Agent invokes `mf-chat.agent-turn` for each request
+and `mf-chat.tool-uses` for tool-call batches. The latter uses native parallel Iteration for ordered
 tool results. Generated assistant call batches precede their tool results, and the terminal assistant
 is included in the exported `messages` additions. Request history is not echoed.
 
-`callback:project_context` takes the assembled request and prior Agent usages; its local body
-forwards `messages` unchanged. A host can return a compacted working copy without altering the
-Loop's prefix or generated records. The separate `callback:recover_context` defaults to forwarding
-a `context_overflow` outcome unchanged. Only a bound handler returning `continue` can retry the
-rejected request, at most once; tools and steering are not replayed. See [chat compaction](chat.md#automatic-and-reusable-compaction-mf-chatchat-compact).
+With an enabled `params.context.compaction` policy, this invocation can summarize the current
+request in the background while the model and tools continue. Only a request boundary adopts the
+summary, preserving records generated since it started. An explicit provider context overflow can
+retry the rejected request once with a changed context; tools and steering are not replayed.
+The Agent returns either `append` or `replace_context`, independently of previews and the original
+tool audit. See [chat compaction](chat.md#automatic-and-reusable-compaction-mf-chatchat-compact).
 
 Completion also returns `status`, final `text`, `usages`, and `error`, while `answer` streams assistant
 text, including tool-call preambles. Captured provider failures retain completed rounds and their
@@ -735,8 +730,8 @@ See [the chat protocol](chat.md#shared-conversation-contract) for publication an
 Run the concrete addition/unknown-tool example, or emit its definition for standalone compilation:
 
 ```sh
-nix develop --command cargo run -p mf-compiler --example flow_tools
-nix develop --command cargo run -p mf-compiler --example flow_tools -- target/flow-tools.json
+nix develop --command cargo run -p mf-chat --example flow_tools
+nix develop --command cargo run -p mf-chat --example flow_tools -- target/flow-tools.json
 nix develop --command cargo run -p mf-cli --features development-support -- compile target/flow-tools.json --output target/flow-tools-runner --build-dir target/flow-tools-build
 nix develop --command ./target/flow-tools-runner --params.calls='[{"id":"one","name":"add","arguments":{"left":2,"right":3}}]'
 ```
@@ -1816,9 +1811,6 @@ assignments to other variables remain supported, including their existing explic
 retaining completed immediate assignments. A failed pass never publishes partial Loop outputs;
 external side effects are not rolled back. Values retain their native identity and secret labels.
 TaskStream deltas remain separate under `stream_outputs` and cannot be selected as terminal updates.
-
-The built-in Agent uses this form for `generated`, `usages`, `text`, `outcome`, and `error`; no assignment
-nodes are needed in its body. Streaming `answer` remains independent of those terminal updates.
 
 ### Forwarding child streams
 

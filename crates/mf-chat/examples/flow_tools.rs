@@ -1,7 +1,7 @@
 //! A caller supplies native tools to fixed, reusable catalog and dispatch Flows.
+extern crate mf_chat as _;
 extern crate mfn_code as _;
 extern crate mfn_core as _;
-extern crate mfn_llm as _;
 
 use mf_compiler::{NodeRegistry, WorkflowDefinition, compile_definition, instantiate_compiled};
 use mf_runtime::WorkflowArguments;
@@ -15,9 +15,10 @@ fn definition() -> Result<WorkflowDefinition, Box<dyn Error>> {
         "dependencies":{
             "core":{"package":"mfn-core","path":crates.join("builtin-nodes/core")},
             "code":{"package":"mfn-code","path":crates.join("builtin-nodes/code")},
+            "chat":{"package":"mf-chat","path":crates.join("mf-chat")},
             "llm":{"package":"mfn-llm","path":crates.join("builtin-nodes/llm")}
         },
-        "flows":{"catalog":{"builtin":"mfn-llm.tool-catalog"},"dispatch":{"builtin":"mfn-llm.tool-uses"}},
+        "flows":{"catalog":{"builtin":"mf-chat.tool-catalog"},"dispatch":{"builtin":"mf-chat.tool-uses"}},
         "nodes":[
             {"id":"params","kind":"builtin.parameters","config":{"parameters":{
                 "calls":{"type":{"list":"object"},"secret":false},

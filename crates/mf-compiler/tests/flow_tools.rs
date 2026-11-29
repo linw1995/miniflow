@@ -6,8 +6,6 @@ extern crate mfn_llm as _;
 #[path = "fixtures/observation_capture.rs"]
 mod capture;
 mod common;
-#[path = "../examples/flow_tools.rs"]
-mod example;
 #[path = "common/snapshots.rs"]
 mod snapshots;
 #[path = "common/tool_values.rs"]

@@ -15,8 +15,22 @@ fn lists_linked_builtin_flows_in_sorted_order() {
     let names: Vec<_> = stdout.lines().collect();
     assert!(names.contains(&"mf-chat.chat-title"), "{stdout}");
     assert!(names.contains(&"mf-chat.conversation"), "{stdout}");
-    assert!(names.contains(&"mfn-llm.agent"), "{stdout}");
-    assert!(names.contains(&"mfn-llm.agent-turn"), "{stdout}");
+    for flow in [
+        "agent",
+        "agent-request",
+        "agent-turn",
+        "tool-catalog",
+        "tool-uses",
+    ] {
+        assert!(
+            names.contains(&format!("mf-chat.{flow}").as_str()),
+            "{stdout}"
+        );
+        assert!(
+            !names.contains(&format!("mfn-llm.{flow}").as_str()),
+            "{stdout}"
+        );
+    }
     let mut sorted = names.clone();
     sorted.sort_unstable();
     assert_eq!(names, sorted, "{stdout}");
@@ -39,8 +53,8 @@ fn describes_a_builtin_flow_before_requiring_a_terminal() {
     // Piped stdio cannot present the graph, so reaching the terminal diagnostic
     // proves the linked definition resolved into a description.
     for name in [
-        "mfn-llm.agent",
-        "mfn-llm.agent-turn",
+        "mf-chat.agent",
+        "mf-chat.agent-turn",
         "mf-chat.chat-title",
         "mf-chat.conversation",
     ] {

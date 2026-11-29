@@ -813,7 +813,7 @@ by the packages linked into the CLI, and `mf flows <name>` presents that Flow's 
 
 ```sh
 mf flows
-mf flows mfn-llm.agent
+mf flows mf-chat.agent
 ```
 
 Built-in previews resolve the registration's definition, including its declared child Flows, and describe the resulting

@@ -425,10 +425,10 @@ candidate remains in the canonical result for replay; read the saved session for
 
 ## Tool Agents and context replacement
 
-The [calculator example](../examples/chat-calculator-flow.json) calls the fixed `mfn-llm.agent` Flow
-with a complete `params.messages` request, `Map(Flow)` tools, and matching `Map(Object)` properties.
-It supports addition, subtraction, multiplication, and division. A normal `builtin.object` assembles
-Agent `status`, generated `messages`, `usages`, and `error` into the single `append` output.
+The [calculator example](../examples/chat-calculator-flow.json) calls the fixed `mf-chat.agent` Flow
+with the admitted `params.messages`, `params.context`, `Map(Flow)` tools, and matching `Map(Object)`
+properties. It supports addition, subtraction, multiplication, and division. The chatflow forwards
+the Agent's `append` and `replace_context` outputs; exactly one is produced.
 
 The [DeepSeek web Agent](../examples/chat-deepseek-flow.json) uses the same contract with separate
 Search and Fetch tool Flows. The model can issue parallel searches and fetch discovered pages in later
@@ -510,11 +510,12 @@ three compaction modes—mirroring session title generation:
    `attribution.purpose == "compaction"`, or overrides `builtin_compaction_parameters` to return
    `None`, suppresses host-managed compaction.
 
-**Inside a tool loop.** For an eligible append-only Agent, the host also binds `project_context`
-(before each model request) and `recover_context` (on a provider context overflow). The Agent
-keeps its original transcript. Only the messages sent to the model change:
+**Inside a tool loop.** `mf-chat.agent` owns compaction for one invocation, including in a
+standalone compiled runner. To opt in, pass an enabled, resolved `params.context.compaction`
+(e.g. forward the chat host's `params.context`) and forward both Agent result alternatives. No
+host callback carries the transcript. The Agent keeps its display records separate from each model request:
 
-- Above `context_window - reserve_tokens - background_tokens`, the host starts one finite summary
+- Above `context_window - reserve_tokens - background_tokens`, the Agent starts one finite summary
   Flow on the current prefix. Model requests and tool rounds can continue without waiting.
   `background_tokens = 0` disables this early start, not the hard threshold.
 - Above `context_window - reserve_tokens`, the next request waits for a summary attempt. A finished
@@ -524,13 +525,14 @@ keeps its original transcript. Only the messages sent to the model change:
   after installing a different projection. Completed tools are not called again; both model attempts
   and completed summary usages remain in the audit. Other errors and output truncation do not retry.
 
-The summary belongs to the admitted turn, not to a detached queue. Successful settlement waits for
-an outstanding summary and commits context, display and usage together. Cancelling the turn cancels
-its child Flow; a process restart does not resume an in-flight summary. Older runners and flows
-without both unambiguous callback sites keep settlement-only compaction. So do flows that rewrite
-the admitted prefix before calling the Agent: the [coding Agent](coding-tools.md#run-the-coding-agent),
-for example, inserts request-only workspace instructions that must not enter saved context.
-Declaring `replace_context` still opts out of both host paths.
+Before returning a successful result, the Agent joins any outstanding summary. `replace_context`
+carries the compacted prefix plus later additions for continuation, the complete display additions,
+and model and summary usages. Without a checkpoint it returns `append`. Cancelling the invocation
+cancels the child Flow; a process restart does not resume it. The host still settles the selected
+result atomically. Declaring `replace_context` disables the host's settlement-only compaction.
+A flow that rewrites the admitted prefix should not forward the policy: the
+[coding Agent](coding-tools.md#run-the-coding-agent), for example, inserts request-only workspace
+instructions, exports only an append result, and leaves compaction of the saved context to the host.
 
 Internally `mf-chat.chat-compact` shares its `mf-chat.chat-compact-budget` measurement Flow with the
 Agent request boundary and delegates summarization to `mf-chat.chat-compact-run`, which composes `mf-chat.chat-compact-plan`

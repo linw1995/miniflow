@@ -48,20 +48,36 @@ fn budget_host(
 ) -> (ChatHost, String) {
     let mut source: serde_json::Value =
         serde_json::from_str(include_str!("../../../examples/chat-calculator-flow.json")).unwrap();
-    // Independent endpoints let the fixture hold a summary open while generation proceeds.
-    for node in source["nodes"].as_array_mut().unwrap() {
-        match node["id"].as_str() {
-            Some("params") => {
-                node["config"]["parameters"]["conversation_url"] =
-                    json!({"type":"string", "secret":false})
-            }
-            Some("agent") => {
-                node["inputs"]["params.base_url"] = json!({"$ref":"params.conversation_url"})
-            }
-            Some("calculator") => node["config"]["value"] = json!({"path":"calculator.json"}),
-            _ => (),
-        }
-    }
+    // Only the round's model call uses the gated main endpoint. The native summary
+    // Flow uses the supplied provider parameters and can run concurrently.
+    let mut agent =
+        serde_json::to_value(mf_chat::flows::agent::agent_definition().unwrap()).unwrap();
+    let repeat = agent["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|n| n["id"] == "repeat")
+        .unwrap();
+    let turn = repeat["config"]["body"]["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|n| n["id"] == "turn")
+        .unwrap();
+    turn["inputs"]["params.base_url"] = json!({"$ref":"endpoint.value"});
+    repeat["config"]["body"]["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"endpoint","kind":"builtin.constant","config":{"value":main.base_url}}));
+    source["flows"]["agent"] = json!({"path":"agent-body.json"});
+    std::fs::write(path.with_file_name("agent-body.json"), agent.to_string()).unwrap();
+    let calculator = source["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|n| n["id"] == "calculator")
+        .unwrap();
+    calculator["config"]["value"] = json!({"path":"calculator.json"});
     let dir = path.parent().unwrap();
     std::fs::write(
         dir.join("calculator.json"),
@@ -75,7 +91,7 @@ fn budget_host(
         flow,
         WorkflowArguments::try_from(json!({
             "params.model":"fixture-model", "params.base_url":summary.base_url,
-            "params.conversation_url":main.base_url, "params.api_key":"synthetic-key"
+            "params.api_key":"synthetic-key"
         }))
         .unwrap(),
     )
@@ -240,6 +256,53 @@ fn a_failed_boundary_summary_keeps_the_unmodified_request_and_records_its_usage_
     assert_eq!(completion.result.usages.len(), 3);
     assert!(completion.result.usages.iter().any(|u| u.error.is_some()
         && u.attribution.as_ref().and_then(|a| a.purpose.as_deref()) == Some("compaction")));
+}
+
+#[test]
+fn overflow_without_a_compaction_policy_is_not_retried() {
+    let server = Server::start(vec![
+        Reply::stream_text("First answer"),
+        overflow_reply(),
+        Reply::stream_text("Second answer"),
+    ]);
+    let root = tempfile::tempdir().unwrap();
+    let host = host(&root.path().join("chat.sqlite"), &server, false);
+    let id = host
+        .database()
+        .create_session("context", None, Some("Manual".into()))
+        .unwrap()
+        .id;
+    host.submit(&id, "First question").unwrap().join().unwrap();
+    assert!(host.submit(&id, "Second question").unwrap().join().is_err());
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[test]
+fn overflow_after_a_failed_hard_summary_does_not_repeat_summary_or_tools() {
+    let main = Server::start(vec![
+        metered_tool_call("addition", "add", 2.0, 3.0, 190),
+        overflow_reply(),
+    ]);
+    let summary = Server::start(vec![overflow_reply()]);
+    let root = tempfile::tempdir().unwrap();
+    let (host, id) = budget_host(&root.path().join("chat.sqlite"), &main, &summary, 0, 0);
+    let job = host.submit(&id, "Calculate a sum").unwrap();
+    let call = job.invocation().call_id.clone();
+    assert!(job.join().is_err());
+    let saved = host
+        .database()
+        .call(&call)
+        .unwrap()
+        .terminal_result
+        .unwrap();
+    assert_eq!(saved.usages.len(), 3);
+    assert_eq!(saved.display_messages().len(), 2);
+    assert!(
+        matches!(&saved.display_messages()[1], mf_chat::ChatMessage::ToolResult { tool_call_id, .. } if tool_call_id == "addition")
+    );
+    assert_eq!(main.requests().len(), 2);
+    assert_eq!(summary.requests().len(), 1);
+    assert_eq!(host.database().model_context(&id).unwrap().revision, 0);
 }
 
 #[test]

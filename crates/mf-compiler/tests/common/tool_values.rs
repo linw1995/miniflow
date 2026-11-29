@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 //! Caller-owned native tool values for integration tests, not production graph generators.
 
+use mf_chat as _;
 use mf_compiler::WorkflowDefinition;
 use mfn_llm::tools::ParameterDescription;
 use serde_json::{Value, json};
@@ -19,6 +20,7 @@ fn edge(node: &str, port: &str) -> Value {
 
 fn local_dependencies() -> Value {
     json!({
+        "chat":{"package":"mf-chat", "path":crate::common::crates_dir().join("mf-chat")},
         "core":{"package":"mfn-core", "path":crate::common::crates_dir().join("builtin-nodes/core")},
         "code":{"package":"mfn-code", "path":crate::common::crates_dir().join("builtin-nodes/code")},
         "llm":{"package":"mfn-llm", "path":crate::common::crates_dir().join("builtin-nodes/llm")}
@@ -126,8 +128,8 @@ pub fn without_specialized_routes(graph: &mf_runtime::CompiledGraph) -> mf_runti
 pub fn configured_tools(tools: BTreeMap<String, FlowTool>) -> WorkflowDefinition {
     let mut value = caller(tools);
     value["flows"] = json!({
-        "tool-catalog":{"builtin":"mfn-llm.tool-catalog"},
-        "tool-uses":{"builtin":"mfn-llm.tool-uses"}
+        "tool-catalog":{"builtin":"mf-chat.tool-catalog"},
+        "tool-uses":{"builtin":"mf-chat.tool-uses"}
     });
     value["nodes"].as_array_mut().unwrap().extend([
         json!({"id":"params","kind":"builtin.parameters","config":{"parameters":{
@@ -156,7 +158,7 @@ pub fn configured_tools(tools: BTreeMap<String, FlowTool>) -> WorkflowDefinition
 
 pub fn configured_agent(tools: BTreeMap<String, FlowTool>) -> WorkflowDefinition {
     let mut value = caller(tools);
-    value["flows"] = json!({"agent":{"builtin":"mfn-llm.agent"}});
+    value["flows"] = json!({"agent":{"builtin":"mf-chat.agent"}});
     let parameters = json!({
         "messages":{"type":{"list":"object"}},
         "model":{"type":"string","default":"your-model","secret":false},

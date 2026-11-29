@@ -59,12 +59,6 @@ impl Listener {
             socket: path,
             parent: std::process::id(),
             bindings: session.callbacks.keys().cloned().collect(),
-            data_bindings: session
-                .callbacks
-                .iter()
-                .filter(|(_, cb)| cb.uses_data_frames())
-                .map(|(name, _)| name.clone())
-                .collect(),
             io,
         };
         command.env(

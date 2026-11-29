@@ -1,7 +1,5 @@
 //! Application workflow hosting over the shared conversation protocol.
 
-mod compaction;
-
 use crate::{
     ChatDatabase, ChatError, Completion, ConversationInputs, ConversationResult, Invocation,
     PreviewConsumer, PreviewEvent,
@@ -242,11 +240,6 @@ impl Wake for CancelWorkflow {
 /// Invokes one backend and forwards optional model-output previews into the conversation Flow.
 pub trait ConversationBackend: Send + Sync {
     fn supports_steering(&self) -> bool {
-        false
-    }
-
-    /// Only a declared, unambiguous Agent boundary can receive a projection grant.
-    fn supports_context_boundaries(&self) -> bool {
         false
     }
 
@@ -494,21 +487,7 @@ impl mf_runtime::EmissionSink for ConversationSink<'_> {
     }
 }
 
-pub(crate) fn has_context_boundaries(sites: &mf_runtime::callback::CallbackSites) -> bool {
-    let parent = |site| {
-        sites
-            .get(site)
-            .and_then(|path| path.split_last())
-            .map(|(_, parent)| parent)
-    };
-    matches!((parent(compaction::PROJECT), parent(compaction::RECOVER)), (Some(a), Some(b)) if a == b)
-}
-
 impl ConversationBackend for EmbeddedBackend {
-    fn supports_context_boundaries(&self) -> bool {
-        self.contract.supports_context_boundaries
-    }
-
     fn supports_steering(&self) -> bool {
         self.contract.supports_steering
     }
@@ -836,7 +815,6 @@ struct InvocationCall {
     capture: CompletionCapture,
     steering: Option<Arc<crate::steering::DeliveryLog>>,
     callbacks: mf_runtime::callback::HostCallbacks,
-    boundaries: Option<compaction::Boundaries>,
     previews: bool,
 }
 
@@ -870,10 +848,6 @@ impl InvocationCall {
             &started.request,
             self.policy.compaction_parameters.as_ref(),
         )?;
-        let mut active = match (&self.boundaries, &compaction_context) {
-            (Some(slot), Some(policy)) => Some(slot.enter(policy, context, &self.observer)?),
-            _ => None,
-        };
         let mut consume = |delta| emit_preview(&started.invocation, delta, sink);
         let response =
             self.capture
@@ -929,11 +903,7 @@ impl InvocationCall {
         if let Err(error) = &response
             && let Some((_, Some(reply))) = backend_failure(error)
         {
-            let mut audit = reply.clone();
-            if let Some(active) = active.take() {
-                active.finish(&mut audit, false)?;
-            }
-            self.capture.retain(&mut audit);
+            self.capture.retain(&mut reply.clone());
         }
         let mut response = response?;
         self.capture
@@ -947,11 +917,6 @@ impl InvocationCall {
                 crate::storage::connect(std::path::Path::new(&started.database_path))?;
             let admitted = crate::turn::load_turn(&mut connection, &started.invocation.turn_id)?;
             crate::turn::validate_admitted(&mut connection, &admitted, &response)?;
-        }
-        if let Some(active) = active {
-            let succeeded = response.status == "succeeded";
-            active.finish(&mut response, succeeded)?;
-            response.validate_against(&started.request.messages)?;
         }
         if self.policy.builds_auxiliary_result() {
             self.capture.enrich(&mut response);
@@ -1381,7 +1346,7 @@ pub fn run_observed_conversation(
     let observer = observer.cloned().unwrap_or_else(|| Observer::stderr(0));
     let mut registry = NodeRegistry::from_inventory()?;
     let steering = steering.map(crate::steering::DeliveryLog::new);
-    let mut callbacks: mf_runtime::callback::HostCallbacks = steering
+    let callbacks: mf_runtime::callback::HostCallbacks = steering
         .iter()
         .map(|log| (crate::steering::CALLBACK_NAME.into(), log.callback()))
         .collect();
@@ -1391,33 +1356,9 @@ pub fn run_observed_conversation(
         .then(|| backend.embedded_workflow())
         .flatten();
     let plan = conversation_plan(&registry, embedded.map(|(plan, _)| plan))?;
-    let contract = if let Some((manifest, _)) = registered {
-        Some(ChatContract::from_manifest(manifest)?)
-    } else if let Some((flow, _)) = embedded {
-        Some(ChatContract::from_manifest(&flow.manifest(&registry)?)?)
-    } else {
-        None
-    };
-    let composed_alternatives = contract.as_ref().map(|c| c.alternatives);
-    let compaction_parameters = (automatic_compaction.enabled
-        && composed_alternatives.is_none_or(|a| a == crate::ResultAlternatives::Append))
-    .then(|| backend.builtin_compaction_parameters())
-    .flatten();
-    let boundaries = (compaction_parameters.is_some() && backend.supports_context_boundaries())
-        .then(|| {
-            compaction::Boundaries::bind(
-                &plan.graph.children[&mf_runtime::DefinitionId::from("compact")]["body"],
-                &registry,
-                &mut callbacks,
-            )
-        })
-        .transpose()?;
     let target = if let Some((manifest, parameters)) = registered {
         InvocationTarget::Runner {
-            contract: contract.context(InvalidSnafu {
-                field: "conversation",
-                reason: "a registered backend requires a contract",
-            })?,
+            contract: ChatContract::from_manifest(manifest)?,
             input_schema: manifest.descriptor.input_schema.clone(),
             parameters: parameters.clone(),
         }
@@ -1431,15 +1372,13 @@ pub fn run_observed_conversation(
             body: Box::new(mf_compiler::prepare_call_body(
                 &plan, &registry, "workflow",
             )?),
-            contract: contract.context(InvalidSnafu {
-                field: "conversation",
-                reason: "an embedded backend requires a contract",
-            })?,
+            contract: ChatContract::from_manifest(&embedded.manifest(&registry)?)?,
             parameters: parameters.clone(),
         }
     } else {
         InvocationTarget::Custom
     };
+    let composed_alternatives = target.alternatives();
     let probe_parameters = automatic_compaction
         .enabled
         .then(|| {
@@ -1448,6 +1387,11 @@ pub fn run_observed_conversation(
                 .or_else(|| backend.builtin_title_parameters())
         })
         .flatten();
+    let compaction_parameters = (automatic_compaction.enabled
+        && composed_alternatives
+            .is_none_or(|alternatives| alternatives == crate::ResultAlternatives::Append))
+    .then(|| backend.builtin_compaction_parameters())
+    .flatten();
     if let Some(alternatives) = composed_alternatives {
         request.result_alternatives = Some(if compaction_parameters.is_some() {
             match alternatives {
@@ -1495,7 +1439,6 @@ pub fn run_observed_conversation(
             capture: capture.clone(),
             steering,
             callbacks,
-            boundaries,
             previews: preview.is_some(),
         }
         .prepare(),
