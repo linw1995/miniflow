@@ -1,8 +1,8 @@
 # Local web chat
 
 The browser runs [Ely GPUI Components](https://github.com/ZacharyZhang-NY/Ely-GPUI-Components/tree/5d6efd46ec0c93b381ec7578561a1273c366025b)
-as Rust/WebAssembly. `PromptInput`, `MessageBubble`, `ToolCallCard`, `CommandPalette`, the toolbar,
-status bar and inspector are Ely components, not HTML copies. The HTML page only boots GPUI.
+as Rust/WebAssembly. `PromptInput`, `MessageBubble`, `ToolCallCard`, `CommandPalette`, the toolbar and
+status bar are Ely components, not HTML copies. The HTML page only boots GPUI.
 A native process owns the [embedded chat host](chat.md#embedded-conversation-host), the workflow's
 parameters and the SQLite database. No provider credentials are needed to try the echo workflow.
 
@@ -40,7 +40,6 @@ proxy or open the same database with a second owning CLI/TUI process.
 | Return the last unclaimed follow-up / steering input to the editor | Alt+Up / Alt+Down |
 | Browse / resume editing | Esc / i |
 | Commands / new chat / saved sessions | Ctrl+P / Ctrl+N / Ctrl+S, or toolbar buttons |
-| Read execution facts | Ctrl+E or the execution button |
 | Cancel the active turn | Ctrl+C or the stop button |
 
 The host, not the browser poller, releases queued inputs after a **committed success**. On a stop,
@@ -51,9 +50,10 @@ window-local; only committed chat history is durable. Use one browser tab per ho
 
 The browser shows the latest 40 transcript records and clips long display bodies at 16 KiB; this
 does not truncate SQLite history or model context. Live previews are best effort, and queued
-successors show their authoritative result on settlement. The inspector shows the real workflow,
-turn, timing, queues and reported model names, not a simulated execution graph. Executable runners,
-node telemetry, model discovery/switching, attachments and voice input are not part of this surface.
+successors show their authoritative result on settlement. This surface is the conversation only: the
+workflow, turn and queue state live in the status bar, the heading and the pending strip, not in a
+separate execution panel. Executable runners, node telemetry, model discovery/switching,
+attachments and voice input are not part of this surface.
 
 ## Development
 

@@ -1,6 +1,6 @@
 use crate::{
-    Browse, CancelTurn, Commands, Edit, Inspect, LineBreak, NewChat, Sessions, Steer, Submit,
-    WithdrawNext, WithdrawSteering,
+    Browse, CancelTurn, Commands, Edit, LineBreak, NewChat, Sessions, Steer, Submit, WithdrawNext,
+    WithdrawSteering,
     client::{Picker, Workbench},
 };
 use ely_gpui_component::{
@@ -10,9 +10,9 @@ use ely_gpui_component::{
         MessageAvatar, MessageBubble, MessageFooter, MessageHeader, PromptInput, Role, StepState,
         StreamingText, SuggestionChips, WelcomeScreen,
     },
-    data_display::{Badge, DescriptionList, Tone},
+    data_display::{Badge, Tone},
     feedback::Alert,
-    layout::{Page, Panel},
+    layout::Page,
     navigation::{Command, CommandPalette},
     primitives::{FocusScope, IconName, Severity},
     shell::{StatusBar, StatusBarItem, Toolbar, ToolbarGroup},
@@ -323,49 +323,12 @@ impl Workbench {
             .into_any_element()
     }
 
-    fn inspector(&self, cx: &Context<Self>) -> AnyElement {
-        let mut facts = DescriptionList::new().stacked().lined();
-        if let Some(s) = &self.state {
-            facts = facts
-                .text("Workflow", s.workflow.clone())
-                .text("Status", s.phase.label());
-            if let Some(turn) = &s.turn {
-                facts = facts.text("Turn", turn.clone());
-                for call in self.history.calls.iter().filter(|c| &c.turn == turn) {
-                    let label = call.purpose.as_deref().unwrap_or("conversation");
-                    facts = facts.text(format!("Model / {label}"), call.model.clone());
-                }
-            }
-            if let Some(ms) = s.elapsed_ms {
-                facts = facts.text("Elapsed", format!("{:.1} s", ms as f64 / 1000.));
-            }
-            facts = facts
-                .text("Follow-ups", s.followups.len().to_string())
-                .text("Steering", s.steering.len().to_string());
-        }
-        div()
-            .id("execution")
-            .w(px(320.))
-            .max_w_full()
-            .h_full()
-            .overflow_y_scroll()
-            .border_l_1()
-            .border_color(cx.theme().colors.border)
-            .child(
-                Panel::new("Execution")
-                    .action(self.icon("inspect", IconName::X, "Close execution", cx))
-                    .child(div().px_3().child(facts)),
-            )
-            .into_any_element()
-    }
-
     fn palette(&self, which: Picker, cx: &Context<Self>) -> CommandPalette {
         let dismiss = cx.entity();
         let run = cx.entity();
         let mut commands = vec![];
         let group = match which {
             Picker::Commands => {
-                commands.push(Command::new("inspect", "Toggle execution").keys("ctrl-e"));
                 if self.phase() == Phase::Unsaved {
                     commands.extend([
                         Command::new("save", "Save retained result"),
@@ -464,12 +427,47 @@ impl Render for Workbench {
                         self.icon("sessions", IconName::History, "Saved sessions (Ctrl+S)", cx)
                             .disabled(locked),
                     )
-                    .child(self.icon("commands", IconName::Command, "Commands (Ctrl+P)", cx))
-                    .child(self.icon("inspect", IconName::PanelRight, "Execution (Ctrl+E)", cx)),
+                    .child(self.icon("commands", IconName::Command, "Commands (Ctrl+P)", cx)),
             );
-        let heading = Page::new(title.to_owned())
-            .subtitle(flow.to_owned())
-            .action(self.badge());
+        // Page keeps the title and its action on one row, which clips the badge on narrow viewports.
+        let heading = if window.viewport_size().width < px(640.) {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_4()
+                .pt_6()
+                .pb_4()
+                .border_b_1()
+                .border_color(colors.border)
+                .child(
+                    div()
+                        .text_size(theme.text_size(TextSize::Xl))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title.to_owned()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(theme.text_size(TextSize::Md))
+                                .text_color(colors.fg_muted)
+                                .child(flow.to_owned()),
+                        )
+                        .child(self.badge()),
+                )
+                .into_any_element()
+        } else {
+            Page::new(title.to_owned())
+                .subtitle(flow.to_owned())
+                .action(self.badge())
+                .into_any_element()
+        };
         let main = div()
             .min_w_0()
             .min_h_0()
@@ -485,22 +483,7 @@ impl Render for Workbench {
                     .child(Alert::new("host-error", Severity::Warning, "Workbench").body(e.clone()))
             }))
             .child(self.composer(cx));
-        let mut body = div().relative().min_h_0().flex_1().flex().child(main);
-        if self.inspect {
-            if window.viewport_size().width < px(800.) {
-                body = body.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .justify_end()
-                        .bg(colors.bg)
-                        .child(self.inspector(cx)),
-                );
-            } else {
-                body = body.child(self.inspector(cx));
-            }
-        }
+        let body = div().relative().min_h_0().flex_1().flex().child(main);
         let browse = self.root.is_focused(window);
         let status = StatusBar::new()
             .left(
@@ -538,7 +521,6 @@ impl Render for Workbench {
                 v.apply(Action::Withdraw { steering: true }, cx)
             }))
             .on_action(cx.listener(|v, _: &CancelTurn, _, cx| v.apply(Action::Cancel, cx)))
-            .on_action(cx.listener(|v, _: &Inspect, w, cx| v.command("inspect", w, cx)))
             .on_action(cx.listener(|v, _: &Commands, _, cx| v.show_picker(Picker::Commands, cx)))
             .on_action(cx.listener(|v, _: &NewChat, _, cx| v.apply(Action::New, cx)))
             .on_action(cx.listener(|v, _: &Sessions, _, cx| v.show_picker(Picker::Sessions, cx)))

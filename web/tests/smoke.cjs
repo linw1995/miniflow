@@ -49,7 +49,6 @@ async function smoke() {
     const [saved] = await Promise.all([wait("state", s => s.phase === "succeeded" && s.history), page.keyboard.press("Alt+Enter")]);
     assert.equal(actions[0].text, "first line\nsecond line");
     assert.equal(saved.history.items[1].text, "Echo: first line\nsecond line");
-    await page.keyboard.press("Control+e");
     await page.keyboard.press("Control+p");
     await page.waitForTimeout(150); // The palette focuses its search field on the following frame.
     await page.keyboard.type("New conversation");

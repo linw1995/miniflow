@@ -22,7 +22,6 @@ pub struct Workbench {
     pub history: History,
     pub error: Option<String>,
     pub busy: bool,
-    pub inspect: bool,
     pub picker: Option<Picker>,
     pub sessions: Vec<Session>,
     pub next: Option<String>,
@@ -82,7 +81,6 @@ impl Workbench {
             history: History::default(),
             error: None,
             busy: false,
-            inspect: false,
             picker: None,
             sessions: vec![],
             next: None,
@@ -261,7 +259,6 @@ impl Workbench {
                     cx,
                 );
             }
-            "inspect" => self.inspect = !self.inspect,
             "new" => self.apply(Action::New, cx),
             "cancel" => self.apply(Action::Cancel, cx),
             "retry" => self.apply(Action::Retry, cx),
