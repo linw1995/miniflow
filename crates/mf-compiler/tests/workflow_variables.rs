@@ -388,11 +388,13 @@ fn nested() -> Value {
 
 fn loop_output_updates() -> Value {
     let mut value = nested();
-    let repeat = &mut value["nodes"][4]["config"];
-    repeat["variables"].as_array_mut().unwrap().push(json!({
-        "name":"observed", "type":"int", "initial":0
-    }));
-    let body = &mut repeat["body"];
+    let body = &mut value["nodes"][4]["config"]["body"];
+    body["repeat"]["variables"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "name":"observed", "type":"int", "initial":0
+        }));
     body["nodes"][1]["config"]["variable"] = json!("observed");
     body["nodes"].as_array_mut().unwrap().push(json!({
         "id":"read_observed", "kind":"builtin.identity", "inputs":{
@@ -466,7 +468,7 @@ fn callable_and_loop_state_remain_isolated_from_parent_root_state() {
         json!({"count":7, "observed":7, "maybe":null, "child":99, "loop":12})
     );
     let mut value = nested();
-    value["nodes"][4]["config"]["variables"][0]["name"] = json!("local");
+    value["nodes"][4]["config"]["body"]["repeat"]["variables"][0]["name"] = json!("local");
     assert!(
         compile_error(value)
             .to_string()
