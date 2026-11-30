@@ -26,6 +26,9 @@ mf-telemetry.workspace = true
 clap = { workspace = true, features = ["derive"] }
 snafu.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+mf-web.workspace = true
+
 [dev-dependencies]
 # Exercise the runtime host API against an installed runner.
 mf-runtime = { workspace = true, features = ["callback-host"] }

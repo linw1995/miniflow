@@ -8,13 +8,20 @@ parameters and the SQLite database. No provider credentials are needed to try th
 
 ## Run it
 
-From the repository root:
+`--web` is a launch mode of the executable chat: it reads the same runner, `--chat-db`,
+`--chat-profile` and `--node.port` arguments as the terminal surface. From the repository root:
 
 ```sh
 nix develop .#web --command scripts/build-chat-web.sh
-nix develop --command cargo run --locked -p mf-web -- \
-  --flow examples/chat-echo-flow.json --database target/chat-web-demo.sqlite
+nix develop --command cargo run --locked -p mf-cli --features development-support -- \
+  compile examples/chat-echo-flow.json --output ./chat-echo
+./target/debug/mf run ./chat-echo --chat --web --chat-db ./chat-echo.sqlite
 ```
+
+The browser assets resolve relative to the `mf` executable (`share/miniflow/chat-web` beside its
+`bin` directory), never from the caller's working directory. `scripts/build-chat-web.sh` writes
+them to `target/share/miniflow/chat-web` for `target/debug/mf`; an installed `mf` without packaged
+assets reports that the surface needs them. Release archives do not include the browser bundle yet.
 
 Open the printed `http://127.0.0.1:<port>/` address in a current GPU-enabled browser. Type two
 lines, then press **Alt+Enter**. The reply should contain `Echo:` followed by both lines. Start a
@@ -22,10 +29,11 @@ new conversation, open **Switch session** and select the first line to revisit t
 Refresh reconnects to the active workbench; after restarting the host, use the session picker to
 reopen history. Stop the host with Ctrl+C **in the terminal**.
 
-For a provider-backed flow, pass `--flow examples/chat-flow.json` and a different database or
-`--profile` for its sessions. `--inputs <file>` accepts a JSON object of workflow arguments, e.g.
-`{"params.model":"your-provider-model"}`. Set `OPENAI_API_KEY` in the **host process** environment
-when the provider requires it. Only run trusted Flow definitions. The server binds exclusively to
+For a provider-backed flow, compile `examples/chat-flow.json` instead and use a different database
+or `--chat-profile` for its sessions. Workflow parameters are ordinary runner arguments, e.g.
+`--params.model your-provider-model`. Set `OPENAI_API_KEY` in the **host process** environment
+when the provider requires it. `mf run runner --chat` alone keeps the terminal surface; `--web`
+replaces it for that launch. Only run trusted Flow definitions. The server binds exclusively to
 IPv4 loopback, validates the Host and Origin on chat requests and serves only the packaged assets.
 It is a single local workbench, not an authenticated network service. Do not publish it through a
 proxy or open the same database with a second owning CLI/TUI process.
@@ -59,17 +67,21 @@ attachments and voice input are not part of this surface.
 
 - `web/` is a separate Cargo workspace with its own lockfile. Ely, GPUI, fonts and icons stay out
   of native CLI and generated runners. The web shell supplies the wasm target and matching
-  `wasm-bindgen` CLI. `scripts/build-chat-web.sh --debug` trades download size for faster rebuilds.
-  Built assets are local development outputs under `target/chat-web/`, not CLI release artifacts.
-- `crates/mf-web/` hosts the Flow. `crates/mf-web-protocol/` is the Serde wire contract shared
-  with the browser; it has no database, file execution or provider API.
-- The browser smoke test uses a disposable database and Chrome. It starts the host, drives the
-  actual canvas, switches sessions and reloads. It does not mock the renderer or the chat API.
+  `wasm-bindgen` CLI. `scripts/build-chat-web.sh --debug` trades download size for faster rebuilds,
+  and its output under `target/share/miniflow/chat-web` is a local development artifact.
+- `crates/mf-web/` is the CLI's loopback server and workbench state machine. `crates/mf-web-protocol/`
+  is the Serde wire contract shared with the browser; it has no database, file execution or provider
+  API. The server never links GPUI.
+- `mf-tui` owns the runner backend for both surfaces: `ChatLaunch::open_host` prepares the same
+  executable and parameters for the browser, so terminal and web share one chat contract.
+- The browser smoke test uses a disposable database and Chrome. It starts `mf run <runner> --chat
+  --web`, drives the actual canvas, switches sessions and reloads. It does not mock the renderer or
+  the chat API.
 
 ```sh
-nix develop --command cargo nextest run -p mf-web
+nix develop --command cargo nextest run -p mf-web -p mf-tui -p mf-cli
 nix develop .#web --command scripts/build-chat-web.sh
-nix develop --command cargo build --locked -p mf-web
+nix develop --command cargo build --locked -p mf-cli
 npm ci --prefix web/tests --ignore-scripts
 npm test --prefix web/tests
 ```

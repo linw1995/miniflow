@@ -1782,6 +1782,7 @@ dependencies = [
  "mf-runtime",
  "mf-telemetry",
  "mf-tui",
+ "mf-web",
  "mfn-deepseek",
  "mfn-llm",
  "nix",
@@ -1912,7 +1913,6 @@ name = "mf-web"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "clap",
  "diesel",
  "http-body-util",
  "hyper",

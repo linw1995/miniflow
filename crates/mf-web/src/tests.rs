@@ -577,55 +577,24 @@ fn switch_rejects_unknown_archived_and_foreign_sessions() {
     assert!(state(&mut w, None).session.is_none());
 }
 
-#[tokio::test]
-async fn preparation_validates_assets_inputs_and_loopback_binding() {
+#[test]
+fn web_chat_requires_the_packaged_assets() {
     let dir = tempfile::tempdir().unwrap();
-    let flow = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/chat-echo-flow.json");
-    let options = |assets| super::Options {
-        flow: flow.clone(),
-        database: dir.path().join("chat.sqlite"),
-        assets,
-        profile: "default".into(),
-        inputs: None,
-        port: 0,
-    };
-    let missing = dir.path().join("missing");
-    let error = super::prepare(options(missing))
-        .await
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(error.contains("open web assets"), "{error}");
-    let assets = dir.path().join("assets");
-    std::fs::create_dir(&assets).unwrap();
-    std::fs::write(assets.join("index.html"), "chat").unwrap();
-    let error = super::prepare(options(assets.clone()))
-        .await
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(error.contains("boot.js"), "{error}");
-    for file in ["boot.js", "chat.js"] {
-        std::fs::write(assets.join(file), "packaged").unwrap();
+    let path = dir.path().join("assets");
+    let load = || super::WebChat::from_assets(path.clone());
+    assert!(
+        load()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("open web assets")
+    );
+    std::fs::create_dir(&path).unwrap();
+    for name in ["index.html", "boot.js", "chat.js", "chat_bg.wasm"] {
+        assert!(load().err().unwrap().to_string().contains(name));
+        std::fs::write(path.join(name), "packaged").unwrap();
     }
-    let error = super::prepare(options(assets.clone()))
-        .await
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(error.contains("chat_bg.wasm"), "{error}");
-    std::fs::write(assets.join("chat_bg.wasm"), "packaged").unwrap();
-    let prepared = super::prepare(options(assets.clone())).await.unwrap();
-    assert_ne!(prepared.listener.local_addr().unwrap().port(), 0);
-    let inputs = dir.path().join("args.json");
-    std::fs::write(&inputs, "{").unwrap();
-    let mut invalid = options(assets.clone());
-    invalid.inputs = Some(inputs);
-    assert!(super::prepare(invalid).await.is_err());
-    let mut absent = options(assets);
-    absent.inputs = Some(dir.path().join("absent.json"));
-    let error = super::prepare(absent).await.err().unwrap().to_string();
-    assert!(error.contains("read "), "{error}");
+    assert_eq!(load().unwrap().assets, path.canonicalize().unwrap());
 }
 
 #[tokio::test]

@@ -732,11 +732,15 @@ mf compile examples/chat-calculator-flow.json --output target/chat-calculator
 mf run ./target/chat-calculator --chat --chat-profile default --params.model your-model
 ```
 
+Add `--web` to serve the same conversation in a local browser instead of the terminal; see the
+[local web chat](chat-web.md).
+
 Storage defaults to `~/Library/Application Support/miniflow/chat.sqlite` on macOS and
 `$XDG_DATA_HOME/miniflow/chat.sqlite` on Linux, falling back to `~/.local/share/miniflow/chat.sqlite`
 when the variable is unset, empty, or relative. Use `--chat-db <PATH>` to override it. Help displays
 the resolved path without creating storage; unavailable user directories require an explicit path.
-`--chat` implies `--tui`, and both flags can be passed together.
+`--chat` keeps the conversation in the terminal by default; `--tui` may be passed with it, and
+`--web` replaces the terminal surface for that launch.
 
 A new conversation is persisted only after its first submission. Resumed conversations keep their
 published context; original records remain visible after compaction. Each tool result is shown under

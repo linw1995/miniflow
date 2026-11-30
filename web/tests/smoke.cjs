@@ -11,9 +11,10 @@ const { chromium } = require("playwright-core");
 const root = path.resolve(__dirname, "../..");
 async function smoke() {
   const dir = await mkdtemp(path.join(os.tmpdir(), "mf-chat-web-"));
-  const host = spawn(path.join(root, "target/debug/mf-chat-web"), [
-    "--database", path.join(dir, "chat.sqlite"), "--flow", "examples/chat-echo-flow.json",
-  ], { cwd: root, stdio: ["ignore", "pipe", "inherit"] });
+  const host = spawn(path.join(root, "target/debug/mf"), [
+    "run", path.join(root, "target/chat-echo"), "--chat", "--web",
+    "--chat-db", path.join(dir, "chat.sqlite"),
+  ], { cwd: dir, stdio: ["ignore", "pipe", "inherit"] });
   const exited = once(host, "exit");
   const output = createInterface({ input: host.stdout });
   let browser;
