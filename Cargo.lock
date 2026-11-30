@@ -1761,6 +1761,7 @@ dependencies = [
  "mf-telemetry",
  "mfn-code",
  "mfn-core",
+ "mfn-deepseek",
  "mfn-llm",
  "serde",
  "serde_json",
@@ -1799,7 +1800,6 @@ name = "mf-compiler"
 version = "0.1.0"
 dependencies = [
  "inventory",
- "mf-chat",
  "mf-runtime",
  "mf-telemetry",
  "mfn-code",
