@@ -46,7 +46,7 @@
           src = pkgs.lib.fileset.toSource {
             root = ./.;
             fileset = pkgs.lib.fileset.unions [
-              (pkgs.lib.fileset.difference (craneLib.fileset.commonCargoSources ./.) ./web)
+              (craneLib.fileset.commonCargoSources ./.)
               ./.config/nextest.toml
               # Loop regression tests execute the documented workflow definition.
               ./docs/workflows.md
@@ -72,6 +72,10 @@
               ./about.toml
               ./scripts/generate-third-party-notices.sh
             ];
+          };
+          # Crane vendors all sources in the workspace lock, including the WASM member.
+          outputHashes = {
+            "git+https://github.com/ZacharyZhang-NY/Ely-GPUI-Components?rev=5d6efd46ec0c93b381ec7578561a1273c366025b#5d6efd46ec0c93b381ec7578561a1273c366025b" = "sha256-ZqV0dSmTvIUClcHCsiWa/P2fIXKvjSKiERyWJ2wZ8mk=";
           };
           strictDeps = true;
           nativeBuildInputs = [ pkgs.cmake ];

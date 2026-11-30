@@ -65,8 +65,9 @@ attachments or voice input.
 
 ## Development
 
-- `web/` is a separate Cargo workspace with its own lockfile. Ely, GPUI, fonts and icons stay out
-  of native CLI and generated runners. The web shell supplies the wasm target and matching
+- `web/` is the `miniflow-chat-ui` workspace member. It uses the root `Cargo.lock`. Its
+  dependencies target `wasm32-unknown-unknown`, so native builds do not compile Ely or GPUI.
+  The web shell supplies the wasm target and matching
   `wasm-bindgen` CLI. `scripts/build-chat-web.sh --debug` trades download size for faster rebuilds,
   and its output under `target/share/miniflow/chat-web` is a local development artifact.
 - `crates/mf-web/` is the CLI's loopback server and workbench state machine. `crates/mf-web-protocol/`

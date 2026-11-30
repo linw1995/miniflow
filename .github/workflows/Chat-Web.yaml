@@ -32,7 +32,7 @@ jobs:
           cache-source: "false"
       - name: Build the browser workbench
         run: |
-          nix develop .#web --command cargo fmt --manifest-path web/Cargo.toml --check
+          nix develop .#web --command cargo fmt -p miniflow-chat-ui --check
           nix develop .#web --command scripts/build-chat-web.sh
           nix develop --command cargo run --locked -p mf-cli --features development-support -- \
             compile examples/chat-echo-flow.json --output target/chat-echo --build-dir target/chat-echo-build

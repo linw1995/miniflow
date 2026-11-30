@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/mf-*", "crates/builtin-nodes/*", "tools/test-affected/nodes/*"]
+members = ["crates/mf-*", "crates/builtin-nodes/*", "tools/test-affected/nodes/*", "web"]
 exclude = ["examples/embedded-workflows"]
 default-members = ["crates/mf-cli"]
 resolver = "3"
@@ -86,6 +86,16 @@ syntect = { version = "5.3.0", default-features = false }
 image = { version = "0.25.8", default-features = false }
 ratatui-image = { version = "11.1.0", default-features = false }
 
+# Browser presentation (wasm32-unknown-unknown only).
+ely-gpui-component = { git = "https://github.com/ZacharyZhang-NY/Ely-GPUI-Components", rev = "5d6efd46ec0c93b381ec7578561a1273c366025b", default-features = false }
+gpui = { package = "gpui-pre", version = "=0.3.8", default-features = false }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.8", default-features = false }
+gpui_web = { package = "gpui-pre-web", version = "=0.3.8" }
+gloo-net = { version = "0.7", default-features = false }
+gloo-timers = "0.4"
+wasm-bindgen = "=0.2.129"
+js-sys = "0.3"
+
 # Process control, signals, and terminal I/O.
 libc = "0.2.189"
 nix = "0.31.3"
@@ -105,3 +115,12 @@ zip = { version = "9.0.5", default-features = false }
 
 # Executable metadata inspection.
 object = { version = "0.40.0", default-features = false, features = ["read_core", "elf", "macho", "std"] }
+
+[profile.web-dev]
+inherits = "dev"
+debug = 0
+
+[profile.web-release]
+inherits = "release"
+opt-level = "s"
+strip = "debuginfo"
