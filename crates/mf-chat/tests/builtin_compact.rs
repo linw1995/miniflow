@@ -935,6 +935,7 @@ fn compact_and_helper_flows_declare_annotated_clusters_covering_all_nodes() {
     let registry = mf_runtime::BuiltinFlowRegistry::from_inventory().unwrap();
     for flow_name in [
         "mf-chat.chat-compact",
+        "mf-chat.chat-compact-budget",
         "mf-chat.chat-compact-run",
         "mf-chat.chat-compact-plan",
         "mf-chat.chat-compact-summarize",

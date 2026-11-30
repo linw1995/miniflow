@@ -1,6 +1,5 @@
 #![cfg(unix)]
 
-mod common;
 #[path = "common/snapshots.rs"]
 mod snapshots;
 #[path = "common/tool_values.rs"]
@@ -9,60 +8,26 @@ mod tool_values;
 extern crate mfn_code as _;
 extern crate mfn_core as _;
 
+use mf_chat::flows::agent::{agent_definition, agent_turn_definition};
 use mf_compiler::{
     NodeRegistry, WorkflowDefinition, compile_definition, instantiate_compiled, instantiate_stream,
     resolve_flows,
 };
 use mf_runtime::{
-    CompiledGraph, ExecutionContext, FlowOutputs, FlowRuntime, SnapshotOutcome, StreamOptions,
-    WorkflowArguments, WorkflowRunError,
+    CompiledGraph, ExecutionContext, FlowRuntime, NodeSnapshot, SnapshotEvent, SnapshotOutcome,
+    StreamOptions, WorkflowArguments,
 };
-use mfn_llm::{
-    flows::{agent_definition, agent_turn_definition},
-    test_support::{Reply, Server, messages},
-};
+use mfn_llm::test_support::{Reply, Server, messages};
 use serde_json::{Value, json};
-use snapshots::Snapshots;
+use snapshots::record_snapshots;
 use std::collections::BTreeMap;
-use tool_values::{FlowTool, configured_agent};
-
-fn local_dependencies(definition: &mut WorkflowDefinition) {
-    fn select_sources(value: &mut Value, dependencies: &Value) {
-        match value {
-            Value::Object(fields) => {
-                if fields.contains_key("nodes") && fields.contains_key("version") {
-                    fields.insert("dependencies".into(), dependencies.clone());
-                }
-                for value in fields.values_mut() {
-                    select_sources(value, dependencies);
-                }
-            }
-            Value::Array(values) => {
-                for value in values {
-                    select_sources(value, dependencies);
-                }
-            }
-            _ => {}
-        }
-    }
-    let dependencies = json!({
-        "core": {"package":"mfn-core", "path":common::crates_dir().join("builtin-nodes/core")},
-        "code": {"package":"mfn-code", "path":common::crates_dir().join("builtin-nodes/code")},
-        "llm": {"package":"mfn-llm", "path":common::crates_dir().join("builtin-nodes/llm")}
-    });
-    let mut value = serde_json::to_value(&*definition).unwrap();
-    select_sources(&mut value, &dependencies);
-    *definition = serde_json::from_value(value).unwrap();
-}
+use tool_values::{FlowTool, configured_agent, local_dependencies, select_local_sources};
 
 fn calculator_tools() -> BTreeMap<String, FlowTool> {
-    let mut body = WorkflowDefinition::from_json(include_str!(
+    let body = WorkflowDefinition::from_json(include_str!(
         "../../../examples/agent-calculator/calculator.json"
     ))
     .unwrap();
-    // The included example's relative dependency belongs to its source directory,
-    // not the compiler test's directory.
-    local_dependencies(&mut body);
     let parameters = serde_json::from_value(json!({
         "operation":{"description":"The arithmetic operation."},
         "left":{"description":"First operand."},
@@ -92,26 +57,21 @@ fn arguments(inputs: Value) -> WorkflowArguments {
     WorkflowArguments::try_from(inputs).unwrap()
 }
 
-fn memory(definition: WorkflowDefinition, inputs: Value) -> (Value, Snapshots) {
-    let (result, recording) = memory_result(definition, inputs);
-    (serde_json::to_value(result.unwrap()).unwrap(), recording)
-}
-
-fn memory_result(
-    mut definition: WorkflowDefinition,
-    inputs: Value,
-) -> (Result<FlowOutputs, WorkflowRunError>, Snapshots) {
+fn memory(mut definition: WorkflowDefinition, inputs: Value) -> (Value, Vec<SnapshotEvent>) {
     // The same definition exposes a streaming answer. A synchronous consumer
     // deliberately subscribes only to its terminal outputs.
     definition.outputs.retain(|output| output.name != "answer");
     let registry = NodeRegistry::from_inventory().unwrap();
     let plan = compile_definition(&definition, &registry).unwrap();
     let flow = instantiate_compiled(&plan, &registry).unwrap();
-    let recording = Snapshots::memory();
     let mut context = ExecutionContext::default();
-    context.set_snapshot_recorder(recording.recorder());
+    let events = record_snapshots(&mut context);
     context.set_workflow_arguments(arguments(inputs));
-    (flow.execute_in_context(&mut context), recording)
+    let output = flow.execute_in_context(&mut context).unwrap();
+    (
+        serde_json::to_value(output).unwrap(),
+        events.try_iter().collect(),
+    )
 }
 
 fn finite_stream(mut definition: WorkflowDefinition, inputs: Value) -> Vec<Value> {
@@ -220,19 +180,19 @@ fn assert_calculator_schema(tools: &Value) {
     );
 }
 
-fn assert_catalog_once_outside_loop(recording: &Snapshots, tool_count: usize) {
-    let history = recording.history();
+fn root_agent_snapshot(history: &[SnapshotEvent]) -> &NodeSnapshot {
+    &history
+        .iter()
+        .rfind(|entry| entry.scope.is_empty() && entry.node.as_ref() == "agent")
+        .unwrap()
+        .snapshot
+}
+
+fn assert_catalog_once_outside_loop(history: &[SnapshotEvent], tool_count: usize) {
     let started = history
         .iter()
         .enumerate()
-        .filter(|(_, entry)| {
-            entry
-                .snapshot
-                .node(&entry.scope, &entry.node)
-                .unwrap()
-                .outcome
-                == SnapshotOutcome::Started
-        })
+        .filter(|(_, entry)| entry.snapshot.outcome == SnapshotOutcome::Started)
         .collect::<Vec<_>>();
     let catalogs = started
         .iter()
@@ -273,7 +233,7 @@ fn assert_catalog_once_outside_loop(recording: &Snapshots, tool_count: usize) {
     }
     // Runtime capabilities stay native through the caller map and Loop state;
     // snapshots expose neither executable bodies nor the chat credential.
-    let snapshot = repeat.snapshot.node(&repeat.scope, &repeat.node).unwrap();
+    let snapshot = &repeat.snapshot;
     let tools = snapshot.inputs.get("tools").unwrap().as_object().unwrap();
     assert_eq!(tools.len(), tool_count);
     // Each capability stays a native Flow; the callable properties travel beside it.
@@ -297,8 +257,7 @@ fn assert_catalog_once_outside_loop(recording: &Snapshots, tool_count: usize) {
         assert_eq!(record["interface"]["callable"].as_bool(), Some(true));
     }
     for entry in history {
-        let snapshot = entry.snapshot.node(&entry.scope, &entry.node).unwrap();
-        let serialized = serde_json::to_string(snapshot).unwrap();
+        let serialized = serde_json::to_string(&entry.snapshot).unwrap();
         assert!(
             !serialized.contains("synthetic-agent-key"),
             "{}: {serialized}",
@@ -355,7 +314,7 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
     let catalog_flow = node("catalog")["config"]["flow"].as_str().unwrap();
     assert_eq!(
         value["flows"][catalog_flow]["builtin"],
-        "mfn-llm.tool-catalog"
+        "mf-chat.tool-catalog"
     );
     let repeat = node("repeat");
     let shared_inputs = repeat["config"]["inputs"].as_object().unwrap();
@@ -395,7 +354,7 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
         .find(|node| node["id"] == "dispatch")
         .unwrap();
     let dispatch_flow = dispatch["config"]["flow"].as_str().unwrap();
-    assert_eq!(body["flows"][dispatch_flow]["builtin"], "mfn-llm.tool-uses");
+    assert_eq!(body["flows"][dispatch_flow]["builtin"], "mf-chat.tool-uses");
     assert_eq!(
         dispatch["inputs"]
             .as_object()
@@ -637,8 +596,7 @@ fn empty_agent_completes_a_direct_answer_without_advertising_tools() {
         json!([{"role":"assistant","content":"Direct answer"}])
     );
     assert_catalog_once_outside_loop(&recording, 0);
-    let snapshot = recording.current();
-    let agent = snapshot.node(&[], "agent").unwrap();
+    let agent = root_agent_snapshot(&recording);
     assert_eq!(agent.inputs["params.messages"].as_str(), Some("[REDACTED]"));
     assert_eq!(
         agent.outputs["messages"],
@@ -689,8 +647,9 @@ fn large_transcripts_can_continue_after_a_tool_round() {
 #[test]
 fn agent_turn_forwards_finite_stream_answer_and_terminal_usage() {
     let server = Server::start(vec![Reply::stream_text("Direct streamed answer")]);
-    let mut definition = agent_turn_definition().unwrap();
-    local_dependencies(&mut definition);
+    let mut value = serde_json::to_value(agent_turn_definition().unwrap()).unwrap();
+    select_local_sources(&mut value, &local_dependencies());
+    let definition = serde_json::from_value(value).unwrap();
     let mut args = inputs(&server);
     args["params.messages"] = json!([{"role":"user", "content":"Hello"}]);
     let outputs = finite_stream(definition, args);
@@ -728,14 +687,14 @@ fn provider_failure_is_a_failed_agent_result_without_another_turn() {
 
 #[test]
 fn later_model_failure_retains_completed_rounds_without_a_placeholder() {
-    for captured in [true, false] {
-        let mut failure = Reply::json(json!({"error":{"message":"Unavailable"}}));
-        failure.status = 503;
-        if !captured {
-            let mut payload: Value = serde_json::from_str(&Reply::text("").body).unwrap();
-            payload["choices"][0]["finish_reason"] = "content_filter".into();
-            failure = Reply::json(payload);
-        }
+    let mut unavailable = Reply::json(json!({"error":{"message":"Unavailable"}}));
+    unavailable.status = 503;
+    let mut overflow =
+        Reply::json(json!({"error":{"code":"context_length_exceeded","message":"Input too long"}}));
+    overflow.status = 400;
+    let mut filtered: Value = serde_json::from_str(&Reply::text("").body).unwrap();
+    filtered["choices"][0]["finish_reason"] = "content_filter".into();
+    for failure in [unavailable, overflow, Reply::json(filtered)] {
         let server = Server::start(vec![
             tool_reply(
                 json!([call(
@@ -1014,18 +973,16 @@ fn secret_tool_results_reach_the_model_but_not_agent_snapshots_or_catalog() {
     );
     assert_eq!(output["messages"][1]["content"], SECRET);
     assert_eq!(
-        recording.current().node(&[], "agent").unwrap().outputs["messages"].as_str(),
+        root_agent_snapshot(&recording).outputs["messages"].as_str(),
         Some("[REDACTED]")
     );
-    let history = recording.history();
     assert!(
-        history
+        recording
             .iter()
             .any(|entry| entry.node.as_ref() == "dispatch")
     );
-    for entry in history {
-        let snapshot = entry.snapshot.node(&entry.scope, &entry.node).unwrap();
-        let serialized = serde_json::to_string(snapshot).unwrap();
+    for entry in recording {
+        let serialized = serde_json::to_string(&entry.snapshot).unwrap();
         assert!(!serialized.contains(SECRET), "{}: {serialized}", entry.node);
     }
 }
@@ -1049,7 +1006,6 @@ fn malformed_provider_calls_fail_without_tool_dispatch_or_retry() {
         assert_eq!(server.requests().len(), 1);
         assert!(
             recording
-                .history()
                 .iter()
                 .all(|entry| entry.node.as_ref() != "calculate")
         );

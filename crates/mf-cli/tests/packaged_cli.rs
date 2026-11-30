@@ -80,6 +80,44 @@ fn packaged_cli_acceptance() {
         json!({"role":"assistant","content":"packaged reply"})
     );
     assert_eq!(llm_server.requests().len(), 1);
+
+    // Resolve the Agent and all of its child Flows from the packaged registry, not the checkout.
+    let agent_definition = project.join("agent.json");
+    let agent = project.join("agent");
+    fs::write(&agent_definition, json!({
+        "version":"2026-11-28",
+        "dependencies":{"chat":{"package":"mf-chat","version":format!("={}", env!("CARGO_PKG_VERSION"))}},
+        "flows":{"agent":{"builtin":"mf-chat.agent"}},
+        "nodes":[{"id":"agent","kind":"workflow.call","config":{"flow":"agent"}}],
+        "outputs":[{"name":"messages","node":"agent","port":"messages"}]
+    }).to_string()).unwrap();
+    fixture.compile(
+        &agent_definition,
+        &agent,
+        &fixture.root().join("agent-build"),
+        false,
+        false,
+    );
+    let server =
+        llm_support::Server::start(vec![llm_support::Reply::text("Packaged Agent answer")]);
+    let args = json!({
+        "agent.params.messages":[{"role":"user","content":"Hello"}],
+        "agent.params.tools":{}, "agent.params.tool_properties":{}, "agent.params.model":"fixture-model",
+        "agent.params.base_url":server.base_url, "agent.params.api_key":"synthetic-key"
+    });
+    let result = checked(
+        Command::new(agent)
+            .env_clear()
+            .env("PATH", "")
+            .args(["--inputs", &args.to_string()]),
+    );
+    let result: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(
+        result["messages"],
+        json!([{"role":"assistant","content":"Packaged Agent answer"}])
+    );
+    assert_eq!(server.requests().len(), 1);
+
     let mut flow = json!({
         "version":"2026-09-26",
         "dependencies":{

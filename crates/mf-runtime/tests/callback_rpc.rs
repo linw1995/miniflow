@@ -144,6 +144,13 @@ fn preauthenticated_sessions_also_reject_oversized_startup_inputs() {
     ));
 }
 
+fn finish_rejected_request(peer: &UnixStream) {
+    // The host can reject the frame and close before the peer half-closes on Darwin.
+    if let Err(error) = peer.shutdown(Shutdown::Write) {
+        assert_eq!(error.kind(), std::io::ErrorKind::NotConnected, "{error}");
+    }
+}
+
 #[test]
 fn ungranted_or_incomplete_io_fails_without_replaying_any_event() {
     fn output() -> HostSession {
@@ -208,7 +215,7 @@ fn ungranted_or_incomplete_io_fails_without_replaying_any_event() {
         for line in lines {
             writeln!(peer, "{line}").unwrap();
         }
-        peer.shutdown(Shutdown::Write).unwrap();
+        finish_rejected_request(&peer);
         let error = worker.join().unwrap().unwrap_err();
         assert!(error.to_string().contains(diagnostic), "{error}");
     }
@@ -340,7 +347,7 @@ fn malformed_partials_unknown_bindings_and_reused_ids_do_not_dispatch() {
             )
         });
         peer.write_all(input.as_bytes()).unwrap();
-        peer.shutdown(Shutdown::Write).unwrap();
+        finish_rejected_request(&peer);
         let error = worker.join().unwrap().unwrap_err();
         assert!(error.to_string().contains(expected), "{error}");
     }

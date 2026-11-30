@@ -85,6 +85,27 @@ fn title_dependencies_reject_missing_or_nonportable_providers() {
 }
 
 #[test]
+fn unpacked_crate_metadata_ignores_an_enclosing_workspace_but_keeps_dependencies() {
+    let directory = tempfile::tempdir().unwrap();
+    let manifest = directory.path().join("Cargo.toml");
+    let out = directory.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    std::fs::write(
+        &manifest,
+        "[package]\nname = \"mf-chat\"\nversion = \"9.8.7\"\n[dependencies]\nmfn-core = \"^1.2\"\n",
+    )
+    .unwrap();
+    assert_eq!(title::metadata_manifest(&manifest, &out).unwrap(), manifest);
+    std::fs::write(directory.path().join("Cargo.toml.orig"), "[package]\n").unwrap();
+    let isolated = title::metadata_manifest(&manifest, &out).unwrap();
+    assert_ne!(isolated, manifest);
+    let parsed: toml::Value = toml::from_str(&std::fs::read_to_string(&isolated).unwrap()).unwrap();
+    assert_eq!(parsed["package"]["version"].as_str(), Some("9.8.7"));
+    assert_eq!(parsed["dependencies"]["mfn-core"].as_str(), Some("^1.2"));
+    assert!(parsed["workspace"].as_table().unwrap().is_empty());
+}
+
+#[test]
 fn conversation_dependencies_bind_self_package_version() {
     let package = manifest();
     let mut definition: Value =
@@ -108,7 +129,7 @@ fn conversation_dependencies_bind_self_package_version() {
 }
 
 #[test]
-fn registered_title_dependencies_match_the_chat_cargo_manifest() {
+fn registered_flow_dependencies_match_the_chat_cargo_manifest() {
     let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
         .args(["read-manifest", "--manifest-path"])
         .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
@@ -138,6 +159,27 @@ fn registered_title_dependencies_match_the_chat_cargo_manifest() {
     );
     let registry = mf_runtime::BuiltinFlowRegistry::from_inventory().unwrap();
     for (flow_name, source) in [
+        ("mf-chat.agent", include_str!("../workflows/agent.json")),
+        (
+            "mf-chat.agent-request",
+            include_str!("../workflows/agent-request.json"),
+        ),
+        (
+            "mf-chat.agent-turn",
+            include_str!("../workflows/agent-turn.json"),
+        ),
+        (
+            "mf-chat.tool-catalog",
+            include_str!("../workflows/tool-catalog.json"),
+        ),
+        (
+            "mf-chat.tool-uses",
+            include_str!("../workflows/tool-uses.json"),
+        ),
+        (
+            "mf-chat.chat-compact-budget",
+            include_str!("../workflows/compact-budget.json"),
+        ),
         (
             "mf-chat.chat-compact-run",
             include_str!("../workflows/compact-run.json"),

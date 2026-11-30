@@ -7,7 +7,7 @@ use mf_runtime::{
 };
 use mf_telemetry::{
     Count,
-    event::{LoopPassOutcome, LoopStopReason, LoopSummary},
+    event::{LoopStopReason, LoopSummary},
 };
 use serde_json::Value;
 use snafu::{OptionExt, ResultExt, Snafu, ensure};
@@ -1009,45 +1009,16 @@ impl SubgraphNode for LoopNode {
                 self.types.clone(),
             )?;
             let (updates, updated, exited) = ctx
-                .run_scope(scope, |state| {
-                    let path = state.invocation_path();
-                    let mut pass = state.observation_mut().and_then(|run| {
-                        let pass = run.begin_loop_pass(path.clone());
-                        if pass.is_none() && run.supports_loops() {
-                            run.loop_pass_started(path.clone());
-                        }
-                        pass
-                    });
-                    let _guard = pass.as_ref().map(|pass| pass.enter());
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let updates = self.body.execute_with_sink(state, &mut stream)?;
-                        if !state.scope_exit_requested() {
-                            self.validate_updates(&updates).context(
-                                mf_runtime::NodeExecutionSnafu {
-                                    definition_id: self.id.as_str(),
-                                },
-                            )?;
-                        }
-                        Ok(updates)
-                    }));
-                    let outcome = if !matches!(&result, Ok(Ok(_))) {
-                        LoopPassOutcome::Failed
-                    } else if state.scope_exit_requested() {
-                        LoopPassOutcome::Exit
-                    } else {
-                        LoopPassOutcome::Completed
-                    };
-                    if let Some(pass) = &mut pass {
-                        pass.finish(outcome);
-                    } else if let Some(run) =
-                        state.observation_mut().filter(|run| run.supports_loops())
-                    {
-                        run.loop_pass_finished(path, outcome);
+                .run_loop_pass(scope, |state| {
+                    let updates = self.body.execute_with_sink(state, &mut stream)?;
+                    if !state.scope_exit_requested() {
+                        self.validate_updates(&updates).context(
+                            mf_runtime::NodeExecutionSnafu {
+                                definition_id: self.id.as_str(),
+                            },
+                        )?;
                     }
-                    match result {
-                        Ok(result) => result,
-                        Err(payload) => std::panic::resume_unwind(payload),
-                    }
+                    Ok(updates)
                 })
                 .context(LoopPassFailureSnafu {
                     node: self.id.clone(),

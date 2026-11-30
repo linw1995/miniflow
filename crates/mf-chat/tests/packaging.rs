@@ -87,11 +87,17 @@ fn packaged_inputs_include_workflows_migrations_and_host_fixture() {
     );
     let files = String::from_utf8(output.stdout).unwrap();
     for required in [
+        "workflows/agent.json",
+        "workflows/agent-request.json",
+        "workflows/agent-turn.json",
+        "workflows/tool-catalog.json",
+        "workflows/tool-uses.json",
         "workflows/conversation.json",
         "workflows/title.json",
         "workflows/compact.json",
         "workflows/compact-run.json",
         "workflows/compact-plan.json",
+        "workflows/compact-budget.json",
         "workflows/compact-summarize.json",
         "build/title.rs",
         "migrations/00000000000001_chat_storage/up.sql",

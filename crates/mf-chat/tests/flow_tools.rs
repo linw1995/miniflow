@@ -1,15 +1,12 @@
-//! Provider-owned catalog/dispatch sharing producer-owned native Flow values.
+//! The chat catalog and dispatcher consume caller-owned native Flow values.
 extern crate mfn_code as _;
 extern crate mfn_core as _;
 extern crate mfn_llm as _;
 
-#[path = "fixtures/observation_capture.rs"]
-mod capture;
-mod common;
-#[path = "../examples/flow_tools.rs"]
-mod example;
 #[path = "common/snapshots.rs"]
 mod snapshots;
+#[path = "common/standalone.rs"]
+mod standalone;
 #[path = "common/tool_values.rs"]
 mod tool_values;
 
@@ -17,8 +14,9 @@ use mf_compiler::{NodeRegistry, WorkflowDefinition, compile_definition, instanti
 use mf_runtime::{ExecutionContext, WorkflowArguments};
 use mfn_llm::tools::ParameterDescription;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, process::Command};
-use tool_values::{FlowTool, configured_agent, configured_tools};
+use snapshots::record_snapshots;
+use std::{collections::BTreeMap, fs, process::Command, sync::mpsc};
+use tool_values::{FlowTool, configured_agent, configured_tools, crates_dir};
 
 fn body(value: Value) -> WorkflowDefinition {
     WorkflowDefinition::from_json(&value.to_string()).unwrap()
@@ -340,7 +338,7 @@ fn fixed_agent_source_keeps_caller_wiring_while_compilation_binds_tool_children(
 fn empty_catalog_and_dispatch_keep_capabilities_internal() {
     use mf_runtime::{TypeCompatibility, ValueType};
     // builtin.object with no fields has Map<Any>, accepted through the normal
-    // checked connection to the provider's Map<Object> parameter, not a JSON shim.
+    // checked connection to the catalog's Map<Object> parameter, not a JSON shim.
     assert_eq!(
         ValueType::Map(Box::new(ValueType::Any))
             .compatibility_with(&ValueType::Map(Box::new(ValueType::Object))),
@@ -389,9 +387,8 @@ fn every_tool_interface_is_validated_even_without_calls() {
         json!([]),
         json!([{"id":"valid","name":"add","arguments":{"left":2,"right":3}}]),
     ] {
-        let recording = snapshots::Snapshots::memory();
         let mut context = ExecutionContext::default();
-        context.set_snapshot_recorder(recording.recorder());
+        let events = record_snapshots(&mut context);
         context.set_workflow_arguments(
             WorkflowArguments::try_from(json!({"params.calls":calls})).unwrap(),
         );
@@ -405,14 +402,9 @@ fn every_tool_interface_is_validated_even_without_calls() {
         );
         assert!(std::error::Error::source(&error).is_some());
         // Even a valid business call cannot start before catalog validation.
-        assert!(!recording.history().iter().any(|entry| {
+        assert!(!events.try_iter().any(|entry| {
             matches!(entry.node.as_ref(), "dispatch" | "calculate")
-                && entry
-                    .snapshot
-                    .node(&entry.scope, &entry.node)
-                    .unwrap()
-                    .outcome
-                    == mf_runtime::SnapshotOutcome::Started
+                && entry.snapshot.outcome == mf_runtime::SnapshotOutcome::Started
         }));
     }
 }
@@ -588,9 +580,8 @@ fn secret_model_arguments_do_not_hide_unrelated_calls_or_public_selections() {
         ),
     ]);
     let public = ValueRef::from(json!({"id":"public","name":"echo","arguments":{}}));
-    let recording = snapshots::Snapshots::memory();
     let mut context = ExecutionContext::default();
-    context.set_snapshot_recorder(recording.recorder());
+    let events = record_snapshots(&mut context);
     context.set_workflow_arguments(WorkflowArguments(BTreeMap::from([(
         "params.calls".into(),
         ValueRef::array(vec![private, public]),
@@ -602,18 +593,21 @@ fn secret_model_arguments_do_not_hide_unrelated_calls_or_public_selections() {
     assert!(output["results"][0].contains_secret());
     assert!(!output["results"][1].contains_secret());
     assert_eq!(output["results"][1]["content"].as_str(), Some("ready"));
-    let history = recording.history();
-    let names: Vec<_> = history
-        .iter()
-        .filter(|entry| entry.node.as_ref() == "classify")
-        .filter_map(|entry| entry.snapshot.node(&entry.scope, &entry.node))
-        .filter_map(|snapshot| snapshot.outputs.get("name"))
-        .collect();
     // The adapter marks every derived output with its call's privacy, so the
     // private call's tool name is redacted while the public call stays readable.
-    let mut names: Vec<_> = names.iter().map(|name| name.as_str()).collect();
+    let mut names: Vec<_> = events
+        .try_iter()
+        .filter(|entry| entry.node.as_ref() == "classify")
+        .filter_map(|entry| {
+            entry
+                .snapshot
+                .outputs
+                .get("name")
+                .map(|name| name.as_str().unwrap().to_owned())
+        })
+        .collect();
     names.sort();
-    assert_eq!(names, [Some("[REDACTED]"), Some("echo")]);
+    assert_eq!(names, ["[REDACTED]", "echo"]);
 }
 
 #[test]
@@ -666,9 +660,8 @@ fn context_configured_flow_inputs_stay_out_of_model_arguments_and_unrelated_call
         });
     let registry = NodeRegistry::from_inventory().unwrap();
     let plan = compile_definition(&definition, &registry).unwrap();
-    let recording = snapshots::Snapshots::memory();
     let mut context = ExecutionContext::default();
-    context.set_snapshot_recorder(recording.recorder());
+    let events = record_snapshots(&mut context);
     context.set_workflow_arguments(
         WorkflowArguments::try_from(json!({
             "params.calls":[
@@ -704,9 +697,12 @@ fn context_configured_flow_inputs_stay_out_of_model_arguments_and_unrelated_call
             .unwrap()
             .contains(TOKEN)
     );
-    for entry in recording.history() {
-        let snapshot = entry.snapshot.node(&entry.scope, &entry.node).unwrap();
-        assert!(!serde_json::to_string(snapshot).unwrap().contains(TOKEN));
+    for entry in events.try_iter() {
+        assert!(
+            !serde_json::to_string(&entry.snapshot)
+                .unwrap()
+                .contains(TOKEN)
+        );
     }
     for inputs in [
         json!({"unknown":"value"}),
@@ -743,7 +739,7 @@ fn configured_runtime_only_inputs_are_native_capabilities_not_model_arguments() 
     definition.nodes.push(serde_json::from_value(json!({
         "id":"callback","kind":"builtin.constant","config":{"type":"flow","value":{
             "version":"2026-10-28","dependencies":{
-                "core":{"package":"mfn-core","path":common::crates_dir().join("builtin-nodes/core")}
+                "core":{"package":"mfn-core","path":crates_dir().join("builtin-nodes/core")}
             },"nodes":[{"id":"value","kind":"builtin.constant","config":{"value":"native callback result"}}],
             "outputs":[{"name":"content","node":"value","port":"value"}]
         }}
@@ -799,9 +795,8 @@ fn secret_tool_results_keep_business_values_while_all_downstream_snapshots_are_r
         let definition = configured_tools(BTreeMap::from([("private".into(), tool)]));
         let registry = NodeRegistry::from_inventory().unwrap();
         let plan = compile_definition(&definition, &registry).unwrap();
-        let recording = snapshots::Snapshots::memory();
         let mut context = ExecutionContext::default();
-        context.set_snapshot_recorder(recording.recorder());
+        let events = record_snapshots(&mut context);
         context.set_workflow_arguments(
             WorkflowArguments::try_from(json!({"params.calls":[
                 {"id":"private", "name":"private", "arguments":{}}
@@ -827,7 +822,7 @@ fn secret_tool_results_keep_business_values_while_all_downstream_snapshots_are_r
                 .unwrap()
                 .contains(SECRET)
         );
-        let history = recording.history();
+        let history: Vec<_> = events.try_iter().collect();
         assert!(history.iter().any(|entry| entry.node.as_ref() == "encode"));
         assert!(
             history
@@ -835,8 +830,7 @@ fn secret_tool_results_keep_business_values_while_all_downstream_snapshots_are_r
                 .any(|entry| entry.node.as_ref() == "dispatch")
         );
         for entry in history {
-            let snapshot = entry.snapshot.node(&entry.scope, &entry.node).unwrap();
-            let serialized = serde_json::to_string(snapshot).unwrap();
+            let serialized = serde_json::to_string(&entry.snapshot).unwrap();
             assert!(
                 !serialized.contains(SECRET),
                 "snapshot leaked at {}: {serialized}",
@@ -858,9 +852,8 @@ fn secret_tool_selection_stays_private_through_native_dispatch() {
             ("name".into(), ValueRef::from(name).into_secret()),
             ("arguments".into(), json!({}).into()),
         ]);
-        let recording = snapshots::Snapshots::memory();
         let mut context = ExecutionContext::default();
-        context.set_snapshot_recorder(recording.recorder());
+        let events = record_snapshots(&mut context);
         context.set_workflow_arguments(WorkflowArguments(BTreeMap::from([(
             "params.calls".into(),
             ValueRef::array(vec![call]),
@@ -871,11 +864,10 @@ fn secret_tool_selection_stays_private_through_native_dispatch() {
             .unwrap();
         assert!(!output["catalog"].contains_secret());
         assert!(output["results"][0].contains_secret());
-        let history = recording.history();
-        let selected: Vec<_> = history
-            .iter()
+        let selected: Vec<_> = events
+            .try_iter()
             .filter(|entry| entry.node.as_ref() == "classify")
-            .filter_map(|entry| entry.snapshot.node(&entry.scope, &entry.node))
+            .map(|entry| entry.snapshot)
             .filter(|snapshot| snapshot.outputs.get("name").is_some())
             .collect();
         assert!(!selected.is_empty());
@@ -915,10 +907,20 @@ fn catalog_projects_once_before_dispatch_on_each_invocation_with_native_flows() 
         .unwrap()
         .clone();
     for _ in 0..2 {
-        use mf_telemetry::{event::Event, identity::RunId};
-        let harness = capture::Harness::new(true);
-        let observation = harness
-            .observer()
+        use mf_telemetry::{
+            event::Event,
+            identity::RunId,
+            iteration::IterationEvent,
+            observation::{LocalRecord, Observer, collect},
+        };
+        let (lifecycle_tx, lifecycle) = mpsc::channel();
+        let (iteration_tx, iteration) = mpsc::channel();
+        let _capture = collect(move |record| match record {
+            LocalRecord::Finite(event) => lifecycle_tx.send(event.clone()).unwrap(),
+            LocalRecord::Iteration(_, detail) => iteration_tx.send(detail.clone()).unwrap(),
+            LocalRecord::Stream(_) => (),
+        });
+        let observation = Observer::stderr(0)
             .start_with_description(graph.clone(), RunId::new())
             .unwrap();
         let output = ExecutionContext::run(Some(observation), |context| {
@@ -930,59 +932,27 @@ fn catalog_projects_once_before_dispatch_on_each_invocation_with_native_flows() 
         .unwrap();
         assert_eq!(output.len(), 2);
         assert_eq!(output["catalog"].as_array().unwrap().len(), 1);
-        harness.traces.force_flush().unwrap();
-        let spans = harness.spans.get_finished_spans().unwrap();
+        let details: Vec<_> = iteration.try_iter().collect();
         // One catalog projection node runs once, outside the dispatch iteration.
-        let projections = spans
-            .iter()
-            .filter(|span| {
-                let mut node = String::new();
-                let mut kind = String::new();
-                for attribute in &span.attributes {
-                    let text = attribute.value.as_str().to_string();
-                    match attribute.key.as_str() {
-                        "mf.node.id" => node = text,
-                        "mf.node.kind" => kind = text,
-                        _ => {}
-                    }
-                }
-                node == "definition" && kind == "builtin.code"
-            })
-            .count();
+        let projections = details.iter().filter(|detail| matches!(
+            &detail.event, IterationEvent::NodeStarted { node, .. } if node.id == "definition" && node.kind == "builtin.code"
+        )).count();
         assert_eq!(projections, 1);
         // Frozen candidates use the ordinary Call scope protocol beneath the
         // router, retaining per-item ancestry without a TUI-only projection.
-        let wire = harness.records();
-        let details: Vec<_> = wire
-            .iter()
-            .filter_map(|record| {
-                record
-                    .attributes
-                    .get(mf_telemetry::iteration::CONTEXT_ATTRIBUTE)
-                    .map(|value| {
-                        mf_telemetry::iteration::IterationContext::from_json(
-                            value.as_str().unwrap(),
-                        )
-                        .unwrap()
-                    })
-            })
-            .collect();
-        assert!(!details.is_empty());
         let executions: Vec<_> = details
             .iter()
+            .map(|detail| &detail.context)
             .filter(|detail| detail.body_path.last() == Some(&candidate))
             .collect();
         assert!(!executions.is_empty());
         for detail in executions {
+            detail.validate().unwrap();
             assert_eq!(detail.iteration_path, iteration_path);
             assert!(detail.body_path.starts_with(&iteration_path));
             assert_eq!(detail.body_path.len(), iteration_path.len() + 1);
         }
-        let records: Vec<_> = wire
-            .into_iter()
-            .filter(|record| record.scope == mf_telemetry::INSTRUMENTATION_SCOPE)
-            .map(|record| record.decode().unwrap())
-            .collect();
+        let records: Vec<_> = lifecycle.try_iter().collect();
         for record in &records {
             record.validate_for(&graph).unwrap();
         }
@@ -1001,31 +971,14 @@ fn catalog_projects_once_before_dispatch_on_each_invocation_with_native_flows() 
     }));
 }
 
-#[cfg(feature = "codegen")]
 #[test]
 fn source_free_tool_catalog_and_dispatch_runner_matches_memory() {
-    use mf_compiler::{CompileRequest, SupportPackages, compile_project};
     let definition = configured_tools(BTreeMap::from([
         ("add".into(), addition()),
         ("echo".into(), text()),
     ]));
     let root = tempfile::tempdir().unwrap();
-    let source = root.path().join("tools.json");
-    fs::write(&source, serde_json::to_vec(&definition).unwrap()).unwrap();
-    let executable = root.path().join("runner");
-    let build = root.path().join("build");
-    compile_project(&CompileRequest {
-        definition: &source,
-        output: &executable,
-        locked: false,
-        build_dir: Some(&build),
-        support: &SupportPackages::Local {
-            crates_dir: common::crates_dir(),
-        },
-    })
-    .unwrap();
-    fs::remove_file(source).unwrap();
-    fs::remove_dir_all(build).unwrap();
+    let executable = standalone::compile_source_free(&definition, root.path(), Default::default());
     let result = Command::new(&executable)
         .current_dir(root.path())
         .env("PATH", "")

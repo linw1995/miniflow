@@ -1,5 +1,4 @@
 pub mod call;
-pub mod flows;
 pub mod model_info;
 pub mod tools;
 pub use call::{
@@ -582,11 +581,25 @@ impl LlmNode {
                     && !matches!(error, LlmExecutionError::Publication { .. }) =>
             {
                 context.check_future_limits(None)?;
+                // A generic HTTP 400, a transport failure, and an output token cap
+                // are not evidence that shortening the input would help.
+                let outcome = match &error {
+                    LlmExecutionError::Provider { source, .. }
+                        if source
+                            .provider_response()
+                            .and_then(|r| r.machine_code())
+                            .as_deref()
+                            == Some("context_length_exceeded") =>
+                    {
+                        CallOutcome::ContextOverflow
+                    }
+                    _ => CallOutcome::Failed,
+                };
                 let error = error.to_string();
                 usage.error = Some(error.clone());
                 LlmOutputs {
                     status: "failed".into(),
-                    outcome: CallOutcome::Failed,
+                    outcome,
                     tool_calls: Vec::new(),
                     text: String::new(),
                     message: None,

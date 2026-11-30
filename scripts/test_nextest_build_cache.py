@@ -39,6 +39,7 @@ class NextestConfigTests(unittest.TestCase):
             "mf-compiler::flow_argument_stream_codegen",
             "mf-compiler::flow_parameter_discovery",
             "mf-compiler::flow_value_runner",
+            "mf-chat::deepseek_agent",
             "mf-compiler::deepseek_workflows",
             "mf-compiler::llm_workflows",
         ]:

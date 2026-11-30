@@ -9,11 +9,14 @@
     },
     "llm": {
       "package": "mfn-llm"
+    },
+    "chat": {
+      "package": "mf-chat"
     }
   },
   "flows": {
     "tool-catalog": {
-      "builtin": "mfn-llm.tool-catalog"
+      "builtin": "mf-chat.tool-catalog"
     }
   },
   "nodes": [
@@ -130,13 +133,13 @@
           "dependencies": {},
           "flows": {
             "agent-request": {
-              "builtin": "mfn-llm.agent-request"
+              "builtin": "mf-chat.agent-request"
             },
             "agent-turn": {
-              "builtin": "mfn-llm.agent-turn"
+              "builtin": "mf-chat.agent-turn"
             },
             "tool-uses": {
-              "builtin": "mfn-llm.tool-uses"
+              "builtin": "mf-chat.tool-uses"
             }
           },
           "nodes": [

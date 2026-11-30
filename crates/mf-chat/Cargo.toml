@@ -30,7 +30,9 @@ snafu.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
-# Built-in node fixtures.
+# Standalone runners and local provider fixtures for Agent Flow parity tests.
+mf-compiler = { workspace = true, features = ["codegen"] }
+mfn-deepseek = { workspace = true, features = ["test-support"] }
 mfn-llm = { workspace = true, features = ["test-support"] }
 
 # Isolated databases and packaging fixtures.

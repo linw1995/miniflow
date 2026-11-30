@@ -12,11 +12,15 @@
     "llm": {
       "package": "mfn-llm",
       "path": "../crates/builtin-nodes/llm"
+    },
+    "chat": {
+      "package": "mf-chat",
+      "path": "../crates/mf-chat"
     }
   },
   "flows": {
     "agent": {
-      "builtin": "mfn-llm.agent"
+      "builtin": "mf-chat.agent"
     }
   },
   "nodes": [

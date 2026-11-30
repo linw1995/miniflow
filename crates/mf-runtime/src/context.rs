@@ -1296,6 +1296,41 @@ impl ExecutionContext {
         Ok(())
     }
 
+    /// Executes one Loop pass inside its scope and closes its observation even on unwind.
+    pub fn run_loop_pass<T>(
+        &mut self,
+        scope: ExecutionScope,
+        run: impl FnOnce(&mut Self) -> Result<T, WorkflowRunError>,
+    ) -> Result<(T, Outputs, bool), WorkflowRunError> {
+        use mf_telemetry::event::LoopPassOutcome;
+        self.run_scope(scope, |state| {
+            let path = state.invocation_path();
+            let mut pass = state.observation_mut().and_then(|observation| {
+                let pass = observation.begin_loop_pass(path.clone());
+                if pass.is_none() && observation.supports_loops() {
+                    observation.loop_pass_started(path.clone());
+                }
+                pass
+            });
+            let _guard = pass.as_ref().map(|pass| pass.enter());
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(state)));
+            let outcome = if !matches!(&result, Ok(Ok(_))) {
+                LoopPassOutcome::Failed
+            } else if state.scope_exit_requested() {
+                LoopPassOutcome::Exit
+            } else {
+                LoopPassOutcome::Completed
+            };
+            if let Some(pass) = &mut pass {
+                pass.finish(outcome);
+            } else if let Some(observation) = state.observation_mut().filter(|o| o.supports_loops())
+            {
+                observation.loop_pass_finished(path, outcome);
+            }
+            result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    }
+
     pub fn run_scope<T>(
         &mut self,
         scope: ExecutionScope,

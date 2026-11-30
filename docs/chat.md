@@ -424,7 +424,7 @@ candidate remains in the canonical result for replay; read the saved session for
 
 ## Tool Agents and context replacement
 
-The [calculator example](../examples/chat-calculator-flow.json) calls the fixed `mfn-llm.agent` Flow
+The [calculator example](../examples/chat-calculator-flow.json) calls the fixed `mf-chat.agent` Flow
 with a complete `params.messages` request, `Map(Flow)` tools, and matching `Map(Object)` properties.
 It supports addition, subtraction, multiplication, and division. A normal `builtin.object` assembles
 Agent `status`, generated `messages`, `usages`, and `error` into the single `append` output.
@@ -509,8 +509,11 @@ three compaction modes—mirroring session title generation:
    `attribution.purpose == "compaction"`, or overrides `builtin_compaction_parameters` to return
    `None`, suppresses host-managed compaction.
 
-Internally `mf-chat.chat-compact` delegates compaction execution to `mf-chat.chat-compact-run`
-(`workflows/compact-run.json`), which composes `mf-chat.chat-compact-plan`
+The Agent's tool loop does not start summaries or retry a rejected request. Host-managed
+compaction runs after the chatflow returns its terminal result, not between tool rounds.
+
+`mf-chat.chat-compact` measures the request with `mf-chat.chat-compact-budget` and delegates
+compaction to `mf-chat.chat-compact-run` (`workflows/compact-run.json`), which composes `mf-chat.chat-compact-plan`
 (`workflows/compact-plan.json`) and the shared `mf-chat.chat-compact-summarize`
 (`workflows/compact-summarize.json`) Flow:
 
