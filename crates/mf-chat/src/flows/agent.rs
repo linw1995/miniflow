@@ -65,16 +65,16 @@ mod tests {
             .iter()
             .find(|node| node.id.as_str() == "repeat")
             .unwrap();
-        assert_eq!(repeat.kind, "chat.agent_loop");
+        assert_eq!(repeat.kind, mf_runtime::LOOP_KIND);
+        assert_eq!(
+            repeat.config["until"],
+            json!({"variable":"outcome","operator":"ne","value":"continue"})
+        );
+        assert!(repeat.config.get("max_iterations").is_none());
         let loop_inputs = repeat.config["inputs"].as_object().unwrap();
-        assert_eq!(loop_inputs.len(), 6);
+        assert_eq!(loop_inputs["prefix"], json!({"list":"object"}));
         assert_eq!(loop_inputs["tools"], json!({"map":"flow"}));
         assert_eq!(loop_inputs["tool_properties"], json!({"map":"object"}));
-        let variables = repeat.config["variables"].as_array().unwrap();
-        assert_eq!(
-            variables,
-            &[json!({"name":"messages","type":{"list":"object"}})]
-        );
         let body: WorkflowDefinition =
             serde_json::from_value(repeat.config["body"].clone()).unwrap();
         assert_eq!(body.outputs.len(), 5);
@@ -93,7 +93,7 @@ mod tests {
         ] {
             assert!(!serialized.contains(synthetic), "{synthetic}");
         }
-        assert_eq!(definition.outputs.len(), 10);
+        assert_eq!(definition.outputs.len(), 8);
         assert!(
             definition
                 .outputs
@@ -103,14 +103,6 @@ mod tests {
                     && output.port == "tool_output"
                     && output.optional)
         );
-        for name in ["append", "replace_context"] {
-            assert!(
-                definition
-                    .outputs
-                    .iter()
-                    .any(|output| output.name == name && output.optional)
-            );
-        }
     }
 
     #[test]

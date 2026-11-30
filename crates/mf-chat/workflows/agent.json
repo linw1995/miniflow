@@ -55,11 +55,6 @@
               "map": "object"
             },
             "secret": false
-          },
-          "context": {
-            "type": "object",
-            "default": {},
-            "secret": false
           }
         }
       }
@@ -78,9 +73,12 @@
     },
     {
       "id": "repeat",
-      "kind": "chat.agent_loop",
+      "kind": "loop.run",
       "config": {
         "inputs": {
+          "prefix": {
+            "list": "object"
+          },
           "api_key": "string",
           "base_url": "string",
           "model": "string",
@@ -96,12 +94,40 @@
         },
         "variables": [
           {
-            "name": "messages",
+            "name": "generated",
             "type": {
               "list": "object"
-            }
+            },
+            "initial": []
+          },
+          {
+            "name": "usages",
+            "type": {
+              "list": "object"
+            },
+            "initial": []
+          },
+          {
+            "name": "text",
+            "type": "string",
+            "initial": ""
+          },
+          {
+            "name": "outcome",
+            "type": "string",
+            "initial": ""
+          },
+          {
+            "name": "error",
+            "type": "string",
+            "initial": ""
           }
         ],
+        "until": {
+          "variable": "outcome",
+          "operator": "ne",
+          "value": "continue"
+        },
         "body": {
           "version": "2026-11-28",
           "dependencies": {},
@@ -118,6 +144,21 @@
           },
           "nodes": [
             {
+              "id": "request",
+              "kind": "workflow.call",
+              "config": {
+                "flow": "agent-request"
+              },
+              "inputs": {
+                "params.prefix": {
+                  "$ref": "%loop.prefix"
+                },
+                "params.generated": {
+                  "$ref": "%loop.generated"
+                }
+              }
+            },
+            {
               "id": "turn",
               "kind": "workflow.call",
               "config": {
@@ -125,7 +166,7 @@
               },
               "inputs": {
                 "params.messages": {
-                  "$ref": "%loop.messages"
+                  "$ref": "request.messages"
                 },
                 "params.tools": {
                   "$ref": "%loop.tool_definitions"
@@ -142,21 +183,28 @@
               }
             },
             {
-              "id": "call_id",
+              "id": "collect_usages",
               "kind": "builtin.code",
               "config": {
                 "language": "cel",
                 "inputs": {
-                  "usages": {
+                  "left": {
+                    "list": "object"
+                  },
+                  "right": {
                     "list": "object"
                   }
                 },
                 "code": {
-                  "value": "size(usages) > 0 ? string(usages[0].call_id) : ''"
+                  "model_call_id": "size(right) > 0 ? string(right[0].call_id) : ''",
+                  "value": "left + right"
                 }
               },
               "inputs": {
-                "usages": {
+                "left": {
+                  "$ref": "%loop.usages"
+                },
+                "right": {
                   "$ref": "turn.usages"
                 }
               }
@@ -218,6 +266,32 @@
               }
             },
             {
+              "id": "append_assistant",
+              "kind": "builtin.code",
+              "config": {
+                "language": "cel",
+                "inputs": {
+                  "generated": {
+                    "list": "object"
+                  },
+                  "additions": {
+                    "list": "object"
+                  }
+                },
+                "code": {
+                  "generated": "generated + additions"
+                }
+              },
+              "inputs": {
+                "generated": {
+                  "$ref": "%loop.generated"
+                },
+                "additions": {
+                  "$ref": "turn.messages"
+                }
+              }
+            },
+            {
               "id": "dispatch",
               "kind": "workflow.call",
               "config": {
@@ -225,7 +299,7 @@
               },
               "inputs": {
                 "params.model_call_id": {
-                  "$ref": "call_id.value"
+                  "$ref": "collect_usages.model_call_id"
                 },
                 "params.calls": {
                   "$ref": "turn.tool_calls"
@@ -257,7 +331,7 @@
               },
               "inputs": {
                 "generated": {
-                  "$ref": "turn.messages"
+                  "$ref": "append_assistant.generated"
                 },
                 "results": {
                   "$ref": "dispatch.results"
@@ -279,7 +353,7 @@
               },
               "inputs": {
                 "generated": {
-                  "$ref": "turn.messages"
+                  "$ref": "append_assistant.generated"
                 }
               }
             },
@@ -411,7 +485,7 @@
               },
               "inputs": {
                 "generated": {
-                  "$ref": "turn.messages"
+                  "$ref": "append_assistant.generated"
                 },
                 "outcome": {
                   "$ref": "turn.outcome"
@@ -485,6 +559,10 @@
               "to_node": "completed_generated"
             },
             {
+              "from_node": "append_assistant",
+              "to_node": "dispatch"
+            },
+            {
               "from_node": "reply_generated",
               "from_output": "generated",
               "to_node": "steering"
@@ -498,7 +576,8 @@
               "nodes": [
                 "can_steer_check",
                 "can_steer",
-                "route"
+                "route",
+                "append_assistant"
               ]
             },
             {
@@ -506,7 +585,7 @@
               "annotation": "Retain usage and the generated messages from either branch.",
               "collapsed": true,
               "nodes": [
-                "call_id",
+                "collect_usages",
                 "append_tool_results",
                 "completed_generated",
                 "reply_generated",
@@ -520,14 +599,14 @@
           ],
           "outputs": [
             {
-              "name": "messages",
+              "name": "generated",
               "node": "step_result",
               "port": "generated"
             },
             {
               "name": "usages",
-              "node": "turn",
-              "port": "usages"
+              "node": "collect_usages",
+              "port": "value"
             },
             {
               "name": "text",
@@ -560,15 +639,12 @@
             "node": "turn",
             "port": "answer"
           }
-        },
-        "budget": {
-          "builtin": "mf-chat.chat-compact-budget"
-        },
-        "summary": {
-          "builtin": "mf-chat.chat-compact-run"
         }
       },
       "inputs": {
+        "prefix": {
+          "$ref": "params.messages"
+        },
         "tool_definitions": {
           "$ref": "catalog.tools"
         },
@@ -586,12 +662,41 @@
         },
         "tool_properties": {
           "$ref": "params.tool_properties"
+        }
+      }
+    },
+    {
+      "id": "result",
+      "kind": "builtin.code",
+      "config": {
+        "language": "cel",
+        "inputs": {
+          "text": "string",
+          "outcome": "string",
+          "error": "string",
+          "usages": {
+            "list": "object"
+          }
         },
-        "messages": {
-          "$ref": "params.messages"
+        "code": {
+          "status": "outcome == 'completed' ? 'succeeded' : 'failed'",
+          "text": "text",
+          "usages": "usages",
+          "error": "error != '' ? error : outcome == 'completed' ? '' : 'Agent stopped with outcome `' + outcome + '`.'"
+        }
+      },
+      "inputs": {
+        "text": {
+          "$ref": "repeat.text"
         },
-        "context": {
-          "$ref": "params.context"
+        "outcome": {
+          "$ref": "repeat.outcome"
+        },
+        "error": {
+          "$ref": "repeat.error"
+        },
+        "usages": {
+          "$ref": "repeat.usages"
         }
       }
     }
@@ -628,40 +733,28 @@
     },
     {
       "name": "status",
-      "node": "repeat",
+      "node": "result",
       "port": "status"
     },
     {
       "name": "text",
-      "node": "repeat",
+      "node": "result",
       "port": "text"
     },
     {
       "name": "messages",
       "node": "repeat",
-      "port": "messages"
+      "port": "generated"
     },
     {
       "name": "usages",
-      "node": "repeat",
+      "node": "result",
       "port": "usages"
     },
     {
       "name": "error",
-      "node": "repeat",
+      "node": "result",
       "port": "error",
-      "optional": true
-    },
-    {
-      "name": "append",
-      "node": "repeat",
-      "port": "append",
-      "optional": true
-    },
-    {
-      "name": "replace_context",
-      "node": "repeat",
-      "port": "replace_context",
       "optional": true
     }
   ]

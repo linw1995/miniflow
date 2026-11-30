@@ -341,8 +341,7 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
             .unwrap()
     };
     let parameters = node("params")["config"]["parameters"].as_object().unwrap();
-    assert_eq!(parameters.len(), 7);
-    assert_eq!(parameters["context"]["default"], json!({}));
+    assert_eq!(parameters.len(), 6);
     assert_eq!(parameters["tools"]["type"], json!({"map":"flow"}));
     assert_eq!(
         parameters["tool_properties"]["type"],
@@ -359,7 +358,8 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
     );
     let repeat = node("repeat");
     let shared_inputs = repeat["config"]["inputs"].as_object().unwrap();
-    assert_eq!(shared_inputs.len(), 6);
+    assert_eq!(shared_inputs.len(), 7);
+    assert_eq!(shared_inputs["prefix"], json!({"list":"object"}));
     assert_eq!(shared_inputs["tools"], json!({"map":"flow"}));
     assert_eq!(shared_inputs["tool_properties"], json!({"map":"object"}));
     assert_eq!(shared_inputs["tool_definitions"], json!({"list":"object"}));
@@ -369,7 +369,13 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
             .iter()
             .map(|variable| &variable["name"])
             .collect::<Vec<_>>(),
-        [&json!("messages")]
+        [
+            &json!("generated"),
+            &json!("usages"),
+            &json!("text"),
+            &json!("outcome"),
+            &json!("error")
+        ]
     );
     assert!(variables.iter().all(|variable| variable["type"] != "flow"));
     let body = &repeat["config"]["body"];
@@ -405,7 +411,7 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
     );
     assert_eq!(
         dispatch["inputs"]["params.model_call_id"],
-        json!({"$ref":"call_id.value"})
+        json!({"$ref":"collect_usages.model_call_id"})
     );
     assert!(dispatch["config"].get("body").is_none());
 
@@ -721,14 +727,14 @@ fn provider_failure_is_a_failed_agent_result_without_another_turn() {
 
 #[test]
 fn later_model_failure_retains_completed_rounds_without_a_placeholder() {
-    for captured in [true, false] {
-        let mut failure = Reply::json(json!({"error":{"message":"Unavailable"}}));
-        failure.status = 503;
-        if !captured {
-            let mut payload: Value = serde_json::from_str(&Reply::text("").body).unwrap();
-            payload["choices"][0]["finish_reason"] = "content_filter".into();
-            failure = Reply::json(payload);
-        }
+    let mut unavailable = Reply::json(json!({"error":{"message":"Unavailable"}}));
+    unavailable.status = 503;
+    let mut overflow =
+        Reply::json(json!({"error":{"code":"context_length_exceeded","message":"Input too long"}}));
+    overflow.status = 400;
+    let mut filtered: Value = serde_json::from_str(&Reply::text("").body).unwrap();
+    filtered["choices"][0]["finish_reason"] = "content_filter".into();
+    for failure in [unavailable, overflow, Reply::json(filtered)] {
         let server = Server::start(vec![
             tool_reply(
                 json!([call(

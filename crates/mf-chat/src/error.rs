@@ -46,8 +46,6 @@ pub enum ChatError {
     },
     #[snafu(display("this turn is not accepting steering input"))]
     SteeringClosed,
-    #[snafu(display("invalid Agent compaction policy: {source}"))]
-    AgentPolicy { source: mf_runtime::TypeMismatch },
     #[snafu(display("invalid steering callback value: {source}"))]
     SteeringValue { source: mf_runtime::TypeMismatch },
     #[snafu(transparent)]

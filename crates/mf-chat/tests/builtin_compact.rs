@@ -1033,7 +1033,6 @@ fn host_builtin_compaction_triggers_automatically_and_persists_across_reopen() {
         context_window: Some(100),
         reserve_tokens: 20,
         keep_recent_tokens: 12,
-        background_tokens: 0,
         custom_instructions: "Preserve project names.".into(),
     };
     let host = plain_chat_host(root.path(), &server, true, compaction.clone());
@@ -1140,7 +1139,6 @@ fn host_builtin_compaction_failure_preserves_answer_and_records_failed_usage() {
         &server,
         false,
         CompactionConfig {
-            background_tokens: 0,
             enabled: true,
             context_window: Some(100),
             reserve_tokens: 20,
@@ -1229,7 +1227,6 @@ fn host_builtin_compaction_respects_disabled_config_failed_answers_and_validates
             false,
             CompactionConfig {
                 enabled: scenario != "disabled",
-                background_tokens: 0,
                 context_window: Some(100),
                 reserve_tokens: 20,
                 keep_recent_tokens: 0,
@@ -1263,7 +1260,6 @@ fn cancelling_builtin_compaction_does_not_commit_an_intermediate_answer() {
         &server,
         false,
         CompactionConfig {
-            background_tokens: 0,
             enabled: true,
             context_window: Some(100),
             reserve_tokens: 20,
@@ -1319,7 +1315,6 @@ fn conversation_finish_retains_compaction_for_save_only_retry() {
             context_window: Some(100),
             reserve_tokens: 20,
             keep_recent_tokens: 6,
-            background_tokens: 0,
             custom_instructions: String::new(),
         },
     );
@@ -1554,7 +1549,6 @@ fn chatflow_reusing_builtin_compact_receives_host_policy_and_suppresses_host_com
         context_window: Some(100),
         reserve_tokens: 20,
         keep_recent_tokens: 6,
-        background_tokens: 0,
         custom_instructions: "Follow host custom instructions.".into(),
     };
     let root = tempfile::tempdir().unwrap();
@@ -1668,7 +1662,6 @@ fn custom_compaction_result_or_compaction_usage_suppresses_host_compaction() {
         config.automatic_compaction = CompactionConfig {
             enabled: true,
             context_window: Some(10),
-            background_tokens: 0,
             reserve_tokens: 5,
             keep_recent_tokens: 0,
             custom_instructions: String::new(),
@@ -1769,7 +1762,6 @@ fn host_discovers_and_caches_model_context_window_for_builtin_and_reused_compact
         CompactionConfig {
             enabled: true,
             context_window: None,
-            background_tokens: 0,
             reserve_tokens: 20,
             keep_recent_tokens: 6,
             custom_instructions: String::new(),
@@ -1817,7 +1809,6 @@ fn host_discovers_and_caches_model_context_window_for_builtin_and_reused_compact
         CompactionConfig {
             enabled: true,
             context_window: Some(1_000),
-            background_tokens: 0,
             reserve_tokens: 20,
             keep_recent_tokens: 6,
             custom_instructions: String::new(),
@@ -1859,7 +1850,6 @@ fn host_discovers_and_caches_model_context_window_for_builtin_and_reused_compact
         &fallback_server,
         false,
         CompactionConfig {
-            background_tokens: 0,
             enabled: true,
             context_window: None,
             reserve_tokens: 20,
@@ -2059,7 +2049,6 @@ fn user_workflow_reusing_compact_receives_discovered_context_window_in_context()
     config.automatic_compaction = CompactionConfig {
         enabled: true,
         context_window: None,
-        background_tokens: 0,
         reserve_tokens: 20,
         keep_recent_tokens: 6,
         custom_instructions: String::new(),
@@ -2128,7 +2117,6 @@ fn cancelled_context_window_probe_is_not_negatively_cached() {
             context_window: None,
             reserve_tokens: 20,
             keep_recent_tokens: 4,
-            background_tokens: 0,
             custom_instructions: String::new(),
         },
     );

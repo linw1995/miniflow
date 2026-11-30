@@ -627,8 +627,9 @@ workflow's directory. There is no runtime JSON catalog override or lexical `flow
 dispatch remains terminal-only; native dynamic Calls and existing observed-item nested-scope limits are
 unchanged.
 
-`mf-chat.agent` accepts complete `params.messages` and calls `mf-chat.tool-catalog` once before the
-first request. Its `chat.agent_loop` node retains the generated records and continues while the
+`mf-chat.agent` passes `params.messages` to `loop.run` as a read-only prefix and calls
+`mf-chat.tool-catalog` once before the first request. Each pass joins the prefix with the messages
+generated so far using [`mf-chat.agent-request`](../crates/mf-chat/workflows/agent-request.json). The loop continues while the
 model requests tools or a [steering message](chat.md#queuing-and-steering) arrives at a complete
 reply boundary, without a fixed round limit. `callback:steering` is a finite, zero-argument
 host-bindable Call, not a transport endpoint or model tool. After a completed reply or a completed
@@ -640,13 +641,6 @@ steering messages after the completed exchange. The Agent invokes `mf-chat.agent
 and `mf-chat.tool-uses` for tool-call batches. The latter uses native parallel Iteration for ordered
 tool results. Generated assistant call batches precede their tool results, and the terminal assistant
 is included in the exported `messages` additions. Request history is not echoed.
-
-With an enabled `params.context.compaction` policy, this invocation can summarize the current
-request in the background while the model and tools continue. Only a request boundary adopts the
-summary, preserving records generated since it started. An explicit provider context overflow can
-retry the rejected request once with a changed context; tools and steering are not replayed.
-The Agent returns either `append` or `replace_context`, independently of previews and the original
-tool audit. See [chat compaction](chat.md#automatic-and-reusable-compaction-mf-chatchat-compact).
 
 Completion also returns `status`, final `text`, `usages`, and `error`, while `answer` streams assistant
 text, including tool-call preambles. Captured provider failures retain completed rounds and their

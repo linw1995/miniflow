@@ -26,19 +26,11 @@ pub struct ModelContextRevision {
 
 pub const DEFAULT_COMPACTION_CONTEXT_WINDOW: i64 = 128_000;
 
-fn default_background_tokens() -> i64 {
-    32_768
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, NodeValue)]
 pub struct CompactionConfig {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<i64>,
-    /// Start summarizing this far below the hard request threshold; zero disables speculation.
-    #[serde(default = "default_background_tokens")]
-    #[value(default = "default_background_tokens")]
-    pub background_tokens: i64,
     pub reserve_tokens: i64,
     pub keep_recent_tokens: i64,
     pub custom_instructions: String,
@@ -49,7 +41,6 @@ impl Default for CompactionConfig {
         Self {
             enabled: true,
             context_window: None,
-            background_tokens: default_background_tokens(),
             reserve_tokens: 16_384,
             keep_recent_tokens: 20_000,
             custom_instructions: String::new(),
@@ -62,11 +53,10 @@ impl CompactionConfig {
         ensure!(
             self.context_window.is_none_or(|value| value >= 0)
                 && self.reserve_tokens >= 0
-                && self.keep_recent_tokens >= 0
-                && self.background_tokens >= 0,
+                && self.keep_recent_tokens >= 0,
             InvalidSnafu {
                 field: "automatic_compaction",
-                reason: "token budgets must be non-negative"
+                reason: "context_window, reserve_tokens, and keep_recent_tokens must be non-negative"
             }
         );
         Ok(())
@@ -79,7 +69,6 @@ impl CompactionConfig {
                 .context_window
                 .or(discovered_context_window)
                 .unwrap_or(DEFAULT_COMPACTION_CONTEXT_WINDOW),
-            background_tokens: self.background_tokens,
             reserve_tokens: self.reserve_tokens,
             keep_recent_tokens: self.keep_recent_tokens,
             custom_instructions: self.custom_instructions.clone(),
@@ -91,9 +80,6 @@ impl CompactionConfig {
 pub struct CompactionContext {
     pub enabled: bool,
     pub context_window: i64,
-    #[serde(default = "default_background_tokens")]
-    #[value(default = "default_background_tokens")]
-    pub background_tokens: i64,
     pub reserve_tokens: i64,
     pub keep_recent_tokens: i64,
     pub custom_instructions: String,

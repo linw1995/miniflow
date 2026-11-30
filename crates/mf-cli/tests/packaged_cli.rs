@@ -89,7 +89,7 @@ fn packaged_cli_acceptance() {
         "dependencies":{"chat":{"package":"mf-chat","version":format!("={}", env!("CARGO_PKG_VERSION"))}},
         "flows":{"agent":{"builtin":"mf-chat.agent"}},
         "nodes":[{"id":"agent","kind":"workflow.call","config":{"flow":"agent"}}],
-        "outputs":[{"name":"append","node":"agent","port":"append","optional":true}]
+        "outputs":[{"name":"messages","node":"agent","port":"messages"}]
     }).to_string()).unwrap();
     fixture.compile(
         &agent_definition,
@@ -113,7 +113,7 @@ fn packaged_cli_acceptance() {
     );
     let result: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(
-        result["append"]["messages"],
+        result["messages"],
         json!([{"role":"assistant","content":"Packaged Agent answer"}])
     );
     assert_eq!(server.requests().len(), 1);
