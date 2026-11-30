@@ -110,8 +110,11 @@ mod contract_drift {
     extern crate mfn_core as _;
 
     use super::*;
-    use mf_runtime::{NodeBuildError, NodeFactory, NodeRegistration, PreparedNode, SubgraphScope};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use mf_runtime::{NodeBuildError, NodeFactory, NodeRegistration, PreparedNode};
+    use std::sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     static CHILD_CONSTRUCTIONS: AtomicUsize = AtomicUsize::new(0);
 
@@ -119,40 +122,59 @@ mod contract_drift {
         panic!("receiving declaration drift must fail before either factory runs")
     }
 
-    const fn changed_binding(kind: &'static str, scope: SubgraphScope) -> NodeRegistration {
-        NodeRegistration {
-            kind,
-            factory: NodeFactory::Subgraph {
-                scope: Some(scope),
-                flow_parameters: |config| {
-                    BTreeMap::from([("unrelated".into(), config["body"].clone())])
+    fn registries() -> (NodeRegistry, NodeRegistry) {
+        static RECEIVERS: OnceLock<[NodeRegistration; 3]> = OnceLock::new();
+        let original = NodeRegistry::from_inventory().unwrap();
+        let mut changed = NodeRegistry::default();
+        changed
+            .register(original.get("test.contract_child").unwrap())
+            .unwrap();
+        for receiver in RECEIVERS.get_or_init(|| {
+            [
+                mf_runtime::CALL_KIND,
+                mf_runtime::LOOP_KIND,
+                mf_runtime::ITERATION_KIND,
+            ]
+            .map(|kind| NodeRegistration {
+                kind,
+                factory: NodeFactory::Subgraph {
+                    scope: original.get(kind).unwrap().subgraph_scope(),
+                    flow_parameters: |config| {
+                        BTreeMap::from([("unrelated".into(), config["body"].clone())])
+                    },
+                    plain: unexpected,
+                    prepared: |_, config, _| unexpected(config),
                 },
-                plain: unexpected,
-                prepared: |_, config, _| unexpected(config),
-            },
+            })
+        }) {
+            changed.register(receiver).unwrap();
         }
+        (original, changed)
     }
 
-    static CHANGED: [NodeRegistration; 3] = [
-        changed_binding(mf_runtime::CALL_KIND, SubgraphScope::Host),
-        changed_binding(mf_runtime::LOOP_KIND, SubgraphScope::Loop),
-        changed_binding(mf_runtime::ITERATION_KIND, SubgraphScope::Iteration),
-    ];
     inventory::submit! { NodeRegistration { kind: "test.contract_child", factory: NodeFactory::Plain(|config| {
         CHILD_CONSTRUCTIONS.fetch_add(1, Ordering::SeqCst);
         NodeRegistry::from_inventory().unwrap().get(provider::SOURCE_KIND).unwrap().instantiate(config)
     }) } }
 
     #[test]
+    fn standalone_repeat_requires_its_provider_to_select_the_loop_body() {
+        let (_, changed) = registries();
+        let definition = serde_json::from_value(json!({
+            "version": "2026-11-29", "nodes": [{"id":"child", "kind":"test.contract_child"}],
+            "repeat": {"max_iterations":1, "variables":[{"name":"count", "type":"int", "initial":0}]}
+        })).unwrap();
+        let error = mf_compiler::plan_resolved_definition(&definition, &changed).unwrap_err();
+        assert!(
+            matches!(&error, mf_compiler::WorkflowCompileError::InvalidScope { message, .. }
+            if message == "the selected Loop provider must declare a Loop body"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn canonical_body_contract_drift_fails_before_any_child_constructor() {
-        let original = NodeRegistry::from_inventory().unwrap();
-        let mut changed = NodeRegistry::default();
-        changed
-            .register(original.get("test.contract_child").unwrap())
-            .unwrap();
-        for registration in &CHANGED {
-            changed.register(registration).unwrap();
-        }
+        let (original, changed) = registries();
         let child = json!({"id": "child", "kind": "test.contract_child"});
         let body = json!({"version": "2026-10-28", "dependencies": {}, "nodes": [child],
             "outputs": [{"name": "count", "node": "child", "port": "count"}]});
