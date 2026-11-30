@@ -1158,6 +1158,47 @@ impl Drop for MockModelsServer {
 }
 
 #[test]
+fn web_launch_discovers_and_remembers_the_model_only_while_it_owns_the_database() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("chat.sqlite");
+    let manifest = model_selectable_manifest();
+    let contract = ChatContract::from_manifest(&manifest).unwrap();
+    let server = MockModelsServer::start(vec![(
+        200,
+        json!({"data":[{"id":"browser-model"}]}).to_string(),
+    )]);
+    let open = || {
+        let mut launch = launch_runner(root.path(), &manifest, "#!/bin/sh\nexit 0\n");
+        launch
+            .parameters
+            .0
+            .insert("params.base_url".into(), server.base_url.as_str().into());
+        launch.open_host()
+    };
+    let saved =
+        || ModelSelection::prepare(&path, "default", &contract, &Default::default()).unwrap();
+    let other = ChatDatabase::open(&path).unwrap();
+    assert!(matches!(
+        open(),
+        Err(ChatRunError::Domain {
+            source: mf_chat::ChatError::Busy { .. }
+        })
+    ));
+    assert!(saved().needs_default_model());
+    drop(other);
+
+    let host = open().unwrap();
+    assert!(matches!(
+        ChatDatabase::open(&path),
+        Err(mf_chat::ChatError::Busy { .. })
+    ));
+    drop(host);
+    let saved = saved();
+    assert_eq!(saved.display_model().as_deref(), Some("browser-model"));
+    assert!(!saved.needs_default_model());
+}
+
+#[test]
 fn controller_discovers_first_model_lists_switches_and_reuses_preferences() {
     let body = json!({
         "data": [

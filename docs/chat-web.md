@@ -14,8 +14,8 @@ parameters and the SQLite database. No provider credentials are needed to try th
 ```sh
 nix develop .#web --command scripts/build-chat-web.sh
 nix develop --command cargo run --locked -p mf-cli --features development-support -- \
-  compile examples/chat-echo-flow.json --output ./chat-echo
-./target/debug/mf run ./chat-echo --chat --web --chat-db ./chat-echo.sqlite
+  compile examples/chat-echo-flow.json --output target/chat-echo --build-dir target/chat-echo-build
+./target/debug/mf run ./target/chat-echo --chat --web --chat-db ./target/chat-echo.sqlite
 ```
 
 The browser assets resolve relative to the `mf` executable (`share/miniflow/chat-web` beside its
@@ -60,8 +60,8 @@ The browser shows the latest 40 transcript records and clips long display bodies
 does not truncate SQLite history or model context. Live previews are best effort, and queued
 successors show their authoritative result on settlement. This surface is the conversation only: the
 workflow, turn and queue state live in the status bar, the heading and the pending strip, not in a
-separate execution panel. Executable runners, node telemetry, model discovery/switching,
-attachments and voice input are not part of this surface.
+separate execution panel. The browser does not expose runner inspection, a model picker,
+attachments or voice input.
 
 ## Development
 
@@ -80,8 +80,7 @@ attachments and voice input are not part of this surface.
 
 ```sh
 nix develop --command cargo nextest run -p mf-web -p mf-tui -p mf-cli
-nix develop .#web --command scripts/build-chat-web.sh
-nix develop --command cargo build --locked -p mf-cli
+# First build the browser assets and compile the echo runner as in "Run it" above.
 npm ci --prefix web/tests --ignore-scripts
 npm test --prefix web/tests
 ```

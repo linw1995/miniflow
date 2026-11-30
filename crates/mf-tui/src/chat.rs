@@ -114,14 +114,21 @@ impl ChatLaunch {
         })
     }
 
-    /// Open a session host over the same prepared executable without a terminal controller.
-    pub fn open_host(self) -> Result<mf_chat::ChatHost, ChatRunError> {
+    fn open_database(&self) -> Result<(ChatDatabase, ModelSelection), ChatRunError> {
+        let database = ChatDatabase::open(&self.options.database_path)?;
         let mut selection = ModelSelection::prepare(
-            &self.options.database_path,
+            database.path(),
             &self.options.profile,
             &self.contract,
             &self.parameters,
         )?;
+        selection.commit_startup_preferences()?;
+        Ok((database, selection))
+    }
+
+    /// Open a session host over the same prepared executable without a terminal controller.
+    pub fn open_host(self) -> Result<mf_chat::ChatHost, ChatRunError> {
+        let (database, mut selection) = self.open_database()?;
         // The browser has no model picker, so fill an unset default the way the terminal does.
         if selection.needs_default_model() {
             selection.discover_default_model();
@@ -131,7 +138,6 @@ impl ChatLaunch {
             selection.effective_parameters(),
             |name| std::env::var_os(name),
         )?;
-        let database = self.options.database_path.clone();
         let profile = mf_chat::WorkflowProfile::with_backend(
             self.options.profile.clone(),
             Arc::new(ExternalBackend {
@@ -140,9 +146,10 @@ impl ChatLaunch {
                 terminal: None,
             }),
         )?;
-        let host = mf_chat::ChatHost::open(database, mf_chat::HostConfig::new(profile))?;
-        selection.commit_startup_preferences()?;
-        Ok(host)
+        Ok(mf_chat::ChatHost::from_database(
+            database,
+            mf_chat::HostConfig::new(profile),
+        )?)
     }
 }
 
@@ -254,14 +261,8 @@ pub struct ChatController {
 }
 impl ChatController {
     pub fn open(launch: ChatLaunch) -> Result<Self, ChatRunError> {
-        let database = Arc::new(ChatDatabase::open(&launch.options.database_path)?);
-        let mut model_selection = ModelSelection::prepare(
-            database.path(),
-            &launch.options.profile,
-            &launch.contract,
-            &launch.parameters,
-        )?;
-        model_selection.commit_startup_preferences()?;
+        let (database, model_selection) = launch.open_database()?;
+        let database = Arc::new(database);
         let supports_model_selection = model_selection.supports_model_selection();
         let loading_default_model = model_selection.needs_default_model();
         let initial_model = if loading_default_model {

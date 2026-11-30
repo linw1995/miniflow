@@ -42,6 +42,34 @@ impl HostConfig {
             automatic_compaction: crate::CompactionConfig::default(),
         }
     }
+
+    fn validate(&self) -> Result<(), ChatError> {
+        ensure!(
+            self.max_active > 0,
+            InvalidSnafu {
+                field: "max_active",
+                reason: "must be positive",
+            }
+        );
+        ensure!(
+            !self.profiles.is_empty(),
+            InvalidSnafu {
+                field: "profiles",
+                reason: "must contain a workflow profile"
+            }
+        );
+        self.automatic_compaction.validate()?;
+        for (key, profile) in &self.profiles {
+            ensure!(
+                key == &profile.name,
+                InvalidSnafu {
+                    field: "profiles",
+                    reason: "keys must match profile names"
+                }
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -237,39 +265,25 @@ impl Drop for ChatJob {
 
 impl ChatHost {
     pub fn open(path: impl AsRef<Path>, config: HostConfig) -> Result<Self, ChatError> {
-        ensure!(
-            config.max_active > 0,
-            InvalidSnafu {
-                field: "max_active",
-                reason: "must be positive",
-            }
-        );
-        ensure!(
-            !config.profiles.is_empty(),
-            InvalidSnafu {
-                field: "profiles",
-                reason: "must contain a workflow profile"
-            }
-        );
-        config.automatic_compaction.validate()?;
-        for (key, profile) in &config.profiles {
-            ensure!(
-                key == &profile.name,
-                InvalidSnafu {
-                    field: "profiles",
-                    reason: "keys must match profile names"
-                }
-            );
-        }
-        let host = Self {
+        config.validate()?;
+        Ok(Self::new(ChatDatabase::open(path)?, config))
+    }
+
+    /// Transfer an already-owned database into a host without releasing its lock.
+    pub fn from_database(database: ChatDatabase, config: HostConfig) -> Result<Self, ChatError> {
+        config.validate()?;
+        Ok(Self::new(database, config))
+    }
+
+    fn new(database: ChatDatabase, config: HostConfig) -> Self {
+        Self {
             inner: Arc::new(Inner {
-                database: ChatDatabase::open(path)?,
+                database,
                 config,
                 workers: Mutex::new(Workers::default()),
                 context_windows: crate::ModelContextWindowCache::default(),
             }),
-        };
-        Ok(host)
+        }
     }
 
     pub fn database(&self) -> &ChatDatabase {
