@@ -429,9 +429,9 @@ with a complete `params.messages` request, `Map(Flow)` tools, and matching `Map(
 It supports addition, subtraction, multiplication, and division. A normal `builtin.object` assembles
 Agent `status`, generated `messages`, `usages`, and `error` into the single `append` output.
 
-The [DeepSeek web Agent](../examples/chat-deepseek-flow.json) uses the same contract with separate
-Search and Fetch tool Flows. The model can issue parallel searches and fetch discovered pages in later
-rounds. Its root parameters separate `llm_model`, `llm_base_url`, and `llm_api_key` from
+The [DeepSeek web Agent](../examples/chat-deepseek-flow.json) forwards `params.context` and both Agent
+result alternatives, enabling compaction between Search and Fetch rounds. The model can issue parallel
+searches and fetch discovered pages in later rounds. Its root parameters separate `llm_model`, `llm_base_url`, and `llm_api_key` from
 `deepseek_base_url` and `deepseek_api_key`. Keys can come from `OPENAI_API_KEY` and `DEEPSEEK_API_KEY`
 or explicit CLI arguments. Each tool Flow binds its DeepSeek settings with context templates in the
 producing Flow constant's `config.inputs`; only unconfigured public inputs become model arguments.
@@ -509,8 +509,19 @@ three compaction modes—mirroring session title generation:
    `attribution.purpose == "compaction"`, or overrides `builtin_compaction_parameters` to return
    `None`, suppresses host-managed compaction.
 
-The Agent's tool loop does not start summaries or retry a rejected request. Host-managed
-compaction runs after the chatflow returns its terminal result, not between tool rounds.
+**Between tool rounds:** To opt in, pass `params.context` to `mf-chat.agent` and forward its optional
+`append` and `replace_context` outputs. After a whole tool batch, `loop.run` calls `mf-chat.chat-compact`
+with the working context, the assistant call and ordered tool results, and that model call's usage.
+It waits for the result, pulls any pending steering, then makes the next model request. Skipped or
+failed summaries leave that request uncompressed; attempted summaries still count in `usages`.
+Text-only and failed replies do not trigger a summary. No background job, overflow retry, or tool replay is involved.
+
+A successful turn that installed a checkpoint returns `replace_context`: `context_messages` holds the
+checkpoint, any unsuppressed tool exchange, steering, and the final answer in order, while
+`display_messages` keeps the original tool exchanges, steering, and final answer. Otherwise the Agent returns `append`. The [DeepSeek example](../examples/chat-deepseek-flow.json)
+uses this policy. The calculator and coding examples omit the Agent's `params.context` and keep their
+existing host-managed compaction at settlement; the coding Flow's request-only workspace instructions
+are not published into session history.
 
 `mf-chat.chat-compact` measures the request with `mf-chat.chat-compact-budget` and delegates
 compaction to `mf-chat.chat-compact-run` (`workflows/compact-run.json`), which composes `mf-chat.chat-compact-plan`
@@ -532,8 +543,12 @@ compaction to `mf-chat.chat-compact-run` (`workflows/compact-run.json`), which c
   `tokens_before > context_window - reserve_tokens`, keeps leading system messages and recent turns
   without cutting on a tool result, handles split turns with a separate turn-prefix summary, truncates
   summarized tool results to 2,000 characters, and updates previous compaction summaries and
-  cumulative `read`/`write`/`edit` file lists stored in `metadata.compaction`. Summarization failures
-  or truncated replies keep the original messages unchanged and return captured usages and `error`.
+  cumulative `read`/`write`/`edit` file lists stored in `metadata.compaction`. When the input budget
+  is positive and covers the leading system messages, the remaining budget caps the estimated size
+  of the kept suffix. If even the newest tool exchange cannot fit, it goes into the summary as a
+  unit. This estimate does not include the new summary, tool schemas, or pending steering; it is
+  not a guarantee that the provider will accept the next request. Failed or truncated summaries
+  leave the original messages unchanged and return captured usages and `error`.
 
 ## History metadata
 

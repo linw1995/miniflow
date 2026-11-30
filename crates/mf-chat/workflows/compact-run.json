@@ -58,6 +58,11 @@
           "api_key": {
             "type": "string",
             "env": "OPENAI_API_KEY"
+          },
+          "budget": {
+            "type": "int",
+            "default": 0,
+            "secret": false
           }
         }
       }
@@ -80,6 +85,9 @@
         },
         "params.custom_instructions": {
           "$ref": "params.custom_instructions"
+        },
+        "params.budget": {
+          "$ref": "params.budget"
         }
       }
     },

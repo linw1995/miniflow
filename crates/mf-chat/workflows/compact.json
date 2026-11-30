@@ -284,7 +284,8 @@
           "reserve_tokens": "int"
         },
         "code": {
-          "should_attempt": "force || tokens_before > (context_window - reserve_tokens)"
+          "should_attempt": "force || tokens_before > (context_window - reserve_tokens)",
+          "budget": "context_window - reserve_tokens"
         }
       },
       "inputs": {
@@ -399,6 +400,9 @@
         },
         "params.api_key": {
           "$ref": "params.api_key"
+        },
+        "params.budget": {
+          "$ref": "threshold_check.budget"
         }
       }
     },

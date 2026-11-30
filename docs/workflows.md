@@ -171,9 +171,10 @@ optional `params.append_messages` (default `[]`), `params.usages` (default `[]`)
 `messages`, `summary`, `usages`, `tokens_before`, `read_files`, `modified_files`, and `error`. When disabled and not
 forced, it bypasses transcript scanning and forwards `params.messages` unchanged when `append_messages` is empty.
 When compaction runs, it keeps leading system messages and recent turns up to `keep_recent_tokens` without cutting on
-a tool result, summarizes prior history and any split-turn prefix using structured prompts attributed to `"compaction"`,
-tracks cumulative `read`, `write`, and `edit` file operations across repeated compactions, and preserves the original
-messages and captured usages if summarization fails.
+a tool result, caps the kept suffix at `context_window - reserve_tokens` minus the system prompt (dropping the newest
+exchange into the summary when it cannot fit), summarizes prior history and any split-turn prefix using structured
+prompts attributed to `"compaction"`, tracks cumulative `read`, `write`, and `edit` file operations across repeated
+compactions, and preserves the original messages and captured usages if summarization fails.
 
 Rust callers loading local references use `mf_compiler::load_workflow(path)?.definition` or
 `resolve_flows(&definition, Some(directory))?.definition` before preparing the graph. Definitions with
@@ -627,9 +628,13 @@ workflow's directory. There is no runtime JSON catalog override or lexical `flow
 dispatch remains terminal-only; native dynamic Calls and existing observed-item nested-scope limits are
 unchanged.
 
-`mf-chat.agent` passes `params.messages` to `loop.run` as a read-only prefix and calls
-`mf-chat.tool-catalog` once before the first request. Each pass joins the prefix with the messages
-generated so far using [`mf-chat.agent-request`](../crates/mf-chat/workflows/agent-request.json). The loop continues while the
+`mf-chat.agent` calls `mf-chat.tool-catalog` once, then seeds the `loop.run` working messages from
+`params.messages`. Each pass sends that working list to the model. After a complete tool batch,
+`mf-chat.chat-compact` checks the supplied `params.context` policy before steering is pulled.
+A summary replaces only the working messages, an unsuppressed exchange stays in them, and the loop
+records the original additions separately. A completed answer joins the working messages after any
+steering.
+Omitting `params.context` disables between-round compaction. The loop continues while the
 model requests tools or a [steering message](chat.md#queuing-and-steering) arrives at a complete
 reply boundary, without a fixed round limit. `callback:steering` is a finite, zero-argument
 host-bindable Call, not a transport endpoint or model tool. After a completed reply or a completed
@@ -640,7 +645,9 @@ default returns an empty list. The [round body](../crates/mf-chat/workflows/agen
 steering messages after the completed exchange. The Agent invokes `mf-chat.agent-turn` for each request
 and `mf-chat.tool-uses` for tool-call batches. The latter uses native parallel Iteration for ordered
 tool results. Generated assistant call batches precede their tool results, and the terminal assistant
-is included in the exported `messages` additions. Request history is not echoed.
+is included in the exported `messages` additions. Request history is not echoed. Chatflows opting
+into between-round compaction should forward the Agent's optional `append` and `replace_context`
+outputs so the checkpoint survives the invocation. See [chat compaction](chat.md#automatic-and-reusable-compaction-mf-chatchat-compact).
 
 Completion also returns `status`, final `text`, `usages`, and `error`, while `answer` streams assistant
 text, including tool-call preambles. Captured provider failures retain completed rounds and their

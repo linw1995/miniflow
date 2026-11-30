@@ -55,6 +55,15 @@
               "map": "object"
             },
             "secret": false
+          },
+          "context": {
+            "type": "object",
+            "default": {
+              "compaction": {
+                "enabled": false
+              }
+            },
+            "secret": false
           }
         }
       }
@@ -76,9 +85,7 @@
       "kind": "loop.run",
       "config": {
         "inputs": {
-          "prefix": {
-            "list": "object"
-          },
+          "context": "object",
           "api_key": "string",
           "base_url": "string",
           "model": "string",
@@ -94,11 +101,22 @@
         },
         "variables": [
           {
+            "name": "working_messages",
+            "type": {
+              "list": "object"
+            }
+          },
+          {
             "name": "generated",
             "type": {
               "list": "object"
             },
             "initial": []
+          },
+          {
+            "name": "checkpointed",
+            "type": "bool",
+            "initial": false
           },
           {
             "name": "usages",
@@ -140,24 +158,12 @@
             },
             "tool-uses": {
               "builtin": "mf-chat.tool-uses"
+            },
+            "compact": {
+              "builtin": "mf-chat.chat-compact"
             }
           },
           "nodes": [
-            {
-              "id": "request",
-              "kind": "workflow.call",
-              "config": {
-                "flow": "agent-request"
-              },
-              "inputs": {
-                "params.prefix": {
-                  "$ref": "%loop.prefix"
-                },
-                "params.generated": {
-                  "$ref": "%loop.generated"
-                }
-              }
-            },
             {
               "id": "turn",
               "kind": "workflow.call",
@@ -166,7 +172,7 @@
               },
               "inputs": {
                 "params.messages": {
-                  "$ref": "request.messages"
+                  "$ref": "%loop.working_messages"
                 },
                 "params.tools": {
                   "$ref": "%loop.tool_definitions"
@@ -183,67 +189,28 @@
               }
             },
             {
-              "id": "collect_usages",
+              "id": "reply",
               "kind": "builtin.code",
               "config": {
                 "language": "cel",
                 "inputs": {
-                  "left": {
-                    "list": "object"
-                  },
-                  "right": {
+                  "outcome": "string",
+                  "usages": {
                     "list": "object"
                   }
                 },
                 "code": {
-                  "model_call_id": "size(right) > 0 ? string(right[0].call_id) : ''",
-                  "value": "left + right"
-                }
-              },
-              "inputs": {
-                "left": {
-                  "$ref": "%loop.usages"
-                },
-                "right": {
-                  "$ref": "turn.usages"
-                }
-              }
-            },
-            {
-              "id": "can_steer_check",
-              "kind": "builtin.code",
-              "config": {
-                "language": "cel",
-                "inputs": {
-                  "outcome": "string"
-                },
-                "code": {
-                  "active": "outcome == 'tool_calls' || outcome == 'completed'"
+                  "model_call_id": "size(usages) > 0 ? string(usages[0].call_id) : ''",
+                  "can_steer": "outcome == 'tool_calls' || outcome == 'completed'"
                 }
               },
               "inputs": {
                 "outcome": {
                   "$ref": "turn.outcome"
+                },
+                "usages": {
+                  "$ref": "turn.usages"
                 }
-              }
-            },
-            {
-              "id": "can_steer",
-              "kind": "builtin.if_else",
-              "config": {
-                "branches": [
-                  {
-                    "id": "active",
-                    "condition": {
-                      "source": {
-                        "output": "can_steer_check.active",
-                        "path": ""
-                      },
-                      "operator": "eq",
-                      "value": true
-                    }
-                  }
-                ]
               }
             },
             {
@@ -266,32 +233,6 @@
               }
             },
             {
-              "id": "append_assistant",
-              "kind": "builtin.code",
-              "config": {
-                "language": "cel",
-                "inputs": {
-                  "generated": {
-                    "list": "object"
-                  },
-                  "additions": {
-                    "list": "object"
-                  }
-                },
-                "code": {
-                  "generated": "generated + additions"
-                }
-              },
-              "inputs": {
-                "generated": {
-                  "$ref": "%loop.generated"
-                },
-                "additions": {
-                  "$ref": "turn.messages"
-                }
-              }
-            },
-            {
               "id": "dispatch",
               "kind": "workflow.call",
               "config": {
@@ -299,7 +240,7 @@
               },
               "inputs": {
                 "params.model_call_id": {
-                  "$ref": "collect_usages.model_call_id"
+                  "$ref": "reply.model_call_id"
                 },
                 "params.calls": {
                   "$ref": "turn.tool_calls"
@@ -313,12 +254,12 @@
               }
             },
             {
-              "id": "append_tool_results",
+              "id": "tool_exchange",
               "kind": "builtin.code",
               "config": {
                 "language": "cel",
                 "inputs": {
-                  "generated": {
+                  "assistant": {
                     "list": "object"
                   },
                   "results": {
@@ -326,12 +267,12 @@
                   }
                 },
                 "code": {
-                  "generated": "generated + results.map(result, dyn({'role':'tool','tool_call_id':result.tool_call_id,'content':result.content}))"
+                  "messages": "assistant + results.map(result, dyn({'role':'tool','tool_call_id':result.tool_call_id,'content':result.content}))"
                 }
               },
               "inputs": {
-                "generated": {
-                  "$ref": "append_assistant.generated"
+                "assistant": {
+                  "$ref": "turn.messages"
                 },
                 "results": {
                   "$ref": "dispatch.results"
@@ -339,30 +280,76 @@
               }
             },
             {
-              "id": "completed_generated",
-              "kind": "builtin.parameters",
+              "id": "compact",
+              "kind": "workflow.call",
               "config": {
-                "parameters": {
-                  "generated": {
-                    "type": {
-                      "list": "object"
-                    },
-                    "secret": false
-                  }
-                }
+                "flow": "compact"
               },
               "inputs": {
-                "generated": {
-                  "$ref": "append_assistant.generated"
+                "params.messages": {
+                  "$ref": "%loop.working_messages"
+                },
+                "params.append_messages": {
+                  "$ref": "tool_exchange.messages"
+                },
+                "params.usages": {
+                  "$ref": "turn.usages"
+                },
+                "params.context": {
+                  "$ref": "%loop.context"
+                },
+                "params.model": {
+                  "$ref": "%loop.model"
+                },
+                "params.base_url": {
+                  "$ref": "%loop.base_url"
+                },
+                "params.api_key": {
+                  "$ref": "%loop.api_key"
                 }
               }
             },
             {
-              "id": "reply_generated",
+              "id": "checkpoint",
+              "kind": "builtin.code",
+              "config": {
+                "language": "cel",
+                "inputs": {
+                  "previous": "bool",
+                  "compacted": "bool"
+                },
+                "code": {
+                  "value": "previous || compacted"
+                }
+              },
+              "inputs": {
+                "previous": {
+                  "$ref": "%loop.checkpointed"
+                },
+                "compacted": {
+                  "$ref": "compact.compacted"
+                }
+              }
+            },
+            {
+              "id": "no_summary_usages",
+              "kind": "builtin.constant",
+              "config": {
+                "value": []
+              }
+            },
+            {
+              "id": "without_tools",
               "kind": "builtin.parameters",
               "config": {
                 "parameters": {
-                  "generated": {
+                  "messages": {
+                    "type": {
+                      "list": "object"
+                    },
+                    "secret": false
+                  },
+                  "summary_usages": {
                     "type": {
                       "list": "object"
                     },
@@ -371,16 +358,89 @@
                 }
               },
               "inputs": {
-                "generated": {
+                "messages": {
+                  "$ref": "turn.messages"
+                },
+                "summary_usages": {
+                  "$ref": "no_summary_usages.value"
+                }
+              }
+            },
+            {
+              "id": "boundary",
+              "kind": "builtin.parameters",
+              "config": {
+                "parameters": {
+                  "working": {
+                    "type": {
+                      "list": "object"
+                    },
+                    "secret": false
+                  },
+                  "exchange": {
+                    "type": {
+                      "list": "object"
+                    },
+                    "secret": false
+                  },
+                  "summary_usages": {
+                    "type": {
+                      "list": "object"
+                    },
+                    "secret": false
+                  }
+                }
+              },
+              "inputs": {
+                "working": {
                   "exclusive": [
                     {
-                      "$ref": "append_tool_results.generated"
+                      "$ref": "compact.messages"
                     },
                     {
-                      "$ref": "completed_generated.generated"
+                      "$ref": "plain_context.messages"
+                    }
+                  ]
+                },
+                "exchange": {
+                  "exclusive": [
+                    {
+                      "$ref": "tool_exchange.messages"
+                    },
+                    {
+                      "$ref": "without_tools.messages"
+                    }
+                  ]
+                },
+                "summary_usages": {
+                  "exclusive": [
+                    {
+                      "$ref": "compact.usages"
+                    },
+                    {
+                      "$ref": "without_tools.summary_usages"
                     }
                   ]
                 }
+              }
+            },
+            {
+              "id": "can_steer",
+              "kind": "builtin.if_else",
+              "config": {
+                "branches": [
+                  {
+                    "id": "active",
+                    "condition": {
+                      "source": {
+                        "output": "reply.can_steer",
+                        "path": ""
+                      },
+                      "operator": "eq",
+                      "value": true
+                    }
+                  }
+                ]
               }
             },
             {
@@ -428,38 +488,84 @@
               }
             },
             {
-              "id": "steered_generated",
+              "id": "no_steering",
+              "kind": "builtin.constant",
+              "config": {
+                "value": []
+              }
+            },
+            {
+              "id": "delivered",
+              "kind": "builtin.parameters",
+              "config": {
+                "parameters": {
+                  "messages": {
+                    "type": {
+                      "list": "object"
+                    },
+                    "secret": false
+                  }
+                }
+              },
+              "inputs": {
+                "messages": {
+                  "exclusive": [
+                    {
+                      "$ref": "steering.messages"
+                    },
+                    {
+                      "$ref": "no_steering.value"
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "id": "next_context",
               "kind": "workflow.call",
               "config": {
                 "flow": "agent-request"
               },
               "inputs": {
                 "params.prefix": {
-                  "$ref": "reply_generated.generated"
+                  "$ref": "boundary.working"
                 },
                 "params.generated": {
-                  "$ref": "steering.messages"
+                  "$ref": "final_after_turn.value"
                 }
               }
             },
             {
-              "id": "steered_outcome",
+              "id": "record",
               "kind": "builtin.code",
               "config": {
                 "language": "cel",
                 "inputs": {
-                  "additions": {
+                  "generated": {
+                    "list": "object"
+                  },
+                  "exchange": {
+                    "list": "object"
+                  },
+                  "steering": {
                     "list": "object"
                   },
                   "outcome": "string"
                 },
                 "code": {
-                  "outcome": "outcome == 'tool_calls' || size(additions) > 0 ? 'continue' : outcome"
+                  "generated": "generated + exchange + steering",
+                  "outcome": "outcome == 'tool_calls' || size(steering) > 0 ? 'continue' : outcome"
                 }
               },
               "inputs": {
-                "additions": {
-                  "$ref": "steering.messages"
+                "generated": {
+                  "$ref": "%loop.generated"
+                },
+                "exchange": {
+                  "$ref": "boundary.exchange"
+                },
+                "steering": {
+                  "$ref": "delivered.messages"
                 },
                 "outcome": {
                   "$ref": "turn.outcome"
@@ -467,25 +573,55 @@
               }
             },
             {
-              "id": "failed_reply",
-              "kind": "builtin.parameters",
+              "id": "collect_usages",
+              "kind": "builtin.code",
               "config": {
-                "parameters": {
-                  "generated": {
-                    "type": {
-                      "list": "object"
-                    },
-                    "secret": false
+                "language": "cel",
+                "inputs": {
+                  "previous": {
+                    "list": "object"
                   },
-                  "outcome": {
-                    "type": "string",
-                    "secret": false
+                  "model": {
+                    "list": "object"
+                  },
+                  "summary": {
+                    "list": "object"
                   }
+                },
+                "code": {
+                  "value": "previous + model + summary"
                 }
               },
               "inputs": {
-                "generated": {
-                  "$ref": "append_assistant.generated"
+                "previous": {
+                  "$ref": "%loop.usages"
+                },
+                "model": {
+                  "$ref": "turn.usages"
+                },
+                "summary": {
+                  "$ref": "boundary.summary_usages"
+                }
+              }
+            },
+            {
+              "id": "final_after_turn",
+              "kind": "builtin.code",
+              "config": {
+                "language": "cel",
+                "inputs": {
+                  "final": {
+                    "list": "object"
+                  },
+                  "outcome": "string"
+                },
+                "code": {
+                  "value": "outcome == 'tool_calls' ? [] : final"
+                }
+              },
+              "inputs": {
+                "final": {
+                  "$ref": "turn.messages"
                 },
                 "outcome": {
                   "$ref": "turn.outcome"
@@ -493,60 +629,59 @@
               }
             },
             {
-              "id": "step_result",
-              "kind": "builtin.parameters",
+              "id": "working_out",
+              "kind": "builtin.code",
               "config": {
-                "parameters": {
-                  "generated": {
-                    "type": {
-                      "list": "object"
-                    },
-                    "secret": false
+                "language": "cel",
+                "inputs": {
+                  "messages": {
+                    "list": "object"
                   },
-                  "outcome": {
-                    "type": "string",
-                    "secret": false
+                  "steering": {
+                    "list": "object"
                   }
+                },
+                "code": {
+                  "value": "messages + steering"
                 }
               },
               "inputs": {
-                "generated": {
-                  "exclusive": [
-                    {
-                      "$ref": "steered_generated.messages"
-                    },
-                    {
-                      "$ref": "failed_reply.generated"
-                    }
-                  ]
+                "messages": {
+                  "$ref": "next_context.messages"
                 },
-                "outcome": {
-                  "exclusive": [
-                    {
-                      "$ref": "steered_outcome.outcome"
-                    },
-                    {
-                      "$ref": "failed_reply.outcome"
-                    }
-                  ]
+                "steering": {
+                  "$ref": "delivered.messages"
+                }
+              }
+            },
+            {
+              "id": "no_messages",
+              "kind": "builtin.constant",
+              "config": {
+                "value": []
+              }
+            },
+            {
+              "id": "plain_context",
+              "kind": "workflow.call",
+              "config": {
+                "flow": "agent-request"
+              },
+              "inputs": {
+                "params.prefix": {
+                  "$ref": "%loop.working_messages"
+                },
+                "params.generated": {
+                  "$ref": "no_messages.value"
                 }
               }
             }
           ],
           "edges": [
             {
-              "from_node": "can_steer_check",
-              "to_node": "can_steer"
-            },
-            {
-              "from_node": "can_steer",
-              "from_output": "active",
+              "from_node": "turn",
+              "from_output": "outcome",
               "to_node": "route"
-            },
-            {
-              "from_node": "can_steer",
-              "from_output": "else",
-              "to_node": "failed_reply"
             },
             {
               "from_node": "route",
@@ -556,52 +691,82 @@
             {
               "from_node": "route",
               "from_output": "else",
-              "to_node": "completed_generated"
+              "to_node": "without_tools"
             },
             {
-              "from_node": "append_assistant",
-              "to_node": "dispatch"
+              "from_node": "reply",
+              "to_node": "can_steer"
             },
             {
-              "from_node": "reply_generated",
-              "from_output": "generated",
+              "from_node": "boundary",
+              "to_node": "can_steer"
+            },
+            {
+              "from_node": "can_steer",
+              "from_output": "active",
               "to_node": "steering"
+            },
+            {
+              "from_node": "can_steer",
+              "from_output": "else",
+              "to_node": "no_steering"
+            },
+            {
+              "from_node": "route",
+              "from_output": "else",
+              "to_node": "plain_context"
             }
           ],
           "clusters": [
             {
               "label": "Handle reply",
-              "annotation": "Append the assistant message and decide whether to dispatch tools.",
+              "annotation": "Route tool batches and keep their ordered exchange independent of the model context.",
               "collapsed": true,
               "nodes": [
-                "can_steer_check",
-                "can_steer",
+                "reply",
                 "route",
-                "append_assistant"
+                "tool_exchange",
+                "no_summary_usages",
+                "without_tools",
+                "no_messages",
+                "plain_context"
               ]
             },
             {
-              "label": "Record turn",
-              "annotation": "Retain usage and the generated messages from either branch.",
+              "label": "Prepare continuation",
+              "annotation": "Wait for the working context before collecting steering. Keep original additions and account for every model call.",
               "collapsed": true,
               "nodes": [
-                "collect_usages",
-                "append_tool_results",
-                "completed_generated",
-                "reply_generated",
+                "checkpoint",
+                "boundary",
+                "final_after_turn",
+                "next_context",
+                "can_steer",
                 "steering",
-                "steered_generated",
-                "steered_outcome",
-                "failed_reply",
-                "step_result"
+                "no_steering",
+                "delivered",
+                "working_out",
+                "record",
+                "collect_usages"
               ]
             }
           ],
           "outputs": [
             {
+              "name": "working_messages",
+              "node": "working_out",
+              "port": "value"
+            },
+            {
               "name": "generated",
-              "node": "step_result",
+              "node": "record",
               "port": "generated"
+            },
+            {
+              "name": "checkpointed",
+              "node": "checkpoint",
+              "port": "value",
+              "optional": true
             },
             {
               "name": "usages",
@@ -615,7 +780,7 @@
             },
             {
               "name": "outcome",
-              "node": "step_result",
+              "node": "record",
               "port": "outcome"
             },
             {
@@ -642,8 +807,11 @@
         }
       },
       "inputs": {
-        "prefix": {
+        "working_messages": {
           "$ref": "params.messages"
+        },
+        "context": {
+          "$ref": "params.context"
         },
         "tool_definitions": {
           "$ref": "catalog.tools"
@@ -676,13 +844,15 @@
           "error": "string",
           "usages": {
             "list": "object"
-          }
+          },
+          "checkpointed": "bool"
         },
         "code": {
           "status": "outcome == 'completed' ? 'succeeded' : 'failed'",
           "text": "text",
           "usages": "usages",
-          "error": "error != '' ? error : outcome == 'completed' ? '' : 'Agent stopped with outcome `' + outcome + '`.'"
+          "error": "error != '' ? error : outcome == 'completed' ? '' : 'Agent stopped with outcome `' + outcome + '`.'",
+          "replace": "checkpointed && outcome == 'completed'"
         }
       },
       "inputs": {
@@ -697,8 +867,108 @@
         },
         "usages": {
           "$ref": "repeat.usages"
+        },
+        "checkpointed": {
+          "$ref": "repeat.checkpointed"
         }
       }
+    },
+    {
+      "id": "result_route",
+      "kind": "builtin.if_else",
+      "config": {
+        "branches": [
+          {
+            "id": "replace",
+            "condition": {
+              "source": {
+                "output": "result.replace",
+                "path": ""
+              },
+              "operator": "eq",
+              "value": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "append",
+      "kind": "builtin.object",
+      "config": {
+        "fields": {
+          "status": "string",
+          "messages": {
+            "list": "object"
+          },
+          "usages": {
+            "list": "object"
+          },
+          "error": "string"
+        }
+      },
+      "inputs": {
+        "status": {
+          "$ref": "result.status"
+        },
+        "messages": {
+          "$ref": "repeat.generated"
+        },
+        "usages": {
+          "$ref": "result.usages"
+        },
+        "error": {
+          "$ref": "result.error"
+        }
+      }
+    },
+    {
+      "id": "replace",
+      "kind": "builtin.object",
+      "config": {
+        "fields": {
+          "status": "string",
+          "context_messages": {
+            "list": "object"
+          },
+          "display_messages": {
+            "list": "object"
+          },
+          "usages": {
+            "list": "object"
+          }
+        }
+      },
+      "inputs": {
+        "status": {
+          "$ref": "result.status"
+        },
+        "context_messages": {
+          "$ref": "repeat.working_messages"
+        },
+        "display_messages": {
+          "$ref": "repeat.generated"
+        },
+        "usages": {
+          "$ref": "result.usages"
+        }
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from_node": "result",
+      "to_node": "result_route"
+    },
+    {
+      "from_node": "result_route",
+      "from_output": "replace",
+      "to_node": "replace"
+    },
+    {
+      "from_node": "result_route",
+      "from_output": "else",
+      "to_node": "append"
     }
   ],
   "clusters": [
@@ -709,6 +979,16 @@
       "nodes": [
         "params",
         "catalog"
+      ]
+    },
+    {
+      "label": "Publish transcript",
+      "annotation": "Return a replacement only after successful compaction and a completed answer.",
+      "collapsed": true,
+      "nodes": [
+        "result_route",
+        "append",
+        "replace"
       ]
     }
   ],
@@ -755,6 +1035,18 @@
       "name": "error",
       "node": "result",
       "port": "error",
+      "optional": true
+    },
+    {
+      "name": "append",
+      "node": "append",
+      "port": "value",
+      "optional": true
+    },
+    {
+      "name": "replace_context",
+      "node": "replace",
+      "port": "value",
       "optional": true
     }
   ]

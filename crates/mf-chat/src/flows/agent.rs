@@ -72,12 +72,15 @@ mod tests {
         );
         assert!(repeat.config.get("max_iterations").is_none());
         let loop_inputs = repeat.config["inputs"].as_object().unwrap();
-        assert_eq!(loop_inputs["prefix"], json!({"list":"object"}));
+        assert_eq!(loop_inputs["context"], "object");
         assert_eq!(loop_inputs["tools"], json!({"map":"flow"}));
         assert_eq!(loop_inputs["tool_properties"], json!({"map":"object"}));
         let body: WorkflowDefinition =
             serde_json::from_value(repeat.config["body"].clone()).unwrap();
-        assert_eq!(body.outputs.len(), 5);
+        assert_eq!(
+            body.flows["compact"],
+            serde_json::from_value(json!({"builtin":"mf-chat.chat-compact"})).unwrap()
+        );
         let sites = body
             .nodes
             .iter()
@@ -93,7 +96,14 @@ mod tests {
         ] {
             assert!(!serialized.contains(synthetic), "{synthetic}");
         }
-        assert_eq!(definition.outputs.len(), 8);
+        for alternative in ["append", "replace_context"] {
+            assert!(
+                definition
+                    .outputs
+                    .iter()
+                    .any(|port| port.name == alternative && port.optional)
+            );
+        }
         assert!(
             definition
                 .outputs

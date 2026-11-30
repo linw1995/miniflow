@@ -931,6 +931,99 @@ fn cut_point_never_starts_kept_messages_on_tool_result_and_usage_filters_auxilia
 }
 
 #[test]
+fn budget_caps_the_kept_suffix_when_keep_recent_would_exceed_the_window() {
+    let server = Server::start(vec![Reply::text("## Goal\nBudgeted checkpoint")]);
+    let outputs = call_compact(json!({
+        "compact.params.messages": [
+            { "role": "user", "content": "Earlier turn" },
+            { "role": "assistant", "content": "Earlier reply" },
+            { "role": "user", "content": "Inspect the log" },
+            { "role": "assistant", "content": "Processed log" }
+        ],
+        "compact.params.force": true,
+        "compact.params.context": {
+            "compaction": { "context_window": 10, "reserve_tokens": 0, "keep_recent_tokens": 50 }
+        },
+        "compact.params.model": "fixture-model",
+        "compact.params.base_url": server.base_url,
+        "compact.params.api_key": "synthetic-key"
+    }));
+    assert_eq!(outputs["status"].as_str(), Some("succeeded"));
+    assert_eq!(outputs["compacted"].as_bool(), Some(true));
+    // `keep_recent_tokens` alone would keep the whole 15-token transcript, but the 10-token
+    // budget only fits the last turn.
+    let rebuilt = serde_json::to_value(&outputs["messages"]).unwrap();
+    let rebuilt = rebuilt.as_array().unwrap();
+    assert_eq!(rebuilt.len(), 3);
+    assert!(
+        rebuilt[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("<summary>")
+    );
+    assert_eq!(
+        rebuilt[1],
+        json!({"role":"user", "content":"Inspect the log"})
+    );
+    assert_eq!(
+        rebuilt[2],
+        json!({"role":"assistant", "content":"Processed log"})
+    );
+    let sent = request_messages(&server.requests()[0])[1]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(sent.contains("Earlier turn") && sent.contains("Earlier reply"));
+    assert!(!sent.contains("Inspect the log"));
+}
+
+#[test]
+fn budget_summarizes_an_oversized_tool_batch_instead_of_sending_it() {
+    let server = Server::start(vec![Reply::text("## Goal\nDropped the batch")]);
+    let huge = "b".repeat(4000);
+    let outputs = call_compact(json!({
+        "compact.params.messages": [
+            { "role": "user", "content": "Earlier turn" },
+            { "role": "assistant", "content": "Earlier reply" },
+            { "role": "user", "content": "Inspect the log" },
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{ "id": "big-1", "name": "read", "arguments": { "path": "big.log" } }]
+            },
+            { "role": "tool", "tool_call_id": "big-1", "content": huge }
+        ],
+        "compact.params.force": true,
+        "compact.params.context": {
+            "compaction": { "context_window": 600, "reserve_tokens": 100, "keep_recent_tokens": 50 }
+        },
+        "compact.params.model": "fixture-model",
+        "compact.params.base_url": server.base_url,
+        "compact.params.api_key": "synthetic-key"
+    }));
+    assert_eq!(outputs["status"].as_str(), Some("succeeded"));
+    assert_eq!(outputs["compacted"].as_bool(), Some(true));
+    assert!(outputs["tokens_before"].as_i64().unwrap() > 1000);
+    // The 500-token budget cannot fit the 1000-token tool batch, so nothing is kept verbatim
+    // and the transcript never reaches the provider with an oversized tool result.
+    let rebuilt = serde_json::to_value(&outputs["messages"]).unwrap();
+    let rebuilt = rebuilt.as_array().unwrap();
+    assert_eq!(rebuilt.len(), 1);
+    assert!(
+        rebuilt[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("<summary>")
+    );
+    let sent = request_messages(&server.requests()[0])[1]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(sent.contains("more characters truncated"));
+    assert!(!sent.contains(&huge));
+}
+
+#[test]
 fn compact_and_helper_flows_declare_annotated_clusters_covering_all_nodes() {
     let registry = mf_runtime::BuiltinFlowRegistry::from_inventory().unwrap();
     for flow_name in [
