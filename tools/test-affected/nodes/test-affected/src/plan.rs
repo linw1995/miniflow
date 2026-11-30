@@ -536,6 +536,9 @@ fn deferred_input(path: &str) -> bool {
     // Full main/nightly runs cover repository-wide configuration changes.
     path.starts_with("docs/")
         || path.starts_with("openspec/")
+        // The browser workspace has its own wasm build and browser acceptance check.
+        || path.starts_with("web/src/")
+        || path.starts_with("web/tests/")
         || path.starts_with(".github/")
         || matches!(
             path,
@@ -545,6 +548,11 @@ fn deferred_input(path: &str) -> bool {
                 | "flake.lock"
                 | "rust-toolchain"
                 | "rust-toolchain.toml"
+                | "web/Cargo.toml"
+                | "web/Cargo.lock"
+                | "web/index.html"
+                | "web/boot.js"
+                | "scripts/build-chat-web.sh"
                 | ".cargo/config"
                 | ".cargo/config.toml"
                 | ".config/nextest.toml"
@@ -587,6 +595,9 @@ fn deferred_input(path: &str) -> bool {
 }
 
 fn shared_consumers(path: &str) -> &'static [&'static str] {
+    if path == "examples/chat-echo-flow.json" {
+        return &["mf-cli", "mf-compiler", "mf-web"];
+    }
     if path.starts_with("examples/") {
         return &["mf-cli", "mf-compiler"];
     }

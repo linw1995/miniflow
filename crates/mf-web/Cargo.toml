@@ -1,0 +1,30 @@
+[package]
+name = "mf-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "mf-chat-web"
+path = "src/main.rs"
+
+[dependencies]
+mf-chat.workspace = true
+mf-runtime.workspace = true
+mf-web-protocol.workspace = true
+clap = { workspace = true, features = ["derive"] }
+snafu.workspace = true
+serde_json.workspace = true
+bytes.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "fs", "signal", "time"] }
+
+[dev-dependencies]
+diesel = { workspace = true, features = ["sqlite"] }
+mf-telemetry.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+tempfile.workspace = true

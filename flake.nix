@@ -27,10 +27,18 @@
           inherit system;
           overlays = [ fenix.overlays.default ];
         };
+        rustManifestHash = "sha256-zm3dyIY2T414ZRR3EhLOvptzG6gta4WZUcawzMUWtqI=";
         toolchain = pkgs.fenix.fromToolchainFile {
           file = ./rust-toolchain.toml;
-          sha256 = "sha256-zm3dyIY2T414ZRR3EhLOvptzG6gta4WZUcawzMUWtqI=";
+          sha256 = rustManifestHash;
         };
+        webToolchain = pkgs.fenix.combine [
+          toolchain
+          (pkgs.fenix.targets.wasm32-unknown-unknown.toolchainOf {
+            channel = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain.channel;
+            sha256 = rustManifestHash;
+          }).rust-std
+        ];
         craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
         cargoArgs = {
           pname = (builtins.fromTOML (builtins.readFile ./crates/mf-cli/Cargo.toml)).package.name;
@@ -38,7 +46,7 @@
           src = pkgs.lib.fileset.toSource {
             root = ./.;
             fileset = pkgs.lib.fileset.unions [
-              (craneLib.fileset.commonCargoSources ./.)
+              (pkgs.lib.fileset.difference (craneLib.fileset.commonCargoSources ./.) ./web)
               ./.config/nextest.toml
               # Loop regression tests execute the documented workflow definition.
               ./docs/workflows.md
@@ -111,6 +119,10 @@
           type = "app";
           program = "${miniflow}/bin/mf";
           meta.description = "miniflow CLI";
+        };
+
+        devShells.web = pkgs.mkShell {
+          packages = [ webToolchain pkgs.wasm-bindgen-cli pkgs.llvmPackages.clang ];
         };
 
         devShells.default = pkgs.mkShell {

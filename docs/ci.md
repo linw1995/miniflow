@@ -348,6 +348,8 @@ Input classification has one owner in the shared Flow planner:
 | Root `Cargo.toml` / `Cargo.lock`, Flake/toolchain, Cargo and nextest configuration | No additional packages; full main/nightly runs provide the backstop |
 | `docs/`, `openspec/`, `.github/`, known root documentation, lint/release metadata, and CI-only scripts | No additional packages; run relevant non-Rust checks separately |
 | `examples/`, `scripts/nextest-build-cache.py`, `scripts/nextest-cargo.sh`, `scripts/cargo_cache.py` | `mf-cli`, `mf-compiler`, and reverse dependencies |
+| `examples/chat-echo-flow.json` | Same example consumers, plus the `mf-web` host tests |
+| Browser sources, browser tests, browser manifest/lock, boot assets and `scripts/build-chat-web.sh` | No additional native packages; the Chat Web workflow builds WASM and drives Chromium |
 | `scripts/check-release-support.sh` | `mf-cli` and reverse dependencies |
 | `tools/test-affected/flows/`, `tools/test-affected/run-tests.py`, and removal of the legacy selector | `mfn-test-affected` and reverse dependencies |
 | Other unclassified inputs, or known shared inputs missing all expected consumers | Full workspace |

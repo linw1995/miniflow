@@ -1,0 +1,39 @@
+name: Chat Web
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'web/**'
+      - 'crates/mf-web*/**'
+      - 'crates/mf-chat/**'
+      - 'examples/chat-echo-flow.json'
+      - 'scripts/build-chat-web.sh'
+      - 'Cargo.*'
+      - 'flake.*'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/Chat-Web.yaml'
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-nix
+        with:
+          cache-key-name: chat-web
+          cache-source: "false"
+      - name: Build the browser workbench
+        run: |
+          nix develop .#web --command cargo fmt --manifest-path web/Cargo.toml --check
+          nix develop .#web --command scripts/build-chat-web.sh
+          nix develop --command cargo build --locked -p mf-web
+      - name: Drive a real local chat in Chrome
+        run: |
+          npm ci --prefix web/tests --ignore-scripts
+          CHROMIUM_PATH="$(command -v google-chrome)" npm test --prefix web/tests

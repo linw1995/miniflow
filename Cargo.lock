@@ -1908,6 +1908,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "mf-web"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "clap",
+ "diesel",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "mf-chat",
+ "mf-runtime",
+ "mf-telemetry",
+ "mf-web-protocol",
+ "reqwest",
+ "serde_json",
+ "snafu",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "mf-web-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "mfn-code"
 version = "0.1.0"
 dependencies = [
@@ -3683,6 +3711,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",

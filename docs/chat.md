@@ -2,7 +2,8 @@
 
 `mf-chat` owns SQLite storage and application-level conversation orchestration. Direct database APIs
 and application-owned `mf_chat.*` nodes use the same storage handlers. The library does not initialize
-a terminal or launch workflow runner processes.
+a terminal or launch workflow runner processes. The [local web workbench](chat-web.md) hosts an
+embedded chat Flow and renders its display transcript in the browser with Ely.
 
 A conversation has two independent views:
 
