@@ -34,9 +34,8 @@ fn find_source<'a, T: Error + 'static>(error: &'a (dyn Error + 'static)) -> Opti
 fn instantiate_loop(
     registry: &mf_compiler::NodeRegistry,
     config: &serde_json::Value,
-    mut body: mf_runtime::PreparedSubgraph,
+    body: mf_runtime::PreparedSubgraph,
 ) -> Result<mf_compiler::FlowNode, mf_runtime::generated::BindError> {
-    body.repeat = Some(serde_json::from_value(config["body"]["repeat"].clone()).unwrap());
     let config = config.to_string();
     let (registration, config) = mf_runtime::generated::configuration(
         registry,
@@ -55,7 +54,7 @@ fn instantiate_loop(
 
 fn prepared_loop_body() -> (Value, mf_runtime::PreparedSubgraph) {
     let body = json!({
-        "version": "2026-11-29", "dependencies": {},
+        "version": "2026-10-28", "dependencies": {},
         "nodes": [{"id": "tick", "kind": "builtin.constant", "config": {"value": true}}],
     });
     let nodes = parse(body.clone())
@@ -139,7 +138,10 @@ fn definition() -> Value {
                 "id": "repeat",
                 "kind": "loop.run",
                 "config": {
-                    "body": {"version":"2026-11-29", "repeat": {"max_iterations": 5, "variables": [{"name": "count", "type": "int"}], "until": {"variable": "count", "operator": "gte", "value": 3}}, "dependencies":{},
+                    "max_iterations": 5,
+                    "variables": [{"name": "count", "type": "int"}],
+                    "until": {"variable": "count", "operator": "gte", "value": 3},
+                    "body": {"version":"2026-09-29", "dependencies":{},
                         "nodes": [
                             {"id": "assign", "kind": "workflow.assign", "config": {"variable": "count"}, "inputs":{"value":{"$ref":"increment.next"}}},
                             {"id": "increment", "kind": "builtin.code", "config": {
@@ -243,7 +245,7 @@ fn rejects_old_schema_and_invalid_loop_structure() {
     );
 
     let mut value = definition();
-    value["nodes"][1]["config"]["body"]["repeat"]["max_iterations"] = json!(0);
+    value["nodes"][1]["config"]["max_iterations"] = json!(0);
     let authored = parse(value);
     // The planner only lowers structure; the prepared Loop factory owns the bound.
     plan_definition(&authored).unwrap();
@@ -330,14 +332,16 @@ fn loop_variable_validation_matches_planner_and_runtime_construction() {
         ),
     ] {
         let mut value = definition();
-        value["nodes"][1]["config"]["body"]["repeat"]["variables"] = variables.clone();
+        value["nodes"][1]["config"]["variables"] = variables.clone();
         let error = plan_definition(&parse(value)).unwrap_err().to_string();
         assert!(error.contains(expected), "{error}");
 
         let (body, prepared_body) = prepared_loop_body();
-        let mut body = body;
-        body["repeat"] = json!({"max_iterations":5, "variables":variables});
-        let config = json!({"body":body});
+        let config = json!({
+            "max_iterations": 5,
+            "variables": variables,
+            "body": body,
+        });
         let error = instantiate_loop(
             &NodeRegistry::from_inventory().unwrap(),
             &config,
@@ -351,7 +355,7 @@ fn loop_variable_validation_matches_planner_and_runtime_construction() {
 
     let (body, prepared_body) = prepared_loop_body();
     let mut complete_definition = definition()["nodes"][1]["config"].clone();
-    complete_definition["body"]["nodes"] = body["nodes"].clone();
+    complete_definition["body"] = body;
     let registry = NodeRegistry::from_inventory().unwrap();
     let prepared = instantiate_loop(&registry, &complete_definition, prepared_body).unwrap();
     assert_eq!(prepared.metadata.ports.inputs[0].name, "count");
@@ -408,8 +412,8 @@ fn validates_body_plugins_and_loop_port_types() {
     );
 
     let mut value = definition();
-    value["nodes"][1]["config"]["body"]["repeat"]["variables"][0]["type"] = json!("string");
-    value["nodes"][1]["config"]["body"]["repeat"]["until"] = Value::Null;
+    value["nodes"][1]["config"]["variables"][0]["type"] = json!("string");
+    value["nodes"][1]["config"]["until"] = Value::Null;
     let error = compile_definition(&parse(value), &registry)
         .unwrap_err()
         .to_string();
@@ -429,8 +433,8 @@ fn validates_body_plugins_and_loop_port_types() {
 fn initial_literal_does_not_specialize_later_passes() {
     let mut value = definition();
     value["nodes"][0]["config"]["value"] = json!("initial");
-    value["nodes"][1]["config"]["body"]["repeat"]["variables"][0]["type"] = json!("any");
-    value["nodes"][1]["config"]["body"]["repeat"]["until"] = Value::Null;
+    value["nodes"][1]["config"]["variables"][0]["type"] = json!("any");
+    value["nodes"][1]["config"]["until"] = Value::Null;
     compile_definition(&parse(value), &NodeRegistry::from_inventory().unwrap()).unwrap();
 }
 
@@ -542,7 +546,7 @@ fn assert_invalid_loop_edits_preserve_installed_binary_and_lock(
     let installed = fs::read(executable).unwrap();
     let lock_path = definition_path.with_extension("lock");
     let lock = fs::read(&lock_path).unwrap();
-    value["nodes"][1]["config"]["body"]["repeat"]["max_iterations"] = json!(0);
+    value["nodes"][1]["config"]["max_iterations"] = json!(0);
     fs::write(definition_path, value.to_string()).unwrap();
     let error: mf_compiler::PipelineError = compile_project(request).unwrap_err();
     assert_eq!(error.stage, "Cargo build");
@@ -570,7 +574,7 @@ fn assert_invalid_loop_edits_preserve_installed_binary_and_lock(
     assert_eq!(fs::read(executable).unwrap(), installed);
     assert_eq!(fs::read(&lock_path).unwrap(), lock);
 
-    value["nodes"][1]["config"]["body"]["repeat"]["max_iterations"] = json!(5);
+    value["nodes"][1]["config"]["max_iterations"] = json!(5);
     value["nodes"][0] = json!({
         "id": "seed",
         "kind": "builtin.code",
@@ -637,17 +641,15 @@ fn defaults_and_inputs_definition() -> Value {
         "nodes": [
             {"id": "seed", "kind": "builtin.constant", "config": {"value": 2}},
             {"id": "repeat", "kind": "loop.run", "config": {
+                "max_iterations": 5,
+                "inputs": {"step": "int"},
+                "variables": [
+                    {"name": "count", "type": "int", "initial": 0},
+                    {"name": "total", "type": "int", "initial": 0}
+                ],
+                "until": {"variable": "count", "operator": "gte", "value": 4},
                 "body": {
-                    "version": "2026-11-29",
-                    "repeat": {
-                        "max_iterations": 5,
-                        "inputs": {"step": "int"},
-                        "variables": [
-                            {"name": "count", "type": "int", "initial": 0},
-                            {"name": "total", "type": "int", "initial": 0}
-                        ],
-                        "until": {"variable": "count", "operator": "gte", "value": 4}
-                    },
+                    "version": "2026-10-28",
                     "dependencies": {},
                     "nodes": [
                         {"id": "increment", "kind": "builtin.code", "config": {
@@ -705,7 +707,7 @@ fn loop_defaults_and_shared_inputs_are_optional_and_read_only() {
         assert!(error.contains(expected), "{error}");
     }
     expect_error(
-        |value| value["nodes"][1]["config"]["body"]["repeat"]["until"]["variable"] = json!("step"),
+        |value| value["nodes"][1]["config"]["until"]["variable"] = json!("step"),
         "unknown condition variable `step`",
     );
     expect_error(
@@ -715,14 +717,16 @@ fn loop_defaults_and_shared_inputs_are_optional_and_read_only() {
         "unknown variable `step`",
     );
     expect_error(
-        |value| value["nodes"][1]["config"]["body"]["repeat"]["inputs"]["count"] = json!("int"),
+        |value| value["nodes"][1]["config"]["inputs"]["count"] = json!("int"),
         "Loop inputs must be nonblank, distinct from variables, and not index",
     );
     expect_error(
-        |value| {
-            value["nodes"][1]["config"]["body"]["repeat"]["variables"][0]["initial"] = json!("zero")
-        },
+        |value| value["nodes"][1]["config"]["variables"][0]["initial"] = json!("zero"),
         "invalid initial value for Loop variable `count`",
+    );
+    expect_error(
+        |value| value["version"] = json!("2026-10-28"),
+        "Loop inputs and variable defaults require definition version 2026-11-11",
     );
 }
 
@@ -730,11 +734,14 @@ fn output_updates_definition() -> Value {
     json!({
         "version":"2026-11-13",
         "nodes":[{"id":"repeat", "kind":"loop.run", "config":{
-            "body":{ "version":"2026-11-29", "repeat": {"max_iterations":5, "variables":[
+            "max_iterations":5,
+            "variables":[
                 {"name":"count", "type":"int", "initial":0},
                 {"name":"previous", "type":"int", "initial":-1},
                 {"name":"unchanged", "type":"string", "initial":"seed"}
-            ], "until":{"variable":"count", "operator":"gte", "value":3}},"nodes":[
+            ],
+            "until":{"variable":"count", "operator":"gte", "value":3},
+            "body":{"nodes":[
                 {"id":"increment", "kind":"builtin.code", "config":{
                     "language":"cel", "inputs":{"count":"int"}, "code":{"next":"count + 1"}
                 }, "inputs":{"count":{"$ref":"%loop.count"}}}
@@ -754,11 +761,8 @@ fn output_updates_definition() -> Value {
 fn optional_output_updates_definition() -> Value {
     let mut value = output_updates_definition();
     let config = &mut value["nodes"][0]["config"];
-    config["body"]["repeat"]["max_iterations"] = json!(2);
-    config["body"]["repeat"]
-        .as_object_mut()
-        .unwrap()
-        .remove("until");
+    config["max_iterations"] = json!(2);
+    config.as_object_mut().unwrap().remove("until");
     config["body"]["nodes"].as_array_mut().unwrap().push(json!({
         "id":"route", "kind":"builtin.if_else", "config":{"branches":[{
             "id":"first", "condition":{"source":{"output":"%loop.index", "path":""},
@@ -797,11 +801,8 @@ fn nested_output_updates_definition() -> Value {
     let mut value = output_updates_definition();
     let mut inner = value["nodes"][0].clone();
     inner["id"] = json!("inner");
-    inner["config"]["body"]["repeat"]["max_iterations"] = json!(1);
-    inner["config"]["body"]["repeat"]
-        .as_object_mut()
-        .unwrap()
-        .remove("until");
+    inner["config"]["max_iterations"] = json!(1);
+    inner["config"].as_object_mut().unwrap().remove("until");
     inner["inputs"] = json!({"count":{"$ref":"%loop.count"}});
     let body = &mut value["nodes"][0]["config"]["body"];
     body["nodes"] = json!([inner]);
@@ -817,7 +818,10 @@ fn body_outputs_preserve_native_capabilities_and_secret_labels() {
             "function":{"type":"flow", "secret":true}
         }}},
         {"id":"repeat", "kind":"loop.run", "config":{
-            "body":{ "version":"2026-11-29", "repeat": {"max_iterations":2, "inputs":{"replacement":"flow"}, "variables":[{"name":"function", "type":"flow"}]},"nodes":[
+            "max_iterations":2,
+            "inputs":{"replacement":"flow"},
+            "variables":[{"name":"function", "type":"flow"}],
+            "body":{"nodes":[
                 {"id":"pick", "kind":"builtin.identity", "inputs":{
                     "input":{"$ref":"%loop.replacement"}
                 }}
@@ -910,11 +914,11 @@ fn exit_discards_body_outputs_but_retains_immediate_assignments() {
 }
 
 #[test]
-fn body_output_updates_reject_bad_targets_types_and_conflicting_writes() {
+fn body_output_updates_reject_old_versions_bad_targets_types_and_conflicting_writes() {
     let registry = NodeRegistry::from_inventory().unwrap();
     for target in ["missing", "index", "input"] {
         let mut value = output_updates_definition();
-        value["nodes"][0]["config"]["body"]["repeat"]["inputs"] = json!({"input":"int"});
+        value["nodes"][0]["config"]["inputs"] = json!({"input":"int"});
         value["nodes"][0]["config"]["body"]["outputs"][0]["name"] = json!(target);
         let error = compile_definition(&parse(value), &registry).unwrap_err();
         assert!(matches!(find_source::<mfn_core::LoopBuildError>(&error),
@@ -936,6 +940,26 @@ fn body_output_updates_reject_bad_targets_types_and_conflicting_writes() {
         find_source::<mfn_core::LoopBuildError>(&error),
         Some(mfn_core::LoopBuildError::ConflictingBodyOutput { .. })
     ));
+
+    let mut old = output_updates_definition();
+    old["nodes"][0]["config"]["body"]["version"] = json!("2026-11-11");
+    let error = compile_definition(&parse(old), &registry).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Loop body output updates require definition version 2026-11-13")
+    );
+
+    let mut old = compile_definition(&parse(output_updates_definition()), &registry).unwrap();
+    old.graph
+        .children
+        .get_mut(&"repeat".into())
+        .unwrap()
+        .get_mut("body")
+        .unwrap()
+        .definition
+        .version = WorkflowDefinitionVersion::V2026_11_11;
+    assert!(instantiate_compiled(&old, &registry).is_err());
 }
 
 #[test]
@@ -963,14 +987,11 @@ fn required_skips_and_missing_producers_are_not_silent_state_retention() {
 fn invalid_body_update_retains_typed_sources_and_marks_the_pass_failed() {
     let mut value = output_updates_definition();
     let config = &mut value["nodes"][0]["config"];
-    config["body"]["repeat"]["variables"][0]["type"] = json!({"list":{"map":"int"}});
-    config["body"]["repeat"]["variables"][0]["initial"] = json!([]);
-    config["body"]["repeat"]
-        .as_object_mut()
-        .unwrap()
-        .remove("until");
-    config["body"]["nodes"] = json!([{"id":"wrong", "kind":"test.wrong_type"}]);
-    config["body"]["outputs"] = json!([{"name":"count", "node":"wrong", "port":"value"}]);
+    config["variables"][0]["type"] = json!({"list":{"map":"int"}});
+    config["variables"][0]["initial"] = json!([]);
+    config.as_object_mut().unwrap().remove("until");
+    config["body"] = json!({"nodes":[{"id":"wrong", "kind":"test.wrong_type"}],
+        "outputs":[{"name":"count", "node":"wrong", "port":"value"}]});
     let registry = NodeRegistry::from_inventory().unwrap();
     let plan = compile_definition(&parse(value), &registry).unwrap();
     let harness = capture::Harness::new(true);
@@ -1005,19 +1026,15 @@ fn invalid_body_update_retains_typed_sources_and_marks_the_pass_failed() {
 fn condition_only_loop_has_no_implicit_maximum_but_still_shares_the_step_budget() {
     let mut value = definition();
     let config = &mut value["nodes"][1]["config"];
-    config["body"]["repeat"]
-        .as_object_mut()
-        .unwrap()
-        .remove("max_iterations");
+    config.as_object_mut().unwrap().remove("max_iterations");
     let target = mf_runtime::MAX_LOOP_ITERATIONS + 1;
-    config["body"]["repeat"]["until"]["value"] = json!(target);
+    config["until"]["value"] = json!(target);
     assert_eq!(
         run_in_memory(value.clone()).unwrap(),
         json!({"count": target})
     );
 
-    value["nodes"][1]["config"]["body"]["repeat"]["until"]["value"] =
-        json!(mf_runtime::MAX_SCHEDULED_STEPS);
+    value["nodes"][1]["config"]["until"]["value"] = json!(mf_runtime::MAX_SCHEDULED_STEPS);
     let error = run_in_memory(value).unwrap_err();
     assert!(error.contains("scheduled-step budget"), "{error}");
 }
@@ -1025,7 +1042,7 @@ fn condition_only_loop_has_no_implicit_maximum_but_still_shares_the_step_budget(
 #[test]
 fn stops_at_maximum_and_immediate_exit() {
     let mut value = definition();
-    value["nodes"][1]["config"]["body"]["repeat"]["until"] = Value::Null;
+    value["nodes"][1]["config"]["until"] = Value::Null;
     assert_eq!(run_in_memory(value.clone()).unwrap(), json!({"count": 5}));
 
     assert_eq!(
@@ -1036,7 +1053,7 @@ fn stops_at_maximum_and_immediate_exit() {
 
 fn exit_definition() -> Value {
     let mut value = definition();
-    value["nodes"][1]["config"]["body"]["repeat"]["until"] = Value::Null;
+    value["nodes"][1]["config"]["until"] = Value::Null;
     let body = &mut value["nodes"][1]["config"]["body"];
     body["nodes"].as_array_mut().unwrap().extend([
         json!({"id": "route", "kind": "builtin.if_else", "config": {"branches": [{
@@ -1059,7 +1076,7 @@ fn exit_definition() -> Value {
 fn compiled_scope_relationships_execute_independently_of_instruction_labels() {
     let registry = NodeRegistry::from_inventory().unwrap();
     let mut authored = exit_definition();
-    authored["nodes"][1]["config"]["body"]["repeat"]["variables"]
+    authored["nodes"][1]["config"]["variables"]
         .as_array_mut()
         .unwrap()
         .push(json!({"name": "observed", "type": "int"}));
@@ -1171,8 +1188,8 @@ fn compiled_scope_relationships_execute_independently_of_instruction_labels() {
 #[test]
 fn skipped_assignment_preserves_previous_value() {
     let mut value = definition();
-    value["nodes"][1]["config"]["body"]["repeat"]["until"] = Value::Null;
-    value["nodes"][1]["config"]["body"]["repeat"]["max_iterations"] = json!(2);
+    value["nodes"][1]["config"]["until"] = Value::Null;
+    value["nodes"][1]["config"]["max_iterations"] = json!(2);
     let body = &mut value["nodes"][1]["config"]["body"];
     body["nodes"].as_array_mut().unwrap().push(json!({
         "id": "route", "kind": "builtin.if_else", "config": {"branches": [{
@@ -1190,15 +1207,17 @@ fn skipped_assignment_preserves_previous_value() {
 fn nested_definition() -> Value {
     let mut value = definition();
     let inner = value["nodes"][1]["config"].clone();
-    value["nodes"][1]["config"]["body"]["repeat"]["until"] = Value::Null;
-    value["nodes"][1]["config"]["body"]["repeat"]["max_iterations"] = json!(2);
+    value["nodes"][1]["config"]["until"] = Value::Null;
+    value["nodes"][1]["config"]["max_iterations"] = json!(2);
     let mut inner = inner;
-    inner["body"]["repeat"]["until"] = Value::Null;
-    inner["body"]["repeat"]["max_iterations"] = json!(1);
-    value["nodes"][1]["config"]["body"]["nodes"] = json!([
-        {"id": "inner", "kind": "loop.run", "config": inner, "inputs":{"count":{"$ref":"%loop.count"}}},
-        {"id": "assign_outer", "kind": "workflow.assign", "config": {"variable": "count"}, "inputs":{"value":{"$ref":"inner.count"}}}
-    ]);
+    inner["until"] = Value::Null;
+    inner["max_iterations"] = json!(1);
+    value["nodes"][1]["config"]["body"] = json!({"version":"2026-09-29", "dependencies":{},
+        "nodes": [
+            {"id": "inner", "kind": "loop.run", "config": inner, "inputs":{"count":{"$ref":"%loop.count"}}},
+            {"id": "assign_outer", "kind": "workflow.assign", "config": {"variable": "count"}, "inputs":{"value":{"$ref":"inner.count"}}}
+        ]
+    });
     value
 }
 
@@ -1223,22 +1242,25 @@ fn nested_loops_restore_parent_state_and_share_step_budget() {
 fn budget_definition() -> Value {
     let mut value = nested_definition();
     let inner = &mut value["nodes"][1]["config"]["body"]["nodes"][0]["config"];
-    inner["body"]["repeat"]["max_iterations"] = json!(1000);
-    inner["body"]["nodes"] =
-        json!([{"id": "tick", "kind": "builtin.constant", "config": {"value": true}}]);
-    value["nodes"][1]["config"]["body"]["repeat"]["max_iterations"] = json!(1000);
+    inner["max_iterations"] = json!(1000);
+    inner["body"] = json!({"version":"2026-09-29", "dependencies":{},
+        "nodes": [{"id": "tick", "kind": "builtin.constant", "config": {"value": true}}]
+    });
+    value["nodes"][1]["config"]["max_iterations"] = json!(1000);
     value
 }
 
 #[test]
 fn later_pass_cannot_read_an_omitted_prior_output() {
     let mut value = definition();
-    value["nodes"][1]["config"]["body"]["repeat"]["until"] = Value::Null;
-    value["nodes"][1]["config"]["body"]["repeat"]["max_iterations"] = json!(2);
-    value["nodes"][1]["config"]["body"]["nodes"] = json!([
-        {"id": "probe", "kind": "test.omit_on_second", "inputs":{"index":{"$ref":"%loop.index"}}},
-        {"id": "sink", "kind": "builtin.identity", "inputs":{"input":{"$ref":"probe.value"}}}
-    ]);
+    value["nodes"][1]["config"]["until"] = Value::Null;
+    value["nodes"][1]["config"]["max_iterations"] = json!(2);
+    value["nodes"][1]["config"]["body"] = json!({"version":"2026-09-29", "dependencies":{},
+        "nodes": [
+            {"id": "probe", "kind": "test.omit_on_second", "inputs":{"index":{"$ref":"%loop.index"}}},
+            {"id": "sink", "kind": "builtin.identity", "inputs":{"input":{"$ref":"probe.value"}}}
+        ]
+    });
     let error = run_in_memory(value).unwrap_err();
     assert!(
         error.contains("pass 1") && error.contains("probe.value"),
@@ -1270,10 +1292,12 @@ fn skipped_definition() -> Value {
 #[test]
 fn invalid_assignment_does_not_publish_partial_loop_output() {
     let mut value = definition();
-    value["nodes"][1]["config"]["body"]["nodes"] = json!([
-        {"id": "wrong", "kind": "test.wrong_type"},
-        {"id": "assign", "kind": "workflow.assign", "config": {"variable": "count"}, "inputs":{"value":{"$ref":"wrong.value"}}}
-    ]);
+    value["nodes"][1]["config"]["body"] = json!({"version":"2026-09-29", "dependencies":{},
+        "nodes": [
+            {"id": "wrong", "kind": "test.wrong_type"},
+            {"id": "assign", "kind": "workflow.assign", "config": {"variable": "count"}, "inputs":{"value":{"$ref":"wrong.value"}}}
+        ]
+    });
     let registry = NodeRegistry::from_inventory().unwrap();
     let plan = compile_definition(&parse(value), &registry).unwrap();
     let flow = instantiate_compiled(&plan, &registry).unwrap();
@@ -1293,7 +1317,7 @@ fn invalid_assignment_does_not_publish_partial_loop_output() {
 fn loop_observation_identifies_each_pass_and_body_invocation() {
     let registry = NodeRegistry::from_inventory().unwrap();
     let mut value = definition();
-    value["nodes"][1]["config"]["body"]["repeat"]["max_iterations"] = json!(3);
+    value["nodes"][1]["config"]["max_iterations"] = json!(3);
     let plan = compile_definition(&parse(value), &registry).unwrap();
     let harness = capture::Harness::new(true);
     let observation = plan
@@ -1540,10 +1564,12 @@ fn loop_observation_distinguishes_exit_skip_and_nested_paths() {
 #[test]
 fn failed_body_emits_a_failed_pass_and_no_loop_success() {
     let mut value = definition();
-    value["nodes"][1]["config"]["body"]["nodes"] = json!([
-        {"id": "wrong", "kind": "test.wrong_type"},
-        {"id": "assign", "kind": "workflow.assign", "config": {"variable": "count"}, "inputs":{"value":{"$ref":"wrong.value"}}}
-    ]);
+    value["nodes"][1]["config"]["body"] = json!({"version":"2026-09-29", "dependencies":{},
+        "nodes": [
+            {"id": "wrong", "kind": "test.wrong_type"},
+            {"id": "assign", "kind": "workflow.assign", "config": {"variable": "count"}, "inputs":{"value":{"$ref":"wrong.value"}}}
+        ]
+    });
     let registry = NodeRegistry::from_inventory().unwrap();
     let plan = compile_definition(&parse(value), &registry).unwrap();
     let description = mf_compiler::describe_compiled(&plan).unwrap();
@@ -2152,7 +2178,7 @@ fn resolved_authoring_missing_loop_bodies_fail_at_the_receiving_factory() {
                 if definition_id.as_str() == expected_owner
                     && kind == mf_runtime::LOOP_KIND
                     && matches!(source, NodeBuildError::InvalidSubgraph { message }
-                        if message == "loop.run requires a prepared `body` binding")),
+                        if message == "workflow.loop requires a prepared `body` binding")),
             "{error}"
         );
         assert!(leaf.source().unwrap().is::<NodeBuildError>());

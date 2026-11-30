@@ -330,7 +330,7 @@ fn infers_streaming_at_the_root_and_rejects_events_in_synchronous_bodies() {
     );
 
     let repeat = json!({"id":"repeat", "inputs":{"x":{"$ref":"feed.item"}}, "kind":"loop.run", "config":{
-        "body":{"version":"2026-11-29", "repeat": {"max_iterations":1, "variables":[{"name":"x", "type":"int"}]}, "dependencies":{},
+        "max_iterations":1, "variables":[{"name":"x", "type":"int"}], "body":{"version":"2026-10-03", "dependencies":{},
             "nodes":[{"id":"collect", "kind":"test.collect", "inputs":{"item":{"$ref":"%loop.x"}}}]
         }
     }});

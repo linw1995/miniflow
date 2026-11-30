@@ -138,12 +138,6 @@ pub fn scope(
                     let interface = format_ident!("interface_{child_name}");
                     quote!(mf_runtime::PreparedSubgraph::from_plan(#exports(#child_flow)?, vec![#(#identities),*], #interface()))
                 };
-                let child_body = if let Some(repeat) = &child.definition.repeat {
-                    let policy = crate::literals::repeat_policy(repeat);
-                    quote!({let mut pass = #child_body; pass.repeat = Some(Box::new(#policy)); pass})
-                } else {
-                    child_body
-                };
                 let origin_path = &child_path;
                 let bind_callback = child.relations.callback_name().map(|name| quote! {
                     let #body_name = registry.bind_callback_body(&[#(#origin_path.into()),*], #name, #body_name);

@@ -1,5 +1,5 @@
 {
-  "version": "2026-11-29",
+  "version": "2026-11-28",
   "dependencies": {
     "core": {
       "package": "mfn-core",
@@ -24,26 +24,23 @@
       "id": "repeat",
       "kind": "loop.run",
       "config": {
+        "max_iterations": 5,
+        "inputs": {
+          "step": "int"
+        },
+        "variables": [
+          {
+            "name": "count",
+            "type": "int",
+            "initial": 0
+          }
+        ],
+        "until": {
+          "variable": "count",
+          "operator": "gte",
+          "value": 3
+        },
         "body": {
-          "version": "2026-11-29",
-          "repeat": {
-            "max_iterations": 5,
-            "inputs": {
-              "step": "int"
-            },
-            "variables": [
-              {
-                "name": "count",
-                "type": "int",
-                "initial": 0
-              }
-            ],
-            "until": {
-              "variable": "count",
-              "operator": "gte",
-              "value": 3
-            }
-          },
           "dependencies": {
             "code": {
               "package": "mfn-code",

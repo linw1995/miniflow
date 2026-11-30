@@ -1,5 +1,5 @@
 {
-  "version": "2026-11-29",
+  "version": "2026-11-28",
   "dependencies": {
     "core": {
       "package": "mfn-core",
@@ -104,34 +104,31 @@
       "id": "folders",
       "kind": "loop.run",
       "config": {
-        "body": {
-          "version": "2026-11-29",
-          "repeat": {
-            "inputs": {
-              "dirs": {
-                "list": "string"
-              }
+        "inputs": {
+          "dirs": {
+            "list": "string"
+          }
+        },
+        "variables": [
+          {
+            "name": "messages",
+            "type": {
+              "list": "object"
             },
-            "variables": [
-              {
-                "name": "messages",
-                "type": {
-                  "list": "object"
-                },
-                "initial": []
-              },
-              {
-                "name": "done",
-                "type": "bool",
-                "initial": false
-              }
-            ],
-            "until": {
-              "variable": "done",
-              "operator": "eq",
-              "value": true
-            }
+            "initial": []
           },
+          {
+            "name": "done",
+            "type": "bool",
+            "initial": false
+          }
+        ],
+        "until": {
+          "variable": "done",
+          "operator": "eq",
+          "value": true
+        },
+        "body": {
           "flows": {
             "directory": {
               "path": "instruction-directory.json"

@@ -100,7 +100,7 @@ fn loop_rounds_and_parallel_iterations_select_within_each_scope() {
             body["nodes"][3] = json!({"id":"consume", "kind":"workflow.assign", "config":{"variable":"state"}, "inputs":{"value":selected}});
             json!({"version":"2026-10-03", "dependencies":{}, "nodes":[
                 {"id":"start", "kind":"builtin.constant", "config":{"value":false}},
-                {"id":"loop", "kind":"loop.run", "config":{"body":{"version":"2026-11-29", "repeat": {"max_iterations":3, "variables":[{"name":"state", "type":"bool"}]}, "dependencies":{},
+                {"id":"loop", "kind":"loop.run", "config":{"max_iterations":3, "variables":[{"name":"state", "type":"bool"}], "body":{"version":"2026-10-03", "dependencies":{},
                     "nodes":body["nodes"], "edges":body["edges"]
                 }},
                 "inputs":{"state":{"$ref":"start.value"}}}

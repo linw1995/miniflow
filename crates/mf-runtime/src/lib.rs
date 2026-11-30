@@ -61,11 +61,10 @@ pub use definition::{
     ASSIGN_KIND, CALL_KIND, CallConfig, ClusterDefinition, ControlEdgeDefinition, DefinitionId,
     DefinitionParseError, EXIT_LOOP_KIND, EdgeDefinition, ExclusiveInputError, FlowParameterError,
     FlowSource, LOOP_KIND, LOOP_SOURCE_ID, LoopComparisonOperator, LoopConditionDefinition,
-    LoopVariableDefinition, MAX_CALL_DEPTH, MAX_LOOP_DEPTH, MAX_LOOP_ITERATIONS,
+    LoopDefinition, LoopVariableDefinition, MAX_CALL_DEPTH, MAX_LOOP_DEPTH, MAX_LOOP_ITERATIONS,
     MAX_SCHEDULED_STEPS, NodeDefinition, NodeDependency, NodeDependencyError, OrderEdgeDefinition,
-    OutputReferenceDefinition, ROOT_SOURCE_ID, RepeatDefinition, WorkflowDefinition,
-    WorkflowDefinitionVersion, WorkflowOutputDefinition, WorkflowVariableDefinition,
-    validate_exclusive_inputs,
+    OutputReferenceDefinition, ROOT_SOURCE_ID, WorkflowDefinition, WorkflowDefinitionVersion,
+    WorkflowOutputDefinition, WorkflowVariableDefinition, validate_exclusive_inputs,
 };
 pub use execution_domains::{ExecutionDomain, ExecutionDomains};
 pub use execution_inputs::{

@@ -511,6 +511,7 @@ mod tests {
         let value = json!({
             "version": "2026-10-28", "dependencies": {}, "nodes": [{
                 "id": "repeat", "kind": "loop.run", "config": {
+                    "max_iterations": 1, "variables": [],
                     "body": {"path": "not-included.flow"}
                 }
             }]

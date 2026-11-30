@@ -1,9 +1,23 @@
 use crate::{DefinitionId, ValueType, WorkflowCompileError, WorkflowDefinition};
-use mf_runtime::{EXIT_LOOP_KIND, LOOP_SOURCE_ID, SubgraphScope, WorkflowDefinitionVersion};
+use mf_runtime::{
+    EXIT_LOOP_KIND, LOOP_SOURCE_ID, LoopVariableDefinition, NodeDefinition,
+    OutputReferenceDefinition, SubgraphScope, WorkflowDefinitionVersion,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use snafu::{ResultExt, ensure};
 use std::collections::BTreeMap;
+
+/// Only the fields required to lower synthetic sources and stream projections.
+/// The receiving node owns all remaining configuration and business validation.
+#[derive(Deserialize)]
+pub struct LoweringConfig {
+    #[serde(default)]
+    pub inputs: BTreeMap<String, ValueType>,
+    pub variables: Vec<LoopVariableDefinition>,
+    #[serde(default)]
+    pub stream_outputs: BTreeMap<String, OutputReferenceDefinition>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,6 +55,12 @@ pub fn assignment_target(
         }
     );
     Ok(assignment.variable)
+}
+
+pub fn parse_config(node: &NodeDefinition) -> Result<LoweringConfig, WorkflowCompileError> {
+    serde_json::from_value(node.config.clone()).context(crate::compiler::NodeConfigurationSnafu {
+        definition_id: node.id.clone(),
+    })
 }
 
 /// Validate engine syntax in this scope only. Child traversal is driven by the

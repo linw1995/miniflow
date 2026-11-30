@@ -41,7 +41,7 @@ fn definition(scenario: &str) -> WorkflowDefinition {
         }
         "nested" => {
             nodes = vec![
-                json!({"id":"repeat", "kind":"loop.run", "inputs":{"x":{"$ref":"feed.item"}}, "config":{"body":{"version":"2026-11-29", "repeat": {"max_iterations":2, "variables":[{"name":"x", "type":"int"}]}, "dependencies":{},
+                json!({"id":"repeat", "kind":"loop.run", "inputs":{"x":{"$ref":"feed.item"}}, "config":{"max_iterations":2, "variables":[{"name":"x", "type":"int"}], "body":{"version":"2026-10-03", "dependencies":{},
                     "nodes":[{"id":"increment", "kind":"builtin.code", "inputs":{"x":{"$ref":"%loop.x"}}, "config":{"language":"cel", "inputs":{"x":"int"}, "code":{"value":"x + 1"}}},
                         {"id":"assign", "kind":"workflow.assign", "inputs":{"value":{"$ref":"increment.value"}}, "config":{"variable":"x"}}]
                 }}}),

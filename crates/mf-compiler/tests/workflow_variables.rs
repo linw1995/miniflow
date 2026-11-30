@@ -370,7 +370,8 @@ fn nested() -> Value {
     value["nodes"].as_array_mut().unwrap().extend([
         json!({"id": "child", "kind": "workflow.call", "config": {"flow": "local-child", "body": definition()}}),
         json!({"id": "repeat", "kind": "loop.run", "config": {
-            "body": { "version":"2026-11-29", "repeat": {"variables": [{"name": "count", "type": "int", "initial": 10}], "max_iterations": 2},"nodes": [
+            "variables": [{"name": "count", "type": "int", "initial": 10}], "max_iterations": 2,
+            "body": {"nodes": [
                 {"id":"inc", "kind":"builtin.code", "config": {"language":"cel", "inputs":{"count":"int"}, "code":{"next":"count + 1"}},
                  "inputs":{"count":{"$ref":"%loop.count"}}},
                 {"id":"save", "kind":"workflow.assign", "config":{"variable":"count"}, "inputs":{"value":{"$ref":"inc.next"}}}
@@ -388,13 +389,11 @@ fn nested() -> Value {
 
 fn loop_output_updates() -> Value {
     let mut value = nested();
-    let body = &mut value["nodes"][4]["config"]["body"];
-    body["repeat"]["variables"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({
-            "name":"observed", "type":"int", "initial":0
-        }));
+    let repeat = &mut value["nodes"][4]["config"];
+    repeat["variables"].as_array_mut().unwrap().push(json!({
+        "name":"observed", "type":"int", "initial":0
+    }));
+    let body = &mut repeat["body"];
     body["nodes"][1]["config"]["variable"] = json!("observed");
     body["nodes"].as_array_mut().unwrap().push(json!({
         "id":"read_observed", "kind":"builtin.identity", "inputs":{
@@ -468,7 +467,7 @@ fn callable_and_loop_state_remain_isolated_from_parent_root_state() {
         json!({"count":7, "observed":7, "maybe":null, "child":99, "loop":12})
     );
     let mut value = nested();
-    value["nodes"][4]["config"]["body"]["repeat"]["variables"][0]["name"] = json!("local");
+    value["nodes"][4]["config"]["variables"][0]["name"] = json!("local");
     assert!(
         compile_error(value)
             .to_string()

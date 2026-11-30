@@ -696,7 +696,7 @@ The [single-call](../examples/chat-flow.json), [title](../examples/chat-title-fl
 [context-replacement](../examples/chat-context-flow.json) examples compile directly. The single-call
 example exports only its terminal result; use a Flow that exports `answer`, such as the title
 example, for live text previews. The loop forwards `chat.delta` through
-`repeat.stream_outputs.answer` while accumulating all generated assistants and usages. Private loop
+`config.stream_outputs.answer` while accumulating all generated assistants and usages. Private loop
 context is distinct from its exported additions.
 
 ## Persistence and recovery

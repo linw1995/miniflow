@@ -17,7 +17,8 @@ fn every_executable_child_uses_direct_canonical_flow_parameters() {
         "nodes":[
             {"id":"callA", "kind":"workflow.call", "config":{"flow":"A", "body":leaf}},
             {"id":"repeat", "kind":"loop.run", "config":{
-                "body":{"version":"2026-11-29", "repeat": {"max_iterations":1, "variables":[{"name":"count", "type":"int"}]}, "dependencies":{}, "nodes":[{"id":"leaf", "kind":"builtin.constant", "config":{"value":42}}]}
+                "max_iterations":1, "variables":[{"name":"count", "type":"int"}],
+                "body":{"version":"2026-10-28", "dependencies":{}, "nodes":[{"id":"leaf", "kind":"builtin.constant", "config":{"value":42}}]}
             }},
             {"id":"each", "kind":"builtin.iteration", "config":{"body":{"version":"2026-10-28", "dependencies":{},
                 "nodes":[{"id":"leaf", "kind":"builtin.constant", "config":{"value":42}}],
@@ -72,7 +73,8 @@ fn normalization_inserts_each_canonical_scope_source_once_and_preserves_child_ve
     let definition: WorkflowDefinition = serde_json::from_value(json!({
         "version":"2026-10-28", "dependencies":{}, "nodes":[
             {"id":"repeat", "kind":"loop.run", "config":{
-                "body":{"version":"2026-11-29", "repeat": {"max_iterations":1, "variables":[{"name":"count", "type":"int"}]}, "dependencies":{}, "nodes":[
+                "max_iterations":1, "variables":[{"name":"count", "type":"int"}],
+                "body":{"version":"2026-09-29", "dependencies":{}, "nodes":[
                     {"id":"tick", "kind":"builtin.constant", "config":{"value":true}}
                 ]}
             }},
@@ -93,7 +95,7 @@ fn normalization_inserts_each_canonical_scope_source_once_and_preserves_child_ve
             "repeat",
             "%loop",
             "%loop",
-            WorkflowDefinitionVersion::CURRENT,
+            WorkflowDefinitionVersion::V2026_09_29,
         ),
         (
             "each",
@@ -147,6 +149,11 @@ fn normalization_inserts_each_canonical_scope_source_once_and_preserves_child_ve
 fn removed_container_shapes_are_rejected_instead_of_adapted() {
     use serde_json::json;
     let root = |node| json!({"version":"2026-10-28", "dependencies":{}, "nodes":[node]});
+    let old_loop = root(json!({"id":"repeat", "kind":"loop.run", "loop":{
+        "max_iterations":1, "variables":[{"name":"count", "type":"int"}],
+        "body":{"nodes":[]}
+    }}));
+    assert!(WorkflowDefinition::from_json(&old_loop.to_string()).is_err());
     for node in [
         json!({"id":"invoke", "kind":"workflow.call", "config":{
             "flow":"child", "definition":{"version":"2026-10-28", "dependencies":{}, "nodes":[]}
@@ -303,9 +310,8 @@ fn executable_body_clusters_are_preserved_in_descriptions() {
             "clusters":[{"label":label, "annotation":annotation, "nodes":["step"]}]
         }});
         if kind == "loop.run" {
-            config["body"]["version"] = json!("2026-11-29");
-            config["body"]["repeat"] =
-                json!({"max_iterations":1, "variables":[{"name":"count", "type":"int"}]});
+            config["max_iterations"] = json!(1);
+            config["variables"] = json!([{"name":"count", "type":"int"}]);
         } else {
             config["body"]["outputs"] = json!([{"name":"result", "node":"step", "port":"value"}]);
         }
@@ -324,7 +330,7 @@ fn executable_body_clusters_are_preserved_in_descriptions() {
         assert_eq!(description.loop_bodies[0].clusters.len(), 1);
         assert_eq!(description.loop_bodies[0].clusters[0].label, label);
         assert_eq!(description.loop_bodies[0].clusters[0].nodes, ["step"]);
-        if kind == "loop.run" {
+        if kind != "loop.run" {
             continue;
         }
         let mut legacy = definition;
@@ -361,7 +367,8 @@ fn nested_iteration_clusters_preserve_their_own_definition_version() {
     for id in ["inner", "outer"] {
         node = json!({
             "id":id,"kind":"loop.run","config":{
-                "body":{"version":"2026-11-29", "repeat": {"max_iterations":1, "variables":[{"name":"count","type":"int"}]}, "dependencies":{}, "nodes":[node]}
+                "max_iterations":1,"variables":[{"name":"count","type":"int"}],
+                "body":{"version":"2026-10-23", "dependencies":{}, "nodes":[node]}
             }
         });
     }
@@ -526,16 +533,11 @@ fn cluster_validation_rejects_unknown_duplicate_and_synthetic_members() {
 
     // A source is special because it is the frame's input endpoint, not because
     // its ID happens to have a reserved spelling in an unrelated root scope.
-    synthetic.version = WorkflowDefinitionVersion::CURRENT;
-    synthetic.repeat = Some(
-        serde_json::from_value(
-            serde_json::json!({"max_iterations":1,"variables":[{"name":"count","type":"int"}]}),
-        )
-        .unwrap(),
-    );
     let scoped: WorkflowDefinition = serde_json::from_value(serde_json::json!({
         "version": "2026-10-23", "dependencies": {},
         "nodes": [{"id": "repeat", "kind": "loop.run", "config": {
+            "max_iterations": 1,
+            "variables": [{"name": "count", "type": "int"}],
             "body": synthetic
         }}]
     }))

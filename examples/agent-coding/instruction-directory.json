@@ -1,5 +1,5 @@
 {
-  "version": "2026-11-29",
+  "version": "2026-11-28",
   "dependencies": {
     "core": {
       "package": "mfn-core",
@@ -88,36 +88,33 @@
       "id": "pages",
       "kind": "loop.run",
       "config": {
-        "body": {
-          "version": "2026-11-29",
-          "repeat": {
-            "inputs": {
-              "root": "string",
-              "path": "string"
-            },
-            "variables": [
-              {
-                "name": "line",
-                "type": "uint",
-                "initial": 1
-              },
-              {
-                "name": "text",
-                "type": "string",
-                "initial": ""
-              },
-              {
-                "name": "done",
-                "type": "bool",
-                "initial": false
-              }
-            ],
-            "until": {
-              "variable": "done",
-              "operator": "eq",
-              "value": true
-            }
+        "inputs": {
+          "root": "string",
+          "path": "string"
+        },
+        "variables": [
+          {
+            "name": "line",
+            "type": "uint",
+            "initial": 1
           },
+          {
+            "name": "text",
+            "type": "string",
+            "initial": ""
+          },
+          {
+            "name": "done",
+            "type": "bool",
+            "initial": false
+          }
+        ],
+        "until": {
+          "variable": "done",
+          "operator": "eq",
+          "value": true
+        },
+        "body": {
           "nodes": [
             {
               "id": "read",

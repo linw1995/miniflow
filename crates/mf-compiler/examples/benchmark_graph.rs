@@ -38,7 +38,6 @@ pub fn definition(count: usize, payload: usize) -> WorkflowDefinition {
     }
     WorkflowDefinition {
         version: WorkflowDefinitionVersion::CURRENT,
-        repeat: None,
         execution: None,
         flows: Default::default(),
         variables: Vec::new(),

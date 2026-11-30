@@ -151,7 +151,9 @@ fn nested_calls_project_public_streams_and_keep_terminal_adaptation_unsubscribed
 fn calls_export_loop_streams_without_exposing_loop_state() {
     let body = json!({"version":"2026-10-28","dependencies":{},
         "nodes":[{"id":"repeat","kind":"loop.run","config":{
-            "body":{"version":"2026-11-29", "repeat": {"max_iterations":2, "variables":[{"name":"count","type":"usize"}], "stream_outputs":{"delta":{"node":"step","port":"delta"}}}, "dependencies":{}, "nodes":[{"id":"step","kind":"fixture.task_stream","inputs":{"count":{"$ref":"%loop.count"}}}]}
+            "max_iterations":2,"variables":[{"name":"count","type":"usize"}],
+            "stream_outputs":{"delta":{"node":"step","port":"delta"}},
+            "body":{"version":"2026-10-28", "dependencies":{}, "nodes":[{"id":"step","kind":"fixture.task_stream","inputs":{"count":{"$ref":"%loop.count"}}}]}
         }}],
         "outputs":[{"name":"increment","node":"repeat","port":"delta"}, {"name":"count","node":"repeat","port":"count"}]
     });

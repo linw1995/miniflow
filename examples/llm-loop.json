@@ -1,5 +1,5 @@
 {
-  "version": "2026-11-29",
+  "version": "2026-11-28",
   "dependencies": {
     "core": {
       "package": "mfn-core",
@@ -14,107 +14,154 @@
       "path": "../crates/builtin-nodes/code"
     }
   },
-  "repeat": {
-    "max_iterations": 2,
-    "inputs": {
-      "prompt": "string"
-    },
-    "variables": [
-      {
-        "name": "history",
-        "type": {
-          "list": "object"
-        }
-      },
-      {
-        "name": "text",
-        "type": "string"
-      }
-    ]
-  },
   "nodes": [
     {
-      "id": "chat_messages",
-      "kind": "builtin.code",
+      "id": "repeat",
+      "kind": "loop.run",
       "config": {
-        "language": "cel",
-        "inputs": {
-          "prompt": "string",
-          "history": {
-            "list": "object"
-          }
-        },
-        "code": {
-          "messages": "history + [dyn({'role':'user','content':prompt})]"
-        }
-      },
-      "inputs": {
-        "prompt": {
-          "$ref": "%loop.prompt"
-        },
-        "history": {
-          "$ref": "%loop.history"
-        }
-      }
-    },
-    {
-      "id": "chat",
-      "kind": "builtin.llm",
-      "config": {
-        "model": "your-model",
-        "api_key_env": "OPENAI_API_KEY"
-      },
-      "inputs": {
-        "messages": {
-          "$ref": "chat_messages.messages"
-        }
-      }
-    },
-    {
-      "id": "chat_history",
-      "kind": "builtin.code",
-      "config": {
-        "language": "cel",
-        "inputs": {
-          "history": {
-            "list": "object"
+        "max_iterations": 2,
+        "variables": [
+          {
+            "name": "prompt",
+            "type": "string"
           },
-          "message": "object"
-        },
-        "code": {
-          "value": "history + [message]"
-        }
-      },
-      "inputs": {
-        "history": {
-          "$ref": "chat_messages.messages"
-        },
-        "message": {
-          "$ref": "chat.message"
+          {
+            "name": "history",
+            "type": {
+              "list": "object"
+            }
+          },
+          {
+            "name": "text",
+            "type": "string"
+          }
+        ],
+        "body": {
+          "version": "2026-11-28",
+          "dependencies": {},
+          "nodes": [
+            {
+              "id": "chat",
+              "kind": "builtin.llm",
+              "config": {
+                "model": "your-model",
+                "api_key_env": "OPENAI_API_KEY"
+              },
+              "inputs": {
+                "messages": {
+                  "$ref": "chat_messages.messages"
+                }
+              }
+            },
+            {
+              "id": "remember",
+              "kind": "workflow.assign",
+              "config": {
+                "variable": "history"
+              },
+              "inputs": {
+                "value": {
+                  "$ref": "chat_history.value"
+                }
+              }
+            },
+            {
+              "id": "answer",
+              "kind": "workflow.assign",
+              "config": {
+                "variable": "text"
+              },
+              "inputs": {
+                "value": {
+                  "$ref": "chat.text"
+                }
+              }
+            },
+            {
+              "id": "chat_messages",
+              "kind": "builtin.code",
+              "config": {
+                "language": "cel",
+                "inputs": {
+                  "prompt": "string",
+                  "history": {
+                    "list": "object"
+                  }
+                },
+                "code": {
+                  "messages": "history + [dyn({'role':'user','content':prompt})]",
+                  "history": "history + [dyn({'role':'user','content':prompt})]"
+                }
+              },
+              "inputs": {
+                "prompt": {
+                  "$ref": "%loop.prompt"
+                },
+                "history": {
+                  "$ref": "%loop.history"
+                }
+              }
+            },
+            {
+              "id": "chat_history",
+              "kind": "builtin.code",
+              "config": {
+                "language": "cel",
+                "inputs": {
+                  "history": {
+                    "list": "object"
+                  },
+                  "message": "object"
+                },
+                "code": {
+                  "value": "history + [message]"
+                }
+              },
+              "inputs": {
+                "history": {
+                  "$ref": "chat_messages.history"
+                },
+                "message": {
+                  "$ref": "chat.message"
+                }
+              }
+            }
+          ],
+          "clusters": [
+            {
+              "label": "Conversation turn",
+              "annotation": "Build request messages, call the model, and append the returned message to loop history.",
+              "nodes": [
+                "chat",
+                "remember",
+                "answer",
+                "chat_messages",
+                "chat_history"
+              ]
+            }
+          ]
         }
       }
     }
   ],
   "outputs": [
     {
-      "name": "history",
-      "node": "chat_history",
-      "port": "value"
+      "name": "text",
+      "node": "repeat",
+      "port": "text"
     },
     {
-      "name": "text",
-      "node": "chat",
-      "port": "text"
+      "name": "history",
+      "node": "repeat",
+      "port": "history"
     }
   ],
   "clusters": [
     {
-      "label": "Conversation turn",
-      "annotation": "Build request messages, call the model, and append the returned message to loop history.",
+      "label": "Conversation loop",
+      "annotation": "Run two model calls while carrying conversation history and the latest answer.",
       "nodes": [
-        "chat_messages",
-        "chat",
-        "chat_history"
+        "repeat"
       ]
     }
   ]

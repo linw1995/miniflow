@@ -1,5 +1,5 @@
 {
-  "version": "2026-11-29",
+  "version": "2026-11-28",
   "dependencies": {
     "core": {
       "package": "mfn-core",
@@ -47,59 +47,51 @@
       "id": "repeat",
       "kind": "loop.run",
       "config": {
-        "body": {
-          "version": "2026-11-29",
-          "repeat": {
-            "max_iterations": 2,
-            "inputs": {
-              "model": "string",
-              "base_url": "string",
-              "api_key": "string"
-            },
-            "variables": [
-              {
-                "name": "messages",
-                "type": {
-                  "list": "object"
-                }
-              },
-              {
-                "name": "generated",
-                "type": {
-                  "list": "object"
-                },
-                "initial": []
-              },
-              {
-                "name": "usages",
-                "type": {
-                  "list": "object"
-                },
-                "initial": []
-              },
-              {
-                "name": "status",
-                "type": "string",
-                "initial": "succeeded"
-              },
-              {
-                "name": "error",
-                "type": "string",
-                "initial": ""
-              }
-            ],
-            "until": {
-              "variable": "status",
-              "operator": "eq",
-              "value": "failed"
-            },
-            "stream_outputs": {
-              "answer": {
-                "node": "chat",
-                "port": "delta"
-              }
+        "max_iterations": 2,
+        "inputs": {
+          "model": "string",
+          "base_url": "string",
+          "api_key": "string"
+        },
+        "variables": [
+          {
+            "name": "messages",
+            "type": {
+              "list": "object"
             }
           },
+          {
+            "name": "generated",
+            "type": {
+              "list": "object"
+            },
+            "initial": []
+          },
+          {
+            "name": "usages",
+            "type": {
+              "list": "object"
+            },
+            "initial": []
+          },
+          {
+            "name": "status",
+            "type": "string",
+            "initial": "succeeded"
+          },
+          {
+            "name": "error",
+            "type": "string",
+            "initial": ""
+          }
+        ],
+        "until": {
+          "variable": "status",
+          "operator": "eq",
+          "value": "failed"
+        },
+        "body": {
+          "version": "2026-11-28",
           "dependencies": {},
           "nodes": [
             {
@@ -212,6 +204,12 @@
               "port": "error"
             }
           ]
+        },
+        "stream_outputs": {
+          "answer": {
+            "node": "chat",
+            "port": "delta"
+          }
         }
       },
       "inputs": {

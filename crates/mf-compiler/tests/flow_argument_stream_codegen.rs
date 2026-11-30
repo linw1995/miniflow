@@ -106,15 +106,12 @@ fn callable_task_children_preserve_stream_exports_without_promoting_or_flattenin
     }
 }
 
+// This target intentionally does not link mfn-core, so changed receiving
+// contracts can be tested without duplicate inventory kinds or registry mutation.
 mod contract_drift {
-    extern crate mfn_core as _;
-
     use super::*;
     use mf_runtime::{NodeBuildError, NodeFactory, NodeRegistration, PreparedNode};
-    use std::sync::{
-        OnceLock,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     static CHILD_CONSTRUCTIONS: AtomicUsize = AtomicUsize::new(0);
 
@@ -122,95 +119,101 @@ mod contract_drift {
         panic!("receiving declaration drift must fail before either factory runs")
     }
 
-    fn registries() -> (NodeRegistry, NodeRegistry) {
-        static RECEIVERS: OnceLock<[NodeRegistration; 3]> = OnceLock::new();
-        let original = NodeRegistry::from_inventory().unwrap();
-        let mut changed = NodeRegistry::default();
-        changed
-            .register(original.get("test.contract_child").unwrap())
-            .unwrap();
-        for receiver in RECEIVERS.get_or_init(|| {
-            [
-                mf_runtime::CALL_KIND,
-                mf_runtime::LOOP_KIND,
-                mf_runtime::ITERATION_KIND,
-            ]
-            .map(|kind| NodeRegistration {
-                kind,
-                factory: NodeFactory::Subgraph {
-                    scope: original.get(kind).unwrap().subgraph_scope(),
-                    flow_parameters: |config| {
-                        BTreeMap::from([("unrelated".into(), config["body"].clone())])
-                    },
-                    plain: unexpected,
-                    prepared: |_, config, _| unexpected(config),
-                },
-            })
-        }) {
-            changed.register(receiver).unwrap();
-        }
-        (original, changed)
-    }
-
+    inventory::submit! { NodeRegistration { kind: "workflow.call", factory: NodeFactory::Subgraph {
+        scope: None,
+        flow_parameters: |config| BTreeMap::from([("unrelated".into(), config["body"].clone())]), plain: unexpected, prepared: |_, config, _| unexpected(config),
+    } } }
+    inventory::submit! { NodeRegistration { kind: "loop.run", factory: NodeFactory::Subgraph {
+        scope: None,
+        flow_parameters: |config| BTreeMap::from([("unrelated".into(), config["body"].clone())]), plain: unexpected, prepared: |_, config, _| unexpected(config),
+    } } }
+    inventory::submit! { NodeRegistration { kind: "builtin.iteration", factory: NodeFactory::Subgraph {
+        scope: None,
+        flow_parameters: |config| BTreeMap::from([("unrelated".into(), config["body"].clone())]), plain: unexpected, prepared: |_, config, _| unexpected(config),
+    } } }
     inventory::submit! { NodeRegistration { kind: "test.contract_child", factory: NodeFactory::Plain(|config| {
         CHILD_CONSTRUCTIONS.fetch_add(1, Ordering::SeqCst);
         NodeRegistry::from_inventory().unwrap().get(provider::SOURCE_KIND).unwrap().instantiate(config)
     }) } }
 
     #[test]
-    fn standalone_repeat_requires_its_provider_to_select_the_loop_body() {
-        let (_, changed) = registries();
-        let definition = serde_json::from_value(json!({
-            "version": "2026-11-29", "nodes": [{"id":"child", "kind":"test.contract_child"}],
-            "repeat": {"max_iterations":1, "variables":[{"name":"count", "type":"int", "initial":0}]}
-        })).unwrap();
-        let error = mf_compiler::plan_resolved_definition(&definition, &changed).unwrap_err();
-        assert!(
-            matches!(&error, mf_compiler::WorkflowCompileError::InvalidScope { message, .. }
-            if message == "the selected Loop provider must declare a Loop body"),
-            "{error}"
-        );
-    }
-
-    #[test]
     fn canonical_body_contract_drift_fails_before_any_child_constructor() {
-        let (original, changed) = registries();
+        let registry = NodeRegistry::from_inventory().unwrap();
         let child = json!({"id": "child", "kind": "test.contract_child"});
         let body = json!({"version": "2026-10-28", "dependencies": {}, "nodes": [child],
             "outputs": [{"name": "count", "node": "child", "port": "count"}]});
+        let positive: WorkflowDefinition = serde_json::from_value(body.clone()).unwrap();
+        let plan = mf_compiler::compile_resolved_definition(&positive, &registry).unwrap();
+        assert!(CHILD_CONSTRUCTIONS.load(Ordering::SeqCst) > 0);
+        assert_eq!(
+            instantiate_compiled(&plan, &registry)
+                .unwrap()
+                .execute()
+                .unwrap()["count"]
+                .as_u64(),
+            Some(3)
+        );
         for node in [
             json!({"id": "owner", "kind": "workflow.call", "config": {"flow": "child", "body": body}}),
-            json!({"id": "owner", "kind": "loop.run", "config": {"body": {
-                "version": "2026-11-29", "nodes": [child],
-                "repeat": {"max_iterations": 1, "variables": [{"name": "count", "type": "int"}]}
-            }}}),
+            json!({"id": "owner", "kind": "loop.run", "config": {"max_iterations": 1,
+                "variables": [{"name": "count", "type": "int"}], "body": {"version":"2026-10-28", "dependencies":{}, "nodes": [child]}}}),
             json!({"id": "owner", "kind": "builtin.iteration", "config": {"body": {"version":"2026-10-28", "dependencies":{},
                 "nodes": [child], "outputs": [{"name":"result", "node": "child", "port": "count"}]}}}),
         ] {
             CHILD_CONSTRUCTIONS.store(0, Ordering::SeqCst);
             let kind = node["kind"].as_str().unwrap();
+            assert!(registry.get(kind).unwrap().accepts_subgraphs());
+            assert!(
+                !registry
+                    .get(kind)
+                    .unwrap()
+                    .flow_parameters(&node["config"])
+                    .contains_key("body")
+            );
             let definition: WorkflowDefinition = serde_json::from_value(json!({
                 "version": "2026-10-28", "dependencies": {}, "nodes": [node]
             }))
             .unwrap();
-            // Freeze each body in its actual scope before swapping the receiving contract.
-            let plan = mf_compiler::compile_resolved_definition(&definition, &original).unwrap();
-            assert!(CHILD_CONSTRUCTIONS.load(Ordering::SeqCst) > 0, "{kind}");
+            // Positive structural control: the authored child is executable under
+            // the original body contract, before checking the changed receiver.
+            let child_definition = definition.nodes[0]
+                .flow_parameters(&["body"])
+                .unwrap()
+                .remove("body")
+                .unwrap();
+            let child_plan =
+                mf_compiler::compile_resolved_definition(&child_definition, &registry).unwrap();
+            let plan = mf_compiler::CompiledWorkflow {
+                graph: mf_runtime::CompiledGraph {
+                    definition,
+                    execution_order: vec!["owner".into()],
+                    relations: Default::default(),
+                    children: BTreeMap::from([(
+                        "owner".into(),
+                        BTreeMap::from([("body".into(), child_plan.graph)]),
+                    )]),
+                },
+            };
+            assert_eq!(plan.graph.children.len(), 1, "{kind}");
             // A frozen plan carries the original body receiving contract. The
             // current registry must reject drift before constructing any child.
             CHILD_CONSTRUCTIONS.store(0, Ordering::SeqCst);
-            let error = instantiate_compiled(&plan, &changed).err().unwrap();
-            common::assert_receiver_binding_preflight(&error, "owner");
+            let error = instantiate_compiled(&plan, &registry).err().unwrap();
+            assert!(
+                matches!(
+                    &error,
+                    mf_compiler::WorkflowCompileError::CompiledGraph { .. }
+                ),
+                "{kind}: {error}"
+            );
             assert_eq!(CHILD_CONSTRUCTIONS.load(Ordering::SeqCst), 0, "{kind}");
             #[cfg(feature = "codegen")]
             {
-                let error = plan
-                    .generate_artifacts(&changed, Default::default())
-                    .unwrap_err();
-                let mf_compiler::PlanError::Compilation { source } = error else {
-                    panic!("{kind}: {error}");
-                };
-                common::assert_receiver_binding_preflight(&source, "owner");
+                assert!(
+                    plan.generate_artifacts(&registry, Default::default())
+                        .is_err(),
+                    "{kind}"
+                );
                 assert_eq!(CHILD_CONSTRUCTIONS.load(Ordering::SeqCst), 0, "{kind}");
             }
         }

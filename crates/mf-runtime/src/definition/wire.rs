@@ -175,22 +175,17 @@ fn validate_scope_features(
     path: &str,
 ) -> Result<(), WireError> {
     ensure!(
-        version.supports_repeat() || !scope.contains_key("repeat"),
-        InvalidSnafu {
-            path,
-            message: "Flow repeat requires definition version 2026-11-29"
-        }
-    );
-    ensure!(
         version.supports_child_streams()
             || scope
                 .get("nodes")
                 .and_then(Value::as_array)
                 .is_none_or(|nodes| nodes.iter().all(|node| {
-                    node["kind"] != crate::ITERATION_KIND
-                        || node
-                            .pointer("/config/stream_outputs")
-                            .is_none_or(|outputs| outputs.as_object().is_some_and(Map::is_empty))
+                    !matches!(
+                        node["kind"].as_str(),
+                        Some(LOOP_KIND | crate::ITERATION_KIND)
+                    ) || node
+                        .pointer("/config/stream_outputs")
+                        .is_none_or(|outputs| outputs.as_object().is_some_and(Map::is_empty))
                 })),
         InvalidSnafu {
             path,

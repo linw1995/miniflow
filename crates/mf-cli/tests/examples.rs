@@ -439,13 +439,13 @@ fn documented_examples_compile_and_produce_expected_outputs() {
             && !name.starts_with("chat-")
         {
             let mut value: Value = serde_json::from_slice(&fs::read(&definition).unwrap()).unwrap();
-            let model = value["nodes"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .find(|node| node["kind"] == "builtin.llm")
-                .expect("model node in example");
-            let config = &mut model["config"];
+            let config = if name == "llm-loop.json" {
+                &mut value["nodes"][0]["config"]["body"]["nodes"][0]["config"]
+            } else if name == "llm-parameters.json" {
+                &mut value["nodes"][1]["config"]
+            } else {
+                &mut value["nodes"][0]["config"]
+            };
             config["base_url"] = server.base_url.clone().into();
             config["model"] = "example-model".into();
             fs::write(&definition, value.to_string()).unwrap();

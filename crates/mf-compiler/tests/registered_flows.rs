@@ -6,7 +6,7 @@ use serde_json::json;
 
 fn child() -> WorkflowDefinition {
     serde_json::from_value(json!({
-        "version":"2026-11-29", "dependencies":{},
+        "version":"2026-10-28", "dependencies":{},
         "nodes":[{"id":"remote","kind":"unlinked.provider"}],
         "outputs":[{"name":"value","node":"remote","port":"value"}]
     }))
@@ -15,7 +15,7 @@ fn child() -> WorkflowDefinition {
 
 fn caller(body: &WorkflowDefinition) -> WorkflowDefinition {
     serde_json::from_value(json!({
-        "version":"2026-11-29", "dependencies":{},
+        "version":"2026-10-28", "dependencies":{},
         "nodes":[{"id":"invoke","kind":"workflow.call","config":{"flow":"host.runner","body":body}}],
         "outputs":[{"name":"value","node":"invoke","port":"value"}]
     }))
@@ -270,15 +270,10 @@ fn registered_calls_compare_nested_bindings_against_the_actual_compiled_tree() {
     body.outputs[0].node = "nested".into();
     let mut loop_body = child();
     loop_body.outputs.clear();
-    loop_body.repeat = Some(
-        serde_json::from_value(
-            json!({"max_iterations":1, "variables":[{"name":"count", "type":"int"}]}),
-        )
-        .unwrap(),
-    );
     body.nodes.push(
         serde_json::from_value(json!({
             "id":"repeat", "kind":"loop.run", "config":{
+                "max_iterations":1, "variables":[{"name":"count", "type":"int"}],
                 "body":loop_body
             }
         }))

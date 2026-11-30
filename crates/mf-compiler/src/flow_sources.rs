@@ -896,7 +896,7 @@ impl Resolver {
             let child = (|| {
                 let child_context = context.child(version, node, field).context(LoweringSnafu)?;
                 let call_body = child_context.relations.host.is_some();
-                let child_depth = depth + usize::from(child_context.is_callable());
+                let child_depth = depth + usize::from(child_context.relations.is_callable());
                 let child = self.parameter(
                     value.clone(),
                     directory,
@@ -1914,24 +1914,16 @@ mod tests {
                 sources: BTreeMap::new(),
             };
             for index in 0..=limit + 1 {
-                let mut value = if index == limit + 1 {
+                let value = if index == limit + 1 {
                     definition(json!([]))
                 } else {
                     definition(json!([{
                         "id":"owner", "kind":kind, "config":{
+                            "variables":[{"name":"count", "type":"int"}],
                             "body":{"path":format!("{}.json", index + 1)}
                         }
                     }]))
                 };
-                if kind == mf_runtime::LOOP_KIND && index != 0 {
-                    value.version = mf_runtime::WorkflowDefinitionVersion::CURRENT;
-                    value.repeat = Some(
-                        serde_json::from_value(
-                            json!({"max_iterations":1,"variables":[{"name":"count","type":"int"}]}),
-                        )
-                        .unwrap(),
-                    );
-                }
                 archive.sources.insert(
                     format!("{index}.json").into(),
                     serde_json::to_string(&value).unwrap(),
@@ -2648,20 +2640,17 @@ mod tests {
         let loop_source = |next: usize| {
             definition(json!([{
                 "id":"repeat", "kind":mf_runtime::LOOP_KIND, "config":{
+                    "max_iterations":1, "variables":[{"name":"count","type":"int"}],
                     "body":{"path":format!("body-{next}.json")}
                 }
             }]))
         };
         for index in 0..mf_telemetry::MAX_SCOPE_DEPTH {
-            let mut body = loop_source(index + 1);
-            body.version = mf_runtime::WorkflowDefinitionVersion::CURRENT;
-            body.repeat = Some(
-                serde_json::from_value(
-                    json!({"max_iterations":1, "variables":[{"name":"count","type":"int"}]}),
-                )
-                .unwrap(),
+            write_definition(
+                root.path(),
+                &format!("body-{index}.json"),
+                &loop_source(index + 1),
             );
-            write_definition(root.path(), &format!("body-{index}.json"), &body);
         }
         let poison = root
             .path()
@@ -2753,7 +2742,8 @@ mod tests {
     fn loop_body_does_not_consume_the_named_call_depth_budget() {
         let leaf = definition(json!([{
             "id":"repeat", "kind":mf_runtime::LOOP_KIND,
-            "config":{"body":{"version":"2026-11-29", "repeat": {"max_iterations":1, "variables":[{"name":"count","type":"int"}]},"dependencies":{},
+            "config":{"max_iterations":1,"variables":[{"name":"count","type":"int"}],
+                "body":{"version":"2026-10-28","dependencies":{},
                     "nodes":[{"id":"user","kind":"test.ordinary"}]}}
         }]));
         for calls in [16, 17] {
@@ -2835,7 +2825,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let nested = definition(json!([{
             "id":"repeat", "kind":mf_runtime::LOOP_KIND, "config":{
-                "body":{"path":"must-not-read.json"}
+                "variables":false, "body":{"path":"must-not-read.json"}
             }
         }]));
         let callable = definition(json!([{

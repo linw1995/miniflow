@@ -117,7 +117,9 @@ fn workflow(kind: &str, workers: usize) -> WorkflowDefinition {
         (
             json!({
                 "id": "subgraph", "kind": "loop.run", "config": {
-                    "body": {"version":"2026-11-29", "repeat": {"max_iterations": 3, "variables": [{"name": "threads", "type": {"list": "string"}}]}, "dependencies":{},
+                    "max_iterations": 3,
+                    "variables": [{"name": "threads", "type": {"list": "string"}}],
+                    "body": {"version":"2026-09-29", "dependencies":{},
                         "nodes": [probe, {"id": "assign", "kind": "workflow.assign", "config": {"variable": "threads"}, "inputs":{"value":{"$ref":"probe.value"}}}]
                     }
                 }

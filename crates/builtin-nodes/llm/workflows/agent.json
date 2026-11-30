@@ -1,5 +1,5 @@
 {
-  "version": "2026-11-29",
+  "version": "2026-11-28",
   "dependencies": {
     "core": {
       "package": "mfn-core"
@@ -72,77 +72,61 @@
       "id": "repeat",
       "kind": "loop.run",
       "config": {
-        "body": {
-          "version": "2026-11-29",
-          "repeat": {
-            "inputs": {
-              "prefix": {
-                "list": "object"
-              },
-              "api_key": "string",
-              "base_url": "string",
-              "model": "string",
-              "tool_definitions": {
-                "list": "object"
-              },
-              "tools": {
-                "map": "flow"
-              },
-              "tool_properties": {
-                "map": "object"
-              }
-            },
-            "variables": [
-              {
-                "name": "generated",
-                "type": {
-                  "list": "object"
-                },
-                "initial": []
-              },
-              {
-                "name": "usages",
-                "type": {
-                  "list": "object"
-                },
-                "initial": []
-              },
-              {
-                "name": "text",
-                "type": "string",
-                "initial": ""
-              },
-              {
-                "name": "outcome",
-                "type": "string",
-                "initial": ""
-              },
-              {
-                "name": "error",
-                "type": "string",
-                "initial": ""
-              }
-            ],
-            "until": {
-              "variable": "outcome",
-              "operator": "ne",
-              "value": "continue"
-            },
-            "stream_outputs": {
-              "tool_output": {
-                "node": "dispatch",
-                "port": "tool_output"
-              },
-              "tool_call_delta": {
-                "node": "turn",
-                "port": "tool_call_delta"
-              },
-              "answer": {
-                "node": "turn",
-                "port": "answer"
-              }
-            }
+        "inputs": {
+          "prefix": {
+            "list": "object"
           },
+          "api_key": "string",
+          "base_url": "string",
+          "model": "string",
+          "tool_definitions": {
+            "list": "object"
+          },
+          "tools": {
+            "map": "flow"
+          },
+          "tool_properties": {
+            "map": "object"
+          }
+        },
+        "variables": [
+          {
+            "name": "generated",
+            "type": {
+              "list": "object"
+            },
+            "initial": []
+          },
+          {
+            "name": "usages",
+            "type": {
+              "list": "object"
+            },
+            "initial": []
+          },
+          {
+            "name": "text",
+            "type": "string",
+            "initial": ""
+          },
+          {
+            "name": "outcome",
+            "type": "string",
+            "initial": ""
+          },
+          {
+            "name": "error",
+            "type": "string",
+            "initial": ""
+          }
+        ],
+        "until": {
+          "variable": "outcome",
+          "operator": "ne",
+          "value": "continue"
+        },
+        "body": {
+          "version": "2026-11-28",
           "dependencies": {},
           "flows": {
             "agent-request": {
@@ -638,6 +622,20 @@
               "optional": true
             }
           ]
+        },
+        "stream_outputs": {
+          "tool_output": {
+            "node": "dispatch",
+            "port": "tool_output"
+          },
+          "tool_call_delta": {
+            "node": "turn",
+            "port": "tool_call_delta"
+          },
+          "answer": {
+            "node": "turn",
+            "port": "answer"
+          }
         }
       },
       "inputs": {

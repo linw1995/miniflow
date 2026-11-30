@@ -8,16 +8,18 @@ Execute stateful workflow loops over validated DAG bodies, with typed variables,
 
 ### Requirement: Declare Loop termination criteria
 
-In definition version `2026-11-29` and later, a Flow SHALL declare repetition in its own `repeat` field.
-Its graph SHALL be one pass. The existing `loop.run` provider SHALL own the pass frame; its only configuration field SHALL be the body Flow. A standalone repeating Flow SHALL use the same provider, whether at the root or supplied as a callable value. `workflow.call` SHALL invoke its selected Flow once.
-A Loop SHALL declare a nonempty typed variable set, a body DAG, and at least one of `until` or `max_iterations`. An explicit maximum SHALL be from 1 through 1000.
-Each variable SHALL be a typed input (optional when an initial value is declared) and a required final output.
+`mfn-core` SHALL register `loop.run`. Loop containers require the `2026-09-29` workflow definition version or later. A Loop
+SHALL declare a nonempty typed variable set, a body DAG, and at least one of `until` or `max_iterations`.
+An explicit maximum SHALL be from 1 through 1000. These settings SHALL reside in ordinary node `config`; `config.body` SHALL be a complete Flow
+definition with its own version and dependencies, not a partial body or a top-level `loop` field.
+Each variable SHALL be a required Loop input and required Loop output of the declared type.
 The body SHALL have a synthetic `%loop` source exposing current variable values and a zero-based
-`index`. The compiler SHALL bind the prepared pass to the selected Loop provider. Passes SHALL share the execution budget, cancellation, and stream backpressure without increasing invocation depth.
+`index`. A Loop container SHALL resolve a `loop.run` declaration from the selected node
+packages; the compiler SHALL bind the engine-prepared body to that registered implementation.
 The node package SHALL own the sequential driver, state progression, termination conditions, and
 completion summary. Assignment
 and exit kinds and the synthetic source SHALL remain engine-owned and MUST NOT resolve through
-plugin registrations. Node-level Loop options MUST NOT be accepted.
+plugin registrations. Earlier definition versions SHALL retain their existing behavior.
 
 #### Scenario: Initialize and expose loop variables
 
@@ -31,7 +33,7 @@ plugin registrations. Node-level Loop options MUST NOT be accepted.
 
 #### Scenario: Reject a missing Loop declaration
 
-- **WHEN** a Flow declares repetition and the selected node bundle does not register it
+- **WHEN** the selected node bundle does not register `loop.run`
 - **THEN** build validation fails before installation and identifies the missing kind
 
 ### Requirement: Validate every loop body as a local DAG

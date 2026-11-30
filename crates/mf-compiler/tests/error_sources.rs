@@ -86,14 +86,14 @@ inventory::submit! {
 }
 
 fn loop_definition(mut body: Value) -> WorkflowDefinition {
-    body["version"] = json!("2026-11-29");
-    body["repeat"] = json!({"max_iterations":1,"variables":[{"name":"x","type":"int"}]});
+    body["version"] = json!("2026-09-29");
     body["dependencies"] = json!({});
     serde_json::from_value(json!({
         "version": "2026-09-29", "dependencies": {},
         "nodes": [
             {"id": "seed", "kind": "builtin.constant", "config": {"value": 0}},
             {"id": "repeat", "kind": "loop.run", "config": {
+                "max_iterations": 1, "variables": [{"name": "x", "type": "int"}],
                 "body": body
             },
             "inputs":{"x":{"$ref":"seed.value"}}}
@@ -527,7 +527,7 @@ fn pipeline_context_preserves_definition_parse_errors() {
 #[test]
 fn loop_validation_preserves_variable_and_descriptor_sources() {
     let mut definition = loop_definition(json!({"nodes": []}));
-    definition.nodes[1].config["body"]["repeat"]["variables"][0]["type"] = json!("unknown");
+    definition.nodes[1].config["variables"][0]["type"] = json!("unknown");
     let error = plan_definition(&definition).unwrap_err();
     assert!(
         matches!(&error, WorkflowCompileError::ChildGraph { definition_id, source }

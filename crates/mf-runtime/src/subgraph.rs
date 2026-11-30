@@ -249,8 +249,6 @@ pub struct PreparedSubgraph {
     /// Engine relationships supplied by a compiled graph's preparer.
     /// `None` denotes a manually prepared body without compiled graph facts.
     pub relations: Option<crate::GraphRelations>,
-    /// The selected pass policy, independent of the receiver's opaque configuration.
-    pub repeat: Option<Box<crate::RepeatDefinition>>,
     input_metadata: SubgraphInputMetadata,
     body: PreparedSubgraphBody,
 }
@@ -399,7 +397,6 @@ impl PreparedSubgraph {
             outputs: interface.outputs,
             stream_outputs: interface.stream_outputs,
             relations: None,
-            repeat: None,
             input_metadata: interface.input_metadata,
             body: PreparedSubgraphBody::Flow(flow),
         }
@@ -426,7 +423,6 @@ impl PreparedSubgraph {
             outputs: interface.outputs,
             stream_outputs: interface.stream_outputs,
             relations: None,
-            repeat: None,
             input_metadata: interface.input_metadata,
             body: PreparedSubgraphBody::Scheduled(Arc::new(body)),
         })
@@ -486,7 +482,6 @@ impl PreparedSubgraph {
             outputs,
             stream_outputs,
             relations: None,
-            repeat: None,
             input_metadata: Default::default(),
             body: PreparedSubgraphBody::Finite(Arc::new(body)),
         }
@@ -510,7 +505,6 @@ impl PreparedSubgraph {
             outputs: Vec::new(),
             stream_outputs,
             relations: None,
-            repeat: None,
             input_metadata: Default::default(),
             body: PreparedSubgraphBody::Event(Arc::new(factory)),
         }

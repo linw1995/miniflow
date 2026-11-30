@@ -1,6 +1,6 @@
 use mf_runtime::{
-    CallConfig, CompiledGraph, IterationConfig, NodeDefinition, NodeFactory, NodeRegistration,
-    WorkflowDefinition, WorkflowDefinitionVersion,
+    CallConfig, CompiledGraph, IterationConfig, LoopDefinition, NodeDefinition, NodeFactory,
+    NodeRegistration, WorkflowDefinition, WorkflowDefinitionVersion,
 };
 use serde_json::{Value, json};
 use std::error::Error;
@@ -19,7 +19,7 @@ fn nodes() -> Vec<NodeDefinition> {
             "flow": "child", "body": child
         }},
         {"id": "loop", "kind": "loop.run", "config": {
-            "body": child
+            "max_iterations": 3, "variables": [], "body": child
         }},
         {"id": "iteration", "kind": "builtin.iteration", "config": {
             "mode": "parallel", "on_error": "continue_on_error", "body": {
@@ -120,7 +120,7 @@ fn setters_preserve_full_definitions_and_unrelated_configuration_for_every_kind(
     let mut parent = definition("2026-10-28");
     for mut node in nodes() {
         let name = parameter(&node);
-        if node.kind == "builtin.iteration" {
+        if matches!(node.kind.as_str(), "loop.run" | "builtin.iteration") {
             node.config["stream_outputs"] =
                 json!({"events": {"node": "normalized", "port": "value"}});
         }
@@ -372,7 +372,15 @@ fn definition_is_still_an_ordinary_custom_field_not_a_global_alias_for_body() {
 }
 
 #[test]
-fn incomplete_definitions_are_rejected() {
+fn old_top_level_loop_and_incomplete_definitions_are_rejected() {
+    assert!(
+        serde_json::from_value::<NodeDefinition>(json!({
+            "id": "loop", "kind": "loop.run", "loop": {
+                "max_iterations": 3, "variables": [], "body": {"nodes": []}
+            }
+        }))
+        .is_err()
+    );
     for field in ["version", "nodes"] {
         let mut body = json!(definition("2026-10-25"));
         body.as_object_mut().unwrap().remove(field);
@@ -397,6 +405,13 @@ fn typed_builtin_config_validation_rejects_legacy_malformed_and_null_required_fi
         json!({"flow": "child", "body": {"nodes": []}}),
         json!({"flow": "child", "definition": definition("2026-10-25")}),
     ]);
+    reject::<LoopDefinition>([
+        Value::Null,
+        json!({}),
+        json!({"max_iterations": "three", "variables": [], "body": definition("2026-10-25")}),
+        json!({"max_iterations": 3, "variables": [], "body": null}),
+        json!({"max_iterations": 3, "variables": [], "body": {"nodes": []}}),
+    ]);
     reject::<IterationConfig>([
         Value::Null,
         json!({}),
@@ -415,8 +430,9 @@ fn typed_builtin_configs_accept_the_same_direct_body_field() {
         call.body.unwrap().version,
         WorkflowDefinitionVersion::V2026_10_25
     );
-    let loop_body = nodes.remove(0).flow_parameters(&["body"]).unwrap();
-    assert!(loop_body["body"].nodes.is_empty());
+    let loop_config: LoopDefinition = serde_json::from_value(nodes.remove(0).config).unwrap();
+    assert_eq!(loop_config.max_iterations, Some(3));
+    assert!(loop_config.body.nodes.is_empty());
     let iteration: IterationConfig = serde_json::from_value(nodes.remove(0).config).unwrap();
     assert_eq!(iteration.body.outputs[0].name, "result");
     assert_eq!(iteration.body.outputs[0].port, "item");
@@ -476,9 +492,9 @@ fn unsupported_parent_schemas_still_reject_resolved_calls() {
 fn current_schema_parsing_rejects_unintroduced_and_invalid_versions() {
     assert_eq!(
         WorkflowDefinitionVersion::CURRENT,
-        WorkflowDefinitionVersion::V2026_11_29
+        WorkflowDefinitionVersion::V2026_11_28
     );
-    let current = definition("2026-11-29");
+    let current = definition("2026-11-28");
     assert_eq!(
         WorkflowDefinition::from_json(&serde_json::to_string(&current).unwrap()).unwrap(),
         current
