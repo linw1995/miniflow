@@ -51,7 +51,26 @@ async fn main() -> snafu::Report<Error> {
     run(Options::parse()).await.into()
 }
 
+struct Prepared {
+    assets: PathBuf,
+    workbench: workbench::Workbench,
+    listener: tokio::net::TcpListener,
+}
+
 async fn run(options: Options) -> Result<(), Error> {
+    let Prepared {
+        assets,
+        workbench,
+        listener,
+    } = prepare(options).await?;
+    http::serve(listener, assets, workbench)
+        .await
+        .context(IoSnafu {
+            operation: "serve local chat",
+        })
+}
+
+async fn prepare(options: Options) -> Result<Prepared, Error> {
     let assets = options.assets.canonicalize().with_context(|_| IoSnafu {
         operation: format!(
             "open web assets at {} (run scripts/build-chat-web.sh first)",
@@ -86,7 +105,9 @@ async fn run(options: Options) -> Result<(), Error> {
         .context(IoSnafu {
             operation: "bind local web listener",
         })?;
-    http::serve(listener, assets, state).await.context(IoSnafu {
-        operation: "serve local chat",
+    Ok(Prepared {
+        assets,
+        workbench: state,
+        listener,
     })
 }
