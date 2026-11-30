@@ -384,8 +384,7 @@ fn records(harness: &Harness) -> Vec<StreamRecord> {
 fn startup_loop_observation_needs_no_synthetic_message_or_source() {
     let plan = plan(
         json!({"version":"2026-10-03", "execution":{}, "dependencies":{},
-        "nodes":[{"id":"repeat", "kind":"loop.run", "config":{"max_iterations":2,
-            "variables":[{"name":"x", "type":"int"}], "body":{"version":"2026-10-03", "dependencies":{},
+        "nodes":[{"id":"repeat", "kind":"loop.run", "config":{"body":{"version":"2026-11-29", "repeat": {"max_iterations":2, "variables":[{"name":"x", "type":"int"}]}, "dependencies":{},
                 "nodes":[{"id":"copy", "kind":"builtin.identity", "inputs":{"input":{"$ref":"%loop.x"}}}]
             }}}], "outputs":[{"name":"value", "node":"repeat", "port":"x"}]}),
     );
@@ -663,7 +662,7 @@ fn task_failures_preserve_outcomes_and_raw_snapshots_need_no_telemetry() {
 fn loop_paths_and_iteration_details_keep_the_containing_message_identity() {
     let value = json!({"version":"2026-10-03", "execution":{}, "dependencies":{},
         "nodes":[
-            {"id":"repeat", "kind":"loop.run", "config":{"max_iterations":2, "variables":[{"name":"x", "type":"int"}], "body":{"version":"2026-10-03", "dependencies":{},
+            {"id":"repeat", "kind":"loop.run", "config":{"body":{"version":"2026-11-29", "repeat": {"max_iterations":2, "variables":[{"name":"x", "type":"int"}]}, "dependencies":{},
                 "nodes":[{"id":"copy", "kind":"builtin.identity", "inputs":{"input":{"$ref":"%loop.x"}}}]}},
             "inputs":{"x":{"$ref":"feed.item"}}},
             {"id":"collect", "kind":"builtin.batch", "config":{"max_items":1, "max_wait_ms":100}, "inputs":{"item":{"$ref":"repeat.x"}}},

@@ -83,7 +83,7 @@ pub use mf_runtime::{
     ASSIGN_KIND, CALL_KIND, CallConfig, ContextReference, ContextValue, ControlEdgeDefinition,
     DefinitionId, DefinitionParseError, EXIT_LOOP_KIND, EdgeDefinition, ExclusiveInputError,
     ExecutionContext, Flow, FlowConnection, FlowNode, FlowOutput, FlowOutputs, FlowSource, Inputs,
-    LOOP_KIND, LOOP_SOURCE_ID, LoopComparisonOperator, LoopConditionDefinition, LoopDefinition,
+    LOOP_KIND, LOOP_SOURCE_ID, LoopComparisonOperator, LoopConditionDefinition,
     LoopVariableDefinition, MAX_CALL_DEPTH, MAX_LOOP_DEPTH, MAX_LOOP_ITERATIONS,
     MAX_SCHEDULED_STEPS, NodeBuildError, NodeDefinition, NodeDependency, NodeExecutionError,
     NodeFactory, NodeId, NodeMetadata, NodePorts, NodeRegistration, NodeRegistry,

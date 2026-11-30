@@ -81,9 +81,9 @@ Host and target implementations must expose the same configured interface even i
 Initialization can still fail for an unavailable runtime resource; inspection returns the frozen interface without
 initializing executors. Dynamic in-memory callers derive their interfaces normally and require no manifest.
 
-`mfn-core` provides `workflow.call`. When the called Flow declares `repeat`, the compiler
-prepares its pass graph and the Call factory drives that frame until termination. No second
-node registration is needed. The old `loop.run` spelling is supported only in older Flow versions. `workflow.assign`, `loop.exit`, and `%loop` remain reserved
+`mfn-core` provides `loop.run`. Its only configuration field is the `body` Flow. Its factory uses
+the prepared body's `repeat` declaration to drive the passes. `workflow.call` has no repeat policy.
+`workflow.assign`, `loop.exit`, and `%loop` remain reserved
 engine kinds. Version `2026-11-13` adds a definition-level `variables` field for invocation-local
 state in finite callable Flows. The compiler injects the reserved `%root` source for it, so authors
 never write a declaration node. `workflow.assign` is the reserved engine kind that writes that state;
@@ -106,8 +106,7 @@ Use `NodeFactory::Plain` for a factory taking configuration and returning `Prepa
 Use `NodeFactory::Subgraph { scope, flow_parameters, plain, prepared }` for executable child fields.
 The `scope` declaration tells the compiler which frame a child executes in: `SubgraphScope::Loop`
 for a mutable Loop frame, `SubgraphScope::Iteration` for an immutable item frame,
-`SubgraphScope::Host` for a named host Flow, `SubgraphScope::Call` for a receiver that can also
-drive a Flow-declared repeat frame, and `None` for an ordinary child Flow value.
+`SubgraphScope::Host` for a named host Flow, and `None` for an ordinary child Flow value.
 The compiler derives `%loop`, `%iteration`, host selectors, and scope relationships from this
 declaration rather than matching provider kind strings.
 Its prepared factory takes `(id: &str, config: Value, children: BTreeMap<String, PreparedSubgraph>)`;
@@ -1200,7 +1199,7 @@ struct Config {
 //
 // In NodeRegistration, using the provider's plain and prepared factory functions:
 // factory: NodeFactory::Subgraph {
-//     scope: Some(SubgraphScope::Host), // or Call, Loop, Iteration, None
+//     scope: Some(SubgraphScope::Host), // or Loop, Iteration, None
 //     flow_parameters: Config::flow_parameters,
 //     plain,
 //     prepared,

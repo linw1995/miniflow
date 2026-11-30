@@ -221,14 +221,6 @@ impl WorkflowDefinitionVersion {
         self >= Self::V2026_11_11
     }
 
-    pub fn supports_loop_inputs(self) -> bool {
-        self >= Self::V2026_11_11
-    }
-
-    pub fn supports_loop_output_updates(self) -> bool {
-        self >= Self::V2026_11_13
-    }
-
     pub fn supports_workflow_variables(self) -> bool {
         self >= Self::V2026_11_13
     }
@@ -346,7 +338,7 @@ impl NodeDefinition {
 }
 
 pub const ASSIGN_KIND: &str = "workflow.assign";
-/// Loop declaration kind. `mfn-core` registers it and the compiler replaces it.
+/// The Loop provider executes the `repeat` contract of its body Flow.
 pub const LOOP_KIND: &str = "loop.run";
 /// Loop exit control. Reserved because it has no provider factory.
 pub const EXIT_LOOP_KIND: &str = "loop.exit";
@@ -356,21 +348,6 @@ pub const ROOT_SOURCE_ID: &str = "%root";
 pub const MAX_LOOP_ITERATIONS: u16 = mf_telemetry::MAX_LOOP_ITERATIONS;
 pub const MAX_LOOP_DEPTH: usize = mf_telemetry::MAX_LOOP_DEPTH;
 pub const MAX_SCHEDULED_STEPS: usize = mf_telemetry::MAX_SCHEDULED_STEPS;
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LoopDefinition {
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub stream_outputs: BTreeMap<String, OutputReferenceDefinition>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub inputs: BTreeMap<String, crate::ValueType>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_iterations: Option<u16>,
-    pub variables: Vec<LoopVariableDefinition>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub until: Option<LoopConditionDefinition>,
-    pub body: Box<WorkflowDefinition>,
-}
 
 /// The pass contract of a repeating Flow. The definition's own graph is the pass body.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

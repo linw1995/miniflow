@@ -86,9 +86,8 @@
     },
     {
       "id": "pages",
-      "kind": "workflow.call",
+      "kind": "loop.run",
       "config": {
-        "flow": "pages",
         "body": {
           "version": "2026-11-29",
           "repeat": {

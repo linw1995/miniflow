@@ -228,7 +228,7 @@ versions. A declared field accepts a local path, a built-in name, or an inline d
 This fragment assumes a provider registering `my-provider.dispatch` with `NodeFactory::Subgraph`
 and `Config::flow_parameters` extracting a `body: Flow` field; it is not a new core built-in. The
 receiver also declares a `scope` (`Some(SubgraphScope::Loop)`, `Some(SubgraphScope::Iteration)`,
-`Some(SubgraphScope::Host)`, `Some(SubgraphScope::Call)`, or `None`), and the compiler derives Loop frames, item frames, and
+`Some(SubgraphScope::Host)`, or `None`), and the compiler derives Loop frames, item frames, and
 host selectors from that declaration rather than from the kind string. Alternatively, use
 `"body": {"path": "./worker.json"}` or `"body": {"builtin": "my-provider.worker"}`. Relative paths
 belong to the source file that declares them. Providers decide their own input ports, selection,
@@ -851,7 +851,7 @@ The required `dependencies` object maps aliases to node packages. Aliases identi
 Each entry requires `package` and exactly one source: a crates.io `version`, a `git` URL with a full commit `rev`, or a local `path`. Features default to empty and default features are enabled. Unknown fields and incomplete or conflicting sources are rejected. The package names above are illustrative.
 
 Built-in nodes and subgraph declarations are provided by node packages. Include `mfn-core` for the
-Call that drives a repeating Flow; its assignment and exit controls are supplied by the engine. For example,
+Loop node that drives a repeating Flow; its assignment and exit controls are supplied by the engine. For example,
 [the CEL scalar Flow](../examples/cel-scalar.json) declares both packages it uses (these paths are
 relative to the definition in `examples/`):
 
@@ -897,6 +897,7 @@ Declare the package for each built-in kind you use. `mfn-core` provides the basi
 | `mfn-core` | `builtin.object` | Required `fields`: field names mapped to value types; may be empty | One required input per field | `value`: native map preserving field payloads and secrets |
 | `mfn-core` | `builtin.if_else` | Nonempty ordered `branches` | None; activated by execution prerequisites | One boolean activation output per branch, plus `else` |
 | `mfn-core` | [`builtin.assert`](#assertions) | Required structured `condition` and static failure `message` | None; reads explicit upstream outputs from context | None; false fails execution |
+| `mfn-core` | [`loop.run`](#structured-loop) | A `body` Flow declaring `repeat` | Read-only inputs and initial state | Final state and selected streams |
 | `mfn-core` | `builtin.iteration` | Body graph, mode, and item error policy | Required `items`: array or object | `results`: collected array |
 | `mfn-core` | [`builtin.batch`](#batch-collection) | Positive `max_items` and `max_wait_ms`; streaming mode | Required `item`: `T` | `items`: whole ordered `List(T)` batches |
 | `mfn-core` | [`workflow.call`](#reusable-flows) | A Flow selector and optional `body`, or a dynamic callable signature | Arguments of the selected Flow | Terminal and stream outputs of that Flow |
@@ -906,8 +907,6 @@ Declare the package for each built-in kind you use. `mfn-core` provides the basi
 | `mfn-llm` | [`builtin.llm`](#llm-configuration-and-conversation-values) | Model, endpoint, credential reference, generation parameters, deadline, and reply limit | Required `messages`; optional `tools` and `tool_results` | Current assistant `message`; required `text`, `outcome`, and `tool_calls`; optional `usage` and `finish_reason` |
 | `mfn-llm` | [`llm.model_info`](#read-only-model-discovery-and-metadata-lookup) | Model, endpoint, credential reference, deadline, and `capture_errors` | None | Required `status`, `model`, and `info`; optional `context_window`, `max_output_tokens`, and `error` |
 | `mfn-llm` | [`llm.list_models`](#read-only-model-discovery-and-metadata-lookup) | Endpoint, credential reference, deadline, and `capture_errors` | None | Required `status` and `models`; optional `error` |
-
-To repeat a Flow, declare [`repeat`](#structured-loop) on its definition. The caller does not need a dedicated Loop node.
 
 `mfn-core` registers `builtin.iteration` for explicit dependency selection. The compiler and runtime orchestrate its
 body because an ordinary node invocation does not schedule a subgraph. Body nodes can use other linked packages
@@ -1666,11 +1665,9 @@ The complete [counter example](../examples/loop-outputs.json) returns `{"count":
 starts `count` at zero, adds `step`, and tests the updated value after each pass. Running another
 pass neither adds a graph back edge nor recursively calls the Flow.
 
-The same definition can be inline, loaded from a file, or supplied by a built-in Flow. A static
-`workflow.call` drives its passes at that call site. Its inputs are the named read-only inputs and
-initial values of the variables; its terminal outputs are the final variables. A root repeating
-Flow needs no authored call: its startup arguments are qualified as `repeat.<name>`. A Flow passed
-as a callable value has that same startup interface. Include `mfn-core` for the Call implementation.
+Use `loop.run` to embed this Flow as a pass. Its only configuration field is `body`, which can be inline, a file, or a built-in Flow source. Its input ports are the read-only inputs and initial state; its terminal outputs are the final state.
+
+At the workflow root or in a callable Flow value, the compiler supplies the same `loop.run` node, named `repeat`. Startup arguments use `repeat.<name>`. A normal `workflow.call` invokes that Flow once with its usual qualified arguments; it never drives individual passes. Include `mfn-core` for the Loop provider.
 
 `repeat` requires a nonempty `variables` list and at least one of `until` or `max_iterations`.
 Read-only `inputs` are optional. Within the pass, read variables, inputs, and the zero-based
@@ -1695,9 +1692,8 @@ the caller. The Flow's `outputs` select end-of-pass updates by variable name.
     },
     {
       "id": "repeat",
-      "kind": "workflow.call",
+      "kind": "loop.run",
       "config": {
-        "flow": "repeat",
         "body": {
           "version": "2026-11-29",
           "repeat": {
@@ -1741,11 +1737,9 @@ file is saved under `examples/` in this checkout. The child declares its own cod
 select the final result after the Loop completes. With `params.step` set to `2`,
 the result is `{"count":4}`: the updated count is checked against `until` after each pass.
 
-Earlier schema versions retain the legacy `loop.run` kind. To migrate, change the caller to `workflow.call`,
-keep the body as its own Flow, and move the former Loop options onto that Flow under `repeat`. Set
-the effective version of the repeated Flow to `2026-11-29`; input bindings and output references keep their names.
+To migrate a Loop, keep the node and its input and output bindings. Move its state, termination, and stream declarations from the node configuration to the body Flow's `repeat` field. Set the body version to `2026-11-29`. Loop options in node configuration are not supported.
 
-Read-only inputs must be supplied to the call, as `step` is above, and are shared by every pass.
+Read-only inputs must be supplied to the Loop, as `step` is above, and are shared by every pass.
 The body reads them through `%loop`; they produce no Loop outputs, and neither `workflow.assign` nor `until` can target them. A variable's `initial` literal supplies its first value, makes that Loop
 input optional, and must match the declared type; an explicit input binding overrides the default.
 
@@ -1759,8 +1753,7 @@ For immediate writes within a pass, `workflow.assign` remains supported; the
 value. It takes one required `value` input and produces a `done` control output. A reached assignment
 overwrites its target variable; a skipped assignment leaves it unchanged. A later body step that
 must read the new value needs an explicit data or control dependency on the assignment.
-In version `2026-11-13`, `workflow.assign` supports the same immediate assignment contract inside a
-Loop and can also update [workflow variables](#workflow-variables) in a callable Flow.
+Outside a Loop, `workflow.assign` can update [workflow variables](#workflow-variables) in a callable Flow.
 
 `loop.exit` has no data ports; when activated by a control dependency, it ends the nearest
 Loop immediately and leaves the rest of that pass unvisited. A skipped exit has no effect.
@@ -1788,10 +1781,9 @@ conversation variables, parallel execution, and error-continue modes are separat
 ### End-of-pass variable updates
 
 Select terminal outputs by variable name to update state without an assignment node. The counter
-above selects `increment.next` as `count` in the repeated Flow's `outputs`. Legacy Loop bodies
-support the same mechanism starting with body definition version `2026-11-13`.
+above selects `increment.next` as `count` in the repeated Flow's `outputs`.
 
-The receiving Loop must declare each selected name as a mutable variable. After each complete successful
+Each selected name must be declared in `repeat.variables` on the body Flow. After each complete successful
 pass, all selected values are validated and applied together, before evaluating `until`. Body reads in that
 pass still see the current state, not these pending updates. Unselected variables retain their values.
 Use `optional: true` for a selection whose producer may be explicitly skipped; that also retains the

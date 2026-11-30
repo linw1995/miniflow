@@ -268,9 +268,7 @@ fn iteration_rejects_invalid_body_structure_and_result_ports() {
         "id": "inner_loop",
         "kind": "loop.run",
         "config": {
-            "max_iterations": 1,
-            "variables": [{"name": "value", "type": "int"}],
-            "body": {"version":"2026-09-26", "dependencies":{}, "nodes": [{"id": "assign", "kind": "workflow.assign", "config": {"variable": "value"}}]}
+            "body": {"version":"2026-11-29", "repeat": {"max_iterations": 1, "variables": [{"name": "value", "type": "int"}]}, "dependencies":{}, "nodes": [{"id": "assign", "kind": "workflow.assign", "config": {"variable": "value"}}]}
         }
     });
     let invalid_definition: WorkflowDefinition = serde_json::from_value(invalid).unwrap();

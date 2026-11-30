@@ -627,7 +627,7 @@ fn iteration_checks_all_self_contained_flow_fields_for_transitive_containers() {
         ["right"]["definition"] = json!({
         "version":"2026-10-28", "dependencies":{},
         "nodes":[{"id":"repeat", "kind":"loop.run", "config":{
-            "max_iterations":1, "variables":[{"name":"content", "type":"string"}], "body":{"version":"2026-10-28", "dependencies":{}, "nodes":[]}
+            "body":{"version":"2026-11-29", "repeat": {"max_iterations":1, "variables":[{"name":"content", "type":"string"}]}, "dependencies":{}, "nodes":[]}
         }}],
         "outputs":[{"name":"content", "node":"repeat", "port":"content"}]
     });

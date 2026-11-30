@@ -79,27 +79,23 @@ fn host(root: &Path) {
             json!([
                 {"id":"seed","kind":"builtin.constant","config":{"value":0}},
                 {"id":"repeat","kind":"loop.run","config":{
-                    "max_iterations":2,
-                    "variables":[{"name":"count","type":"int"}],
-                    "until":{"variable":"count","operator":"gte","value":3},
                     "body":{"path":"flows/loop-body.json"}
                 },"inputs":{"count":{"$ref":"seed.value"}}}
             ]),
             json!([{"name":"count","node":"repeat","port":"count"}]),
         ),
     );
-    write_json(
-        root,
-        "flows/loop-body.json",
-        graph(
-            json!([
-                {"id":"next","kind":"builtin.constant","config":{"value":3}},
-                {"id":"assign","kind":"workflow.assign","config":{"variable":"count"},
-                 "inputs":{"value":{"$ref":"next.value"}}}
-            ]),
-            json!([]),
-        ),
+    let mut pass = graph(
+        json!([
+            {"id":"next","kind":"builtin.constant","config":{"value":3}},
+            {"id":"assign","kind":"workflow.assign","config":{"variable":"count"},
+             "inputs":{"value":{"$ref":"next.value"}}}
+        ]),
+        json!([]),
     );
+    pass["version"] = json!("2026-11-29");
+    pass["repeat"] = json!({"max_iterations":2, "variables":[{"name":"count","type":"int"}], "until":{"variable":"count","operator":"gte","value":3}});
+    write_json(root, "flows/loop-body.json", pass);
     write_json(
         root,
         "iteration.json",

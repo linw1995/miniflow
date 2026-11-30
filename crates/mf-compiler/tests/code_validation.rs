@@ -212,8 +212,7 @@ fn loop_accumulation_accepts_collections_beyond_the_former_entry_limit() {
         "nodes":[
             {"id":"seed", "kind":"builtin.constant", "config":{"value":[]}},
             {"id":"repeat", "kind":"loop.run", "config":{
-                "max_iterations":5, "variables":[{"name":"items", "type":{"list":"object"}}],
-                "body":{"version":"2026-09-29", "dependencies":{},
+                "body":{"version":"2026-11-29", "repeat": {"max_iterations":5, "variables":[{"name":"items", "type":{"list":"object"}}]}, "dependencies":{},
                     "nodes":[
                         {"id":"chunk", "kind":"builtin.constant", "config":{"value":vec![json!({}); 4000]}},
                         {"id":"collect", "kind":"builtin.code", "config":{

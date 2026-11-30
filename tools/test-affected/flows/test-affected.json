@@ -929,9 +929,8 @@
     },
     {
       "id": "search",
-      "kind": "workflow.call",
+      "kind": "loop.run",
       "config": {
-        "flow": "search",
         "body": {
           "version": "2026-11-29",
           "repeat": {
@@ -1917,9 +1916,8 @@
     },
     {
       "id": "graph_search",
-      "kind": "workflow.call",
+      "kind": "loop.run",
       "config": {
-        "flow": "graph_search",
         "body": {
           "version": "2026-11-29",
           "repeat": {

@@ -22,9 +22,7 @@ fn definition(source: &str) -> Value {
         LOOP_SOURCE_ID => json!({
             "version":"2026-11-13",
             "nodes":[{"id":"scope", "kind":"loop.run", "config":{
-                "max_iterations":2,
-                "variables":[{"name":"count", "type":"int", "initial":17}],
-                "body":{"nodes":[assignment]}
+                "body":{ "version":"2026-11-29", "repeat": {"max_iterations":2, "variables":[{"name":"count", "type":"int", "initial":17}]},"nodes":[assignment]}
             }}],
             "outputs":[{"name":"value", "node":"scope", "port":"count"}]
         }),

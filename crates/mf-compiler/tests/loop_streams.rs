@@ -7,18 +7,14 @@ mod fixture;
 extern crate mfn_code as _;
 extern crate mfn_core as _;
 
-use mf_compiler::{
-    NodeRegistry, WorkflowDefinition, compile_definition, instantiate_compiled, instantiate_stream,
-};
+use mf_compiler::{NodeRegistry, compile_definition, instantiate_compiled, instantiate_stream};
 use mf_runtime::{StreamError, StreamOptions, WorkflowArguments};
 use serde_json::{Value, json};
 
 fn definition() -> Value {
     json!({"version":"2026-10-28","dependencies":{},
         "nodes":[{"id":"repeat","kind":"loop.run","config":{
-            "max_iterations":3,"variables":[{"name":"count","type":"usize"}],
-            "stream_outputs":{"increment":{"node":"step","port":"delta"}},
-            "body":{"version":"2026-10-28", "dependencies":{}, "nodes":[{"id":"step","kind":"fixture.task_stream","inputs":{"count":{"$ref":"%loop.count"}}}]}
+            "body":{"version":"2026-11-29", "repeat": {"max_iterations":3, "variables":[{"name":"count","type":"usize"}], "stream_outputs":{"increment":{"node":"step","port":"delta"}}}, "dependencies":{}, "nodes":[{"id":"step","kind":"fixture.task_stream","inputs":{"count":{"$ref":"%loop.count"}}}]}
         }}],
         "outputs":[{"name":"increment","node":"repeat","port":"increment"},{"name":"count","node":"repeat","port":"count"}]
     })
@@ -194,11 +190,11 @@ fn nested_loops_compose_stream_exports_without_replacing_loop_variables() {
     let inner = value["nodes"][0].clone();
     let mut inner = inner;
     inner["id"] = "inner".into();
-    inner["config"]["max_iterations"] = 2.into();
+    inner["config"]["body"]["repeat"]["max_iterations"] = 2.into();
     inner["inputs"] = json!({"count":{"$ref":"%loop.count"}});
-    value["nodes"][0]["config"]["max_iterations"] = 2.into();
+    value["nodes"][0]["config"]["body"]["repeat"]["max_iterations"] = 2.into();
     value["nodes"][0]["config"]["body"]["nodes"] = json!([inner]);
-    value["nodes"][0]["config"]["stream_outputs"] =
+    value["nodes"][0]["config"]["body"]["repeat"]["stream_outputs"] =
         json!({"increment":{"node":"inner","port":"increment"}});
     let instance = prepare(value).start_with_options(options()).unwrap();
     let mut increments = Vec::new();
@@ -253,7 +249,7 @@ fn stream_export_declarations_reject_old_versions_unknown_children_ports_and_col
     let registry = NodeRegistry::from_inventory().unwrap();
     let mut old = definition();
     old["version"] = "2026-10-25".into();
-    assert!(serde_json::from_value::<WorkflowDefinition>(old).is_err());
+    assert!(compile_definition(&serde_json::from_value(old).unwrap(), &registry).is_err());
     for exports in [
         json!({"increment":{"node":"missing","port":"delta"}}),
         json!({"increment":{"node":"step","port":"total"}}),
@@ -261,7 +257,7 @@ fn stream_export_declarations_reject_old_versions_unknown_children_ports_and_col
         json!({"":{"node":"step","port":"delta"}}),
     ] {
         let mut value = definition();
-        value["nodes"][0]["config"]["stream_outputs"] = exports;
+        value["nodes"][0]["config"]["body"]["repeat"]["stream_outputs"] = exports;
         assert!(compile_definition(&serde_json::from_value(value).unwrap(), &registry).is_err());
     }
 }
@@ -314,7 +310,7 @@ fn multiple_child_exports_preserve_sparse_packet_ownership() {
         .as_array_mut()
         .unwrap()
         .push(other);
-    value["nodes"][0]["config"]["stream_outputs"]["second"] =
+    value["nodes"][0]["config"]["body"]["repeat"]["stream_outputs"]["second"] =
         json!({"node":"other","port":"delta"});
     value["outputs"]
         .as_array_mut()
@@ -349,11 +345,13 @@ fn guarded_definition(enabled: bool, marker: &std::path::Path) -> Value {
     let mut value = definition();
     let mut step = value["nodes"][0]["config"]["body"]["nodes"][0].clone();
     step["config"] = json!({"marker":marker});
-    value["nodes"][0]["config"]["body"] = json!({"version":"2026-10-28", "dependencies":{}, "nodes":[
+    let body = &mut value["nodes"][0]["config"]["body"];
+    body["nodes"] = json!([
         {"id":"enabled","kind":"builtin.constant","config":{"value":enabled}},
         {"id":"gate","kind":"builtin.if_else","config":{"branches":[{"id":"pass","condition":{"source":{"output":"enabled.value","path":""},"operator":"eq","value":true}}]}},
         {"id":"ready","kind":"builtin.identity","inputs":{"input":{"$ref":"gate.pass"}}},step
-    ],"edges":[{"from_node":"enabled","from_output":"value","to_node":"gate"},{"from_node":"ready","to_node":"step"}]});
+    ]);
+    body["edges"] = json!([{"from_node":"enabled","from_output":"value","to_node":"gate"},{"from_node":"ready","to_node":"step"}]);
     value
 }
 
@@ -408,8 +406,6 @@ fn standalone_loop_streams_preserve_guards_delivery_and_frozen_contracts() {
         let root = tempfile::tempdir().unwrap();
         let marker = root.path().join("executed");
         let mut value = guarded_definition(enabled, &marker);
-        value["version"] = json!("2026-11-13");
-        value["nodes"][0]["config"]["body"]["version"] = json!("2026-11-13");
         value["nodes"][0]["config"]["body"]["outputs"] = json!([
             {"name":"count", "node":"step", "port":"total", "optional":true}
         ]);

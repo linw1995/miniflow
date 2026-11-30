@@ -358,7 +358,7 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
         "mfn-llm.tool-catalog"
     );
     let repeat = node("repeat");
-    assert_eq!(repeat["kind"], mf_runtime::CALL_KIND);
+    assert_eq!(repeat["kind"], mf_runtime::LOOP_KIND);
     let body = &repeat["config"]["body"];
     let shared_inputs = body["repeat"]["inputs"].as_object().unwrap();
     assert_eq!(shared_inputs.len(), 7);

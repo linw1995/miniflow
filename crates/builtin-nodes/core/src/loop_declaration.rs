@@ -22,26 +22,19 @@ pub const KIND: &str = mf_runtime::LOOP_KIND;
 #[serde(deny_unknown_fields)]
 struct Config {
     body: PreparedSubgraph,
-    #[serde(default)]
-    max_iterations: Option<u16>,
-    #[serde(default)]
-    inputs: BTreeMap<String, ValueType>,
-    variables: Vec<LoopVariableDefinition>,
-    #[serde(default)]
-    until: Option<LoopConditionDefinition>,
-    #[serde(default)]
-    stream_outputs: BTreeMap<String, mf_runtime::OutputReferenceDefinition>,
 }
 
 fn plain(_config: Value) -> Result<mf_runtime::PreparedNode, NodeBuildError> {
     mf_runtime::NodeInvalidSubgraphSnafu {
-        message: "workflow.loop requires a prepared `body` binding",
+        message: "loop.run requires a prepared `body` binding",
     }
     .fail()
 }
 
 #[derive(Debug, Snafu)]
 pub enum LoopBuildError {
+    #[snafu(display("Loop body must declare repeat on the Flow"))]
+    MissingRepeat,
     #[snafu(display("Loop stream names must be nonblank and distinct from variables and inputs"))]
     InvalidStreamName,
     #[snafu(display("Loop requires max_iterations or until"))]
@@ -106,7 +99,7 @@ struct LoopTypes {
     initial: BTreeMap<String, ValueRef>,
 }
 
-/// Validate the owning node's options against the prepared stream boundary.
+/// Validate the Flow's repeat policy against its prepared stream boundary.
 fn validate_options<'a>(
     max_iterations: Option<u16>,
     variables: &[LoopVariableDefinition],
@@ -232,39 +225,14 @@ fn factory(
     config: Value,
     bodies: BTreeMap<String, PreparedSubgraph>,
 ) -> Result<mf_runtime::PreparedNode, NodeBuildError> {
-    let Config {
-        body,
-        max_iterations,
-        inputs,
-        variables,
-        until,
-        stream_outputs,
-    } = Config::from_config(config, bodies)?;
-    prepare_repeat(
-        id,
-        mf_runtime::RepeatDefinition {
-            max_iterations,
-            inputs,
-            variables,
-            until,
-            stream_outputs,
-        },
-        body,
-    )
-}
-
-pub fn prepare_repeat(
-    id: &str,
-    repeat: mf_runtime::RepeatDefinition,
-    body: PreparedSubgraph,
-) -> Result<mf_runtime::PreparedNode, NodeBuildError> {
+    let Config { mut body } = Config::from_config(config, bodies)?;
     let mf_runtime::RepeatDefinition {
         max_iterations,
         inputs,
         variables,
         until,
         stream_outputs,
-    } = repeat;
+    } = *body.repeat.take().context(MissingRepeatSnafu)?;
     let types = validate_options(
         max_iterations,
         &variables,
@@ -374,18 +342,24 @@ mod tests {
         }
     }
 
-    fn config() -> Value {
-        json!({
-            "max_iterations": 1,
-            "variables": [{"name":"x", "type":"int"}],
-            "body": {"version":"2026-10-28", "dependencies":{}, "nodes":[]},
-        })
+    fn policy() -> Value {
+        json!({"max_iterations":1, "variables":[{"name":"x", "type":"int"}]})
     }
 
-    fn build_error(config: Value, body: PreparedSubgraph) -> NodeBuildError {
-        factory("repeat", config, BTreeMap::from([("body".into(), body)]))
-            .err()
-            .unwrap()
+    fn prepare(
+        policy: Value,
+        mut body: PreparedSubgraph,
+    ) -> Result<mf_runtime::PreparedNode, NodeBuildError> {
+        body.repeat = Some(serde_json::from_value(policy).unwrap());
+        factory(
+            "repeat",
+            json!({"body": {}}),
+            BTreeMap::from([("body".into(), body)]),
+        )
+    }
+
+    fn build_error(policy: Value, body: PreparedSubgraph) -> NodeBuildError {
+        prepare(policy, body).err().unwrap()
     }
 
     fn business_error(error: &NodeBuildError) -> &LoopBuildError {
@@ -481,12 +455,9 @@ mod tests {
                     relations.key = mapped.then_some(key);
                     body = body.with_relations(relations);
                 }
-                let node = mf_runtime::FlowNode::new(
-                    "repeat",
-                    factory("repeat", config(), BTreeMap::from([("body".into(), body)])).unwrap(),
-                )
-                .into_task()
-                .unwrap();
+                let node = mf_runtime::FlowNode::new("repeat", prepare(policy(), body).unwrap())
+                    .into_task()
+                    .unwrap();
                 let mut context = ExecutionContext::default();
                 context
                     .with_node("repeat".into(), |context| {
@@ -506,14 +477,7 @@ mod tests {
     #[test]
     fn loop_factory_checks_compiled_scope_bindings_before_execution() {
         let prepared = body().with_relations(body_relations("custom-input"));
-        assert!(
-            factory(
-                "repeat",
-                config(),
-                BTreeMap::from([("body".into(), prepared)]),
-            )
-            .is_ok()
-        );
+        assert!(prepare(policy(), prepared).is_ok());
         let mut invalid = vec![mf_runtime::GraphRelations::default()];
         for mismatch in 0..7 {
             let mut relations = body_relations("custom-input");
@@ -546,7 +510,7 @@ mod tests {
                 panic!("invalid scope bindings must be rejected before execution")
             })
             .with_relations(relations);
-            let error = build_error(config(), prepared);
+            let error = build_error(policy(), prepared);
             assert!(matches!(
                 business_error(&error),
                 LoopBuildError::InvalidScopeBindings
@@ -556,11 +520,7 @@ mod tests {
 
     #[test]
     fn loop_factory_rejects_missing_and_unexpected_body_handles() {
-        let config = json!({
-            "max_iterations": 1,
-            "variables": [{"name":"x", "type":"int"}],
-            "body": {"version":"2026-10-28", "dependencies":{}, "nodes":[]},
-        });
+        let config = json!({"body": {}});
         for bodies in [
             BTreeMap::new(),
             BTreeMap::from([("unexpected".into(), body())]),
@@ -572,20 +532,33 @@ mod tests {
 
     #[test]
     fn loop_factory_uses_prepared_boundary_not_raw_body() {
-        let mut config = config();
-        config["body"] = json!({"not": "a workflow", "outputs": ["poison"]});
-        assert!(factory("repeat", config, BTreeMap::from([("body".into(), body())])).is_ok());
+        let missing = factory(
+            "repeat",
+            json!({"body":{}}),
+            BTreeMap::from([("body".into(), body())]),
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(
+            business_error(&missing),
+            LoopBuildError::MissingRepeat
+        ));
+
+        let mut pass = body();
+        pass.repeat = Some(serde_json::from_value(policy()).unwrap());
+        let config = json!({"body":{"not":"a workflow","outputs":["poison"]}});
+        assert!(factory("repeat", config, BTreeMap::from([("body".into(), pass)])).is_ok());
 
         let mut empty = body();
         empty.nodes.clear();
-        let error = build_error(self::config(), empty);
+        let error = build_error(self::policy(), empty);
         assert!(matches!(business_error(&error), LoopBuildError::EmptyBody));
 
         let mut terminal = body();
         terminal
             .outputs
             .push(PortSpec::new("result", ValueType::Any, true));
-        let error = build_error(self::config(), terminal);
+        let error = build_error(self::policy(), terminal);
         assert!(matches!(
             business_error(&error),
             LoopBuildError::UnknownBodyOutput { .. }
@@ -599,7 +572,7 @@ mod tests {
             PortSpec::new("x", ValueType::Int64, true),
             PortSpec::new("x", ValueType::Int64, true),
         ];
-        let error = build_error(config(), duplicate);
+        let error = build_error(policy(), duplicate);
         assert!(matches!(
             business_error(&error),
             LoopBuildError::DuplicateBodyOutput { .. }
@@ -623,15 +596,11 @@ mod tests {
                 vec![PortSpec::new("x", ValueType::Any, required)],
                 move |_| Ok(outputs.clone()),
             );
-            let node = factory(
-                "repeat",
-                config(),
-                BTreeMap::from([("body".into(), prepared)]),
-            )
-            .unwrap()
-            .execution
-            .into_task_node()
-            .unwrap();
+            let node = prepare(policy(), prepared)
+                .unwrap()
+                .execution
+                .into_task_node()
+                .unwrap();
             let error = node
                 .execute(
                     Inputs::from([("x".into(), 0.into())]),
@@ -643,8 +612,8 @@ mod tests {
     }
 
     #[test]
-    fn loop_factory_preserves_typed_variable_sources_and_codec_errors() {
-        let mut config = config();
+    fn loop_factory_preserves_typed_variable_sources() {
+        let mut config = policy();
         config["variables"][0]["type"] = json!("not-a-type");
         let error = build_error(config, body());
         let business = business_error(&error);
@@ -661,18 +630,11 @@ mod tests {
                 .is_some()
         );
         assert!(variables.source().is_some());
-
-        let mut config = self::config();
-        config["max_iterations"] = json!("wrong JSON type");
-        assert!(matches!(
-            build_error(config, body()),
-            NodeBuildError::InvalidConfiguration { .. }
-        ));
     }
 
     #[test]
     fn condition_only_loop_does_not_start_another_pass_after_cancellation() {
-        let mut config = config();
+        let mut config = policy();
         config.as_object_mut().unwrap().remove("max_iterations");
         config["until"] = json!({"variable":"x", "operator":"eq", "value":1});
         let prepared = PreparedSubgraph::new(body().nodes, Vec::new(), |state| {
@@ -684,15 +646,11 @@ mod tests {
                 });
             Ok(Outputs::new())
         });
-        let node = factory(
-            "repeat",
-            config,
-            BTreeMap::from([("body".into(), prepared)]),
-        )
-        .unwrap()
-        .execution
-        .into_task_node()
-        .unwrap();
+        let node = prepare(config, prepared)
+            .unwrap()
+            .execution
+            .into_task_node()
+            .unwrap();
         let error = node
             .execute(
                 Inputs::from([("x".into(), 0.into())]),
@@ -707,7 +665,7 @@ mod tests {
 
     #[test]
     fn loop_factory_enforces_maximum_variables_and_stream_names() {
-        let mut missing_termination = config();
+        let mut missing_termination = policy();
         missing_termination
             .as_object_mut()
             .unwrap()
@@ -718,7 +676,7 @@ mod tests {
             LoopBuildError::MissingTermination
         ));
         for maximum in [0, mf_runtime::MAX_LOOP_ITERATIONS + 1] {
-            let mut config = config();
+            let mut config = policy();
             config["max_iterations"] = json!(maximum);
             let error = build_error(config, body());
             assert!(matches!(
@@ -732,7 +690,7 @@ mod tests {
             json!([{"name":"index", "type":"int"}]),
             json!([{"name":"x", "type":"int"}, {"name":"x", "type":"int"}]),
         ] {
-            let mut config = config();
+            let mut config = policy();
             config["variables"] = variables;
             let error = build_error(config, body());
             assert!(matches!(
@@ -745,13 +703,13 @@ mod tests {
             prepared
                 .stream_outputs
                 .push(PortSpec::owned(name, ValueType::Any, true));
-            let error = build_error(config(), prepared);
+            let error = build_error(policy(), prepared);
             assert!(matches!(
                 business_error(&error),
                 LoopBuildError::InvalidStreamName
             ));
 
-            let mut config = config();
+            let mut config = policy();
             config["stream_outputs"] = json!({(name): {"node":"identity", "port":"value"}});
             let error = build_error(config, body());
             assert!(matches!(
@@ -810,7 +768,7 @@ mod tests {
                 "literal",
             ),
         ] {
-            let mut config = config();
+            let mut config = policy();
             config["variables"][0]["type"] = descriptor;
             config["until"] = condition;
             let error = build_error(config, body());
@@ -835,21 +793,17 @@ mod tests {
             (json!({"nullable": "int"}), json!(0)),
             (json!("any"), json!(true)),
         ] {
-            let mut config = config();
+            let mut config = policy();
             config["variables"][0]["type"] = descriptor;
             config["until"] = json!({"variable":"x", "operator":"eq", "value":value});
-            assert!(factory("repeat", config, BTreeMap::from([("body".into(), body())])).is_ok());
+            assert!(prepare(config, body()).is_ok());
         }
     }
 
     #[test]
     fn registers_loop_factory_and_requires_a_prepared_body_and_valid_config() {
         let registration = NodeRegistry::from_inventory().unwrap().get(KIND).unwrap();
-        let config = json!({
-            "body": {"version":"2026-10-28", "dependencies":{}, "nodes":[]},
-            "max_iterations": {"nodes": []}, "variables": {"nodes": []},
-            "until": {"nodes": []}, "stream_outputs": {"nodes": []},
-        });
+        let config = json!({"body":{"nodes":[]}, "ignored":{"nodes":[]}});
         assert_eq!(
             registration.flow_parameters(&config),
             BTreeMap::from([("body".into(), config["body"].clone())])
@@ -863,18 +817,16 @@ mod tests {
                 .is_err()
         );
         assert!(registration.instantiate(json!({})).is_err());
-        let config = json!({
-            "max_iterations":1,
-            "variables":[{"name":"x", "type":"int"}],
-            "body": {"version":"2026-10-28", "dependencies":{}, "nodes":[]}
-        });
+        let config = json!({"body":{}});
         let mut invalid = config.clone();
-        invalid["unexpected"] = json!(true);
+        invalid["max_iterations"] = json!(2);
         for (config, valid) in [(config, true), (invalid, false)] {
+            let mut pass = body();
+            pass.repeat = Some(serde_json::from_value(policy()).unwrap());
             let prepared = registration.instantiate_subgraphs(
                 "repeat",
                 config,
-                BTreeMap::from([("body".into(), body())]),
+                BTreeMap::from([("body".into(), pass)]),
             );
             assert_eq!(prepared.is_ok(), valid);
         }

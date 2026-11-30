@@ -393,8 +393,8 @@ fn saved_loop_preparation_and_codegen_use_the_compiled_child_not_its_raw_copy() 
         "version": "2026-10-28", "dependencies": {}, "nodes": [
             {"id":"seed", "kind":"builtin.constant", "config":{"value":0}}, {
             "id": "repeat", "kind": "loop.run", "inputs":{"count":{"$ref":"seed.value"}}, "config": {
-                "max_iterations": 1, "variables": [{"name":"count","type":"int"}], "body": {
-                    "version": "2026-10-28", "dependencies": {}, "nodes": [{
+                "body": {
+                    "version": "2026-11-29", "repeat": {"max_iterations": 1, "variables": [{"name":"count","type":"int"}]}, "dependencies": {}, "nodes": [{
                         "id": "step", "kind": "builtin.constant", "config": {"value": 42}
                     }]
                 }

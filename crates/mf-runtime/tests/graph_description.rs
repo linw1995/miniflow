@@ -309,7 +309,7 @@ fn loop_manifest() -> GraphFixture {
     let mut root = graph(
         json!({
             "version": "2026-09-29", "dependencies": {},
-            "nodes": [{"id": "repeat", "kind": "loop.run", "config": {"body": "opaque", "max_iterations": 1}}]
+            "nodes": [{"id": "repeat", "kind": "loop.run", "config": {"body": "opaque"}}]
         }),
         &["repeat"],
     );

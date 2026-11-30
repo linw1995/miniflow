@@ -155,8 +155,7 @@ mod contract_drift {
         );
         for node in [
             json!({"id": "owner", "kind": "workflow.call", "config": {"flow": "child", "body": body}}),
-            json!({"id": "owner", "kind": "loop.run", "config": {"max_iterations": 1,
-                "variables": [{"name": "count", "type": "int"}], "body": {"version":"2026-10-28", "dependencies":{}, "nodes": [child]}}}),
+            json!({"id": "owner", "kind": "loop.run", "config": {"body": {"version":"2026-11-29", "repeat": {"max_iterations": 1, "variables": [{"name": "count", "type": "int"}]}, "dependencies":{}, "nodes": [child]}}}),
             json!({"id": "owner", "kind": "builtin.iteration", "config": {"body": {"version":"2026-10-28", "dependencies":{},
                 "nodes": [child], "outputs": [{"name":"result", "node": "child", "port": "count"}]}}}),
         ] {

@@ -61,7 +61,7 @@ pub use definition::{
     ASSIGN_KIND, CALL_KIND, CallConfig, ClusterDefinition, ControlEdgeDefinition, DefinitionId,
     DefinitionParseError, EXIT_LOOP_KIND, EdgeDefinition, ExclusiveInputError, FlowParameterError,
     FlowSource, LOOP_KIND, LOOP_SOURCE_ID, LoopComparisonOperator, LoopConditionDefinition,
-    LoopDefinition, LoopVariableDefinition, MAX_CALL_DEPTH, MAX_LOOP_DEPTH, MAX_LOOP_ITERATIONS,
+    LoopVariableDefinition, MAX_CALL_DEPTH, MAX_LOOP_DEPTH, MAX_LOOP_ITERATIONS,
     MAX_SCHEDULED_STEPS, NodeDefinition, NodeDependency, NodeDependencyError, OrderEdgeDefinition,
     OutputReferenceDefinition, ROOT_SOURCE_ID, RepeatDefinition, WorkflowDefinition,
     WorkflowDefinitionVersion, WorkflowOutputDefinition, WorkflowVariableDefinition,

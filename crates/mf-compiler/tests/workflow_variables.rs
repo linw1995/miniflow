@@ -370,8 +370,7 @@ fn nested() -> Value {
     value["nodes"].as_array_mut().unwrap().extend([
         json!({"id": "child", "kind": "workflow.call", "config": {"flow": "local-child", "body": definition()}}),
         json!({"id": "repeat", "kind": "loop.run", "config": {
-            "variables": [{"name": "count", "type": "int", "initial": 10}], "max_iterations": 2,
-            "body": {"nodes": [
+            "body": { "version":"2026-11-29", "repeat": {"variables": [{"name": "count", "type": "int", "initial": 10}], "max_iterations": 2},"nodes": [
                 {"id":"inc", "kind":"builtin.code", "config": {"language":"cel", "inputs":{"count":"int"}, "code":{"next":"count + 1"}},
                  "inputs":{"count":{"$ref":"%loop.count"}}},
                 {"id":"save", "kind":"workflow.assign", "config":{"variable":"count"}, "inputs":{"value":{"$ref":"inc.next"}}}

@@ -102,9 +102,8 @@
     },
     {
       "id": "folders",
-      "kind": "workflow.call",
+      "kind": "loop.run",
       "config": {
-        "flow": "folders",
         "body": {
           "version": "2026-11-29",
           "repeat": {

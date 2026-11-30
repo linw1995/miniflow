@@ -1447,8 +1447,6 @@ pub trait NodeConfig: Sized {
 /// kind strings. The compiler derives scope relationships from this declaration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubgraphScope {
-    /// A named Flow call that can drive a pass frame declared by its child.
-    Call,
     /// A named host Flow selected by the receiving provider; no enclosing frame.
     Host,
     /// A mutable Loop frame supplied through `%loop`.

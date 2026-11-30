@@ -65,7 +65,7 @@ mod tests {
             .iter()
             .find(|node| node.id.as_str() == "repeat")
             .unwrap();
-        assert_eq!(repeat.kind, mf_runtime::CALL_KIND);
+        assert_eq!(repeat.kind, mf_runtime::LOOP_KIND);
         let policy = &repeat.config["body"]["repeat"];
         assert!(policy.get("max_iterations").is_none());
         let loop_inputs = policy["inputs"].as_object().unwrap();
@@ -122,12 +122,6 @@ mod tests {
                     && output.node.as_str() == "repeat"
                     && output.port == "tool_output"
                     && output.optional)
-        );
-        assert!(
-            definition
-                .nodes
-                .iter()
-                .all(|node| node.kind != mf_runtime::LOOP_KIND)
         );
     }
 

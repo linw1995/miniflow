@@ -45,9 +45,8 @@
     },
     {
       "id": "repeat",
-      "kind": "workflow.call",
+      "kind": "loop.run",
       "config": {
-        "flow": "repeat",
         "body": {
           "version": "2026-11-29",
           "repeat": {

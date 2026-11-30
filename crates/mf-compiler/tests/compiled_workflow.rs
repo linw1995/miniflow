@@ -426,11 +426,16 @@ fn saved_container_frames_require_known_instruction_endpoints_and_distinct_bindi
         authored.nodes.truncate(1);
         authored.nodes[0].id = "container".into();
         authored.nodes[0].kind = kind.to_owned();
-        authored.nodes[0].config = if kind == mf_runtime::LOOP_KIND {
-            json!({"max_iterations": 1, "variables": [{"name": "count", "type": "int"}]})
-        } else {
-            json!({})
-        };
+        authored.nodes[0].config = json!({});
+        if kind == mf_runtime::LOOP_KIND {
+            body.version = mf_runtime::WorkflowDefinitionVersion::CURRENT;
+            body.repeat = Some(
+                serde_json::from_value(
+                    json!({"max_iterations":1,"variables":[{"name":"count","type":"int"}]}),
+                )
+                .unwrap(),
+            );
+        }
         authored.nodes[0].set_node_flow("body", body).unwrap();
         let registry = NodeRegistry::from_inventory().unwrap();
         let plan = mf_compiler::plan_resolved_definition(&authored, &registry).unwrap();
@@ -518,9 +523,12 @@ fn saved_container_frames_require_known_instruction_endpoints_and_distinct_bindi
                 .clone();
             for _ in 0..=mf_telemetry::MAX_SCOPE_DEPTH {
                 let mut parent = template.definition.clone();
+                parent.version = mf_runtime::WorkflowDefinitionVersion::CURRENT;
+                parent.repeat.clone_from(&inline.repeat);
                 parent.nodes[0].set_node_flow("body", inline).unwrap();
                 inline = parent;
             }
+            inline.repeat = None;
             let registry = NodeRegistry::from_inventory().unwrap();
             let mut error = mf_compiler::plan_resolved_definition(&inline, &registry).unwrap_err();
             for _ in 0..=mf_telemetry::MAX_SCOPE_DEPTH {
@@ -681,10 +689,16 @@ fn mixed_actual_frames_reach_the_combined_scope_limit_without_exhausting_other_b
     let mut body = definition();
     body.version = mf_compiler::WorkflowDefinitionVersion::V2026_10_28;
     body.outputs.clear();
+    body.version = mf_runtime::WorkflowDefinitionVersion::CURRENT;
+    body.repeat = Some(
+        serde_json::from_value(
+            json!({"max_iterations":1,"variables":[{"name":"count","type":"int"}]}),
+        )
+        .unwrap(),
+    );
     let authored: WorkflowDefinition = serde_json::from_value(json!({
         "version": "2026-10-28", "dependencies": {},
         "nodes": [{"id": "container", "kind": mf_runtime::LOOP_KIND, "config": {
-            "max_iterations": 1, "variables": [{"name": "count", "type": "int"}],
             "body": body
         }}]
     }))

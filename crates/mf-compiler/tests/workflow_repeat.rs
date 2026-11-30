@@ -26,7 +26,7 @@ fn pass() -> Value {
 fn registry() -> NodeRegistry {
     let inventory = NodeRegistry::from_inventory().unwrap();
     let mut registry = NodeRegistry::default();
-    for kind in ["workflow.call", "builtin.code", "builtin.constant"] {
+    for kind in [mf_runtime::LOOP_KIND, "builtin.code", "builtin.constant"] {
         registry.register(inventory.get(kind).unwrap()).unwrap();
     }
     registry
@@ -40,7 +40,7 @@ fn run(flow: &mf_runtime::Flow, args: Value) -> Value {
 }
 
 #[test]
-fn root_and_named_flow_drive_the_same_pass_without_a_loop_provider_or_recursion() {
+fn root_and_named_flows_use_the_loop_provider_without_recursive_calls() {
     let registry = registry();
     let definition: WorkflowDefinition = serde_json::from_value(pass()).unwrap();
     assert_eq!(json!(definition), {
@@ -70,15 +70,25 @@ fn root_and_named_flow_drive_the_same_pass_without_a_loop_provider_or_recursion(
         .to_string(),
     )
     .unwrap();
+    let mut registry = registry;
+    registry
+        .register(
+            NodeRegistry::from_inventory()
+                .unwrap()
+                .get("workflow.call")
+                .unwrap(),
+        )
+        .unwrap();
     let resolved = load_workflow_with_registry(&entry, &registry).unwrap();
     let plan = plan_resolved_workflow(&resolved).unwrap();
     let body = &plan.graph.children[&"walk".into()]["body"];
-    assert!(body.children.is_empty(), "a direct call needs no wrapper");
-    assert!(body.relations.scope.as_ref().unwrap().is_stateful());
+    assert!(body.relations.is_callable());
+    let pass = &body.children[&"repeat".into()]["body"];
+    assert!(pass.relations.scope.as_ref().unwrap().is_stateful());
     assert_eq!(
         run(
             &instantiate_compiled(&plan, &registry).unwrap(),
-            json!({"walk.step":1})
+            json!({"walk.repeat.step":1})
         ),
         json!({"total":48})
     );
@@ -86,7 +96,7 @@ fn root_and_named_flow_drive_the_same_pass_without_a_loop_provider_or_recursion(
 
 #[test]
 fn repeating_flow_values_are_independent_callable_capabilities() {
-    let registry = registry();
+    let registry = NodeRegistry::from_inventory().unwrap();
     let definition = serde_json::from_value(json!({
         "version":"2026-11-29", "nodes":[
             {"id":"counter","kind":"builtin.constant","config":{"type":"flow","value":pass()}},
@@ -107,11 +117,51 @@ fn repeating_flow_values_are_independent_callable_capabilities() {
 }
 
 #[test]
+fn only_a_repeating_flow_can_be_a_loop_body() {
+    let definition = serde_json::from_value(json!({"version":"2026-11-29", "nodes":[
+        {"id":"walk", "kind":"loop.run", "config":{"body":{"nodes":[]}}}
+    ]}))
+    .unwrap();
+    let error = compile_definition(&definition, &registry()).unwrap_err();
+    assert!(
+        error.to_string().contains("Loop body must declare repeat"),
+        "{error}"
+    );
+}
+
+#[test]
+fn frozen_passes_cannot_add_undeclared_streams() {
+    let registry = registry();
+    let mut plan = compile_definition(&serde_json::from_value(pass()).unwrap(), &registry).unwrap();
+    let body = plan
+        .graph
+        .children
+        .get_mut(&"repeat".into())
+        .unwrap()
+        .get_mut("body")
+        .unwrap();
+    body.relations.streams.insert(
+        "unexpected".into(),
+        mf_runtime::OutputReferenceDefinition {
+            node: "advance".into(),
+            port: "next".into(),
+        },
+    );
+    let error = instantiate_compiled(&plan, &registry).err().unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("compiled pass frame and stream selections"),
+        "{error}"
+    );
+}
+
+#[test]
 fn a_repeat_cannot_hide_another_frame_inside_an_item_scope() {
     let definition = serde_json::from_value(json!({"version":"2026-11-29", "nodes":[
         {"id":"each", "kind":"builtin.iteration", "config":{"body":{
             "nodes":[{"id":"walk", "kind":"workflow.call", "config":{"flow":"walk", "body":pass()},
-                      "inputs":{"step":{"$ref":"%iteration.item"}}}],
+                      "inputs":{"repeat.step":{"$ref":"%iteration.item"}}}],
             "outputs":[{"name":"result", "node":"walk", "port":"count"}]
         }}}
     ]}))
@@ -134,15 +184,6 @@ fn repeat_is_versioned_and_only_interpreted_on_a_flow() {
             .to_string()
             .contains("Flow repeat requires")
     );
-    let mut node = json!({"version":"2026-11-29","nodes":[{"id":"legacy","kind":"loop.run"}]});
-    assert!(
-        serde_json::from_value::<WorkflowDefinition>(node.clone())
-            .unwrap_err()
-            .to_string()
-            .contains("declare repeat on the Flow")
-    );
-    node["version"] = json!("2026-11-28");
-    assert!(serde_json::from_value::<WorkflowDefinition>(node).is_ok());
     for invalid in [
         Value::Null,
         json!({"max_iterations":2}),
