@@ -4698,6 +4698,7 @@ dependencies = [
  "js-sys",
  "mf-web-protocol",
  "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]

@@ -20,3 +20,4 @@ gloo-net = { workspace = true, features = ["http", "json"] }
 gloo-timers = { workspace = true, features = ["futures"] }
 wasm-bindgen.workspace = true
 js-sys.workspace = true
+web-sys = { workspace = true, features = ["Url", "Window"] }

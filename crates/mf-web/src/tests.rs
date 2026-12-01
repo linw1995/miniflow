@@ -1,8 +1,8 @@
 use super::{http, workbench::Workbench};
 use diesel::{Connection, SqliteConnection, connection::SimpleConnection};
 use mf_chat::{
-    ChatError, ChatHost, ConversationBackend, ConversationInputs, ConversationResult, HostConfig,
-    Invocation, WorkflowProfile,
+    ChatDatabase, ChatError, ChatHost, ConversationBackend, ConversationInputs, ConversationResult,
+    HostConfig, Invocation, WorkflowProfile,
 };
 use mf_web_protocol::{Action, Phase, Reply, Request, Snapshot, Speaker};
 use std::{
@@ -14,12 +14,26 @@ use std::{
     time::{Duration, Instant},
 };
 
+struct FixedReply;
+
+impl ConversationBackend for FixedReply {
+    fn invoke(
+        &self,
+        _: &Invocation,
+        _: ConversationInputs,
+        _: &mut mf_runtime::ExecutionContext,
+        _: Option<&mut dyn FnMut(mf_chat::PreviewDelta) -> Result<(), ChatError>>,
+        _: Option<&mf_telemetry::observation::Observer>,
+    ) -> Result<ConversationResult, ChatError> {
+        Ok(ConversationResult::assistant("**Saved reply**"))
+    }
+}
+
 fn open(path: &Path) -> Workbench {
-    let flow = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/chat-echo-flow.json");
-    let profile = WorkflowProfile::from_path("default", &flow, Default::default()).unwrap();
+    let profile = WorkflowProfile::with_backend("default", Arc::new(FixedReply)).unwrap();
     Workbench::new(
         ChatHost::open(path, HostConfig::new(profile)).unwrap(),
-        "echo".into(),
+        "workbench".into(),
         "default".into(),
     )
 }
@@ -53,7 +67,7 @@ fn settled(w: &mut Workbench) -> Box<Snapshot> {
 }
 
 #[test]
-fn echo_commits_once_and_reopens_without_reexecution() {
+fn reply_commits_once_and_reopens_without_reexecution() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("chat.sqlite");
     let mut w = open(&path);
@@ -78,7 +92,8 @@ fn echo_commits_once_and_reopens_without_reexecution() {
     assert_eq!(done.phase, Phase::Succeeded, "{:?}", done.detail);
     let history = done.history.unwrap();
     assert_eq!(history.items.len(), 2);
-    assert_eq!(history.items[1].text, "Echo: hello\nEly");
+    assert_eq!(history.items[0].text, "hello\nEly");
+    assert_eq!(history.items[1].text, "**Saved reply**");
     assert!(state(&mut w, Some(done.history_version)).history.is_none());
     let id = done.session.unwrap().id;
     drop(w);
@@ -130,7 +145,7 @@ impl ConversationBackend for Gated {
             preview(
                 mf_chat::TextDelta {
                     model_call_id: "preview".into(),
-                    text: "partial".into(),
+                    text: format!("**{}**", request.prompt()?),
                 }
                 .into(),
             )?;
@@ -190,6 +205,20 @@ fn call(calls: &Receiver<Call>, expected: &str) -> Sender<ConversationResult> {
     call.finish
 }
 
+fn live_preview(w: &mut Workbench, prompt: &str) -> Box<Snapshot> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let expected = format!("**{prompt}**");
+    loop {
+        let s = state(w, None);
+        assert_eq!(s.phase, Phase::Running);
+        if s.submission.as_deref() == Some(prompt) && s.preview == expected {
+            return s;
+        }
+        assert!(Instant::now() < deadline, "no preview for {prompt}: {s:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn queues_are_independent_and_only_commit_releases_a_followup() {
     let dir = tempfile::tempdir().unwrap();
@@ -197,6 +226,13 @@ fn queues_are_independent_and_only_commit_releases_a_followup() {
     let first = apply(&mut w, Action::Send { text: "one".into() });
     let finish = call(&calls, "one");
     assert!(first.can_steer);
+    assert!(
+        live_preview(&mut w, "one")
+            .history
+            .unwrap()
+            .items
+            .is_empty()
+    );
     apply(&mut w, Action::Queue { text: "two".into() });
     apply(
         &mut w,
@@ -221,7 +257,13 @@ fn queues_are_independent_and_only_commit_releases_a_followup() {
     finish
         .send(ConversationResult::assistant("one saved"))
         .unwrap();
-    call(&calls, "two")
+    let finish = call(&calls, "two");
+    let next = live_preview(&mut w, "two");
+    assert_ne!(next.turn, first.turn);
+    let items = next.history.unwrap().items;
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[1].text, "one saved");
+    finish
         .send(ConversationResult::assistant("two saved"))
         .unwrap();
     let s = settled(&mut w);
@@ -229,6 +271,8 @@ fn queues_are_independent_and_only_commit_releases_a_followup() {
     let history = s.history.unwrap();
     assert_eq!(history.items.len(), 4);
     assert!(matches!(history.items[2].speaker, Speaker::Queued));
+    assert_eq!(history.items[3].text, "two saved");
+    assert!(s.preview.is_empty());
 }
 
 #[test]
@@ -281,9 +325,9 @@ fn stopped_turn_returns_input_and_retry_runs_a_new_turn() {
         );
         let retry = apply(&mut w, Action::Retry);
         assert_ne!(retry.turn, first.turn);
-        call(&calls, "question")
-            .send(ConversationResult::assistant("done"))
-            .unwrap();
+        let finish = call(&calls, "question");
+        assert_eq!(live_preview(&mut w, "question").turn, retry.turn);
+        finish.send(ConversationResult::assistant("done")).unwrap();
         assert_eq!(settled(&mut w).phase, Phase::Succeeded);
         assert!(calls.try_recv().is_err());
     }
@@ -518,19 +562,11 @@ fn actions_are_rejected_outside_their_phase() {
 fn sessions_are_scoped_to_the_profile() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("chat.sqlite");
-    let flow = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/chat-echo-flow.json");
-    let profile = || WorkflowProfile::from_path("default", &flow, Default::default()).unwrap();
-    let host = ChatHost::open(&path, HostConfig::new(profile())).unwrap();
-    let foreign = host
-        .database()
+    let foreign = ChatDatabase::open(&path)
+        .unwrap()
         .create_provisional_session("other", None, "foreign".into())
         .unwrap();
-    drop(host);
-    let mut w = Workbench::new(
-        ChatHost::open(&path, HostConfig::new(profile())).unwrap(),
-        "echo".into(),
-        "default".into(),
-    );
+    let mut w = open(&path);
     let sent = apply(
         &mut w,
         Action::Send {
@@ -561,10 +597,7 @@ fn sessions_are_scoped_to_the_profile() {
 fn switch_rejects_unknown_archived_and_foreign_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("chat.sqlite");
-    let flow = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/chat-echo-flow.json");
-    let profile = || WorkflowProfile::from_path("default", &flow, Default::default()).unwrap();
-    let host = ChatHost::open(&path, HostConfig::new(profile())).unwrap();
-    let database = host.database();
+    let database = ChatDatabase::open(&path).unwrap();
     let foreign = database
         .create_provisional_session("other", None, "foreign".into())
         .unwrap();
@@ -572,12 +605,8 @@ fn switch_rejects_unknown_archived_and_foreign_sessions() {
         .create_provisional_session("default", None, "archived".into())
         .unwrap();
     database.archive_session(&archived.id).unwrap();
-    drop(host);
-    let mut w = Workbench::new(
-        ChatHost::open(&path, HostConfig::new(profile())).unwrap(),
-        "echo".into(),
-        "default".into(),
-    );
+    drop(database);
+    let mut w = open(&path);
     for id in [foreign.id, archived.id, "missing".into()] {
         let revision = state(&mut w, None).revision;
         assert!(
@@ -694,14 +723,10 @@ async fn loopback_rejects_malformed_and_oversized_requests_and_serves_packaged_s
 fn history_maps_system_and_tool_rows_with_model_calls() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("chat.sqlite");
-    let flow = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/chat-echo-flow.json");
-    let profile = || WorkflowProfile::from_path("default", &flow, Default::default()).unwrap();
-    let host = ChatHost::open(&path, HostConfig::new(profile())).unwrap();
-    let preset = host
-        .database()
+    let preset = ChatDatabase::open(&path)
+        .unwrap()
         .create_provisional_session("default", Some("instructions".into()), "preset".into())
         .unwrap();
-    drop(host);
     let (tx, calls) = mpsc::channel();
     let mut config =
         HostConfig::new(WorkflowProfile::with_backend("default", Arc::new(Gated(tx))).unwrap());

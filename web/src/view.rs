@@ -7,10 +7,11 @@ use ely_gpui_component::{
     agent::ToolCallCard,
     buttons::{Button, IconButton},
     chat::{
-        MessageAvatar, MessageBubble, MessageFooter, MessageHeader, PromptInput, Role, StepState,
-        StreamingText, SuggestionChips, WelcomeScreen,
+        CodeBlock, MessageAvatar, MessageBubble, MessageFooter, MessageHeader, PromptInput, Role,
+        StepState, StreamingCursor, SuggestionChips, WelcomeScreen,
     },
     data_display::{Badge, Tone},
+    documents::MarkdownRenderer,
     feedback::Alert,
     layout::Page,
     navigation::{Command, CommandPalette},
@@ -24,6 +25,32 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 use mf_web_protocol::{Action, Phase, Row, Speaker};
+
+fn assistant_markdown(id: String, source: String) -> MarkdownRenderer {
+    // The live snapshot is already a growing prefix. Use the same renderer and link policy
+    // as history; Ely's StreamingMarkdown does not expose its link handler.
+    MarkdownRenderer::new(id, source)
+        .code(|id, language, text| {
+            let block = CodeBlock::new(id, text);
+            match language {
+                Some(language) => block.language(language),
+                None => block,
+            }
+            .into_any_element()
+        })
+        .on_link(|link, _, _| {
+            if let Ok(url) = web_sys::Url::new(link)
+                && matches!(url.protocol().as_str(), "http:" | "https:")
+                && let Some(window) = web_sys::window()
+            {
+                let _ = window.open_with_url_and_target_and_features(
+                    &url.href(),
+                    "_blank",
+                    "noopener,noreferrer",
+                );
+            }
+        })
+}
 
 impl Workbench {
     fn icon(
@@ -105,7 +132,14 @@ impl Workbench {
             ));
         }
         if !row.text.is_empty() {
-            bubble = bubble.child(row.text.clone());
+            bubble = if role == Role::Assistant {
+                bubble.child(assistant_markdown(
+                    format!("body-{}", row.id),
+                    row.text.clone(),
+                ))
+            } else {
+                bubble.child(row.text.clone())
+            };
         }
         for call in &row.calls {
             let result = self.history.items.iter().find(|r| {
@@ -170,15 +204,15 @@ impl Workbench {
                             _ => "Assistant",
                         },
                     ));
-                live = if s.preview.is_empty() {
-                    live.child("Waiting for the workflow...")
-                } else {
-                    live.child(StreamingText::new(
-                        "preview",
+                if !s.preview.is_empty() {
+                    live = live.child(assistant_markdown(
+                        format!("preview-{}", s.turn.as_deref().unwrap_or_default()),
                         s.preview.clone(),
-                        phase.running(),
-                    ))
-                };
+                    ));
+                }
+                if phase.running() {
+                    live = live.child(StreamingCursor::new("answer-cursor"));
+                }
                 column = column.child(live);
             }
             if s.detail.is_some()

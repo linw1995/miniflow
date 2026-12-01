@@ -99,6 +99,7 @@ type JobParts = (JobControl, Receiver<JobResult>);
 struct QueuedRequest {
     prompt: String,
     started: Sender<JobParts>,
+    preview: Option<crate::PreviewConsumer>,
 }
 
 impl AsRef<str> for QueuedRequest {
@@ -144,7 +145,11 @@ struct Active {
 }
 
 impl Active {
-    fn enqueue(&mut self, prompt: String) -> Result<QueuedTurn, ChatError> {
+    fn enqueue(
+        &mut self,
+        prompt: String,
+        preview: Option<crate::PreviewConsumer>,
+    ) -> Result<QueuedTurn, ChatError> {
         ensure!(
             self.control.cancellation.failure().is_none(),
             NextTurnClosedSnafu
@@ -153,6 +158,7 @@ impl Active {
         let id = self.next.enqueue(QueuedRequest {
             prompt: prompt.clone(),
             started: sender,
+            preview,
         })?;
         Ok(QueuedTurn {
             id,
@@ -301,7 +307,9 @@ impl ChatHost {
         prompt: &str,
     ) -> Result<PromptSubmission, ChatError> {
         self.admit(session_id, prompt, None, None, |active| {
-            active.enqueue(prompt.into()).map(PromptSubmission::Queued)
+            active
+                .enqueue(prompt.into(), None)
+                .map(PromptSubmission::Queued)
         })
     }
 
@@ -311,13 +319,33 @@ impl ChatHost {
         session_id: &str,
         prompt: impl Into<String>,
     ) -> Result<QueuedTurn, ChatError> {
+        self.enqueue_next(session_id, prompt.into(), None)
+    }
+
+    /// Subscribe before handoff so even the first preview belongs to this queued turn.
+    pub fn queue_next_stream(
+        &self,
+        session_id: &str,
+        prompt: impl Into<String>,
+    ) -> Result<(QueuedTurn, crate::PreviewReceiver), ChatError> {
+        let (consumer, receiver) = crate::PreviewConsumer::channel();
+        let receipt = self.enqueue_next(session_id, prompt.into(), Some(consumer))?;
+        Ok((receipt, receiver))
+    }
+
+    fn enqueue_next(
+        &self,
+        session_id: &str,
+        prompt: String,
+        preview: Option<crate::PreviewConsumer>,
+    ) -> Result<QueuedTurn, ChatError> {
         let mut workers = self.inner.workers.lock().unwrap();
         ensure!(!workers.closed, ClosedSnafu);
         let active = workers
             .active
             .get_mut(session_id)
             .context(NextTurnClosedSnafu)?;
-        active.enqueue(prompt.into())
+        active.enqueue(prompt, preview)
     }
 
     pub fn withdraw_next(&self, session_id: &str, id: PendingMessageId) -> Option<String> {
@@ -602,6 +630,7 @@ impl Inner {
             request.call_id.clone_from(&invocation.call_id);
             request.prompt = entry.prompt;
             request.retry_of = None;
+            preview = entry.preview;
             control = JobControl::new(invocation, control.steering.is_some());
             active.control = control.clone();
             let receiver;

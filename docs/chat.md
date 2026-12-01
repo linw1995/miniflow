@@ -615,8 +615,10 @@ facts. `UsageSummary::from_calls` shares persisted aggregation rules.
 
 ## Optional live answer subscriptions
 
-`ChatHost::submit` and `retry` allocate no preview receiver. Use `submit_stream` or `retry_stream`
-to subscribe before launch and read concurrently for live display:
+`ChatHost::submit`, `retry`, and `queue_next` allocate no preview receiver. Use `submit_stream` or
+`retry_stream` to subscribe before launch. For an active session, `queue_next_stream` returns a
+`(QueuedTurn, PreviewReceiver)` pair: the receiver follows only that queued turn, starting at
+handoff, and closes without events if the prompt is withdrawn or never starts.
 
 ```rust
 let (job, events) = host.submit_stream(&session.id, "Hello")?;

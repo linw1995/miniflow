@@ -590,9 +590,6 @@ fn deferred_input(path: &str) -> bool {
 }
 
 fn shared_consumers(path: &str) -> &'static [&'static str] {
-    if path == "examples/chat-echo-flow.json" {
-        return &["mf-cli", "mf-compiler", "mf-web"];
-    }
     if path.starts_with("examples/") {
         return &["mf-cli", "mf-compiler"];
     }

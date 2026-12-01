@@ -21,9 +21,15 @@ pub enum Error {
 struct Active {
     job: ChatJob,
     prompt: String,
-    stream: Option<PreviewReceiver>,
+    stream: PreviewReceiver,
     model_call: String,
     started: Instant,
+}
+
+struct Followup {
+    receipt: QueuedTurn,
+    text: String,
+    stream: PreviewReceiver,
 }
 
 /// One local workbench. SQLite and execution handles never cross into the browser.
@@ -35,7 +41,7 @@ pub struct Workbench {
     turn: Option<String>,
     phase: Phase,
     active: Option<Active>,
-    followups: VecDeque<(QueuedTurn, String)>,
+    followups: VecDeque<Followup>,
     returned: VecDeque<ReturnedInput>,
     retained: Option<Box<UncommittedCompletion>>,
     elapsed: Option<u64>,
@@ -169,13 +175,17 @@ impl Workbench {
                 let (job, stream) = self
                     .host
                     .submit_stream(&self.session.as_ref().unwrap().id, &text)?;
-                self.begin(job, text, Some(stream));
+                self.begin(job, text, stream);
             }
             Action::Queue { text } => {
                 validate_input(&text)?;
                 let id = &self.running()?.job.invocation().session_id;
-                let receipt = self.host.queue_next(id, text.clone())?;
-                self.followups.push_back((receipt, text));
+                let (receipt, stream) = self.host.queue_next_stream(id, text.clone())?;
+                self.followups.push_back(Followup {
+                    receipt,
+                    text,
+                    stream,
+                });
             }
             Action::Steer { text } => {
                 validate_input(&text)?;
@@ -185,10 +195,10 @@ impl Workbench {
                 let run = self.running()?;
                 let text = if steering {
                     run.job.steering().and_then(|inbox| inbox.withdraw_last())
-                } else if let Some((receipt, _)) = self.followups.back() {
+                } else if let Some(next) = self.followups.back() {
                     let text = self
                         .host
-                        .withdraw_next(&run.job.invocation().session_id, receipt.id);
+                        .withdraw_next(&run.job.invocation().session_id, next.receipt.id);
                     if text.is_some() {
                         self.followups.pop_back();
                     }
@@ -215,7 +225,7 @@ impl Workbench {
                 let id = self.turn.as_deref().context(StaleSnafu)?;
                 let (_, text) = self.host.database().retry_prompt(id)?;
                 let (job, stream) = self.host.retry_stream(id)?;
-                self.begin(job, text, Some(stream));
+                self.begin(job, text, stream);
             }
             Action::Save | Action::Discard => {
                 let pending = self.retained.as_deref().context(InvalidSnafu {
@@ -264,7 +274,7 @@ impl Workbench {
         self.active.as_ref().context(StaleSnafu)
     }
 
-    fn begin(&mut self, job: ChatJob, prompt: String, stream: Option<PreviewReceiver>) {
+    fn begin(&mut self, job: ChatJob, prompt: String, stream: PreviewReceiver) {
         self.turn = Some(job.invocation().turn_id.clone());
         self.active = Some(Active {
             job,
@@ -293,27 +303,25 @@ impl Workbench {
 
     fn advance(&mut self) {
         let Some(run) = &mut self.active else { return };
-        if let Some(stream) = &run.stream {
-            for event in std::iter::from_fn(|| stream.try_recv().ok()).take(64) {
-                match event.delta {
-                    PreviewDelta::Text { delta } => {
-                        if run.model_call != delta.model_call_id {
-                            run.model_call = delta.model_call_id;
-                            self.preview.clear();
-                        }
-                        if self.preview.len() < MAX_INPUT_BYTES {
-                            let end = delta.text.floor_char_boundary(
-                                (MAX_INPUT_BYTES - self.preview.len()).min(delta.text.len()),
-                            );
-                            self.preview.push_str(&delta.text[..end]);
-                        }
+        for event in std::iter::from_fn(|| run.stream.try_recv().ok()).take(64) {
+            match event.delta {
+                PreviewDelta::Text { delta } => {
+                    if run.model_call != delta.model_call_id {
+                        run.model_call = delta.model_call_id;
+                        self.preview.clear();
                     }
-                    PreviewDelta::ToolCall { .. } => {
-                        self.detail = Some("Receiving tool arguments.".into())
+                    if self.preview.len() < MAX_INPUT_BYTES {
+                        let end = delta.text.floor_char_boundary(
+                            (MAX_INPUT_BYTES - self.preview.len()).min(delta.text.len()),
+                        );
+                        self.preview.push_str(&delta.text[..end]);
                     }
-                    PreviewDelta::ToolOutput { .. } => {
-                        self.detail = Some("Receiving tool output.".into())
-                    }
+                }
+                PreviewDelta::ToolCall { .. } => {
+                    self.detail = Some("Receiving tool arguments.".into())
+                }
+                PreviewDelta::ToolOutput { .. } => {
+                    self.detail = Some("Receiving tool output.".into())
                 }
             }
         }
@@ -338,11 +346,11 @@ impl Workbench {
             Ok(_) => {
                 self.phase = Phase::Succeeded;
                 self.detail = None;
-                if let Some((receipt, text)) = self.followups.pop_front() {
+                if let Some(next) = self.followups.pop_front() {
                     // The host has already committed or closed this handoff before join returns.
-                    match receipt.wait() {
-                        Ok(job) => self.begin(job, text, None),
-                        Err(_) => returned.push(text),
+                    match next.receipt.wait() {
+                        Ok(job) => self.begin(job, next.text, next.stream),
+                        Err(_) => returned.push(next.text),
                     }
                 }
             }
@@ -383,7 +391,7 @@ impl Workbench {
             self.preview.clear();
         }
         if self.active.is_none() {
-            returned.extend(self.followups.drain(..).map(|(_, text)| text));
+            returned.extend(self.followups.drain(..).map(|next| next.text));
         }
         self.restore(returned);
     }
@@ -429,7 +437,7 @@ impl Workbench {
             followups: self
                 .followups
                 .iter()
-                .map(|(_, text)| summary(text))
+                .map(|next| summary(&next.text))
                 .collect(),
             steering: steering
                 .map(|inbox| {

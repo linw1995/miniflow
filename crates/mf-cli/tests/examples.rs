@@ -132,7 +132,7 @@ fn deepseek_messages() -> Value {
     ])
 }
 
-fn examples() -> [(&'static str, Option<&'static str>, Value); 28] {
+fn examples() -> [(&'static str, Option<&'static str>, Value); 27] {
     [
         (
             "deepseek-fetch.json",
@@ -186,11 +186,6 @@ fn examples() -> [(&'static str, Option<&'static str>, Value); 28] {
                 deepseek_messages(),
                 json!([agent_usage(0), agent_usage(1), agent_usage(2)]),
             ),
-        ),
-        (
-            "chat-echo-flow.json",
-            None,
-            json!({"append":{"status":"succeeded","messages":[assistant("Echo: Hello")],"usages":[]}}),
         ),
         (
             "chat-flow.json",
@@ -392,9 +387,7 @@ fn documented_examples_compile_and_produce_expected_outputs() {
     for (name, input, expected) in examples() {
         let sources = tempfile::tempdir_in(temporary.path()).unwrap();
         let definition = example_support::stage_example(sources.path(), name);
-        let uses_provider = (name.starts_with("llm-") || name.starts_with("chat-"))
-            && name != "chat-echo-flow.json";
-        let server = uses_provider.then(|| {
+        let server = (name.starts_with("llm-") || name.starts_with("chat-")).then(|| {
             llm_support::Server::start(if name == "chat-calculator-flow.json" {
                 vec![
                     streamed_calculator_calls(),
@@ -564,12 +557,6 @@ fn documented_examples_compile_and_produce_expected_outputs() {
         }
         let mut command = Command::new(&executable);
         command.current_dir(&runtime).env("PATH", "");
-        if name == "chat-echo-flow.json" {
-            command.args([
-                "--inputs",
-                &json!({"params.messages":[{"role":"user","content":"Hello"}]}).to_string(),
-            ]);
-        }
         if name == "coding-read.json" {
             let root = temporary.path().join("coding-workspace");
             fs::create_dir(&root).unwrap();

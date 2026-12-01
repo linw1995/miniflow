@@ -7,14 +7,42 @@ const os = require("node:os");
 const path = require("node:path");
 const { createInterface } = require("node:readline");
 const { chromium } = require("playwright-core");
+const { startProvider } = require("./provider.cjs");
+
+// GPUI paints links on a canvas. Hit-test the conversation column rather than relying on a
+// particular font's line height; literal Markdown would have no clickable link here.
+async function openGuide(page, url) {
+  const { width, height } = page.viewportSize();
+  const x = width / 2 - 210;
+  for (let y = 150; y < height - 160; y += 6) {
+    await page.mouse.move(x, y);
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    if (await page.evaluate(() => document.body.style.cursor !== "pointer")) continue;
+    // InteractiveText installs its release handler on the frame after pointer-down.
+    await page.mouse.down();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const [guide] = await Promise.all([
+      page.context().waitForEvent("page", { timeout: 5000 }), page.mouse.up(),
+    ]);
+    try {
+      await guide.waitForURL(url, { timeout: 5000 });
+      assert.equal(await guide.evaluate(() => window.opener === null), true);
+    } finally { await guide.close(); }
+    return;
+  }
+  assert.fail("Ely did not render the Markdown link in the conversation");
+}
 
 const root = path.resolve(__dirname, "../..");
 async function smoke() {
   const dir = await mkdtemp(path.join(os.tmpdir(), "mf-chat-web-"));
+  const provider = await startProvider();
   const host = spawn(path.join(root, "target/debug/mf"), [
-    "run", path.join(root, "target/chat-echo"), "--chat", "--web",
-    "--chat-db", path.join(dir, "chat.sqlite"),
-  ], { cwd: dir, stdio: ["ignore", "pipe", "inherit"] });
+    "run", path.join(root, "target/chat-title"), "--chat", "--web",
+    "--chat-db", path.join(dir, "chat.sqlite"), "--params.model", provider.model,
+    "--params.base_url", `${provider.origin}/v1`, "--params.api_key", "fixture-only",
+  ], { cwd: dir, env: { ...process.env, HOME: dir, NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" },
+    stdio: ["ignore", "pipe", "inherit"] });
   const exited = once(host, "exit");
   const output = createInterface({ input: host.stdout });
   let browser;
@@ -47,24 +75,42 @@ async function smoke() {
     await page.keyboard.press("i");
     await page.keyboard.type("second line");
     assert.deepEqual(actions, []);
-    const [saved] = await Promise.all([wait("state", s => s.phase === "succeeded" && s.history), page.keyboard.press("Alt+Enter")]);
+    const [first] = await Promise.all([provider.nextAnswer(), page.keyboard.press("Alt+Enter")]);
     assert.equal(actions[0].text, "first line\nsecond line");
-    assert.equal(saved.history.items[1].text, "Echo: first line\nsecond line");
+    const preview = text => wait("state", s => s.phase === "running" && s.preview === text);
+    const prefix = "## Result\n\n- **One";
+    const suffix = "**\n- `two`";
+    const [partial] = await Promise.all([preview(prefix), first.send(prefix)]);
+    await Promise.all([preview(prefix + suffix), first.send(suffix)]);
+    await page.keyboard.type("Continue");
+    await Promise.all([wait("state", s => s.followups.includes("Continue")), page.keyboard.press("Alt+Enter")]);
+    const [next] = await Promise.all([provider.nextAnswer(), first.finish()]);
+    const guide = `${provider.origin}/guide`;
+    const answer = `[Open the local conversation guide](${guide})`;
+    const [followup] = await Promise.all([preview(answer), next.send(answer)]);
+    assert.notEqual(followup.turn, partial.turn);
+    assert.equal(followup.submission, "Continue");
+    await openGuide(page, guide);
+    const [saved] = await Promise.all([wait("state", s => s.phase === "succeeded" && s.history), next.finish()]);
+    assert.equal(saved.preview, "");
+    assert.deepEqual(saved.history.items.map(row => row.text), ["first line\nsecond line", prefix + suffix, "Continue", answer]);
     await page.keyboard.press("Control+p");
     await page.waitForTimeout(150); // The palette focuses its search field on the following frame.
     await page.keyboard.type("New conversation");
     await Promise.all([wait("state", s => !s.session), page.keyboard.press("Enter")]);
     await Promise.all([wait("sessions"), page.keyboard.press("Control+s")]);
     await page.waitForTimeout(150);
-    await page.keyboard.type("first line");
+    await page.keyboard.type(provider.title);
     await Promise.all([wait("state", s => s.session?.id === saved.session.id), page.keyboard.press("Enter")]);
     const [restored] = await Promise.all([wait("state", s => s.history), page.reload()]);
     assert.deepEqual(restored.history, saved.history);
-    assert.deepEqual(actions.map(a => a.kind), ["send", "new", "switch"]);
+    await openGuide(page, guide);
+    assert.deepEqual(actions.map(a => a.kind), ["send", "queue", "new", "switch"]);
     assert.deepEqual(errors, []);
-    console.log("PASS Ely/WASM: edit, browse, multiline submission, commit, new chat, switch and reload");
+    console.log("PASS Ely/WASM: multiline send, streamed Markdown, queued preview, saved Markdown after switch and reload");
   } finally {
     try { await browser?.close(); } finally {
+      provider.close();
       output.close();
       if (host.exitCode === null && host.signalCode === null) host.kill("SIGINT");
       await exited;

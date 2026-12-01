@@ -5,6 +5,7 @@
 mod example_support;
 
 use mf_compiler::{CompileRequest, SupportPackages, compile_project};
+use mfn_llm::test_support::{Reply, Server as Provider};
 use nix::{
     sys::signal::{Signal, kill},
     unistd::Pid,
@@ -36,9 +37,9 @@ fn installed_cli_serves_a_source_free_chat_and_releases_its_database_on_ctrl_c()
     fs::create_dir(&bin).unwrap();
     let cli = bin.join("mf");
     fs::copy(env!("CARGO_BIN_EXE_mf"), &cli).unwrap();
-    let runner = root.path().join("chat-echo");
+    let runner = root.path().join("chat-title");
     let sources = tempfile::tempdir().unwrap();
-    let definition = example_support::stage_example(sources.path(), "chat-echo-flow.json");
+    let definition = example_support::stage_example(sources.path(), "chat-title-flow.json");
     compile_project(&CompileRequest {
         definition: &definition,
         output: &runner,
@@ -54,15 +55,28 @@ fn installed_cli_serves_a_source_free_chat_and_releases_its_database_on_ctrl_c()
     .unwrap();
     sources.close().unwrap();
 
+    let provider = Provider::start(vec![
+        Reply::stream_text("**A reply**"),
+        Reply::text("Local chat"),
+    ]);
     let cwd = tempfile::tempdir().unwrap();
     let database = cwd.path().join("chat.sqlite");
     let mut command = Command::new(cli);
     command
         .current_dir(cwd.path())
+        .env("HOME", cwd.path())
         .arg("run")
         .arg(runner)
         .args(["--chat", "--web", "--chat-profile", "browser", "--chat-db"])
         .arg(&database)
+        .args([
+            "--params.base_url",
+            &provider.base_url,
+            "--params.model",
+            "fixture-model",
+            "--params.api_key",
+            "fixture-only",
+        ])
         .stdin(Stdio::null());
     let missing = command.output().unwrap();
     assert!(!missing.status.success());
@@ -120,7 +134,7 @@ fn installed_cli_serves_a_source_free_chat_and_releases_its_database_on_ctrl_c()
     };
     let state = || request(json!({"kind":"state"}));
     let initial = state();
-    assert_eq!(initial["workflow"], "chat-echo");
+    assert_eq!(initial["workflow"], "chat-title");
     let mut reply = request(
         json!({"kind":"apply", "revision":initial["revision"], "action":{"kind":"send", "text":"hello"}}),
     );
@@ -131,7 +145,7 @@ fn installed_cli_serves_a_source_free_chat_and_releases_its_database_on_ctrl_c()
         reply = state();
     }
     assert_eq!(reply["phase"], "succeeded", "{reply}");
-    assert_eq!(reply["history"]["items"][1]["text"], "Echo: hello");
+    assert_eq!(reply["history"]["items"][1]["text"], "**A reply**");
 
     kill(
         Pid::from_raw(server.0.id().try_into().unwrap()),

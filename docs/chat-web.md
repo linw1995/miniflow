@@ -4,7 +4,7 @@ The browser runs [Ely GPUI Components](https://github.com/ZacharyZhang-NY/Ely-GP
 as Rust/WebAssembly. `PromptInput`, `MessageBubble`, `ToolCallCard`, `CommandPalette`, the toolbar and
 status bar are Ely components, not HTML copies. The HTML page only boots GPUI.
 A native process owns the [embedded chat host](chat.md#embedded-conversation-host), the workflow's
-parameters and the SQLite database. No provider credentials are needed to try the echo workflow.
+parameters and the SQLite database. Provider credentials stay in the native process.
 
 ## Run it
 
@@ -14,8 +14,10 @@ parameters and the SQLite database. No provider credentials are needed to try th
 ```sh
 nix develop .#web --command scripts/build-chat-web.sh
 nix develop --command cargo run --locked -p mf-cli --features development-support -- \
-  compile examples/chat-echo-flow.json --output target/chat-echo --build-dir target/chat-echo-build
-./target/debug/mf run ./target/chat-echo --chat --web --chat-db ./target/chat-echo.sqlite
+  compile examples/chat-title-flow.json --output target/chat-title --build-dir target/chat-title-build
+# Set OPENAI_API_KEY in the host environment if your provider requires it.
+./target/debug/mf run ./target/chat-title --chat --web --chat-db ./target/chat-title.sqlite \
+  --params.model your-provider-model
 ```
 
 The browser assets resolve relative to the `mf` executable (`share/miniflow/chat-web` beside its
@@ -23,17 +25,15 @@ The browser assets resolve relative to the `mf` executable (`share/miniflow/chat
 them to `target/share/miniflow/chat-web` for `target/debug/mf`; an installed `mf` without packaged
 assets reports that the surface needs them. Release archives do not include the browser bundle yet.
 
-Open the printed `http://127.0.0.1:<port>/` address in a current GPU-enabled browser. Type two
-lines, then press **Alt+Enter**. The reply should contain `Echo:` followed by both lines. Start a
-new conversation, open **Switch session** and select the first line to revisit the saved exchange.
-Refresh reconnects to the active workbench; after restarting the host, use the session picker to
-reopen history. Stop the host with Ctrl+C **in the terminal**.
+Open the printed `http://127.0.0.1:<port>/` address in a current GPU-enabled browser. Ask for a
+Markdown list and press **Alt+Enter**. With a streaming provider, the list takes shape before the
+turn finishes. To use a different OpenAI-compatible endpoint, pass `--params.base_url` alongside
+`--params.model`. The [browser smoke test](#development) exercises this flow without credentials.
 
-For a provider-backed flow, compile `examples/chat-flow.json` instead and use a different database
-or `--chat-profile` for its sessions. Workflow parameters are ordinary runner arguments, e.g.
-`--params.model your-provider-model`. Set `OPENAI_API_KEY` in the **host process** environment
-when the provider requires it. `mf run runner --chat` alone keeps the terminal surface; `--web`
-replaces it for that launch. Only run trusted Flow definitions. The server binds exclusively to
+Refresh reconnects to the active workbench; after restarting the host, use **Switch session** to
+reopen saved history. Stop the host with Ctrl+C **in the terminal**.
+
+`mf run runner --chat` alone keeps the terminal surface; `--web` replaces it for that launch. Only run trusted Flow definitions. The server binds exclusively to
 IPv4 loopback, validates the Host and Origin on chat requests and serves only the packaged assets.
 It is a single local workbench, not an authenticated network service. Do not publish it through a
 proxy or open the same database with a second owning CLI/TUI process.
@@ -57,8 +57,13 @@ check rejects stale commands, and a rejected submission does not clear the edito
 window-local; only committed chat history is durable. Use one browser tab per host.
 
 The browser shows the latest 40 transcript records and clips long display bodies at 16 KiB; this
-does not truncate SQLite history or model context. Live previews are best effort, and queued
-successors show their authoritative result on settlement. This surface is the conversation only: the
+does not truncate SQLite history or model context. Assistant replies use Ely's Markdown renderer
+for both live and saved text; user input and tool output stay literal. Only absolute HTTP(S) links
+open, in a separate tab. If a Flow exports the optional `answer` stream, direct sends, retries and
+queued follow-ups show a best-effort preview as fragments arrive. Flows with only `append` show
+their result on settlement. New fragments follow the bottom unless you scroll up to read.
+
+This surface is the conversation only: the
 workflow, turn and queue state live in the status bar, the heading and the pending strip, not in a
 separate execution panel. The browser does not expose runner inspection, a model picker,
 attachments or voice input.
@@ -75,13 +80,13 @@ attachments or voice input.
   Serde wire contract shared with the browser; the server never links GPUI.
 - `mf-tui` owns the runner backend for both surfaces: `ChatLaunch::open_host` prepares the same
   executable and parameters for the browser, so terminal and web share one chat contract.
-- The browser smoke test uses a disposable database and Chrome. It starts `mf run <runner> --chat
-  --web`, drives the actual canvas, switches sessions and reloads. It does not mock the renderer or
-  the chat API.
+- The browser smoke test runs the compiled title Flow against a local provider fixture and a
+  disposable database. It holds back provider chunks until Chrome observes the live reply, queues a
+  follow-up, and reopens the saved Markdown. It does not mock the renderer or the chat API.
 
 ```sh
 nix develop --command cargo nextest run -p mf-web -p mf-tui -p mf-cli
-# First build the browser assets and compile the echo runner as in "Run it" above.
+# First build the browser assets and compile the title runner as in "Run it" above.
 npm ci --prefix web/tests --ignore-scripts
 npm test --prefix web/tests
 ```

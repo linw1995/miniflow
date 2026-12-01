@@ -9,7 +9,8 @@ on:
       - 'crates/mf-chat/**'
       - 'crates/mf-cli/**'
       - 'crates/mf-tui/**'
-      - 'examples/chat-echo-flow.json'
+      - 'examples/chat-title-flow.json'
+      - 'crates/builtin-nodes/llm/**'
       - 'scripts/build-chat-web.sh'
       - 'Cargo.*'
       - 'flake.*'
@@ -35,7 +36,7 @@ jobs:
           nix develop .#web --command cargo fmt -p miniflow-chat-ui --check
           nix develop .#web --command scripts/build-chat-web.sh
           nix develop --command cargo run --locked -p mf-cli --features development-support -- \
-            compile examples/chat-echo-flow.json --output target/chat-echo --build-dir target/chat-echo-build
+            compile examples/chat-title-flow.json --output target/chat-title --build-dir target/chat-title-build
       - name: Drive a real local chat in Chrome
         run: |
           npm ci --prefix web/tests --ignore-scripts

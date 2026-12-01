@@ -2,7 +2,7 @@ use ely_gpui_component::forms::{InputEvent, TextInput};
 use gloo_net::http::Request as Http;
 use gloo_timers::future::TimeoutFuture;
 use gpui::{
-    AppContext, Context, Entity, FocusHandle, Focusable, ScrollHandle, Subscription, Window,
+    AppContext, Context, Entity, FocusHandle, Focusable, ScrollHandle, Subscription, Window, px,
 };
 use mf_web_protocol::{Action, History, Phase, Reply, Request, Session, Snapshot};
 use std::collections::HashMap;
@@ -27,7 +27,6 @@ pub struct Workbench {
     pub next: Option<String>,
     history_version: Option<u64>,
     generation: u64,
-    polling: bool,
     restored: Option<u64>,
     drafts: HashMap<Option<String>, String>,
     _changes: Subscription,
@@ -52,27 +51,7 @@ impl Workbench {
         });
         window.focus(&field.read(cx).focus_handle(cx), cx);
         let changes = cx.subscribe(&field, |_, _, _: &InputEvent, cx| cx.notify());
-        cx.spawn(async move |this, cx| {
-            loop {
-                let Ok(delay) = this.update(cx, |view, cx| {
-                    if !view.busy && !view.polling {
-                        view.request(
-                            Request::State {
-                                history: view.history_version,
-                            },
-                            None,
-                            cx,
-                        );
-                    }
-                    if view.phase().running() { 180 } else { 1200 }
-                }) else {
-                    break;
-                };
-                TimeoutFuture::new(delay).await;
-            }
-        })
-        .detach();
-        Self {
+        let mut view = Self {
             field,
             scope: cx.focus_handle(),
             root: cx.focus_handle(),
@@ -86,11 +65,36 @@ impl Workbench {
             next: None,
             history_version: None,
             generation: 0,
-            polling: false,
             restored: None,
             drafts: HashMap::new(),
             _changes: changes,
-        }
+        };
+        view.poll_state(cx);
+        view
+    }
+
+    fn poll_state(&mut self, cx: &mut Context<Self>) {
+        self.request(
+            Request::State {
+                history: self.history_version,
+            },
+            None,
+            cx,
+        );
+    }
+
+    fn schedule_poll(&self, cx: &mut Context<Self>) {
+        let delay = if self.phase().running() { 100 } else { 1200 };
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            TimeoutFuture::new(delay).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.generation == generation {
+                    view.poll_state(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn phase(&self) -> Phase {
@@ -111,7 +115,6 @@ impl Workbench {
         }
         self.generation += 1;
         let generation = self.generation;
-        self.polling = poll;
         self.busy = !poll;
         if !poll {
             self.error = None;
@@ -124,7 +127,6 @@ impl Workbench {
                 if view.generation != generation {
                     return;
                 }
-                view.polling = false;
                 view.busy = false;
                 match reply {
                     Ok(Reply::State(mut state)) => {
@@ -143,16 +145,26 @@ impl Workbench {
                                 ..
                             }
                         );
-                        if previous != session && (switching || previous.is_some()) {
+                        let session_changed = previous != session;
+                        if session_changed && (switching || previous.is_some()) {
                             view.drafts
                                 .insert(previous, view.field.read(cx).text().to_owned());
                             let text = view.drafts.remove(&session).unwrap_or_default();
                             view.field.update(cx, |field, cx| field.set_text(text, cx));
                         }
+                        let at_bottom =
+                            view.scroll.max_offset().y + view.scroll.offset().y <= px(2.);
+                        let changed = state.history.is_some()
+                            || view
+                                .state
+                                .as_ref()
+                                .is_some_and(|s| s.preview != state.preview);
+                        if switching || session_changed || (at_bottom && changed) {
+                            view.scroll.scroll_to_bottom();
+                        }
                         if let Some(history) = state.history.take() {
                             view.history = history;
                             view.history_version = Some(state.history_version);
-                            view.scroll.scroll_to_bottom();
                         }
                         if let Some(r) = &state.returned
                             && view.restored != Some(r.id)
@@ -183,6 +195,9 @@ impl Workbench {
                     Err(error) => {
                         view.error = Some(error.to_string());
                     }
+                }
+                if view.generation == generation {
+                    view.schedule_poll(cx);
                 }
                 cx.notify();
             });
