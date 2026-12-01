@@ -30,7 +30,8 @@ async function startProvider() {
     })}\n\n`;
     server.emit("answer", {
       send: content => res.write(chunk({ content }, null)),
-      finish: () => res.end(chunk({}, "stop") + "data: [DONE]\n\n"),
+      tool: delta => res.write(chunk({ tool_calls: [delta] }, null)),
+      finish: (reason = "stop") => res.end(chunk({}, reason) + "data: [DONE]\n\n"),
     });
   });
   server.listen(0, "127.0.0.1");

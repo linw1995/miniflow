@@ -11,6 +11,7 @@ mod input_queue;
 mod model_selection;
 mod models;
 pub mod nodes;
+pub mod performance;
 mod preview;
 mod schema;
 mod session;

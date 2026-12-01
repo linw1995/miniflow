@@ -382,17 +382,12 @@ impl WebWindow {
             // Render synchronously here so the newly resized CSS canvas is
             // never presented with its previous backing image stretched into
             // the new viewport dimensions.
-            inner.with_callback(
-                |callbacks| &mut callbacks.request_frame,
-                |callback| {
-                    callback(RequestFrameOptions {
-                        require_presentation: true,
-                        force_render: true,
-                        signal_at: None,
-                        signal_source: FrameRequestSource::NativeCallback,
-                    })
-                },
-            );
+            inner.request_frame(RequestFrameOptions {
+                require_presentation: true,
+                force_render: true,
+                signal_at: None,
+                signal_source: FrameRequestSource::NativeCallback,
+            });
         })
     }
 }
@@ -447,6 +442,26 @@ impl WebWindowInner {
         Some(result)
     }
 
+    fn request_frame(&self, options: RequestFrameOptions) {
+        self.with_callback(
+            |callbacks| &mut callbacks.request_frame,
+            |callback| callback(options),
+        );
+        // Pull after layout, when even a wrapped preedit or a resized editor has
+        // current bounds. Never re-enter GPUI from inside draw or set_input_handler.
+        if let Some(bounds) = self
+            .with_input_handler(PlatformInputHandler::ime_candidate_bounds)
+            .flatten()
+        {
+            self.place_ime_mirror(bounds);
+        }
+    }
+
+    fn place_ime_mirror(&self, bounds: Bounds<Pixels>) {
+        self.ime_mirror
+            .place(&self.canvas, self.state.borrow().bounds.size, bounds);
+    }
+
     fn create_raf_closure(self: &Rc<Self>) -> Closure<dyn FnMut()> {
         let this = Rc::clone(self);
         let closure = Closure::new(move || {
@@ -455,17 +470,12 @@ impl WebWindowInner {
             // (e.g. views invalidated during draw) schedule the next request
             // instead of being swallowed.
             this.raf_id.set(None);
-            this.with_callback(
-                |callbacks| &mut callbacks.request_frame,
-                |callback| {
-                    callback(RequestFrameOptions {
-                        require_presentation: false,
-                        force_render: false,
-                        signal_at: None,
-                        signal_source: FrameRequestSource::NativeCallback,
-                    })
-                },
-            );
+            this.request_frame(RequestFrameOptions {
+                require_presentation: false,
+                force_render: false,
+                signal_at: None,
+                signal_source: FrameRequestSource::NativeCallback,
+            });
         });
 
         let js_func: js_sys::Function =
@@ -1022,7 +1032,9 @@ impl PlatformWindow for WebWindow {
         self.inner.state.borrow().renderer.gpu_specs()
     }
 
-    fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
+    fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+        self.inner.place_ime_mirror(bounds);
+    }
 
     fn request_decorations(&self, _decorations: WindowDecorations) {}
 

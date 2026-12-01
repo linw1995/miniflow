@@ -723,6 +723,19 @@ impl WebWindowInner {
             let is_held = event.repeat();
             let key_char = compute_key_char(&event, &key, &modifiers);
 
+            // At a composition boundary the browser can report an IME-processed key
+            // (229) outside compositionstart/end. A candidate-confirming Space or
+            // Enter must not also edit the mirror. Other such keys can start a new
+            // composition: leave their native default alone.
+            if event.key_code() == 229 && !this.is_composing.get() && !event.is_composing() {
+                if matches!(key.as_str(), "space" | "enter")
+                    || matches!(event.code().as_str(), "Space" | "Enter" | "NumpadEnter")
+                {
+                    event.prevent_default();
+                }
+                return;
+            }
+
             // The software keyboard must edit the mirror itself: cancelling
             // keydown prevents iOS from updating its autocorrect context and
             // from delivering the corresponding beforeinput/input events.

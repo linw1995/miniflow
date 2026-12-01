@@ -28,7 +28,7 @@ assets reports that the surface needs them. Release archives do not include the 
 Open the printed `http://127.0.0.1:<port>/` address in a current GPU-enabled browser. Ask for a
 Markdown list and press **Alt+Enter**. With a streaming provider, the list takes shape before the
 turn finishes. To use a different OpenAI-compatible endpoint, pass `--params.base_url` alongside
-`--params.model`. The [browser smoke test](#development) exercises this flow without credentials.
+`--params.model`. The [browser smoke test](#development) exercises chat without credentials.
 
 Refresh reconnects to the active workbench; after restarting the host, use **Switch session** to
 reopen saved history. Stop the host with Ctrl+C **in the terminal**.
@@ -48,22 +48,44 @@ proxy or open the same database with a second owning CLI/TUI process.
 | Return the last unclaimed follow-up / steering input to the editor | Alt+Up / Alt+Down |
 | Browse / resume editing | Esc / i |
 | Commands / new chat / saved sessions | Ctrl+P / Ctrl+N / Ctrl+S, or toolbar buttons |
+| Browse a long transcript | Scroll up; Ctrl+P offers **Jump to the latest messages** |
 | Cancel the active turn | Ctrl+C or the stop button |
 
 The host, not the browser poller, releases queued inputs after a **committed success**. On a stop,
 unclaimed input goes back to the editor. Retry runs a fresh turn; **Save reply** only retries
 storage of a retained terminal result. A partial stream is never a save candidate. A revision
 check rejects stale commands, and a rejected submission does not clear the editor. Drafts are
-window-local; only committed chat history is durable. While an input method composes, its keys stay with the
-IME: Enter accepts a candidate instead of inserting a line break. Use one browser tab per host.
+window-local; only committed chat history is durable. The IME candidate window follows the text
+being composed. Enter or Space used to choose a candidate does not also insert a newline or space;
+a separate Space still inserts one. Use one browser tab per host.
 
-The browser shows the latest 40 transcript records and clips long display bodies at 16 KiB; this
-does not truncate SQLite history or model context. Assistant replies use Ely's Markdown renderer
-for both live and saved text; user input and tool output stay literal. Only absolute HTTP(S) links
-open, in a separate tab. If a Flow exports the optional `answer` stream, direct sends, retries and
-queued follow-ups show a best-effort preview as fragments arrive. Each model call keeps its own
-Markdown block until settlement, even when fragments from different calls interleave. Flows with
-only `append` show their result on settlement. New fragments follow the bottom unless you scroll up to read.
+The browser opens at the latest reply. Stored records arrive in fixed blocks of 40; scrolling up
+loads the next older block automatically, above the records being read, so the transcript can be
+followed back to its first message without paging controls. A **Load earlier messages** row stands
+in for a block that has not arrived yet and loads it on a press as well. While reading older
+records, live polls neither reload a loaded block nor move the reader; **Latest** returns to the
+live tail and reports how many records arrived meanwhile. If a block starts inside a tool
+exchange, the call's card shows the result once the block holding the call is loaded; until then
+the result keeps a **Tool output** card of its own. The 16 KiB display limit per body does not
+truncate SQLite history or model context.
+
+The footer at the end of a turn shows first-token latency (FTT) and output throughput: **Gen**
+excludes time to first token, and **E2E** includes it. A turn with several conversation calls shows
+mean FTT. Each rate divides the sum of reported output tokens by the sum of the matching time
+windows, excluding tool execution time. Missing rates show as `—`; the browser never estimates
+them from streamed text. The terminal and the browser read one formatter in
+`crates/mf-chat/src/performance.rs`, so the text is identical on both surfaces: the native side
+sends both the wide form and the form without **E2E** that a narrow column uses, and the browser
+only picks the variant that fits its column. See
+[usage statistics](chat.md#usage-statistics) for the underlying measurements.
+
+Assistant replies use Ely's Markdown renderer for both live and saved text; user input and tool output stay literal. Only absolute HTTP(S) links
+open, in a separate tab. Direct sends, retries and queued follow-ups show a best-effort preview
+from whichever streams the Flow exports: `answer` for assistant text, `tool_call_delta` for raw
+arguments and `tool_output` for the latest output snapshot. Each appears in the conversation as it
+arrives; a later model call does not replace an earlier one. Tool output is not a completion
+signal. Flows with only `append` show their result on settlement. New fragments follow the bottom
+unless you scroll up to read.
 
 This surface is the conversation only: the
 workflow, turn and queue state live in the status bar, the heading and the pending strip, not in a
@@ -82,15 +104,16 @@ attachments or voice input.
   Serde wire contract shared with the browser; the server never links GPUI.
 - `mf-tui` owns the runner backend for both surfaces: `ChatLaunch::open_host` prepares the same
   executable and parameters for the browser, so terminal and web share one chat contract.
-- The browser smoke test runs the two-call loop Flow against a local provider fixture and a
-  disposable database. It checks that a link from the first call remains clickable during the
-  second call, queues a follow-up, and reopens the saved Markdown.
+- The browser smoke test drives composition and candidate selection in Chrome. It runs the coding
+  Flow against a local provider fixture in a disposable workspace, copies streamed tool arguments
+  and output from the live UI, checks single- and multi-call footers, and scrolls a reopened
+  conversation back through several stored blocks without leaving the newest reply on screen.
 
 ```sh
 nix develop --command cargo nextest run -p mf-web -p mf-tui -p mf-cli
 nix develop .#web --command scripts/build-chat-web.sh
 nix develop --command cargo run --locked -p mf-cli --features development-support -- \
-  compile examples/chat-loop-flow.json --output target/chat-loop --build-dir target/chat-loop-build
+  compile examples/chat-coding-flow.json --output target/chat-coding --build-dir target/chat-coding-build
 npm ci --prefix web/tests --ignore-scripts
 npm test --prefix web/tests
 ```

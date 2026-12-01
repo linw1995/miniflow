@@ -2,10 +2,11 @@ use crate::{
     Browse, CancelTurn, Commands, Edit, LineBreak, NewChat, Sessions, Steer, Submit, WithdrawNext,
     WithdrawSteering,
     client::{Picker, Workbench},
+    history::{Entry, Transcript},
 };
 use ely_gpui_component::{
     agent::ToolCallCard,
-    buttons::{Button, IconButton},
+    buttons::{Button, ButtonVariant, IconButton},
     chat::{
         CodeBlock, MessageAvatar, MessageBubble, MessageFooter, MessageHeader, PromptInput, Role,
         StepState, StreamingCursor, SuggestionChips, WelcomeScreen,
@@ -21,10 +22,235 @@ use ely_gpui_component::{
     typography::KbdCombo,
 };
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Render, Styled, Window, div, px,
 };
-use mf_web_protocol::{Action, Phase, Row, Speaker};
+use mf_web_protocol::{Action, Phase, PreviewBlock, Row, Snapshot, Speaker, TurnFooter};
+
+/// The conversation column the transcript centers in, and its horizontal padding.
+const THREAD_MAX: f32 = 720.;
+const THREAD_PADDING: f32 = 32.;
+
+/// The footer the shared formatter chose for this width. The native side owns both variants,
+/// so the browser only picks the one that fits instead of formatting rates itself.
+fn turn_footer(footer: &TurnFooter, columns: u16) -> MessageFooter {
+    let text = if columns >= footer.wide_at {
+        &footer.full
+    } else {
+        &footer.compact
+    };
+    MessageFooter::new().fact(text.clone())
+}
+
+/// The transcript column's width in theme-font cells, the browser equivalent of a terminal's
+/// column count. Measuring the footer text itself would need shaping; one em is enough to pick
+/// between the two native variants.
+fn footer_columns(window: &Window, cx: &App) -> u16 {
+    let theme = cx.theme();
+    let size = theme.text_size(TextSize::Xs).to_pixels(window.rem_size());
+    let font = gpui::Font {
+        family: theme.font_family.clone(),
+        ..gpui::Font::default()
+    };
+    let font_id = window.text_system().resolve_font(&font);
+    let Ok(em) = window.text_system().em_width(font_id, size) else {
+        return u16::MAX;
+    };
+    if em <= px(0.) {
+        return u16::MAX;
+    }
+    let width = (window.viewport_size().width.min(px(THREAD_MAX)) - px(THREAD_PADDING)).max(px(0.));
+    let columns = (width / em).floor().clamp(0., f32::from(u16::MAX));
+    columns as u16
+}
+
+/// The live turn, captured once per frame so the transcript list can render it by position.
+#[derive(Default)]
+struct LiveLane {
+    submission: Option<String>,
+    preview: Vec<PreviewBlock>,
+    footer: Option<TurnFooter>,
+    phase: Phase,
+    detail: Option<String>,
+    turn: bool,
+    busy: bool,
+}
+
+impl LiveLane {
+    fn capture(state: &Snapshot, busy: bool) -> Self {
+        Self {
+            submission: state.submission.clone(),
+            preview: state.preview.clone(),
+            footer: state.retained_footer.clone(),
+            phase: state.phase,
+            detail: state.detail.clone(),
+            turn: state.turn.is_some(),
+            busy,
+        }
+    }
+
+    fn shows_reply(&self) -> bool {
+        self.phase.running() || !self.preview.is_empty() || self.footer.is_some()
+    }
+
+    fn shows_notice(&self) -> bool {
+        self.detail.is_some()
+            || matches!(
+                self.phase,
+                Phase::Failed | Phase::Cancelled | Phase::Unsaved
+            )
+    }
+
+    fn is_empty(&self) -> bool {
+        self.submission.is_none() && !self.shows_reply() && !self.shows_notice()
+    }
+}
+
+fn action(view: &Entity<Workbench>, key: &'static str, label: &'static str, busy: bool) -> Button {
+    let view = view.clone();
+    Button::new(key, label)
+        .size(ControlSize::Sm)
+        .disabled(busy)
+        .on_click(move |_, window, cx| {
+            view.update(cx, |view, cx| view.command(key, window, cx));
+        })
+}
+
+fn live_lane(lane: &LiveLane, view: &Entity<Workbench>, columns: u16, _cx: &mut App) -> AnyElement {
+    let mut column = div().w_full().flex().flex_col().gap_4();
+    if let Some(text) = &lane.submission {
+        column = column.child(MessageBubble::new(Role::User).child(text.clone()));
+    }
+    if lane.shows_reply() {
+        let mut live = MessageBubble::new(Role::Assistant)
+            .avatar(MessageAvatar::new(
+                "live-mark",
+                Role::Assistant,
+                "Assistant",
+            ))
+            .header(MessageHeader::new(
+                "live-author",
+                match lane.phase {
+                    Phase::Cancelled => "Assistant / Interrupted preview (not saved)",
+                    Phase::Unsaved => "Assistant / Unsaved reply",
+                    _ => "Assistant",
+                },
+            ));
+        for (index, block) in lane.preview.iter().enumerate() {
+            let id = format!("preview-{index}");
+            live = live.child(match block {
+                PreviewBlock::Text { text } => {
+                    assistant_markdown(id, text.clone()).into_any_element()
+                }
+                PreviewBlock::ToolCall { name, arguments } => CodeBlock::new(id, arguments.clone())
+                    .language(format!("{} / Arguments", name.as_deref().unwrap_or("Tool")))
+                    .into_any_element(),
+                PreviewBlock::ToolOutput { name, output } => CodeBlock::new(id, output.clone())
+                    .language(format!(
+                        "{} / Output preview",
+                        name.as_deref().unwrap_or("Tool")
+                    ))
+                    .into_any_element(),
+            });
+        }
+        if lane.phase.running() {
+            live = live.child(StreamingCursor::new("answer-cursor"));
+        }
+        if let Some(footer) = &lane.footer {
+            live = live.footer(turn_footer(footer, columns));
+        }
+        column = column.child(live);
+    }
+    if lane.shows_notice() {
+        let severity = match lane.phase {
+            Phase::Failed => Severity::Danger,
+            Phase::Unsaved | Phase::Cancelled => Severity::Warning,
+            _ => Severity::Info,
+        };
+        let mut notice = Alert::new("turn-notice", severity, lane.phase.label());
+        if let Some(detail) = &lane.detail {
+            notice = notice.body(detail.clone());
+        }
+        if lane.phase == Phase::Unsaved {
+            notice = notice
+                .action(action(view, "save", "Save reply", lane.busy))
+                .action(action(view, "discard", "Discard", lane.busy));
+        } else if lane.turn && matches!(lane.phase, Phase::Failed | Phase::Cancelled) {
+            notice = notice.action(action(view, "retry", "Retry turn", lane.busy));
+        }
+        column = column.child(notice);
+    }
+    thread(column.into_any_element())
+}
+
+/// Center a transcript position in the conversation column at the same width everywhere.
+fn thread(child: AnyElement) -> AnyElement {
+    div()
+        .w_full()
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .w_full()
+                .max_w(px(720.))
+                .px_4()
+                .py_2()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(child),
+        )
+        .into_any_element()
+}
+
+fn gap(block: i64, view: &Entity<Workbench>) -> AnyElement {
+    let view = view.clone();
+    thread(
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                Button::new(format!("load-{block}"), "Load earlier messages")
+                    .variant(ButtonVariant::Ghost)
+                    .size(ControlSize::Sm)
+                    .on_click(move |_, _, cx| {
+                        view.update(cx, |view, cx| view.load_now(block, cx));
+                    }),
+            )
+            .into_any_element(),
+    )
+}
+
+fn welcome(view: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
+    let mut column = div().flex().flex_col().items_center().gap_3().child(
+        div()
+            .text_color(cx.theme().colors.fg_muted)
+            .child("Start a conversation with your workflow."),
+    );
+    if view.field.read(cx).is_empty() {
+        let entity = cx.entity();
+        column = column.child(SuggestionChips::new(
+            "starter",
+            [("Hello!", IconName::MessageSquare)],
+            move |_, window, cx| {
+                entity.update(cx, |view, cx| {
+                    view.field
+                        .update(cx, |field, cx| field.set_text("Hello!", cx));
+                    view.focus_editor(window, cx);
+                });
+            },
+        ));
+    }
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(WelcomeScreen::new("welcome", js_sys::Date::new_0().get_hours() as u8).child(column))
+        .into_any_element()
+}
 
 fn assistant_markdown(id: String, source: String) -> MarkdownRenderer {
     // The live snapshot is already a growing prefix. Use the same renderer and link policy
@@ -84,46 +310,36 @@ impl Workbench {
         Badge::new(phase.label()).tone(tone).dot()
     }
 
-    fn message(&self, row: &Row) -> MessageBubble {
+    fn message(transcript: &Transcript, row: &Row, columns: u16) -> AnyElement {
         let (role, label) = match &row.speaker {
             Speaker::User => (Role::User, "You"),
             Speaker::Queued => (Role::User, "You / Follow-up"),
             Speaker::Steering => (Role::User, "You / Steering"),
             Speaker::System => (Role::System, "System"),
             Speaker::Assistant => (Role::Assistant, "Assistant"),
-            Speaker::Tool { .. } => (Role::System, "Tool output"),
-        };
-        let mut header = MessageHeader::new(format!("header-{}", row.id), label);
-        let mut bubble = MessageBubble::new(role);
-        if role == Role::Assistant
-            && self
-                .history
-                .items
-                .iter()
-                .rfind(|r| r.turn == row.turn && matches!(r.speaker, Speaker::Assistant))
-                .is_some_and(|r| r.id == row.id)
-        {
-            // With multiple model calls there is no reliable message-to-call mapping.
-            let mut primary = self.history.calls.iter().filter(|c| {
-                c.turn == row.turn && matches!(c.purpose.as_deref(), None | Some("conversation"))
-            });
-            if let Some(call) = primary.next()
-                && primary.next().is_none()
-            {
-                header = header.model(call.model.clone());
-                let mut footer = MessageFooter::new();
-                if let Some(tokens) = call.total_tokens {
-                    footer = footer.fact(format!("{tokens} tokens"));
+            Speaker::Tool { id } => {
+                // The call's own card shows the result row. A block can start inside the
+                // exchange, so an unpaired result keeps a card of its own.
+                if transcript.paired(&row.turn, id) {
+                    // The call's own card already shows this body; keep no empty row behind it.
+                    return div().into_any_element();
                 }
-                if let Some(us) = call.elapsed_us {
-                    footer = footer.fact(format!("{:.2} s", us as f64 / 1_000_000.));
-                }
-                if call.total_tokens.is_some() || call.elapsed_us.is_some() {
-                    bubble = bubble.footer(footer);
-                }
+                return thread({
+                    {
+                        ToolCallCard::new(
+                            format!("result-{}", row.id),
+                            "Tool output",
+                            StepState::Done,
+                        )
+                        .summary(id.clone())
+                        .result(row.text.clone())
+                        .into_any_element()
+                    }
+                });
             }
-        }
-        bubble = bubble.header(header);
+        };
+        let header = MessageHeader::new(format!("header-{}", row.id), label);
+        let mut bubble = MessageBubble::new(role).header(header);
         if role == Role::Assistant {
             bubble = bubble.avatar(MessageAvatar::new(
                 format!("avatar-{}", row.id),
@@ -142,146 +358,100 @@ impl Workbench {
             };
         }
         for call in &row.calls {
-            let result = self.history.items.iter().find(|r| {
-                r.turn == row.turn && matches!(&r.speaker, Speaker::Tool { id } if id == &call.id)
-            });
+            let result = transcript.result(&row.turn, &call.id);
+            let status = match (result.is_some(), transcript.complete()) {
+                (true, _) | (false, true) => StepState::Done,
+                (false, false) => StepState::Waiting,
+            };
             let mut card = ToolCallCard::new(
                 format!("tool-{}-{}", row.id, call.id),
                 call.name.clone(),
-                if result.is_some() {
-                    StepState::Done
-                } else {
-                    StepState::Waiting
-                },
+                status,
             )
             .arguments(call.arguments.clone());
-            if let Some(result) = result {
-                card = card.summary("Output recorded").result(result.text.clone());
+            match (result, transcript.complete()) {
+                (Some(result), _) => {
+                    card = card.summary("Output recorded").result(result.text.clone());
+                }
+                (None, true) => card = card.summary("No output recorded"),
+                (None, false) => card = card.summary("Result not loaded"),
             }
             bubble = bubble.child(card);
         }
-        bubble
+        if let Some(footer) = &row.footer {
+            bubble = bubble.footer(turn_footer(footer, columns));
+        }
+        thread(bubble.into_any_element())
     }
 
-    fn conversation(&self, cx: &Context<Self>) -> AnyElement {
-        let state = self.state.as_deref();
-        let phase = self.phase();
-        let mut column = div()
-            .w_full()
-            .max_w(px(720.))
-            .flex()
-            .flex_col()
-            .gap_4()
-            .px_4()
-            .py_5();
-        if self.history.earlier {
-            column = column
-                .child(MessageBubble::new(Role::System).child("Showing the latest 40 messages."));
+    fn conversation(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(state) = self.state.as_deref() else {
+            return div().flex_1().min_h_0().into_any_element();
+        };
+        if state.session.is_none() && self.transcript.is_empty() {
+            return welcome(self, cx);
         }
-        for row in &self.history.items {
-            if matches!(&row.speaker, Speaker::Tool { id } if self.history.items.iter().any(|r| r.turn == row.turn && r.calls.iter().any(|c| &c.id == id)))
-            {
-                continue;
-            }
-            column = column.child(self.message(row));
-        }
-        if let Some(s) = state {
-            if let Some(text) = &s.submission {
-                column = column.child(MessageBubble::new(Role::User).child(text.clone()));
-            }
-            if phase.running() || !s.preview.is_empty() {
-                let mut live = MessageBubble::new(Role::Assistant)
-                    .avatar(MessageAvatar::new(
-                        "live-mark",
-                        Role::Assistant,
-                        "Assistant",
-                    ))
-                    .header(MessageHeader::new(
-                        "live-author",
-                        match phase {
-                            Phase::Cancelled => "Assistant / Interrupted preview (not saved)",
-                            Phase::Unsaved => "Assistant / Unsaved reply",
-                            _ => "Assistant",
-                        },
-                    ));
-                for (index, text) in s.preview.iter().enumerate() {
-                    live = live.child(assistant_markdown(
-                        format!("preview-{}-{index}", s.turn.as_deref().unwrap_or_default()),
-                        text.clone(),
-                    ));
+        let list_view = cx.entity();
+        let pill_view = list_view.clone();
+        let gap_view = list_view.clone();
+        let transcript = self.transcript.clone();
+        let entries = self.entries.clone();
+        let lane = LiveLane::capture(state, self.busy);
+        let columns = footer_columns(window, cx);
+        let list = self.list.clone();
+        let transcript_view = div().flex_1().min_h_0().relative().child(
+            gpui::list(list, move |ix, _window, cx| {
+                match entries.get(ix).copied() {
+                    Some(Entry::Row(sequence)) => transcript.row(sequence).map_or_else(
+                        || thread(div().into_any_element()),
+                        |row| Workbench::message(&transcript, row, columns),
+                    ),
+                    Some(Entry::Gap(block)) => gap(block, &gap_view),
+                    Some(Entry::Live) => {
+                        if lane.is_empty() {
+                            thread(div().into_any_element())
+                        } else {
+                            live_lane(&lane, &list_view, columns, cx)
+                        }
+                    }
+                    None => thread(div().into_any_element()),
                 }
-                if phase.running() {
-                    live = live.child(StreamingCursor::new("answer-cursor"));
-                }
-                column = column.child(live);
-            }
-            if s.detail.is_some()
-                || matches!(phase, Phase::Failed | Phase::Cancelled | Phase::Unsaved)
-            {
-                let severity = match phase {
-                    Phase::Failed => Severity::Danger,
-                    Phase::Unsaved | Phase::Cancelled => Severity::Warning,
-                    _ => Severity::Info,
-                };
-                let mut notice = Alert::new("turn-notice", severity, phase.label());
-                if let Some(detail) = &s.detail {
-                    notice = notice.body(detail.clone());
-                }
-                let button = |key: &'static str, label: &'static str| {
-                    Button::new(key, label)
-                        .size(ControlSize::Sm)
-                        .disabled(self.busy)
-                        .on_click(cx.listener(move |v, _, w, cx| v.command(key, w, cx)))
-                };
-                if phase == Phase::Unsaved {
-                    notice = notice
-                        .action(button("save", "Save reply"))
-                        .action(button("discard", "Discard"));
-                } else if s.turn.is_some() && matches!(phase, Phase::Failed | Phase::Cancelled) {
-                    notice = notice.action(button("retry", "Retry turn"));
-                }
-                column = column.child(notice);
-            }
-        }
-        if self.history.items.is_empty() && state.is_some_and(|s| s.session.is_none()) {
-            let mut welcome = div().flex().flex_col().items_center().gap_3().child(
-                div()
-                    .text_color(cx.theme().colors.fg_muted)
-                    .child("Start a conversation with your workflow."),
-            );
-            if self.field.read(cx).is_empty() {
-                let view = cx.entity();
-                welcome = welcome.child(SuggestionChips::new(
-                    "starter",
-                    [("Hello!", IconName::MessageSquare)],
-                    move |_, window, cx| {
-                        view.update(cx, |v, cx| {
-                            v.field.update(cx, |field, cx| field.set_text("Hello!", cx));
-                            v.focus_editor(window, cx);
-                        })
-                    },
-                ));
-            }
-            return div()
-                .flex_1()
-                .min_h_0()
+            })
+            .size_full(),
+        );
+        let pill = self.away.then(|| {
+            let label = match self.fresh {
+                0 => "Latest".to_owned(),
+                1 => "1 new message".to_owned(),
+                fresh => format!("{fresh} new messages"),
+            };
+            let target = pill_view.clone();
+            div()
+                .absolute()
+                .bottom_4()
+                .left_0()
+                .right_0()
                 .flex()
-                .items_center()
                 .justify_center()
                 .child(
-                    WelcomeScreen::new("welcome", js_sys::Date::new_0().get_hours() as u8)
-                        .child(welcome),
+                    Button::new("latest", label)
+                        .variant(ButtonVariant::Secondary)
+                        .size(ControlSize::Sm)
+                        .icon(IconName::ArrowDown)
+                        .on_click(move |_, window, cx| {
+                            target.update(cx, |view, cx| {
+                                view.command("latest", window, cx);
+                            });
+                        }),
                 )
-                .into_any_element();
-        }
+        });
         div()
-            .id("transcript")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .child(div().w_full().flex().justify_center().child(column))
-            .text_color(cx.theme().colors.fg)
+            .flex()
+            .flex_col()
+            .child(transcript_view)
+            .children(pill)
             .into_any_element()
     }
 
@@ -397,6 +567,9 @@ impl Workbench {
                         commands.push(Command::new("retry", "Retry as a fresh turn"));
                     }
                 }
+                if self.reading_past() {
+                    commands.push(Command::new("latest", "Jump to the latest messages"));
+                }
                 "Workbench"
             }
             Picker::Sessions => {
@@ -510,7 +683,7 @@ impl Render for Workbench {
             .flex()
             .flex_col()
             .child(heading)
-            .child(self.conversation(cx))
+            .child(self.conversation(window, cx))
             .children(self.error.as_ref().map(|e| {
                 div()
                     .px_4()

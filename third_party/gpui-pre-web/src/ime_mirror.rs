@@ -17,7 +17,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use gpui::{Autocapitalize, TextInputAction, TextInputConfiguration};
+use gpui::{Autocapitalize, Bounds, Pixels, Size, TextInputAction, TextInputConfiguration};
 use wasm_bindgen::JsCast;
 
 use crate::window::WebWindowInner;
@@ -55,6 +55,7 @@ const MIN_EDGE_CHARS: usize = 64;
 /// virtual-keyboard control, and [`ImeMirror::schedule_sync`].
 pub(crate) struct ImeMirror {
     element: web_sys::HtmlTextAreaElement,
+    anchor: Cell<Option<(f64, f64, f64)>>,
     /// The mirror text most recently synced to (or observed in) the hidden
     /// element. `input` events diff the element's new value against this to
     /// recover what edit the IME performed.
@@ -104,6 +105,12 @@ impl ImeMirror {
         style.set_property("width", "1px").ok();
         style.set_property("height", "1px").ok();
         style.set_property("opacity", "0").ok();
+        style.set_property("padding", "0").ok();
+        style.set_property("border", "0").ok();
+        style.set_property("overflow", "hidden").ok();
+        style.set_property("resize", "none").ok();
+        style.set_property("pointer-events", "none").ok();
+        element.set_wrap("off");
         // Android Chrome zooms the visual viewport onto a focused text input
         // whose font is smaller than 16px; with page zoom disabled the user
         // can never zoom back out, so keep the hidden IME input at 16px.
@@ -124,6 +131,7 @@ impl ImeMirror {
 
         let this = Self {
             element,
+            anchor: Cell::new(None),
             text: RefCell::new(String::new()),
             selection: Cell::new((0, 0)),
             window_hint: Cell::new(0),
@@ -176,6 +184,36 @@ impl ImeMirror {
             Some(hint) => element.set_attribute("enterkeyhint", hint).ok(),
             None => element.remove_attribute("enterkeyhint").ok(),
         };
+    }
+
+    /// Move only the box: rewriting the focused element's value/selection here
+    /// would interrupt composition. Map window coordinates into the *displayed*
+    /// canvas rect: its CSS size need not match its logical rendering size.
+    pub(crate) fn place(
+        &self,
+        canvas: &web_sys::HtmlCanvasElement,
+        size: Size<Pixels>,
+        bounds: Bounds<Pixels>,
+    ) {
+        if size.width <= Pixels::ZERO || size.height <= Pixels::ZERO {
+            return;
+        }
+        let rect = canvas.get_bounding_client_rect();
+        let sx = rect.width() / f64::from(size.width);
+        let sy = rect.height() / f64::from(size.height);
+        let left = rect.left() + f64::from(bounds.origin.x) * sx;
+        let top = rect.top() + f64::from(bounds.origin.y) * sy;
+        let height = (f64::from(bounds.size.height) * sy).max(1.);
+        let anchor = Some((left, top, height));
+        if self.anchor.replace(anchor) == anchor {
+            return;
+        }
+        let style = self.element.style();
+        style.set_property("left", &format!("{left}px")).ok();
+        style.set_property("top", &format!("{top}px")).ok();
+        let height = format!("{height}px");
+        style.set_property("height", &height).ok();
+        style.set_property("line-height", &height).ok();
     }
 
     pub(crate) fn event_target(&self) -> &web_sys::EventTarget {

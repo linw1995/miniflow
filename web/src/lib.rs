@@ -1,6 +1,7 @@
 #![cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 
 mod client;
+mod history;
 mod view;
 
 use client::Workbench;

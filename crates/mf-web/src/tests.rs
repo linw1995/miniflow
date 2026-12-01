@@ -4,7 +4,10 @@ use mf_chat::{
     ChatDatabase, ChatError, ChatHost, ConversationBackend, ConversationInputs, ConversationResult,
     HostConfig, Invocation, WorkflowProfile,
 };
-use mf_web_protocol::{Action, Phase, Reply, Request, Snapshot, Speaker};
+use mf_web_protocol::{
+    Action, HISTORY_BLOCK, History, HistoryBlock, Phase, PreviewBlock, Reply, Request, Snapshot,
+    Speaker,
+};
 use std::{
     path::Path,
     sync::{
@@ -205,18 +208,51 @@ fn call(calls: &Receiver<Call>, expected: &str) -> Sender<ConversationResult> {
     call.finish
 }
 
+/// The fixture emits its text, a tool call and that call's output in one batch.
+fn expected_preview(prompt: &str) -> Vec<PreviewBlock> {
+    vec![
+        PreviewBlock::Text {
+            text: format!("**{prompt}**"),
+        },
+        PreviewBlock::ToolCall {
+            name: Some("calculator".into()),
+            arguments: "{\"expression\":".into(),
+        },
+        PreviewBlock::ToolOutput {
+            name: Some("calculator".into()),
+            output: "5".into(),
+        },
+    ]
+}
+
 fn live_preview(w: &mut Workbench, prompt: &str) -> Box<Snapshot> {
     let deadline = Instant::now() + Duration::from_secs(5);
-    let expected = format!("**{prompt}**");
+    let expected = expected_preview(prompt);
     loop {
         let s = state(w, None);
         assert_eq!(s.phase, Phase::Running);
-        if s.submission.as_deref() == Some(prompt) && s.preview == [expected.as_str()] {
+        if s.submission.as_deref() == Some(prompt) && s.preview == expected {
             return s;
         }
         assert!(Instant::now() < deadline, "no preview for {prompt}: {s:?}");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[test]
+fn a_running_turn_shows_its_tool_call_and_output_without_a_progress_banner() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut w, calls) = gated(&dir.path().join("chat.sqlite"));
+    apply(&mut w, Action::Send { text: "one".into() });
+    let finish = call(&calls, "one");
+    let running = live_preview(&mut w, "one");
+    assert_eq!(running.detail, None);
+    finish
+        .send(ConversationResult::assistant("one saved"))
+        .unwrap();
+    let done = settled(&mut w);
+    assert_eq!(done.phase, Phase::Succeeded);
+    assert!(done.preview.is_empty());
 }
 
 #[test]
@@ -310,7 +346,7 @@ fn stopped_turn_returns_input_and_retry_runs_a_new_turn() {
             }
         );
         if cancel {
-            assert_eq!(stopped.preview, ["**question**"]);
+            assert_eq!(stopped.preview, expected_preview("question"));
         } else {
             assert!(stopped.preview.is_empty());
         }
@@ -356,12 +392,22 @@ fn unsaved_result_is_retained_and_storage_retry_never_releases_the_queue() {
                 text: "later".into(),
             },
         );
-        finish
-            .send(ConversationResult::assistant("complete reply"))
-            .unwrap();
+        let mut reply = ConversationResult::assistant("complete reply");
+        reply.usages = measured_calls();
+        finish.send(reply).unwrap();
         let pending = settled(&mut w);
         assert_eq!(pending.phase, Phase::Unsaved);
-        assert_eq!(pending.preview, ["complete reply"]);
+        assert_eq!(
+            pending.preview,
+            [PreviewBlock::Text {
+                text: "complete reply".into()
+            }]
+        );
+        let footer = pending.retained_footer.clone().unwrap();
+        assert!(footer.full.contains("Avg FTT 1.00s"), "{footer:?}");
+        assert!(footer.full.contains("Gen 50.0"), "{footer:?}");
+        assert!(footer.full.contains("E2E"), "{footer:?}");
+        assert!(!footer.compact.contains("E2E"), "{footer:?}");
         let r = pending.returned.unwrap();
         assert_eq!(r.text, "later");
         let ack = apply(&mut w, Action::AcceptReturned { id: r.id });
@@ -398,10 +444,14 @@ fn unsaved_result_is_retained_and_storage_retry_never_releases_the_queue() {
             }
         );
         assert_eq!(end.turn, first.turn);
-        assert_eq!(
-            end.history.unwrap().items.len(),
-            if discard { 1 } else { 2 }
-        );
+        assert!(end.retained_footer.is_none());
+        let rows = end.history.unwrap().items;
+        assert_eq!(rows.len(), if discard { 1 } else { 2 });
+        if !discard {
+            let saved = rows.last().unwrap().footer.as_ref().unwrap();
+            assert_eq!(saved.full, footer.full);
+            assert_eq!(saved.compact, footer.compact);
+        }
         assert!(calls.try_recv().is_err());
     }
 }
@@ -783,15 +833,152 @@ fn history_maps_system_and_tool_rows_with_model_calls() {
         .expect("assistant tool call");
     assert_eq!(tool.calls[0].name, "calculator");
     assert!(tool.calls[0].arguments.contains("2+3"));
-    assert_eq!(history.calls.len(), 1);
-    assert_eq!(history.calls[0].model, "fixture");
-    assert_eq!(history.calls[0].total_tokens, Some(12));
-    assert_eq!(history.calls[0].purpose.as_deref(), Some("conversation"));
-    assert_eq!(history.calls[0].turn, done.turn.unwrap());
+    let final_row = history.items.last().unwrap();
+    assert_eq!(final_row.turn, done.turn.unwrap());
+    // A single call with no timing reports unknown rates, not zero.
+    let footer = final_row.footer.as_ref().unwrap();
+    assert_eq!(footer.full, "FTT — · Gen — | E2E — tok/s");
+    assert_eq!(footer.compact, "FTT — · Gen — tok/s");
+}
+
+fn measured_calls() -> Vec<mf_chat::CallUsage> {
+    serde_json::from_value(serde_json::json!([
+        {"call_id":"tool", "model":"one", "usage":{"output_tokens":20, "total_tokens":60}, "timing":{"elapsed_us":2_000_000, "first_token_us":1_000_000}},
+        {"call_id":"answer", "model":"two", "usage":{"output_tokens":180, "total_tokens":180}, "timing":{"elapsed_us":4_000_000, "first_token_us":1_000_000}, "attribution":{"purpose":"conversation"}},
+        {"call_id":"title", "model":"other", "usage":{"output_tokens":900}, "timing":{"elapsed_us":500, "first_token_us":1}, "attribution":{"purpose":"title"}}
+    ])).unwrap()
+}
+
+fn read_block(w: &mut Workbench, session: &str, block: HistoryBlock) -> History {
+    let Reply::History(page) = w
+        .handle(Request::History {
+            session: session.into(),
+            block,
+        })
+        .unwrap()
+    else {
+        panic!("expected a history block")
+    };
+    page
 }
 
 #[test]
-fn pending_returned_input_blocks_other_actions_and_previews_describe_tools() {
+fn history_blocks_are_fixed_disjoint_and_leave_the_live_workbench_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut w, calls) = gated(&dir.path().join("chat.sqlite"));
+    let session = apply(&mut w, Action::Send { text: "0".into() })
+        .session
+        .unwrap()
+        .id;
+    let mut reply = ConversationResult::append(
+        (1..84)
+            .map(|i| mf_chat::ChatMessage::Assistant {
+                content: i.to_string(),
+                tool_calls: None,
+                metadata: None,
+            })
+            .collect(),
+    );
+    reply.usages = measured_calls();
+    call(&calls, "0").send(reply).unwrap();
+    let done = settled(&mut w);
+    assert_eq!(done.phase, Phase::Succeeded, "{:?}", done.detail);
+    let latest = done.history.unwrap();
+    assert_eq!(latest.index, 2);
+    assert_eq!(latest.start..latest.end, 80..84);
+    assert_eq!(
+        latest
+            .items
+            .iter()
+            .map(|row| row.sequence)
+            .collect::<Vec<_>>(),
+        (80..84).collect::<Vec<_>>()
+    );
+    let middle = read_block(&mut w, &session, HistoryBlock::At(1));
+    let first = read_block(&mut w, &session, HistoryBlock::At(0));
+    for (page, range) in [(&first, 0..40), (&middle, 40..80), (&latest, 80..84)] {
+        assert_eq!(page.start..page.end, range);
+        assert_eq!(
+            page.items
+                .iter()
+                .map(|row| row.text.as_str())
+                .collect::<Vec<_>>(),
+            range.map(|n| n.to_string()).collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(HISTORY_BLOCK, 40);
+    assert!(
+        first
+            .items
+            .iter()
+            .chain(&middle.items)
+            .all(|r| r.footer.is_none())
+    );
+    // The footer belongs to the turn's final record, which is in the tail block.
+    let footer = latest.items.last().unwrap().footer.as_ref().unwrap();
+    let calls = mf_chat::performance::conversation_calls(&measured_calls());
+    assert_eq!(footer.full, mf_chat::performance::footer(&calls, u16::MAX));
+    assert_eq!(footer.compact, mf_chat::performance::footer(&calls, 0));
+    assert_eq!(footer.wide_at, mf_chat::performance::FULL_FOOTER_COLUMNS);
+    assert!(footer.full.contains("Avg FTT 1.00s"), "{footer:?}");
+    assert!(footer.full.contains("Gen 50.0"), "{footer:?}");
+    assert!(footer.full.contains("E2E 33.3"), "{footer:?}");
+    assert!(!footer.compact.contains("E2E"), "{footer:?}");
+    // Reloading the same block returns the same records, and an empty block requests nothing.
+    let again = read_block(&mut w, &session, HistoryBlock::At(1));
+    assert_eq!(again.start..again.end, middle.start..middle.end);
+    for block in [HistoryBlock::At(-1), HistoryBlock::At(3)] {
+        assert!(read_block(&mut w, &session, block).items.is_empty());
+    }
+    let unchanged = state(&mut w, Some(done.history_version));
+    assert_eq!(unchanged.revision, done.revision);
+    assert!(unchanged.history.is_none());
+    assert_eq!(state(&mut w, None).history.unwrap().start, latest.start);
+    apply(&mut w, Action::New);
+    assert!(matches!(
+        w.handle(Request::History {
+            session,
+            block: HistoryBlock::At(0)
+        }),
+        Err(super::workbench::Error::Stale)
+    ));
+}
+
+#[test]
+fn incomplete_measurements_never_turn_into_estimated_rates() {
+    let mut calls = measured_calls();
+    calls[0].error = Some("failed".into());
+    let footer = super::history::turn_footer(&calls).unwrap();
+    let conversation = mf_chat::performance::conversation_calls(&calls);
+    assert_eq!(
+        footer.full,
+        mf_chat::performance::footer(&conversation, u16::MAX)
+    );
+    assert_eq!(
+        footer.compact,
+        mf_chat::performance::footer(&conversation, 0)
+    );
+    // The failed tool call contributes no rate; the answer still reports its own.
+    assert!(footer.full.contains("Avg FTT 1.00s"), "{footer:?}");
+    assert!(footer.full.contains("Gen 60.0"), "{footer:?}");
+    assert!(footer.full.contains("E2E 45.0"), "{footer:?}");
+    // A title call is not conversation throughput.
+    assert!(super::history::turn_footer(&calls[2..]).is_none());
+    let invalid: Vec<mf_chat::CallUsage> = serde_json::from_value(serde_json::json!([{
+        "call_id": "one",
+        "model": "fixture",
+        "timing": {"elapsed_us": 10, "first_token_us": 20},
+        "usage": {"output_tokens": 5}
+    }]))
+    .unwrap();
+    assert_eq!(
+        super::history::turn_footer(&invalid).unwrap().full,
+        "FTT — · Gen — | E2E — tok/s"
+    );
+}
+
+#[test]
+fn pending_returned_input_blocks_other_actions() {
     let dir = tempfile::tempdir().unwrap();
     let (mut w, calls) = gated(&dir.path().join("chat.sqlite"));
     apply(&mut w, Action::Send { text: "one".into() });

@@ -1,9 +1,8 @@
-use crate::{history, preview::AnswerPreview};
-use mf_chat::{
-    ChatError, ChatHost, ChatJob, PreviewDelta, PreviewReceiver, QueuedTurn, UncommittedCompletion,
-};
+use crate::{history, preview::TurnPreview};
+use mf_chat::{ChatError, ChatHost, ChatJob, PreviewReceiver, QueuedTurn, UncommittedCompletion};
 use mf_web_protocol::{
-    Action, History, MAX_INPUT_BYTES, Phase, Reply, Request, ReturnedInput, Session, Snapshot,
+    Action, History, HistoryBlock, MAX_INPUT_BYTES, Phase, PreviewBlock, Reply, Request,
+    ReturnedInput, Session, Snapshot,
 };
 use snafu::{OptionExt, Snafu, ensure};
 use std::{collections::VecDeque, time::Instant};
@@ -22,7 +21,7 @@ struct Active {
     job: ChatJob,
     prompt: String,
     stream: PreviewReceiver,
-    preview: AnswerPreview,
+    preview: TurnPreview,
     started: Instant,
 }
 
@@ -45,7 +44,7 @@ pub struct Workbench {
     returned: VecDeque<ReturnedInput>,
     retained: Option<Box<UncommittedCompletion>>,
     elapsed: Option<u64>,
-    stopped_preview: Vec<String>,
+    stopped_preview: Vec<PreviewBlock>,
     detail: Option<String>,
     revision: u64,
     history_version: u64,
@@ -76,6 +75,13 @@ impl Workbench {
         self.advance();
         match request {
             Request::State { history } => self.snapshot(history),
+            Request::History { session, block } => {
+                ensure!(
+                    self.session.as_ref().is_some_and(|s| s.id == session),
+                    StaleSnafu
+                );
+                Ok(Reply::History(self.history(block)?))
+            }
             Request::Sessions { after } => {
                 let page = self.host.database().list_sessions(false, 32, after)?;
                 Ok(Reply::Sessions {
@@ -280,7 +286,7 @@ impl Workbench {
             job,
             prompt,
             stream,
-            preview: AnswerPreview::default(),
+            preview: TurnPreview::default(),
             started: Instant::now(),
         });
         self.phase = Phase::Running;
@@ -304,15 +310,7 @@ impl Workbench {
     fn advance(&mut self) {
         let Some(run) = &mut self.active else { return };
         for event in std::iter::from_fn(|| run.stream.try_recv().ok()).take(64) {
-            match event.delta {
-                PreviewDelta::Text { delta } => run.preview.push(delta),
-                PreviewDelta::ToolCall { .. } => {
-                    self.detail = Some("Receiving tool arguments.".into())
-                }
-                PreviewDelta::ToolOutput { .. } => {
-                    self.detail = Some("Receiving tool output.".into())
-                }
-            }
+            run.preview.push(event.delta);
         }
         if !run.job.poll() {
             return;
@@ -349,7 +347,9 @@ impl Workbench {
                     .result
                     .final_text()
                     .filter(|text| !text.is_empty())
-                    .map(|text| history::clipped(text.to_owned()))
+                    .map(|text| PreviewBlock::Text {
+                        text: history::clipped(text.to_owned()),
+                    })
                     .into_iter()
                     .collect();
                 self.retained = Some(pending);
@@ -362,7 +362,7 @@ impl Workbench {
                     .as_ref()
                     .is_some_and(|t| matches!(t.state.as_str(), "cancelled" | "interrupted"))
                 {
-                    self.stopped_preview = run.preview.texts();
+                    self.stopped_preview = run.preview.blocks();
                     Phase::Cancelled
                 } else {
                     Phase::Failed
@@ -383,20 +383,28 @@ impl Workbench {
         self.restore(returned);
     }
 
+    fn history(&mut self, block: HistoryBlock) -> Result<History, Error> {
+        let Some(selected) = &mut self.session else {
+            return Ok(History::default());
+        };
+        let db = self.host.database();
+        let session = db.session(&selected.id)?;
+        selected.title.clone_from(&session.title);
+        Ok(history::load(
+            db,
+            &session,
+            block,
+            self.active
+                .as_ref()
+                .map(|a| a.job.invocation().turn_id.as_str()),
+        )?)
+    }
+
     fn snapshot(&mut self, known: Option<u64>) -> Result<Reply, Error> {
         let history = if known == Some(self.history_version) {
             None
-        } else if let Some(s) = &mut self.session {
-            s.title = self.host.database().session(&s.id)?.title;
-            Some(history::load(
-                self.host.database(),
-                &s.id,
-                self.active
-                    .as_ref()
-                    .map(|a| a.job.invocation().turn_id.as_str()),
-            )?)
         } else {
-            Some(History::default())
+            Some(self.history(HistoryBlock::Tail)?)
         };
         let run = self.active.as_ref();
         let steering = run.and_then(|r| r.job.steering());
@@ -418,7 +426,11 @@ impl Workbench {
                 .map(|r| r.started.elapsed().as_millis() as u64)
                 .or(self.elapsed),
             submission: run.map(|r| history::clipped(r.prompt.clone())),
-            preview: run.map_or_else(|| self.stopped_preview.clone(), |r| r.preview.texts()),
+            preview: run.map_or_else(|| self.stopped_preview.clone(), |r| r.preview.blocks()),
+            retained_footer: self
+                .retained
+                .as_ref()
+                .and_then(|pending| history::turn_footer(&pending.completion.result.usages)),
             detail: self.detail.clone(),
             can_steer: self.phase == Phase::Running && steering.is_some(),
             followups: self

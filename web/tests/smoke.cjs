@@ -2,7 +2,7 @@
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
 const { once } = require("node:events");
-const { mkdtemp, rm } = require("node:fs/promises");
+const { mkdir, mkdtemp, rm, writeFile } = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const { createInterface } = require("node:readline");
@@ -10,18 +10,37 @@ const { isDeepStrictEqual } = require("node:util");
 const { chromium } = require("playwright-core");
 const { startProvider } = require("./provider.cjs");
 
+const frames = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+
+async function overControl(page, x, y) {
+  await page.mouse.move(x, y);
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  return page.evaluate(() => document.body.style.cursor === "pointer");
+}
+
+async function clickFirstControl(page, x, top, bottom) {
+  await frames(page);
+  for (let y = top; y < bottom; y += 4) {
+    if (!await overControl(page, x, y)) continue;
+    await page.mouse.click(x, y);
+    await frames(page);
+    return y;
+  }
+  assert.fail(`No interactive control at x=${x} between ${top} and ${bottom}`);
+}
+
 // GPUI paints links on a canvas. Hit-test the conversation column rather than relying on a
 // particular font's line height; literal Markdown would have no clickable link here.
-async function openGuide(page, url) {
+async function openGuide(page, url, fromBottom = false) {
   const { width, height } = page.viewportSize();
   const x = width / 2 - 210;
-  for (let y = 150; y < height - 160; y += 6) {
-    await page.mouse.move(x, y);
-    await page.evaluate(() => new Promise(requestAnimationFrame));
-    if (await page.evaluate(() => document.body.style.cursor !== "pointer")) continue;
+  // The older link precedes the tool cards; the latest link follows them.
+  for (let offset = 0; offset < height - 310; offset += 6) {
+    const y = fromBottom ? height - 160 - offset : 150 + offset;
+    if (!await overControl(page, x, y)) continue;
     // InteractiveText installs its release handler on the frame after pointer-down.
     await page.mouse.down();
-    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await frames(page);
     const [guide] = await Promise.all([
       page.context().waitForEvent("page", { timeout: 5000 }), page.mouse.up(),
     ]);
@@ -34,14 +53,168 @@ async function openGuide(page, url) {
   assert.fail("Ely did not render the Markdown link in the conversation");
 }
 
+// Whether the conversation column shows this link, without failing when it does not.
+async function guideVisible(page, url) {
+  const { width, height } = page.viewportSize();
+  const x = width / 2 - 210;
+  for (let y = 150; y < height - 160; y += 6) {
+    if (!await overControl(page, x, y)) continue;
+    await page.mouse.down();
+    await frames(page);
+    const opened = page.context().waitForEvent("page", { timeout: 1200 }).catch(() => null);
+    await page.mouse.up();
+    const guide = await opened;
+    if (!guide) continue;
+    try {
+      if (guide.url() === url) return true;
+    } finally { await guide.close(); }
+  }
+  return false;
+}
+
+async function copyBlocks(page, expected, top = 150, rightOffset = 325) {
+  // Read the actual Ely Copy buttons without touching the user's system clipboard.
+  await page.evaluate(() => {
+    window.copied = [];
+    navigator.clipboard.writeText = async value => { window.copied.push(value); };
+  });
+  const { width, height } = page.viewportSize();
+  const x = width / 2 + rightOffset;
+  for (let y = top; y < height - 160; y += 8) {
+    if (!await overControl(page, x, y)) continue;
+    await page.mouse.click(x, y);
+    const copied = await page.evaluate(() => window.copied);
+    if (expected.every(value => copied.includes(value))) return;
+  }
+  assert.fail(`Tool blocks did not display their literal bodies: ${JSON.stringify(await page.evaluate(() => window.copied))}`);
+}
+
+async function composePrompt(page) {
+  const anchor = async () => { await frames(page); return page.locator("textarea:focus").boundingBox(); };
+  const start = await anchor();
+  const { height } = page.viewportSize();
+  assert.ok(start && start.y > height / 2 && start.y + start.height <= height && start.height > 1,
+    "IME anchor must be in the composer, in viewport CSS pixels");
+  await page.keyboard.type("first line");
+  const end = await anchor();
+  assert.ok(end.x > start.x + 10, "IME anchor must follow the text caret");
+  await page.keyboard.press("Enter");
+  const nextLine = await anchor();
+  assert.ok(Math.abs(nextLine.x - start.x) < 2, "IME anchor must return to the start of the next line");
+  await page.keyboard.type("second line");
+  const caret = await anchor();
+  const ime = await page.context().newCDPSession(page);
+  const compose = text => ime.send("Input.imeSetComposition", { text, selectionStart: text.length, selectionEnd: text.length });
+  const key = (type, key, code, keyCode, extra) => ime.send("Input.dispatchKeyEvent", {
+    type, key, code, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode, ...extra,
+  });
+  try {
+    await compose("ni");
+    const marked = await anchor();
+    assert.ok(Math.abs(marked.x - caret.x) < 2 && Math.abs(marked.y - caret.y) < 2,
+      "Composition must stay anchored to the marked text");
+    // A CSS-scaled/offset canvas still needs a viewport-space IME anchor.
+    const canvas = page.locator("canvas").first();
+    await canvas.evaluate(c => { c.style.transformOrigin = "0 0"; c.style.transform = "translate(12px, 8px) scale(0.8)"; });
+    await compose("nin");
+    const scaled = await anchor();
+    assert.ok(Math.abs(scaled.x - (12 + marked.x * 0.8)) < 2 && Math.abs(scaled.y - (8 + marked.y * 0.8)) < 2,
+      "IME anchor must follow the displayed canvas, not its backing buffer");
+    await canvas.evaluate(c => { c.style.removeProperty("transform"); c.style.removeProperty("transform-origin"); });
+    await key("keyDown", "Enter", "Enter", 13, { isComposing: true });
+    await key("keyUp", "Enter", "Enter", 13);
+    await ime.send("Input.insertText", { text: "\u4f60" });
+    await compose("hao");
+    await ime.send("Input.insertText", { text: "\u597d" });
+    // The native confirming key may be reported as IME-processed *after* compositionend.
+    await key("keyDown", " ", "Space", 229, { text: " " });
+    await key("keyUp", " ", "Space", 229);
+    await page.keyboard.press("Space"); // This independent space must survive.
+    await page.keyboard.type("end");
+  } finally { await ime.detach(); }
+  return "first line\nsecond line\u4f60\u597d end";
+}
+
+async function command(page, name) {
+  await page.keyboard.press("Control+p");
+  await frames(page);
+  await page.keyboard.type(name);
+  await page.keyboard.press("Enter");
+}
+
+async function browseHistory(page, wait, provider, workspace, blocks) {
+  // A long agent loop pushes the original guide and its own prompt outside the newest block.
+  await writeFile(path.join(workspace, "page.txt"), Array.from({ length: 72 }, (_, i) => `**literal page result ${i}**`).join("\n"));
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("i");
+  await page.keyboard.type("Read a long tool exchange");
+  let answer = (await Promise.all([provider.nextAnswer(), page.keyboard.press("Alt+Enter")]))[0];
+  for (let batch = 0; batch < 6; batch++) {
+    for (let index = 0; index < 12; index++) {
+      const args = JSON.stringify({ path: "page.txt", start_line: batch * 12 + index + 1, limit: 1 });
+      answer.tool({ index, id: `page-${batch}-${index}`, type: "function", function: { name: "read", arguments: args } });
+    }
+    const [next] = await Promise.all([provider.nextAnswer(), answer.finish("tool_calls")]);
+    answer = next;
+  }
+  answer.send(`[Open the latest conversation guide](${provider.origin}/guide#latest)`);
+  const [done] = await Promise.all([wait("state", s => s.phase === "succeeded" && s.history?.start > 0), answer.finish()]);
+  const tail = done.history;
+  assert.deepEqual(tail.items.map(r => r.sequence), Array.from({ length: tail.end - tail.start }, (_, i) => tail.start + i));
+  assert.ok(tail.items.some(r => r.speaker.tool), "A block boundary can split a tool exchange");
+  assert.match(tail.items.find(r => r.speaker.tool).text, /\*\*literal page result \d+\*\*/);
+  const { width } = page.viewportSize();
+  const loaded = () => blocks.filter(block => typeof block?.at === "number").map(block => block.at);
+  const requested = blocks.length;
+  await page.mouse.move(width / 2, 480);
+  for (let step = 0; step < 80 && blocks.length === requested; step++) {
+    await page.mouse.wheel(0, -500);
+    await frames(page);
+    await page.waitForTimeout(80);
+  }
+  assert.ok(blocks.length > requested, "scrolling up must request an earlier block");
+  await page.waitForTimeout(900);
+  // The reader stays away from the tail and keeps the newest answer off screen.
+  let pill = false;
+  for (let y = 520; y < 690 && !pill; y += 4) pill = await overControl(page, width / 2, y);
+  assert.ok(pill, "an earlier block must not throw the reader back to the newest records");
+  assert.equal(await guideVisible(page, `${provider.origin}/guide#latest`), false,
+    "an earlier block must not scroll the reader to the tail");
+  // Keep scrolling until the oldest block is in; blocks are requested from the tail backwards.
+  for (let step = 0; step < 120 && !loaded().includes(0); step++) {
+    await page.mouse.wheel(0, -500);
+    await frames(page);
+    await page.waitForTimeout(120);
+  }
+  const order = loaded();
+  assert.ok(order.includes(0), `scrolling up must load the oldest block: ${JSON.stringify(order)}`);
+  assert.ok(order.every((block, index) => index === 0 || block < order[index - 1]),
+    `earlier blocks must be requested from the tail backwards: ${JSON.stringify(order)}`);
+  // An idle poll must neither reload stored blocks nor move the reader off the older records.
+  const clip = { x: 0, y: 150, width, height: 460 };
+  await page.waitForTimeout(300);
+  const settled = await page.screenshot({ clip });
+  const stored = blocks.length;
+  await page.waitForTimeout(2400);
+  assert.equal(blocks.length, stored, "a poll must not reload stored blocks");
+  assert.ok((await page.screenshot({ clip })).equals(settled), "a poll must not move the reader");
+  await command(page, "Jump to the latest messages");
+  await frames(page);
+  await openGuide(page, `${provider.origin}/guide#latest`, true);
+
+}
+
 const root = path.resolve(__dirname, "../..");
 async function smoke() {
   const dir = await mkdtemp(path.join(os.tmpdir(), "mf-chat-web-"));
+  const workspace = path.join(dir, "work");
+  await mkdir(workspace);
   const provider = await startProvider();
   const host = spawn(path.join(root, "target/debug/mf"), [
-    "run", path.join(root, "target/chat-loop"), "--chat", "--web",
+    "run", path.join(root, "target/chat-coding"), "--chat", "--web",
     "--chat-db", path.join(dir, "chat.sqlite"), "--params.model", provider.model,
     "--params.base_url", `${provider.origin}/v1`, "--params.api_key", "fixture-only",
+    "--params.workspace_root", workspace, "--params.load_instructions", "false",
   ], { cwd: dir, env: { ...process.env, HOME: dir, NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" },
     stdio: ["ignore", "pipe", "inherit"] });
   const exited = once(host, "exit");
@@ -54,12 +227,15 @@ async function smoke() {
     ]);
     const url = new URL(line.match(/^Open (http:\/\/127\.0\.0\.1:\d+\/)$/)[1]);
     browser = await chromium.launch({ channel: "chrome", executablePath: process.env.CHROMIUM_PATH,
-      args: ["--enable-unsafe-swiftshader"] });
-    const page = await browser.newPage({ viewport: { width: 1240, height: 820 } });
-    const errors = [], actions = [];
+      args: ["--enable-unsafe-swiftshader", "--force-device-scale-factor=2"] });
+    const page = await browser.newPage({ viewport: { width: 1240, height: 920 }, deviceScaleFactor: 2 });
+    const errors = [], actions = [], blocks = [];
     page.on("pageerror", e => errors.push(e.message));
     page.on("request", r => {
-      if (r.url() === new URL("api/chat", url).href && r.postDataJSON()?.action) actions.push(r.postDataJSON().action);
+      if (r.url() !== new URL("api/chat", url).href) return;
+      const body = r.postDataJSON();
+      if (body?.action) actions.push(body.action);
+      if (body?.kind === "history") blocks.push(body.block);
     });
     const wait = (kind, match = () => true) => page.waitForResponse(async r => {
       if (r.url() !== new URL("api/chat", url).href) return false;
@@ -69,59 +245,65 @@ async function smoke() {
     const [ready] = await Promise.all([wait("state"), page.goto(url.href)]);
     assert.equal(ready.session, null);
     await page.locator("canvas").first().waitFor();
-    await page.keyboard.type("first line");
-    await page.keyboard.press("Enter");
-    // GPUI edits through a hidden textarea, so drive a real composition through it:
-    // Enter accepts the candidate and must not reach the editor as a newline.
-    const ime = await page.context().newCDPSession(page);
-    const compose = text => ime.send("Input.imeSetComposition", { text, selectionStart: text.length, selectionEnd: text.length });
-    await page.keyboard.type("second line");
-    await compose("ni");
-    await ime.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13, isComposing: true });
-    await ime.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
-    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    // The mirror shows a window around the caret, so only the submission proves
-    // Enter stayed with the IME.
-    assert.deepEqual(actions, []);
-    await ime.send("Input.insertText", { text: "你" });
-    await ime.detach();
-    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const prompt = await composePrompt(page);
     await page.keyboard.press("Escape");
     await page.keyboard.type("x"); // Browse mode must not insert this character.
     await page.keyboard.press("i");
     assert.deepEqual(actions, []);
     const [first] = await Promise.all([provider.nextAnswer(), page.keyboard.press("Alt+Enter")]);
-    assert.equal(actions[0].text, "first line\nsecond line你");
+    assert.equal(actions[0].text, prompt);
     const preview = (...parts) => wait("state", s => s.phase === "running" && isDeepStrictEqual(s.preview, parts));
+    const text = text => ({ kind: "text", text });
+    const tool = args => ({ kind: "tool_call", name: "bash", arguments: args });
     const prefix = "## Result\n\n- **One";
     const suffix = "**\n- `two`";
-    const [partial] = await Promise.all([preview(prefix), first.send(prefix)]);
-    await Promise.all([preview(prefix + suffix), first.send(suffix)]);
+    const [partial] = await Promise.all([preview(text(prefix)), first.send(prefix)]);
+    await Promise.all([preview(text(prefix + suffix)), first.send(suffix)]);
     await page.keyboard.type("Continue");
     await Promise.all([wait("state", s => s.followups.includes("Continue")), page.keyboard.press("Alt+Enter")]);
-    const [second] = await Promise.all([provider.nextAnswer(), first.finish()]);
-    const secondBody = "First turn complete.";
-    const [continuation] = await Promise.all([preview(prefix + suffix, secondBody), second.send(secondBody)]);
-    assert.equal(continuation.turn, partial.turn);
-    const [next] = await Promise.all([provider.nextAnswer(), second.finish()]);
+    const [next] = await Promise.all([provider.nextAnswer(), first.finish()]);
     const guide = `${provider.origin}/guide`;
     const answer = `[Open the local conversation guide](${guide})`;
-    const [followup] = await Promise.all([preview(answer), next.send(answer)]);
+    const [followup] = await Promise.all([preview(text(answer)), next.send(answer)]);
     assert.notEqual(followup.turn, partial.turn);
     assert.equal(followup.submission, "Continue");
-    const [last] = await Promise.all([provider.nextAnswer(), next.finish()]);
+    // The tool cannot finish until its first stdout snapshot has been read from the UI.
+    await writeFile(path.join(workspace, "progress.sh"), [
+      "printf '**literal tool output**'", "while [ ! -f release ]; do sleep 0.1; done", "printf ' done'",
+    ].join("\n"));
+    const head = '{"command":';
+    const tail = '"/bin/sh progress.sh","timeout":60}';
+    await Promise.all([preview(text(answer), tool(head)), next.tool({
+      index: 0, id: "call-1", type: "function", function: { name: "bash", arguments: head },
+    })]);
+    const args = head + tail;
+    await Promise.all([preview(text(answer), tool(args)), next.tool({ index: 0, function: { arguments: tail } })]);
+    const out = { kind: "tool_output", name: "bash", output: "stdout:\n**literal tool output**" };
+    await Promise.all([preview(text(answer), tool(args), out), next.finish("tool_calls")]);
+    await copyBlocks(page, [args, out.output]);
+    const [last] = await Promise.all([provider.nextAnswer(), writeFile(path.join(workspace, "release"), "")]);
+    const finalOutput = { ...out, output: out.output + " done" };
     const lastBody = "Follow-up complete.";
-    await Promise.all([preview(answer, lastBody), last.send(lastBody)]);
+    const [live] = await Promise.all([preview(text(answer), tool(args), finalOutput, text(lastBody)), last.send(lastBody)]);
+    assert.equal(live.turn, followup.turn);
     await openGuide(page, guide); // The earlier call must still be rendered, not just present in JSON.
     const [saved] = await Promise.all([wait("state", s => s.phase === "succeeded" && s.history), last.finish()]);
     assert.deepEqual(saved.preview, []);
-    assert.deepEqual(saved.history.items.map(row => row.text), [
-      "first line\nsecond line你", prefix + suffix, secondBody, "Continue", answer, lastBody,
+    const rows = saved.history.items;
+    assert.deepEqual(rows.map(r => r.speaker), ["user", "assistant", "queued", "assistant", { tool: { id: "call-1" } }, "assistant"]);
+    assert.deepEqual(rows.filter(r => typeof r.speaker === "string").map(r => r.text), [prompt, prefix + suffix, "Continue", answer, lastBody]);
+    assert.deepEqual(rows[3].calls.map(c => [c.id, c.name, JSON.parse(c.arguments)]), [
+      ["call-1", "bash", JSON.parse(args)],
     ]);
-    await page.keyboard.press("Control+p");
-    await page.waitForTimeout(150); // The palette focuses its search field on the following frame.
-    await page.keyboard.type("New conversation");
-    await Promise.all([wait("state", s => !s.session), page.keyboard.press("Enter")]);
+    assert.match(rows[4].text, /\*\*literal tool output\*\* done/);
+    // Both surfaces read the footer text the native side formats from the same call facts.
+    const footers = rows.map(r => r.footer).filter(Boolean);
+    assert.equal(footers.length, 2);
+    assert.equal(footers[0].wide_at, 60);
+    assert.match(footers[0].full, /^FTT .+ · Gen .+ \| E2E .+ tok\/s$/);
+    assert.match(footers[0].compact, /^FTT .+ · Gen .+ tok\/s$/);
+    assert.match(footers[1].full, /^Avg FTT .+ · Gen .+ \| E2E .+ tok\/s$/);
+    await Promise.all([wait("state", s => !s.session), command(page, "New conversation")]);
     await Promise.all([wait("sessions"), page.keyboard.press("Control+s")]);
     await page.waitForTimeout(150);
     await page.keyboard.type(saved.session.title);
@@ -129,9 +311,10 @@ async function smoke() {
     const [restored] = await Promise.all([wait("state", s => s.history), page.reload()]);
     assert.deepEqual(restored.history, saved.history);
     await openGuide(page, guide);
-    assert.deepEqual(actions.map(a => a.kind), ["send", "queue", "new", "switch"]);
+    await browseHistory(page, wait, provider, workspace, blocks);
+    assert.deepEqual(actions.map(a => a.kind), ["send", "queue", "new", "switch", "send"]);
     assert.deepEqual(errors, []);
-    console.log("PASS Ely/WASM: IME composition, multiline send, multi-call Markdown, queued preview, saved Markdown after switch and reload");
+    console.log("PASS Ely/WASM: IME anchor and candidate keys, streaming Markdown, live tool arguments and output, queue, turn rates, infinite history");
   } finally {
     try { await browser?.close(); } finally {
       provider.close();
