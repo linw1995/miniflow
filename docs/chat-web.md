@@ -54,7 +54,8 @@ The host, not the browser poller, releases queued inputs after a **committed suc
 unclaimed input goes back to the editor. Retry runs a fresh turn; **Save reply** only retries
 storage of a retained terminal result. A partial stream is never a save candidate. A revision
 check rejects stale commands, and a rejected submission does not clear the editor. Drafts are
-window-local; only committed chat history is durable. Use one browser tab per host.
+window-local; only committed chat history is durable. While an input method composes, its keys stay with the
+IME: Enter accepts a candidate instead of inserting a line break. Use one browser tab per host.
 
 The browser shows the latest 40 transcript records and clips long display bodies at 16 KiB; this
 does not truncate SQLite history or model context. Assistant replies use Ely's Markdown renderer

@@ -71,13 +71,27 @@ async function smoke() {
     await page.locator("canvas").first().waitFor();
     await page.keyboard.type("first line");
     await page.keyboard.press("Enter");
+    // GPUI edits through a hidden textarea, so drive a real composition through it:
+    // Enter accepts the candidate and must not reach the editor as a newline.
+    const ime = await page.context().newCDPSession(page);
+    const compose = text => ime.send("Input.imeSetComposition", { text, selectionStart: text.length, selectionEnd: text.length });
+    await page.keyboard.type("second line");
+    await compose("ni");
+    await ime.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13, isComposing: true });
+    await ime.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    // The mirror shows a window around the caret, so only the submission proves
+    // Enter stayed with the IME.
+    assert.deepEqual(actions, []);
+    await ime.send("Input.insertText", { text: "你" });
+    await ime.detach();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     await page.keyboard.press("Escape");
     await page.keyboard.type("x"); // Browse mode must not insert this character.
     await page.keyboard.press("i");
-    await page.keyboard.type("second line");
     assert.deepEqual(actions, []);
     const [first] = await Promise.all([provider.nextAnswer(), page.keyboard.press("Alt+Enter")]);
-    assert.equal(actions[0].text, "first line\nsecond line");
+    assert.equal(actions[0].text, "first line\nsecond line你");
     const preview = (...parts) => wait("state", s => s.phase === "running" && isDeepStrictEqual(s.preview, parts));
     const prefix = "## Result\n\n- **One";
     const suffix = "**\n- `two`";
@@ -102,7 +116,7 @@ async function smoke() {
     const [saved] = await Promise.all([wait("state", s => s.phase === "succeeded" && s.history), last.finish()]);
     assert.deepEqual(saved.preview, []);
     assert.deepEqual(saved.history.items.map(row => row.text), [
-      "first line\nsecond line", prefix + suffix, secondBody, "Continue", answer, lastBody,
+      "first line\nsecond line你", prefix + suffix, secondBody, "Continue", answer, lastBody,
     ]);
     await page.keyboard.press("Control+p");
     await page.waitForTimeout(150); // The palette focuses its search field on the following frame.
@@ -117,7 +131,7 @@ async function smoke() {
     await openGuide(page, guide);
     assert.deepEqual(actions.map(a => a.kind), ["send", "queue", "new", "switch"]);
     assert.deepEqual(errors, []);
-    console.log("PASS Ely/WASM: multiline send, multi-call Markdown, queued preview, saved Markdown after switch and reload");
+    console.log("PASS Ely/WASM: IME composition, multiline send, multi-call Markdown, queued preview, saved Markdown after switch and reload");
   } finally {
     try { await browser?.close(); } finally {
       provider.close();
