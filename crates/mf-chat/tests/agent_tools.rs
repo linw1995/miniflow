@@ -111,6 +111,11 @@ fn call(id: &str, name: &str, arguments: Value) -> Value {
 }
 
 fn tool_reply(calls: Value, stream: bool) -> Reply {
+    tool_reply_with_usage(calls, stream, 2)
+}
+
+fn tool_reply_with_usage(calls: Value, stream: bool, prompt_tokens: u64) -> Reply {
+    let usage = json!({"prompt_tokens":prompt_tokens, "completion_tokens":1, "total_tokens":prompt_tokens + 1});
     if stream {
         let mut indexed = calls;
         for (index, call) in indexed.as_array_mut().unwrap().iter_mut().enumerate() {
@@ -120,7 +125,7 @@ fn tool_reply(calls: Value, stream: bool) -> Reply {
             "model":"example-model", "choices":[{"index":0, "delta":{"tool_calls":indexed}, "finish_reason":null}]});
         let finish = json!({"id":"agent-tools", "object":"chat.completion.chunk", "created":0,
             "model":"example-model", "choices":[{"index":0, "delta":{}, "finish_reason":"tool_calls"}],
-            "usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}});
+            "usage":usage});
         let mut reply = Reply::stream_text("");
         reply.body = format!("data: {chunk}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
         reply
@@ -130,7 +135,7 @@ fn tool_reply(calls: Value, stream: bool) -> Reply {
             "model":"example-model", "choices":[{"index":0,
                 "message":{"role":"assistant", "content":null, "tool_calls":calls},
                 "finish_reason":"tool_calls"}],
-            "usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}),
+            "usage":usage}),
         )
     }
 }
@@ -957,9 +962,10 @@ fn tool_round_checkpoint_waits_for_the_batch_then_pulls_steering_and_survives_se
         )
     };
     let server = Server::start(vec![
-        tool_reply(
+        tool_reply_with_usage(
             json!([call("source", "read", json!({})), calculate("first")]),
             true,
+            110,
         ),
         summary,
         tool_reply(json!([calculate("verify")]), true),
@@ -977,7 +983,7 @@ fn tool_round_checkpoint_waits_for_the_batch_then_pulls_steering_and_survives_se
         "params.model":"example-model", "params.api_key":"synthetic-key", "params.base_url":server.base_url
     }))).unwrap();
     let mut config = HostConfig::new(profile);
-    config.automatic_compaction.context_window = Some(20);
+    config.automatic_compaction.context_window = Some(120);
     config.automatic_compaction.reserve_tokens = 0;
     config.automatic_compaction.keep_recent_tokens = 0;
     let root = tempfile::tempdir().unwrap();
@@ -1085,19 +1091,21 @@ fn failed_summary_keeps_tool_results_and_bills_the_attempt_without_a_retry() {
     let mut failure = Reply::json(json!({"error":{"message":"summary unavailable"}}));
     failure.status = 503;
     let server = Server::start(vec![
-        tool_reply(
+        tool_reply_with_usage(
             json!([call(
                 "first",
                 "calculator",
                 json!({"operation":"add","left":2.0,"right":3.0})
             )]),
             false,
+            64,
         ),
         failure,
         Reply::text("Used the original result"),
     ]);
     let mut args = inputs(&server);
-    args["params.context"] = json!({"compaction":{"context_window":0,"keep_recent_tokens":0}});
+    args["params.context"] =
+        json!({"compaction":{"context_window":64,"reserve_tokens":0,"keep_recent_tokens":0}});
     let (output, _) = memory(configured_agent(calculator_tools()), args);
     assert_eq!(output["status"], "succeeded");
     assert!(output.get("replace_context").is_none());
@@ -1112,6 +1120,55 @@ fn failed_summary_keeps_tool_results_and_bills_the_attempt_without_a_retry() {
         requests[2].body["messages"][2],
         json!({"role":"tool", "tool_call_id":"first", "content":"5.0"})
     );
+}
+
+#[test]
+fn an_oversized_tool_batch_fails_with_its_evidence_and_no_continuation() {
+    let content = "r".repeat(384);
+    let tools = BTreeMap::from([("read".into(), literal_tool_result(&content))]);
+    let server = Server::start(vec![tool_reply(
+        json!([call("a", "read", json!({})), call("b", "read", json!({}))]),
+        false,
+    )]);
+    let mut args = inputs(&server);
+    args["params.context"] =
+        json!({"compaction":{"context_window":192,"reserve_tokens":32,"keep_recent_tokens":0}});
+    let (output, recording) = memory(configured_agent(tools), args);
+    let result = &output["append"];
+    assert_eq!(result["status"], "failed");
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("Latest tool-call batch")
+    );
+    assert!(output.get("replace_context").is_none());
+    assert_eq!(result["usages"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        result["usages"][0]["attribution"]["purpose"],
+        "conversation"
+    );
+    assert_eq!(
+        result["messages"],
+        json!([
+            {"role":"assistant", "content":"", "tool_calls":[
+                {"id":"a", "name":"read", "arguments":{}}, {"id":"b", "name":"read", "arguments":{}}
+            ]},
+            {"role":"tool", "tool_call_id":"a", "content":content},
+            {"role":"tool", "tool_call_id":"b", "content":content}
+        ])
+    );
+    assert_eq!(server.requests().len(), 1);
+    let starts = |node: &str| {
+        recording
+            .iter()
+            .filter(|event| {
+                event.node.as_ref() == node && event.snapshot.outcome == SnapshotOutcome::Started
+            })
+            .count()
+    };
+    assert_eq!(starts("encode"), 2);
+    assert_eq!(starts("steering"), 0);
 }
 
 #[test]

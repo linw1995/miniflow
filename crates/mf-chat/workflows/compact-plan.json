@@ -35,7 +35,7 @@
           },
           "budget": {
             "type": "int",
-            "default": 0,
+            "default": -1,
             "secret": false
           }
         }
@@ -70,6 +70,50 @@
       }
     },
     {
+      "id": "retention_budget",
+      "kind": "builtin.code",
+      "config": {
+        "language": "cel",
+        "inputs": {
+          "budget": "int",
+          "state": "object"
+        },
+        "code": {
+          "available": "budget < 0 ? -1 : (budget > int(state.system_tokens) ? budget - int(state.system_tokens) : 0)"
+        }
+      },
+      "inputs": {
+        "budget": {
+          "$ref": "params.budget"
+        },
+        "state": {
+          "$ref": "params.state"
+        }
+      }
+    },
+    {
+      "id": "check_batch",
+      "kind": "builtin.code",
+      "config": {
+        "language": "cel",
+        "inputs": {
+          "available": "int",
+          "state": "object"
+        },
+        "code": {
+          "error": "available >= 0 && int(state.batch_tokens) > available ? 'Latest tool-call batch requires an estimated ' + string(state.batch_tokens) + ' tokens, but only ' + string(available) + ' are available after the system messages and token reserve.' : ''"
+        }
+      },
+      "inputs": {
+        "available": {
+          "$ref": "retention_budget.available"
+        },
+        "state": {
+          "$ref": "params.state"
+        }
+      }
+    },
+    {
       "id": "cut_point",
       "kind": "builtin.code",
       "config": {
@@ -80,10 +124,11 @@
           },
           "state": "object",
           "keep_recent_tokens": "int",
-          "budget": "int"
+          "available": "int",
+          "blocking_error": "string"
         },
         "code": {
-          "meta": "cel.bind(n, size(messages), cel.bind(system_end, int(state.system_end), cel.bind(previous_index, int(state.previous_index), cel.bind(boundary_start, int(state.boundary_start), cel.bind(tail, messages.slice(boundary_start, n), cel.bind(cut_points, tail.transformList(i, m, m.role != 'tool', boundary_start + i), cel.bind(token_counts, tail.map(m, (size(string(m.content)) + (m.role == 'assistant' && 'tool_calls' in m && type(m.tool_calls) == list ? m.tool_calls.map(tc, size(string(tc.name)) + ('arguments' in tc ? size(json.encode(tc.arguments)) : 0)).sum() : 0) + 3) / 4), cel.bind(first_kept_index, boundary_start >= n ? boundary_start : keep_recent_tokens == 0 ? n : size(cut_points) == 0 ? boundary_start : cel.bind(available, budget > 0 ? budget - messages.slice(0, system_end).map(m, (size(string(m.content)) + 3) / 4).sum() : -1, cel.bind(preferred, cel.bind(hits, token_counts.transformList(i, _, token_counts.slice(i, size(token_counts)).sum() >= keep_recent_tokens, i), size(hits) == 0 ? cut_points[0] : boundary_start + hits[size(hits) - 1]), cel.bind(fitting, available < 0 ? boundary_start : cel.bind(fit_hits, token_counts.transformList(i, _, token_counts.slice(i, size(token_counts)).sum() <= available, i), size(fit_hits) == 0 ? n : boundary_start + fit_hits[0]), cel.bind(start, preferred > fitting ? preferred : fitting, cel.bind(snapped, cut_points.filter(c, c >= start), size(snapped) > 0 ? snapped[0] : cel.bind(last, cut_points[size(cut_points) - 1], available < 0 || token_counts.slice(last - boundary_start, size(token_counts)).sum() <= available ? last : n)))))), cel.bind(starts_turn, first_kept_index < n && messages[first_kept_index].role == 'user', cel.bind(turn_start_index, starts_turn || first_kept_index >= n ? -1 : cel.bind(users, messages.slice(boundary_start, first_kept_index + 1).transformList(i, m, m.role == 'user', boundary_start + i), size(users) > 0 ? users[size(users) - 1] : -1), cel.bind(is_split_turn, !starts_turn && turn_start_index >= 0, cel.bind(history_end, is_split_turn ? turn_start_index : first_kept_index, {'system_end': system_end, 'previous_index': previous_index, 'boundary_start': boundary_start, 'history_end': history_end, 'turn_start_index': turn_start_index, 'first_kept_index': first_kept_index, 'is_split_turn': is_split_turn}))))))))))))"
+          "meta": "cel.bind(n, size(messages), cel.bind(system_end, int(state.system_end), cel.bind(previous_index, int(state.previous_index), cel.bind(boundary_start, int(state.boundary_start), cel.bind(tail, messages.slice(boundary_start, n), cel.bind(cut_points, tail.transformList(i, m, m.role != 'tool', boundary_start + i), cel.bind(token_counts, tail.map(m, (size(string(m.content)) + (m.role == 'assistant' && 'tool_calls' in m && type(m.tool_calls) == list ? m.tool_calls.map(tc, size(string(tc.name)) + ('arguments' in tc ? size(json.encode(tc.arguments)) : 0)).sum() : 0) + 3) / 4), cel.bind(first_kept_index, blocking_error != '' || boundary_start >= n ? boundary_start : keep_recent_tokens == 0 ? n : size(cut_points) == 0 ? boundary_start : cel.bind(preferred, cel.bind(hits, token_counts.transformList(i, _, token_counts.slice(i, size(token_counts)).sum() >= keep_recent_tokens, i), size(hits) == 0 ? cut_points[0] : boundary_start + hits[size(hits) - 1]), cel.bind(fitting, available < 0 ? boundary_start : cel.bind(fit_hits, token_counts.transformList(i, _, token_counts.slice(i, size(token_counts)).sum() <= available, i), size(fit_hits) == 0 ? n : boundary_start + fit_hits[0]), cel.bind(start, preferred > fitting ? preferred : fitting, cel.bind(snapped, cut_points.filter(c, c >= start), size(snapped) > 0 ? snapped[0] : cel.bind(last, cut_points[size(cut_points) - 1], available < 0 || token_counts.slice(last - boundary_start, size(token_counts)).sum() <= available ? last : n))))), cel.bind(starts_turn, first_kept_index < n && messages[first_kept_index].role == 'user', cel.bind(turn_start_index, starts_turn || first_kept_index >= n ? -1 : cel.bind(users, messages.slice(boundary_start, first_kept_index + 1).transformList(i, m, m.role == 'user', boundary_start + i), size(users) > 0 ? users[size(users) - 1] : -1), cel.bind(is_split_turn, !starts_turn && turn_start_index >= 0, cel.bind(history_end, is_split_turn ? turn_start_index : first_kept_index, {'system_end': system_end, 'previous_index': previous_index, 'boundary_start': boundary_start, 'history_end': history_end, 'turn_start_index': turn_start_index, 'first_kept_index': first_kept_index, 'is_split_turn': is_split_turn}))))))))))))"
         }
       },
       "inputs": {
@@ -96,8 +141,11 @@
         "keep_recent_tokens": {
           "$ref": "params.keep_recent_tokens"
         },
-        "budget": {
-          "$ref": "params.budget"
+        "available": {
+          "$ref": "retention_budget.available"
+        },
+        "blocking_error": {
+          "$ref": "check_batch.error"
         }
       }
     },
@@ -360,6 +408,11 @@
   "edges": [],
   "outputs": [
     {
+      "name": "blocking_error",
+      "node": "check_batch",
+      "port": "error"
+    },
+    {
       "name": "should_compact",
       "node": "plan_flags",
       "port": "should_compact"
@@ -430,8 +483,10 @@
     },
     {
       "label": "Select cut point",
-      "annotation": "Find a non-tool cut point respecting keep_recent_tokens, slice message ranges, and detect summarizable content.",
+      "annotation": "Reject an indivisible trailing tool batch that cannot fit before selecting a cut for older history.",
       "nodes": [
+        "retention_budget",
+        "check_batch",
         "cut_point",
         "slices",
         "detect_content",

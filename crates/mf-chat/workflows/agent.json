@@ -201,7 +201,7 @@
                 },
                 "code": {
                   "model_call_id": "size(usages) > 0 ? string(usages[0].call_id) : ''",
-                  "can_steer": "outcome == 'tool_calls' || outcome == 'completed'"
+                  "can_steer": "outcome == 'completed'"
                 }
               },
               "inputs": {
@@ -316,10 +316,13 @@
                 "language": "cel",
                 "inputs": {
                   "previous": "bool",
-                  "compacted": "bool"
+                  "compacted": "bool",
+                  "blocking_error": "string"
                 },
                 "code": {
-                  "value": "previous || compacted"
+                  "value": "previous || compacted",
+                  "outcome": "blocking_error == '' ? 'tool_calls' : 'context_overflow'",
+                  "can_steer": "blocking_error == ''"
                 }
               },
               "inputs": {
@@ -328,6 +331,9 @@
                 },
                 "compacted": {
                   "$ref": "compact.compacted"
+                },
+                "blocking_error": {
+                  "$ref": "compact.blocking_error"
                 }
               }
             },
@@ -343,6 +349,14 @@
               "kind": "builtin.parameters",
               "config": {
                 "parameters": {
+                  "outcome": {
+                    "type": "string",
+                    "secret": false
+                  },
+                  "can_steer": {
+                    "type": "bool",
+                    "secret": false
+                  },
                   "messages": {
                     "type": {
                       "list": "object"
@@ -358,6 +372,12 @@
                 }
               },
               "inputs": {
+                "outcome": {
+                  "$ref": "turn.outcome"
+                },
+                "can_steer": {
+                  "$ref": "reply.can_steer"
+                },
                 "messages": {
                   "$ref": "turn.messages"
                 },
@@ -371,6 +391,14 @@
               "kind": "builtin.parameters",
               "config": {
                 "parameters": {
+                  "outcome": {
+                    "type": "string",
+                    "secret": false
+                  },
+                  "can_steer": {
+                    "type": "bool",
+                    "secret": false
+                  },
                   "working": {
                     "type": {
                       "list": "object"
@@ -392,6 +420,26 @@
                 }
               },
               "inputs": {
+                "outcome": {
+                  "exclusive": [
+                    {
+                      "$ref": "checkpoint.outcome"
+                    },
+                    {
+                      "$ref": "without_tools.outcome"
+                    }
+                  ]
+                },
+                "can_steer": {
+                  "exclusive": [
+                    {
+                      "$ref": "checkpoint.can_steer"
+                    },
+                    {
+                      "$ref": "without_tools.can_steer"
+                    }
+                  ]
+                },
                 "working": {
                   "exclusive": [
                     {
@@ -433,7 +481,7 @@
                     "id": "active",
                     "condition": {
                       "source": {
-                        "output": "reply.can_steer",
+                        "output": "boundary.can_steer",
                         "path": ""
                       },
                       "operator": "eq",
@@ -568,7 +616,32 @@
                   "$ref": "delivered.messages"
                 },
                 "outcome": {
-                  "$ref": "turn.outcome"
+                  "$ref": "boundary.outcome"
+                }
+              }
+            },
+            {
+              "id": "model_error",
+              "kind": "builtin.identity",
+              "inputs": {
+                "input": {
+                  "$ref": "turn.error"
+                }
+              }
+            },
+            {
+              "id": "pass_error",
+              "kind": "builtin.identity",
+              "inputs": {
+                "input": {
+                  "exclusive": [
+                    {
+                      "$ref": "model_error.value"
+                    },
+                    {
+                      "$ref": "compact.blocking_error"
+                    }
+                  ]
                 }
               }
             },
@@ -694,8 +767,9 @@
               "to_node": "without_tools"
             },
             {
-              "from_node": "reply",
-              "to_node": "can_steer"
+              "from_node": "route",
+              "from_output": "else",
+              "to_node": "model_error"
             },
             {
               "from_node": "boundary",
@@ -728,6 +802,7 @@
                 "tool_exchange",
                 "no_summary_usages",
                 "without_tools",
+                "model_error",
                 "no_messages",
                 "plain_context"
               ]
@@ -747,6 +822,7 @@
                 "delivered",
                 "working_out",
                 "record",
+                "pass_error",
                 "collect_usages"
               ]
             }
@@ -785,8 +861,8 @@
             },
             {
               "name": "error",
-              "node": "turn",
-              "port": "error",
+              "node": "pass_error",
+              "port": "value",
               "optional": true
             }
           ]

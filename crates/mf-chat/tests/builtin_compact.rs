@@ -28,7 +28,8 @@ fn compact_wrapper_definition() -> WorkflowDefinition {
             { "name": "tokens_before", "node": "compact", "port": "tokens_before" },
             { "name": "read_files", "node": "compact", "port": "read_files" },
             { "name": "modified_files", "node": "compact", "port": "modified_files" },
-            { "name": "error", "node": "compact", "port": "error" }
+            { "name": "error", "node": "compact", "port": "error" },
+            { "name": "blocking_error", "node": "compact", "port": "blocking_error" }
         ]
     }))
     .unwrap()
@@ -978,49 +979,77 @@ fn budget_caps_the_kept_suffix_when_keep_recent_would_exceed_the_window() {
 }
 
 #[test]
-fn budget_summarizes_an_oversized_tool_batch_instead_of_sending_it() {
-    let server = Server::start(vec![Reply::text("## Goal\nDropped the batch")]);
-    let huge = "b".repeat(4000);
-    let outputs = call_compact(json!({
-        "compact.params.messages": [
-            { "role": "user", "content": "Earlier turn" },
-            { "role": "assistant", "content": "Earlier reply" },
-            { "role": "user", "content": "Inspect the log" },
-            {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [{ "id": "big-1", "name": "read", "arguments": { "path": "big.log" } }]
-            },
-            { "role": "tool", "tool_call_id": "big-1", "content": huge }
-        ],
-        "compact.params.force": true,
-        "compact.params.context": {
-            "compaction": { "context_window": 600, "reserve_tokens": 100, "keep_recent_tokens": 50 }
-        },
-        "compact.params.model": "fixture-model",
-        "compact.params.base_url": server.base_url,
-        "compact.params.api_key": "synthetic-key"
-    }));
+fn the_latest_tool_batch_must_fit_as_a_unit_after_system_messages_and_reserve() {
+    let server = Server::start(vec![Reply::text("Earlier work")]);
+    let history = json!([
+        {"role":"system", "content":"s".repeat(40)},
+        {"role":"user", "content":"Earlier question"},
+        {"role":"assistant", "content":"", "tool_calls":[{"id":"old", "name":"read", "arguments":{}}]},
+        {"role":"tool", "tool_call_id":"old", "content":"old evidence; ".repeat(100)}
+    ]);
+    let batch = json!([
+        {"role":"assistant", "content":"", "tool_calls":[
+            {"id":"a", "name":"read", "arguments":{}}, {"id":"b", "name":"read", "arguments":{}}
+        ]},
+        {"role":"tool", "tool_call_id":"a", "content":"a".repeat(40)},
+        {"role":"tool", "tool_call_id":"b", "content":"b".repeat(60)}
+    ]);
+    let mut args = json!({
+        "compact.params.messages":history, "compact.params.append_messages":batch,
+        "compact.params.base_url":server.base_url, "compact.params.api_key":"synthetic-key",
+        "compact.params.usages":[{"usage":{"total_tokens":1}}]
+    });
+    let combined = [
+        history.as_array().unwrap().as_slice(),
+        batch.as_array().unwrap(),
+    ]
+    .concat();
+    // The latest call costs 3 tokens, its results cost 10 + 15, and the system prompt costs 10.
+    // A low provider usage estimate must not skip this independent lower bound.
+    for (window, keep_recent, force) in [
+        (44, 50, false),
+        (44, 0, true),
+        (10, 50, false),
+        (7, 0, false),
+        (6, 50, false),
+    ] {
+        args["compact.params.context"] = json!({"compaction":{"context_window":window, "reserve_tokens":7, "keep_recent_tokens":keep_recent}});
+        args["compact.params.force"] = json!(force);
+        let outputs = call_compact(args.clone());
+        assert_eq!(outputs["status"].as_str(), Some("failed"));
+        assert_eq!(outputs["compacted"].as_bool(), Some(false));
+        assert_eq!(outputs["summary"].as_str(), Some(""));
+        assert_eq!(serde_json::to_value(&outputs["usages"]).unwrap(), json!([]));
+        assert_eq!(
+            serde_json::to_value(&outputs["messages"]).unwrap(),
+            json!(combined)
+        );
+        let error = outputs["error"].as_str().unwrap();
+        assert!(error.contains("28 tokens"), "{error}");
+        assert!(
+            error.contains(&format!("only {}", (window - 17).max(0))),
+            "{error}"
+        );
+        assert_eq!(outputs["blocking_error"].as_str(), Some(error));
+        assert!(server.requests().is_empty());
+    }
+    // Equality fits. Only the older batch goes into the checkpoint, even if it was much larger.
+    args["compact.params.usages"] = json!([]);
+    args["compact.params.context"] =
+        json!({"compaction":{"context_window":45,"reserve_tokens":7,"keep_recent_tokens":50}});
+    let outputs = call_compact(args);
     assert_eq!(outputs["status"].as_str(), Some("succeeded"));
-    assert_eq!(outputs["compacted"].as_bool(), Some(true));
-    assert!(outputs["tokens_before"].as_i64().unwrap() > 1000);
-    // The 500-token budget cannot fit the 1000-token tool batch, so nothing is kept verbatim
-    // and the transcript never reaches the provider with an oversized tool result.
-    let rebuilt = serde_json::to_value(&outputs["messages"]).unwrap();
-    let rebuilt = rebuilt.as_array().unwrap();
-    assert_eq!(rebuilt.len(), 1);
+    assert_eq!(outputs["blocking_error"].as_str(), Some(""));
+    let kept = serde_json::to_value(&outputs["messages"]).unwrap();
+    assert_eq!(kept[0], history[0]);
     assert!(
-        rebuilt[0]["content"]
+        kept[1]["content"]
             .as_str()
             .unwrap()
-            .contains("<summary>")
+            .contains("Earlier work")
     );
-    let sent = request_messages(&server.requests()[0])[1]["content"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert!(sent.contains("more characters truncated"));
-    assert!(!sent.contains(&huge));
+    assert_eq!(&kept.as_array().unwrap()[2..], batch.as_array().unwrap());
+    assert_eq!(server.requests().len(), 1);
 }
 
 #[test]

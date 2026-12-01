@@ -512,9 +512,12 @@ three compaction modes—mirroring session title generation:
 **Between tool rounds:** To opt in, pass `params.context` to `mf-chat.agent` and forward its optional
 `append` and `replace_context` outputs. After a whole tool batch, `loop.run` calls `mf-chat.chat-compact`
 with the working context, the assistant call and ordered tool results, and that model call's usage.
-It waits for the result, pulls any pending steering, then makes the next model request. Skipped or
-failed summaries leave that request uncompressed; attempted summaries still count in `usages`.
-Text-only and failed replies do not trigger a summary. No background job, overflow retry, or tool replay is involved.
+If the latest assistant call and all its tool results cannot fit together even without older history,
+the Agent ends the turn with a failed `append` containing the original exchange, usage, and error.
+It does not request a summary, pull steering, retry the model, or replay tools. Otherwise it waits for
+compaction, pulls any pending steering, and makes the next model request. A skipped or unsuccessful
+summary leaves that request uncompressed; attempted summaries still count in `usages`. Text-only and
+failed replies do not trigger a summary.
 
 A successful turn that installed a checkpoint returns `replace_context`: `context_messages` holds the
 checkpoint, any unsuppressed tool exchange, steering, and the final answer in order, while
@@ -535,7 +538,8 @@ compaction to `mf-chat.chat-compact-run` (`workflows/compact-run.json`), which c
   `params.api_key`.
 - **Outputs:** `status` (`"skipped"`, `"succeeded"`, or `"failed"`), `compacted` (`bool`),
   `messages`, `summary`, `usages` (attributed with `purpose: "compaction"`), `tokens_before`,
-  `read_files`, `modified_files`, and `error`.
+  `read_files`, `modified_files`, `error`, and `blocking_error`. A nonempty `blocking_error` means
+  the caller must stop rather than continue with the original messages.
 - **Policy:** Negative token settings fail explicitly. When `!enabled && !force`, the Flow takes a
   fast path that skips transcript scanning and preserves `messages` directly. Otherwise it estimates
   context tokens from the last valid non-auxiliary usage plus trailing messages (falling back to a
@@ -543,12 +547,15 @@ compaction to `mf-chat.chat-compact-run` (`workflows/compact-run.json`), which c
   `tokens_before > context_window - reserve_tokens`, keeps leading system messages and recent turns
   without cutting on a tool result, handles split turns with a separate turn-prefix summary, truncates
   summarized tool results to 2,000 characters, and updates previous compaction summaries and
-  cumulative `read`/`write`/`edit` file lists stored in `metadata.compaction`. When the input budget
-  is positive and covers the leading system messages, the remaining budget caps the estimated size
-  of the kept suffix. If even the newest tool exchange cannot fit, it goes into the summary as a
-  unit. This estimate does not include the new summary, tool schemas, or pending steering; it is
-  not a guarantee that the provider will accept the next request. Failed or truncated summaries
-  leave the original messages unchanged and return captured usages and `error`.
+  cumulative `read`/`write`/`edit` file lists stored in `metadata.compaction`.
+- **Tool-batch limit:** Independently of reported usage, the planner checks the trailing assistant
+  tool call and all its results against `context_window - reserve_tokens` minus the leading system
+  messages. Equality fits. A larger batch returns `status: "failed"`, the original messages, no
+  summary usage, and the reason in both `error` and `blocking_error`. Neither `force` nor
+  `keep_recent_tokens = 0` bypasses this check. Older batches can still be summarized together. These
+  estimates exclude the new summary, tool schemas, and pending steering; they do not guarantee that
+  the provider will accept the next request. An unsuccessful summary request instead returns its
+  captured usage and `error`, with an empty `blocking_error`.
 
 ## History metadata
 

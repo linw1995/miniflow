@@ -279,18 +279,22 @@
         "language": "cel",
         "inputs": {
           "tokens_before": "int",
+          "state": "object",
           "force": "bool",
           "context_window": "int",
           "reserve_tokens": "int"
         },
         "code": {
-          "should_attempt": "force || tokens_before > (context_window - reserve_tokens)",
-          "budget": "context_window - reserve_tokens"
+          "should_attempt": "cel.bind(limit, context_window - reserve_tokens, force || tokens_before > limit || (int(state.batch_tokens) > 0 && int(state.system_tokens) + int(state.batch_tokens) > limit))",
+          "budget": "context_window > reserve_tokens ? context_window - reserve_tokens : 0"
         }
       },
       "inputs": {
         "tokens_before": {
           "$ref": "estimate_tokens.tokens_before"
+        },
+        "state": {
+          "$ref": "estimate_tokens.state"
         },
         "force": {
           "$ref": "params.force"
@@ -420,6 +424,25 @@
             },
             {
               "$ref": "run_compaction.status"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "blocking_error",
+      "kind": "builtin.identity",
+      "inputs": {
+        "input": {
+          "exclusive": [
+            {
+              "$ref": "disabled_result.error"
+            },
+            {
+              "$ref": "below_result.error"
+            },
+            {
+              "$ref": "run_compaction.blocking_error"
             }
           ]
         }
@@ -638,6 +661,11 @@
       "port": "value"
     },
     {
+      "name": "blocking_error",
+      "node": "blocking_error",
+      "port": "value"
+    },
+    {
       "name": "compacted",
       "node": "compacted",
       "port": "value"
@@ -723,6 +751,7 @@
       "collapsed": true,
       "nodes": [
         "status",
+        "blocking_error",
         "compacted",
         "messages",
         "summary",

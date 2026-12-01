@@ -168,13 +168,14 @@ optional `params.append_messages` (default `[]`), `params.usages` (default `[]`)
 (reading optional `context.compaction` policy fields `enabled` `true`, `context_window` `128000`,
 `reserve_tokens` `16384`, `keep_recent_tokens` `20000`, and `custom_instructions` `""`),
 `params.force` (default `false`), `params.model`, `params.base_url`, and `params.api_key`. It returns `status` (`"skipped"`, `"succeeded"`, or `"failed"`), `compacted`,
-`messages`, `summary`, `usages`, `tokens_before`, `read_files`, `modified_files`, and `error`. When disabled and not
+`messages`, `summary`, `usages`, `tokens_before`, `read_files`, `modified_files`, `error`, and `blocking_error`. When disabled and not
 forced, it bypasses transcript scanning and forwards `params.messages` unchanged when `append_messages` is empty.
-When compaction runs, it keeps leading system messages and recent turns up to `keep_recent_tokens` without cutting on
-a tool result, caps the kept suffix at `context_window - reserve_tokens` minus the system prompt (dropping the newest
-exchange into the summary when it cannot fit), summarizes prior history and any split-turn prefix using structured
-prompts attributed to `"compaction"`, tracks cumulative `read`, `write`, and `edit` file operations across repeated
-compactions, and preserves the original messages and captured usages if summarization fails.
+When compaction runs, it keeps leading system messages and selects a recent suffix without cutting
+between tool calls and their results. If the trailing tool batch alone exceeds the remaining input
+budget, it returns a failed result with a nonempty `blocking_error` and no summary request. Callers
+must not use the unchanged messages to continue in that case. Otherwise it can summarize prior
+history and any split-turn prefix, track cumulative file operations, and preserve the original
+messages and captured usages if a summary request fails.
 
 Rust callers loading local references use `mf_compiler::load_workflow(path)?.definition` or
 `resolve_flows(&definition, Some(directory))?.definition` before preparing the graph. Definitions with
@@ -630,10 +631,10 @@ unchanged.
 
 `mf-chat.agent` calls `mf-chat.tool-catalog` once, then seeds the `loop.run` working messages from
 `params.messages`. Each pass sends that working list to the model. After a complete tool batch,
-`mf-chat.chat-compact` checks the supplied `params.context` policy before steering is pulled.
-A summary replaces only the working messages, an unsuppressed exchange stays in them, and the loop
-records the original additions separately. A completed answer joins the working messages after any
-steering.
+`mf-chat.chat-compact` checks the supplied `params.context` policy before steering is pulled. A
+blocking budget error ends the pass with failed status and the complete tool exchange in `append`.
+Otherwise, a summary replaces only the working messages; the loop records the original additions
+separately. A completed answer precedes any steering received at that boundary.
 Omitting `params.context` disables between-round compaction. The loop continues while the
 model requests tools or a [steering message](chat.md#queuing-and-steering) arrives at a complete
 reply boundary, without a fixed round limit. `callback:steering` is a finite, zero-argument
