@@ -1,21 +1,24 @@
 use crate::workbench::{self, Workbench};
-use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::{
-    Method, Request, Response, StatusCode, body::Incoming, header, server::conn::http1,
-    service::service_fn,
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, FromRequestParts, Request, State, rejection::JsonRejection},
+    http::{StatusCode, Uri, header, request::Parts},
+    middleware::{self, Next},
+    response::IntoResponse,
+    routing::{get, post},
 };
-use hyper_util::rt::TokioIo;
-use mf_web_protocol::Reply;
+use hyper::server::conn::http1;
+use hyper_util::{rt::TokioIo, service::TowerToHyperService};
+use mf_web_protocol::{Reply, Request as ChatRequest};
 use std::{
-    convert::Infallible,
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{net::TcpListener, task::JoinSet};
 
-type Output = Response<Full<Bytes>>;
+const CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+type ChatResponse = (StatusCode, Json<Reply>);
 
 struct Server {
     authority: String,
@@ -32,12 +35,23 @@ pub async fn serve(
     let authority = listener.local_addr()?.to_string();
     let origin = format!("http://{authority}");
     println!("Open {origin}/");
-    let server = Arc::new(Server {
+    let state = Arc::new(Server {
         authority,
         origin,
         assets,
         workbench: Mutex::new(workbench),
     });
+    let app = Router::new()
+        .route(
+            "/api/chat",
+            post(chat).fallback(|| async { error(StatusCode::METHOD_NOT_ALLOWED, "Use POST.") }),
+        )
+        .fallback(get(serve_asset).head(use_get).fallback(use_get))
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(state.clone(), local_only))
+        .with_state(state);
+
+    // axum::serve has no socket cap or connection deadline. Bound idle sockets as well as requests.
     let mut connections = JoinSet::new();
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
@@ -47,12 +61,8 @@ pub async fn serve(
             Some(_) = connections.join_next(), if !connections.is_empty() => {},
             stream = listener.accept(), if connections.len() < 32 => {
                 let (stream, _) = stream?;
-                let server = Arc::clone(&server);
+                let service = TowerToHyperService::new(app.clone());
                 connections.spawn(async move {
-                    let service = service_fn(move |req| {
-                        let server = Arc::clone(&server);
-                        async move { Ok::<_, Infallible>(server.handle(req).await) }
-                    });
                     let connection = http1::Builder::new().serve_connection(TokioIo::new(stream), service);
                     let _ = tokio::time::timeout(Duration::from_secs(60), connection).await;
                 });
@@ -61,79 +71,119 @@ pub async fn serve(
     }
 }
 
-impl Server {
-    async fn handle(self: Arc<Self>, request: Request<Incoming>) -> Output {
-        let h = request.headers();
-        // A loopback bind alone does not prevent requests through a rebound or foreign origin.
-        if h.get(header::HOST).and_then(|v| v.to_str().ok()) != Some(&self.authority) {
-            return error(StatusCode::FORBIDDEN, "Invalid host.");
+async fn local_only(
+    State(state): State<Arc<Server>>,
+    req: Request,
+    next: Next,
+) -> impl IntoResponse {
+    // A loopback bind alone does not prevent requests through a rebound hostname.
+    let response = if req
+        .headers()
+        .get(header::HOST)
+        .is_some_and(|h| h == state.authority.as_str())
+    {
+        next.run(req).await
+    } else {
+        error(StatusCode::FORBIDDEN, "Invalid host.").into_response()
+    };
+    (
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CONTENT_SECURITY_POLICY, CSP),
+        ],
+        response,
+    )
+}
+
+struct SameOriginJson;
+
+impl FromRequestParts<Arc<Server>> for SameOriginJson {
+    type Rejection = ChatResponse;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<Server>,
+    ) -> Result<Self, Self::Rejection> {
+        if parts
+            .headers
+            .get(header::ORIGIN)
+            .is_none_or(|h| h != state.origin.as_str())
+        {
+            return Err(error(StatusCode::FORBIDDEN, "Same-origin requests only."));
         }
-        let path = request.uri().path();
-        if path == "/api/chat" {
-            if request.method() != Method::POST {
-                return error(StatusCode::METHOD_NOT_ALLOWED, "Use POST.");
-            }
-            if h.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(&self.origin) {
-                return error(StatusCode::FORBIDDEN, "Same-origin requests only.");
-            }
-            if h.get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.split(';').next())
-                != Some("application/json")
-            {
-                return error(
-                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                    "Expected application/json.",
-                );
-            }
-            let Ok(body) = Limited::new(request.into_body(), 2 * 1024 * 1024)
-                .collect()
-                .await
-            else {
-                return error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "Invalid or oversized request body.",
-                );
-            };
-            let Ok(action) = serde_json::from_slice(&body.to_bytes()) else {
-                return error(StatusCode::BAD_REQUEST, "Invalid chat request.");
-            };
-            return match tokio::task::spawn_blocking(move || {
-                self.workbench
-                    .lock()
-                    .expect("workbench lock")
-                    .handle(action)
-            })
-            .await
-            {
-                Ok(Ok(reply)) => json(StatusCode::OK, reply),
-                Ok(Err(workbench::Error::Stale)) => {
-                    error(StatusCode::CONFLICT, workbench::Error::Stale.to_string())
-                }
-                Ok(Err(e)) => error(StatusCode::BAD_REQUEST, e.to_string()),
-                Err(_) => error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Chat worker unavailable.",
-                ),
-            };
+        // Axum also accepts application/*+json; this endpoint only speaks application/json.
+        if parts
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            != Some("application/json")
+        {
+            return Err(error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Expected application/json.",
+            ));
         }
-        if request.method() != Method::GET {
-            return error(StatusCode::METHOD_NOT_ALLOWED, "Use GET.");
-        }
-        let Some((file, mime)) = asset(path) else {
-            return error(StatusCode::NOT_FOUND, "Not found.");
-        };
-        let Ok(file) = tokio::fs::canonicalize(self.assets.join(file)).await else {
-            return error(StatusCode::NOT_FOUND, "Not found.");
-        };
-        if !file.starts_with(&self.assets) {
-            return error(StatusCode::NOT_FOUND, "Not found.");
-        }
-        match tokio::fs::read(file).await {
-            Ok(bytes) => response(StatusCode::OK, mime, bytes),
-            Err(_) => error(StatusCode::NOT_FOUND, "Not found."),
-        }
+        Ok(Self)
     }
+}
+
+async fn chat(
+    State(state): State<Arc<Server>>,
+    _: SameOriginJson,
+    body: Result<Json<ChatRequest>, JsonRejection>,
+) -> ChatResponse {
+    let action = match body {
+        Ok(Json(action)) => action,
+        Err(JsonRejection::BytesRejection(_)) => {
+            return error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Invalid or oversized request body.",
+            );
+        }
+        Err(_) => return error(StatusCode::BAD_REQUEST, "Invalid chat request."),
+    };
+    match tokio::task::spawn_blocking(move || {
+        state
+            .workbench
+            .lock()
+            .expect("workbench lock")
+            .handle(action)
+    })
+    .await
+    {
+        Ok(Ok(reply)) => (StatusCode::OK, Json(reply)),
+        Ok(Err(e @ workbench::Error::Stale)) => error(StatusCode::CONFLICT, e.to_string()),
+        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Chat worker unavailable.",
+        ),
+    }
+}
+
+async fn use_get() -> impl IntoResponse {
+    (
+        [(header::ALLOW, "GET")],
+        error(StatusCode::METHOD_NOT_ALLOWED, "Use GET."),
+    )
+}
+
+async fn serve_asset(
+    State(state): State<Arc<Server>>,
+    uri: Uri,
+) -> Result<impl IntoResponse, ChatResponse> {
+    let missing = || error(StatusCode::NOT_FOUND, "Not found.");
+    let (file, mime) = asset(uri.path()).ok_or_else(missing)?;
+    let file = tokio::fs::canonicalize(state.assets.join(file))
+        .await
+        .map_err(|_| missing())?;
+    if !file.starts_with(&state.assets) {
+        return Err(missing());
+    }
+    let bytes = tokio::fs::read(file).await.map_err(|_| missing())?;
+    Ok(([(header::CONTENT_TYPE, mime)], bytes))
 }
 
 pub fn asset(path: &str) -> Option<(&str, &'static str)> {
@@ -154,26 +204,11 @@ pub fn asset(path: &str) -> Option<(&str, &'static str)> {
     }
 }
 
-fn error(status: StatusCode, message: impl Into<String>) -> Output {
-    json(
+fn error(status: StatusCode, message: impl Into<String>) -> ChatResponse {
+    (
         status,
-        Reply::Error {
+        Json(Reply::Error {
             message: message.into(),
-        },
+        }),
     )
-}
-
-fn json(status: StatusCode, reply: Reply) -> Output {
-    response(
-        status,
-        "application/json",
-        serde_json::to_vec(&reply).expect("serializable protocol reply"),
-    )
-}
-
-fn response(status: StatusCode, mime: &str, bytes: Vec<u8>) -> Output {
-    Response::builder().status(status).header(header::CONTENT_TYPE, mime)
-        .header(header::CACHE_CONTROL, "no-store").header("X-Content-Type-Options", "nosniff")
-        .header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
-        .body(Full::new(bytes.into())).expect("fixed response headers")
 }

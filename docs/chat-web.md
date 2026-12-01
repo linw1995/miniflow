@@ -70,9 +70,9 @@ attachments or voice input.
   The web shell supplies the wasm target and matching
   `wasm-bindgen` CLI. `scripts/build-chat-web.sh --debug` trades download size for faster rebuilds,
   and its output under `target/share/miniflow/chat-web` is a local development artifact.
-- `crates/mf-web/` is the CLI's loopback server and workbench state machine. `crates/mf-web-protocol/`
-  is the Serde wire contract shared with the browser; it has no database, file execution or provider
-  API. The server never links GPUI.
+- `crates/mf-web/` runs the workbench behind an Axum router. The loopback transport allows up to
+  32 Hyper connections, each with a 60-second lifetime. `crates/mf-web-protocol/` defines the
+  Serde wire contract shared with the browser; the server never links GPUI.
 - `mf-tui` owns the runner backend for both surfaces: `ChatLaunch::open_host` prepares the same
   executable and parameters for the browser, so terminal and web share one chat contract.
 - The browser smoke test uses a disposable database and Chrome. It starts `mf run <runner> --chat

@@ -360,6 +360,25 @@ fn unsaved_result_is_retained_and_storage_retry_never_releases_the_queue() {
     }
 }
 
+fn assert_browser_headers(response: &reqwest::Response) {
+    let headers = response.headers();
+    assert_eq!(headers["cache-control"], "no-store");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    let csp = headers["content-security-policy"].to_str().unwrap();
+    assert!(csp.contains("script-src 'self' 'wasm-unsafe-eval'"));
+    assert!(csp.contains("frame-ancestors 'none'"));
+}
+
+async fn assert_http_error(request: reqwest::RequestBuilder, expected: reqwest::StatusCode) {
+    let response = request.send().await.unwrap();
+    assert_eq!(response.status(), expected, "{}", response.url());
+    assert_browser_headers(&response);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    assert!(
+        matches!(response.json::<Reply>().await.unwrap(), Reply::Error { message } if !message.is_empty())
+    );
+}
+
 #[tokio::test]
 async fn loopback_listener_serves_only_allowed_assets_and_same_origin_json() {
     use reqwest::StatusCode;
@@ -371,62 +390,57 @@ async fn loopback_listener_serves_only_allowed_assets_and_same_origin_json() {
     let serving = tokio::spawn(http::serve(listener, dir.path().canonicalize().unwrap(), w));
     let client = reqwest::Client::new();
     let home = client.get(&origin).send().await.unwrap();
+    assert_browser_headers(&home);
+    assert_eq!(home.headers()["content-type"], "text/html; charset=utf-8");
     assert_eq!(home.text().await.unwrap(), "chat");
     let api = format!("{origin}/api/chat");
     let post = || client.post(&api).json(&Request::State { history: None });
-    assert_eq!(post().send().await.unwrap().status(), StatusCode::FORBIDDEN);
-    assert_eq!(
-        post()
-            .header("Origin", "http://localhost")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        post()
-            .header("Host", "localhost")
-            .header("Origin", &origin)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
+    assert_http_error(post(), StatusCode::FORBIDDEN).await;
+    assert_http_error(
+        post().header("Origin", "http://localhost"),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_http_error(
+        post().header("Host", "localhost").header("Origin", &origin),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    for path in ["/", "/absent"] {
+        assert_http_error(
+            client
+                .get(format!("{origin}{path}"))
+                .header("Host", "localhost"),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    }
+    assert_http_error(client.post(&api), StatusCode::FORBIDDEN).await;
+    assert_http_error(
+        client.post(&api).header("Origin", &origin),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+    )
+    .await;
+    assert_http_error(
         client
             .post(&api)
             .header("Origin", &origin)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNSUPPORTED_MEDIA_TYPE
-    );
-    assert_eq!(
-        client.get(&api).send().await.unwrap().status(),
-        StatusCode::METHOD_NOT_ALLOWED
-    );
-    let reply = post()
-        .header("Origin", &origin)
-        .send()
-        .await
-        .unwrap()
-        .json::<Reply>()
-        .await
-        .unwrap();
-    assert_eq!(snapshot(reply).phase, Phase::Ready);
+            .header("Content-Type", "application/problem+json")
+            .body(r#"{"kind":"state"}"#),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+    )
+    .await;
+    assert_http_error(client.get(&api), StatusCode::METHOD_NOT_ALLOWED).await;
+    let head = client.head(&origin).send().await.unwrap();
+    assert_eq!(head.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(head.headers()["allow"], "GET");
+    assert_browser_headers(&head);
+
+    let reply = post().header("Origin", &origin).send().await.unwrap();
+    assert_browser_headers(&reply);
+    assert_eq!(snapshot(reply.json().await.unwrap()).phase, Phase::Ready);
     for p in ["chat.sqlite", "Cargo.toml", "chat.js"] {
-        assert_eq!(
-            client
-                .get(format!("{origin}/{p}"))
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::NOT_FOUND
-        );
+        assert_http_error(client.get(format!("{origin}/{p}")), StatusCode::NOT_FOUND).await;
     }
     serving.abort();
 }
@@ -618,78 +632,48 @@ async fn loopback_rejects_malformed_and_oversized_requests_and_serves_packaged_s
     let serving = tokio::spawn(http::serve(listener, assets, w));
     let client = reqwest::Client::new();
     let api = format!("{origin}/api/chat");
-    let post = |body: &'static str| {
+    let post = |body: Vec<u8>| {
         client
             .post(&api)
             .header("Origin", &origin)
-            .header("Content-Type", "application/json")
+            .header("Content-Type", "application/json; charset=utf-8")
             .body(body)
     };
-    assert_eq!(
-        post("{").send().await.unwrap().status(),
-        StatusCode::BAD_REQUEST
-    );
-    let oversized = format!(
-        "{{\"kind\":\"state\",\"history\":null}}{}",
-        " ".repeat(2 * 1024 * 1024)
-    );
-    assert_eq!(
-        post(Box::leak(oversized.into_boxed_str()))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
-    let reply = client
-        .post(&api)
-        .header("Origin", &origin)
-        .json(&Request::State { history: None })
+    for invalid in ["{", r#"{"kind":"unknown"}"#] {
+        assert_http_error(post(invalid.into()), StatusCode::BAD_REQUEST).await;
+    }
+    let mut body = br#"{"kind":"state"}"#.to_vec();
+    body.resize(2 * 1024 * 1024, b' ');
+    let reply = post(body.clone())
         .send()
         .await
         .unwrap()
-        .json::<Reply>()
+        .json()
         .await
         .unwrap();
     let revision = snapshot(reply).revision;
-    assert_eq!(
+    body.push(b' ');
+    assert_http_error(post(body), StatusCode::PAYLOAD_TOO_LARGE).await;
+    let apply = |revision, action| {
         client
             .post(&api)
             .header("Origin", &origin)
-            .json(&Request::Apply {
-                revision: revision + 1,
-                action: Action::New
-            })
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::CONFLICT
-    );
-    assert_eq!(
-        client
-            .post(&api)
-            .header("Origin", &origin)
-            .json(&Request::Apply {
-                revision,
-                action: Action::Send { text: " ".into() }
-            })
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        client.post(&origin).send().await.unwrap().status(),
-        StatusCode::METHOD_NOT_ALLOWED
-    );
+            .json(&Request::Apply { revision, action })
+    };
+    assert_http_error(apply(revision + 1, Action::New), StatusCode::CONFLICT).await;
+    assert_http_error(
+        apply(revision, Action::Send { text: " ".into() }),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_http_error(client.post(&origin), StatusCode::METHOD_NOT_ALLOWED).await;
     let snippet = client
         .get(format!("{origin}/snippets/mod/worker.js"))
         .send()
         .await
         .unwrap();
     assert_eq!(snippet.status(), StatusCode::OK);
+    assert_eq!(snippet.headers()["content-type"], "text/javascript");
     assert_eq!(snippet.text().await.unwrap(), "worker");
     for path in ["snippets/leak.js", "snippets/mod/absent.js", "chat.js"] {
         assert_eq!(
