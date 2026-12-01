@@ -52,6 +52,8 @@
               ./docs/workflows.md
               ./examples
               ./tools/test-affected
+              # The root Cargo.toml patches gpui-pre-web to this copy.
+              ./third_party
               ./crates/mf-chat/migrations
               ./crates/mf-chat/workflows
               ./crates/builtin-nodes/llm/workflows

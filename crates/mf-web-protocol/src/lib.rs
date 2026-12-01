@@ -93,7 +93,8 @@ pub struct Snapshot {
     pub turn: Option<String>,
     pub elapsed_ms: Option<u64>,
     pub submission: Option<String>,
-    pub preview: String,
+    /// Independent Markdown bodies in first-seen order; a position is stable within a turn.
+    pub preview: Vec<String>,
     pub detail: Option<String>,
     pub can_steer: bool,
     pub followups: Vec<String>,

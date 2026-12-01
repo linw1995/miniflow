@@ -60,8 +60,9 @@ The browser shows the latest 40 transcript records and clips long display bodies
 does not truncate SQLite history or model context. Assistant replies use Ely's Markdown renderer
 for both live and saved text; user input and tool output stay literal. Only absolute HTTP(S) links
 open, in a separate tab. If a Flow exports the optional `answer` stream, direct sends, retries and
-queued follow-ups show a best-effort preview as fragments arrive. Flows with only `append` show
-their result on settlement. New fragments follow the bottom unless you scroll up to read.
+queued follow-ups show a best-effort preview as fragments arrive. Each model call keeps its own
+Markdown block until settlement, even when fragments from different calls interleave. Flows with
+only `append` show their result on settlement. New fragments follow the bottom unless you scroll up to read.
 
 This surface is the conversation only: the
 workflow, turn and queue state live in the status bar, the heading and the pending strip, not in a
@@ -80,13 +81,15 @@ attachments or voice input.
   Serde wire contract shared with the browser; the server never links GPUI.
 - `mf-tui` owns the runner backend for both surfaces: `ChatLaunch::open_host` prepares the same
   executable and parameters for the browser, so terminal and web share one chat contract.
-- The browser smoke test runs the compiled title Flow against a local provider fixture and a
-  disposable database. It holds back provider chunks until Chrome observes the live reply, queues a
-  follow-up, and reopens the saved Markdown. It does not mock the renderer or the chat API.
+- The browser smoke test runs the two-call loop Flow against a local provider fixture and a
+  disposable database. It checks that a link from the first call remains clickable during the
+  second call, queues a follow-up, and reopens the saved Markdown.
 
 ```sh
 nix develop --command cargo nextest run -p mf-web -p mf-tui -p mf-cli
-# First build the browser assets and compile the title runner as in "Run it" above.
+nix develop .#web --command scripts/build-chat-web.sh
+nix develop --command cargo run --locked -p mf-cli --features development-support -- \
+  compile examples/chat-loop-flow.json --output target/chat-loop --build-dir target/chat-loop-build
 npm ci --prefix web/tests --ignore-scripts
 npm test --prefix web/tests
 ```

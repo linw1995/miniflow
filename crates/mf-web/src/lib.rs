@@ -2,6 +2,7 @@
 
 mod history;
 mod http;
+mod preview;
 #[cfg(test)]
 mod tests;
 mod workbench;

@@ -204,10 +204,10 @@ impl Workbench {
                             _ => "Assistant",
                         },
                     ));
-                if !s.preview.is_empty() {
+                for (index, text) in s.preview.iter().enumerate() {
                     live = live.child(assistant_markdown(
-                        format!("preview-{}", s.turn.as_deref().unwrap_or_default()),
-                        s.preview.clone(),
+                        format!("preview-{}-{index}", s.turn.as_deref().unwrap_or_default()),
+                        text.clone(),
                     ));
                 }
                 if phase.running() {

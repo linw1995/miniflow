@@ -211,7 +211,7 @@ fn live_preview(w: &mut Workbench, prompt: &str) -> Box<Snapshot> {
     loop {
         let s = state(w, None);
         assert_eq!(s.phase, Phase::Running);
-        if s.submission.as_deref() == Some(prompt) && s.preview == expected {
+        if s.submission.as_deref() == Some(prompt) && s.preview == [expected.as_str()] {
             return s;
         }
         assert!(Instant::now() < deadline, "no preview for {prompt}: {s:?}");
@@ -309,7 +309,9 @@ fn stopped_turn_returns_input_and_retry_runs_a_new_turn() {
                 Phase::Failed
             }
         );
-        if !cancel {
+        if cancel {
+            assert_eq!(stopped.preview, ["**question**"]);
+        } else {
             assert!(stopped.preview.is_empty());
         }
         let returned = stopped.returned.unwrap();
@@ -359,7 +361,7 @@ fn unsaved_result_is_retained_and_storage_retry_never_releases_the_queue() {
             .unwrap();
         let pending = settled(&mut w);
         assert_eq!(pending.phase, Phase::Unsaved);
-        assert_eq!(pending.preview, "complete reply");
+        assert_eq!(pending.preview, ["complete reply"]);
         let r = pending.returned.unwrap();
         assert_eq!(r.text, "later");
         let ack = apply(&mut w, Action::AcceptReturned { id: r.id });

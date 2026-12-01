@@ -1,4 +1,4 @@
-use crate::history;
+use crate::{history, preview::AnswerPreview};
 use mf_chat::{
     ChatError, ChatHost, ChatJob, PreviewDelta, PreviewReceiver, QueuedTurn, UncommittedCompletion,
 };
@@ -22,7 +22,7 @@ struct Active {
     job: ChatJob,
     prompt: String,
     stream: PreviewReceiver,
-    model_call: String,
+    preview: AnswerPreview,
     started: Instant,
 }
 
@@ -45,7 +45,7 @@ pub struct Workbench {
     returned: VecDeque<ReturnedInput>,
     retained: Option<Box<UncommittedCompletion>>,
     elapsed: Option<u64>,
-    preview: String,
+    stopped_preview: Vec<String>,
     detail: Option<String>,
     revision: u64,
     history_version: u64,
@@ -65,7 +65,7 @@ impl Workbench {
             returned: VecDeque::new(),
             retained: None,
             elapsed: None,
-            preview: String::new(),
+            stopped_preview: Vec::new(),
             detail: None,
             revision: 1,
             history_version: 1,
@@ -146,7 +146,7 @@ impl Workbench {
                     _ => Phase::Ready,
                 };
                 self.detail = latest.and_then(|t| t.error);
-                self.preview.clear();
+                self.stopped_preview.clear();
                 self.history_version += 1;
             }
             Action::Send { text } => {
@@ -245,7 +245,7 @@ impl Workbench {
                     self.detail = Some("Unsaved result discarded.".into());
                 }
                 self.retained = None;
-                self.preview.clear();
+                self.stopped_preview.clear();
                 self.history_version += 1;
             }
             Action::AcceptReturned { id } => {
@@ -280,13 +280,13 @@ impl Workbench {
             job,
             prompt,
             stream,
-            model_call: String::new(),
+            preview: AnswerPreview::default(),
             started: Instant::now(),
         });
         self.phase = Phase::Running;
         self.elapsed = None;
         self.detail = None;
-        self.preview.clear();
+        self.stopped_preview.clear();
         self.history_version += 1;
     }
 
@@ -305,18 +305,7 @@ impl Workbench {
         let Some(run) = &mut self.active else { return };
         for event in std::iter::from_fn(|| run.stream.try_recv().ok()).take(64) {
             match event.delta {
-                PreviewDelta::Text { delta } => {
-                    if run.model_call != delta.model_call_id {
-                        run.model_call = delta.model_call_id;
-                        self.preview.clear();
-                    }
-                    if self.preview.len() < MAX_INPUT_BYTES {
-                        let end = delta.text.floor_char_boundary(
-                            (MAX_INPUT_BYTES - self.preview.len()).min(delta.text.len()),
-                        );
-                        self.preview.push_str(&delta.text[..end]);
-                    }
-                }
+                PreviewDelta::Text { delta } => run.preview.push(delta),
                 PreviewDelta::ToolCall { .. } => {
                     self.detail = Some("Receiving tool arguments.".into())
                 }
@@ -355,14 +344,14 @@ impl Workbench {
                 }
             }
             Err(ChatError::Uncommitted { pending, .. }) => {
-                self.preview = history::clipped(
-                    pending
-                        .completion
-                        .result
-                        .final_text()
-                        .unwrap_or_default()
-                        .to_owned(),
-                );
+                self.stopped_preview = pending
+                    .completion
+                    .result
+                    .final_text()
+                    .filter(|text| !text.is_empty())
+                    .map(|text| history::clipped(text.to_owned()))
+                    .into_iter()
+                    .collect();
                 self.retained = Some(pending);
                 self.phase = Phase::Unsaved;
                 self.detail =
@@ -373,6 +362,7 @@ impl Workbench {
                     .as_ref()
                     .is_some_and(|t| matches!(t.state.as_str(), "cancelled" | "interrupted"))
                 {
+                    self.stopped_preview = run.preview.texts();
                     Phase::Cancelled
                 } else {
                     Phase::Failed
@@ -386,9 +376,6 @@ impl Workbench {
                     returned.insert(0, run.prompt);
                 }
             }
-        }
-        if !matches!(self.phase, Phase::Cancelled | Phase::Unsaved) {
-            self.preview.clear();
         }
         if self.active.is_none() {
             returned.extend(self.followups.drain(..).map(|next| next.text));
@@ -431,7 +418,7 @@ impl Workbench {
                 .map(|r| r.started.elapsed().as_millis() as u64)
                 .or(self.elapsed),
             submission: run.map(|r| history::clipped(r.prompt.clone())),
-            preview: self.preview.clone(),
+            preview: run.map_or_else(|| self.stopped_preview.clone(), |r| r.preview.texts()),
             detail: self.detail.clone(),
             can_steer: self.phase == Phase::Running && steering.is_some(),
             followups: self
