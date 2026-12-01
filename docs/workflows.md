@@ -58,6 +58,7 @@ Scope values are available without declaring a source node in `nodes`:
 | Reference source | Declared by | Available values |
 | --- | --- | --- |
 | `%root` | The Flow's definition-level `variables` | That invocation's mutable variables |
+| `%portal` | The Flow's definition-level [`portals`](#portals) | Read-only values supplied by the host, or local defaults |
 | `%loop` | The enclosing `loop.run` node's `config.variables` and `config.inputs` | Loop variables, read-only inputs, and `index` |
 | `%iteration` | The enclosing `builtin.iteration` node | Current `item`, `key`, `index`, and read-only `config.inputs` |
 
@@ -66,7 +67,7 @@ there is no `%loop` node to declare first. Workflow outputs continue to name `no
 `workflow.assign` likewise needs only its target `config.variable` and a `value` input, not a variable
 source declaration. A reader requiring an updated value still needs the assignment's `done` dependency.
 
-Do not add nodes with these reserved IDs or their internal source kinds (`%root`, `%loop`, or
+Do not add nodes with these reserved IDs or their internal source kinds (`%root`, `%portal`, `%loop`, or
 `builtin.iteration_input`); authored declarations are rejected. The compiler supplies internal source
 instructions in compiled graphs. These instructions are an implementation detail, not an authoring step.
 
@@ -1662,9 +1663,8 @@ require `mfn-core`.
 
 ## Portals
 
-Version `2026-12-02` adds `portals`: named, read-only values that a Flow declares once and every
-descendant invocation inherits without forwarding. A portal is supplied out of band, so it does not
-appear in the child's input schema and does not need an edge:
+Version `2026-12-02` adds `portals`: named, read-only values supplied by the host and inherited by
+descendant calls. Only Flows that read a portal need to declare it. A portal is not a startup input:
 
 ```json
 {
@@ -1673,8 +1673,10 @@ appear in the child's input schema and does not need an edge:
     {"name": "compaction", "type": "object"},
     {"name": "trace", "type": "object", "default": {"enabled": false}}
   ],
-  "nodes": [],
-  "outputs": [{"name": "policy", "node": "%portal", "port": "compaction"}]
+  "nodes": [
+    {"id": "read", "kind": "builtin.identity", "inputs": {"input": {"$ref": "%portal.compaction"}}}
+  ],
+  "outputs": [{"name": "policy", "node": "read", "port": "value"}]
 }
 ```
 
@@ -1683,10 +1685,10 @@ Read `%portal.<name>` like any other source output. Values come from the host th
 `ExecutionContext::set_portals`, and a nested call inherits the caller's portals automatically; a
 middle Flow that merely forwards a value needs no declaration, configuration, or extra line.
 
-A declared portal without a supplied value uses its `default` when one is present. Otherwise the
-source skips that output, so a reader that needs it fails explicitly with the portal name and the
-missing source. Supplied and default values are validated against the declared `type` before they are
-published. Portals are read-only: there is no assignment kind for them, they create no Loop frame,
+A declared portal without a supplied value uses its `default` when one is present. Defaults are local
+and are not installed for descendants. Without a default, `%portal` skips just that port and nodes
+connected to it skip normally. An optional workflow output is then omitted; selecting the skipped
+port as a required workflow output fails. Supplied values and defaults must match the declared `type`. Portals are read-only: there is no assignment kind for them, they create no Loop frame,
 and they do not change observation paths.
 
 Portals require a finite callable Flow. A container body such as a Loop body cannot declare them, and

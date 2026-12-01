@@ -1905,42 +1905,11 @@ fn validate_relations(
             }
         );
     }
-    if let Some(portals) = &graph.relations.portals {
-        ensure!(
-            graph.relations.is_callable()
-                && graph.definition.execution.is_none()
-                && graph.definition.version.supports_workflow_portals(),
-            InvalidScopeSnafu {
-                path: crate::loops::path_label(path),
-                message: "workflow portals require a finite callable Flow at version 2026-12-02",
-            }
-        );
-        portals.validate_values().context(WorkflowPortalsSnafu {
+    graph
+        .validate_portals()
+        .with_context(|_| WorkflowPortalsSnafu {
             path: crate::loops::path_label(path),
         })?;
-        ensure!(
-            ids.contains(&portals.input)
-                && !graph.children.contains_key(&portals.input)
-                && graph
-                    .relations
-                    .root
-                    .as_ref()
-                    .is_none_or(|root| root.input != portals.input),
-            InvalidScopeSnafu {
-                path: crate::loops::path_label(path),
-                message: "portal source must be a known leaf node disjoint from the root source",
-            }
-        );
-        ensure!(
-            !dependency_pairs(&graph.definition)
-                .iter()
-                .any(|(_, to)| to == &portals.input),
-            InvalidScopeSnafu {
-                path: crate::loops::path_label(path),
-                message: "workflow portals source cannot have incoming dependencies",
-            }
-        );
-    }
     let Some(frame) = &graph.relations.scope else {
         return Ok(());
     };

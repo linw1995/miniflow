@@ -1,4 +1,7 @@
-use crate::{DefinitionId, PortalScopeRelations, ValueType, WorkflowPortalDefinition};
+use crate::{
+    CompiledGraph, DefinitionId, PORTAL_SOURCE_ID, PortalScopeRelations, ValueType,
+    WorkflowPortalDefinition,
+};
 use snafu::{ResultExt, Snafu, ensure};
 use std::collections::BTreeMap;
 
@@ -39,6 +42,16 @@ pub fn portal_scope(
 
 #[derive(Debug, Snafu)]
 pub enum WorkflowPortalsError {
+    #[snafu(display("workflow portals require a finite callable Flow at version 2026-12-02"))]
+    UnsupportedScope,
+    #[snafu(display("compiled portals require both a declaration and a portal relation"))]
+    DeclarationMismatch,
+    #[snafu(display("workflow portals require a canonical synthetic %portal source"))]
+    InvalidSource,
+    #[snafu(display("the portal source cannot own a child graph or another instruction"))]
+    ConflictingRole,
+    #[snafu(display("the portal source cannot have incoming dependencies"))]
+    IncomingDependency,
     #[snafu(display("portals must not be empty"))]
     EmptyPortals,
     #[snafu(display("invalid portal name `{portal}`"))]
@@ -62,6 +75,60 @@ pub enum WorkflowPortalsError {
         portal: String,
         source: crate::TypeMismatch,
     },
+}
+
+impl CompiledGraph {
+    /// Check the same frozen portal contract before execution and provider-free inspection.
+    pub fn validate_portals(&self) -> Result<(), WorkflowPortalsError> {
+        let definition = &self.definition;
+        let portals = match (&self.relations.portals, definition.portals.is_empty()) {
+            (None, true) => return Ok(()),
+            (Some(portals), false) => portals,
+            _ => return DeclarationMismatchSnafu.fail(),
+        };
+        ensure!(
+            self.relations.is_callable()
+                && definition.execution.is_none()
+                && definition.version.supports_workflow_portals(),
+            UnsupportedScopeSnafu
+        );
+        let id = &portals.input;
+        ensure!(
+            id.as_str() == PORTAL_SOURCE_ID
+                && definition.nodes.iter().any(|node| {
+                    node.id == *id
+                        && node.kind == PORTAL_SOURCE_ID
+                        && node
+                            .config
+                            .as_object()
+                            .is_some_and(serde_json::Map::is_empty)
+                }),
+            InvalidSourceSnafu
+        );
+        ensure!(
+            !self.children.contains_key(id)
+                && !self.relations.router_writes.contains_key(id)
+                && self
+                    .relations
+                    .root
+                    .as_ref()
+                    .is_none_or(|root| { root.input != *id && !root.writes.contains_key(id) }),
+            ConflictingRoleSnafu
+        );
+        ensure!(
+            !definition.edges.iter().any(|edge| edge.to_node == *id)
+                && !definition
+                    .control_edges
+                    .iter()
+                    .any(|edge| edge.to_node == *id)
+                && !definition
+                    .order_edges
+                    .iter()
+                    .any(|edge| edge.to_node == *id),
+            IncomingDependencySnafu
+        );
+        portals.validate_values()
+    }
 }
 
 impl PortalScopeRelations {
@@ -154,6 +221,57 @@ mod tests {
         assert!(matches!(
             null_default,
             Err(WorkflowPortalsError::DefaultValue { .. })
+        ));
+    }
+
+    #[test]
+    fn scope_validation_rejects_empty_blank_unknown_defaults_and_excessive_depth() {
+        assert!(matches!(
+            portal_scope(&[], "%portal".into()),
+            Err(WorkflowPortalsError::EmptyPortals)
+        ));
+        assert!(matches!(
+            portal_scope(
+                &[definition("  ", ValueType::Object, None)],
+                "%portal".into()
+            ),
+            Err(WorkflowPortalsError::InvalidPortalName { .. })
+        ));
+        assert!(matches!(
+            portal_scope(
+                &[WorkflowPortalDefinition {
+                    name: "policy".into(),
+                    value_type: json!("unknown"),
+                    default: None,
+                }],
+                "%portal".into(),
+            ),
+            Err(WorkflowPortalsError::PortalType { .. })
+        ));
+
+        let mut scope = portal_scope(
+            &[definition("policy", ValueType::Object, None)],
+            "%portal".into(),
+        )
+        .unwrap();
+        scope.defaults.insert("undeclared".into(), json!({}));
+        assert!(matches!(
+            scope.validate_values(),
+            Err(WorkflowPortalsError::DefaultNames)
+        ));
+
+        let mut deep = ValueType::String;
+        for _ in 0..ValueType::MAX_DEPTH {
+            deep = ValueType::List(Box::new(deep));
+        }
+        let deep_scope = PortalScopeRelations {
+            input: "%portal".into(),
+            values: BTreeMap::from([("nested".into(), deep)]),
+            defaults: BTreeMap::new(),
+        };
+        assert!(matches!(
+            deep_scope.validate_values(),
+            Err(WorkflowPortalsError::PortalDepth { .. })
         ));
     }
 }

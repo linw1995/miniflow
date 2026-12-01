@@ -142,7 +142,9 @@ impl NodePortContract for PortalSourceNode {
             outputs: self
                 .types
                 .iter()
-                .map(|(name, value_type)| PortSpec::owned(name, value_type.clone(), true))
+                .map(|(name, value_type)| {
+                    PortSpec::owned(name, value_type.clone(), self.defaults.contains_key(name))
+                })
                 .collect(),
         }
     }

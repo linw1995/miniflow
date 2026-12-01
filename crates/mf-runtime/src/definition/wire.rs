@@ -42,6 +42,7 @@ impl ReferenceScope {
                 .flatten()
                 .filter_map(|node| node["id"].as_str())
                 .chain([ROOT_SOURCE_ID, LOOP_SOURCE_ID, crate::ITERATION_INPUT_ID])
+                .chain(scope.contains_key("portals").then_some(PORTAL_SOURCE_ID))
                 .map(str::to_owned)
                 .collect(),
         )
@@ -174,6 +175,16 @@ fn validate_scope_features(
     version: WorkflowDefinitionVersion,
     path: &str,
 ) -> Result<(), WireError> {
+    ensure!(
+        !scope
+            .get("portals")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty),
+        InvalidSnafu {
+            path,
+            message: "portals must not be empty"
+        }
+    );
     ensure!(
         version.supports_child_streams()
             || scope
