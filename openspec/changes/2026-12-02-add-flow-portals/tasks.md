@@ -7,4 +7,4 @@
 - [x] Reject authored sources, container bodies, streaming owners, and earlier versions.
 - [x] Cover host supply, defaults, missing required portals, type checks, and nested inheritance.
 - [x] Document authoring, inheritance, failure semantics, and reserved engine kinds.
-- [ ] Validate the affected suites and repository hooks before review.
+- [x] Validate the workspace suites and repository hooks before review (2,078 passed; 6 skipped).
