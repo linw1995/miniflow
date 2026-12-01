@@ -64,6 +64,11 @@ pub enum GraphDescriptionError {
         #[snafu(source(from(crate::WorkflowVariablesError, Box::new)))]
         source: Box<crate::WorkflowVariablesError>,
     },
+    #[snafu(display("invalid compiled workflow portals: {source}"))]
+    Portals {
+        #[snafu(source(from(crate::WorkflowPortalsError, Box::new)))]
+        source: Box<crate::WorkflowPortalsError>,
+    },
     #[snafu(
         display("invalid graph observation projection: {source}"),
         visibility(pub)
@@ -618,6 +623,73 @@ fn validate_relations(graph: &CompiledGraph) -> Result<(), GraphDescriptionError
                     .any(|edge| edge.to_node == root.input),
             InvalidSnafu {
                 message: "workflow variables source cannot have incoming dependencies",
+            }
+        );
+    }
+    if let Some(portals) = &graph.relations.portals {
+        ensure!(
+            graph.relations.is_callable()
+                && graph.definition.execution.is_none()
+                && graph.definition.version.supports_workflow_portals(),
+            InvalidSnafu {
+                message: "workflow portals require a finite callable Flow at version 2026-12-02",
+            }
+        );
+        ensure!(
+            portals.input.as_str() == crate::PORTAL_SOURCE_ID,
+            InvalidSnafu {
+                message: "workflow portals require the canonical portal source",
+            }
+        );
+        ensure!(
+            !graph.definition.portals.is_empty(),
+            InvalidSnafu {
+                message: "portal state requires a definition-level portals declaration",
+            }
+        );
+        portals.validate_values().context(PortalsSnafu)?;
+        ensure!(
+            nodes.contains(&portals.input)
+                && !graph.children.contains_key(&portals.input)
+                && graph
+                    .relations
+                    .root
+                    .as_ref()
+                    .is_none_or(|root| root.input != portals.input),
+            InvalidSnafu {
+                message: "portal source must be a known leaf node disjoint from the root source",
+            }
+        );
+        ensure!(
+            graph
+                .definition
+                .nodes
+                .iter()
+                .any(|node| node.id.as_str() == crate::PORTAL_SOURCE_ID
+                    && node.kind == crate::PORTAL_SOURCE_ID
+                    && node.config == serde_json::json!({})),
+            InvalidSnafu {
+                message: "workflow portals require a canonical synthetic portal source",
+            }
+        );
+        ensure!(
+            !graph
+                .definition
+                .edges
+                .iter()
+                .any(|edge| edge.to_node == portals.input)
+                && !graph
+                    .definition
+                    .control_edges
+                    .iter()
+                    .any(|edge| edge.to_node == portals.input)
+                && !graph
+                    .definition
+                    .order_edges
+                    .iter()
+                    .any(|edge| edge.to_node == portals.input),
+            InvalidSnafu {
+                message: "workflow portals source cannot have incoming dependencies",
             }
         );
     }

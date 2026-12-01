@@ -87,8 +87,10 @@ it to that factory, which constructs the complete Loop executor. A Flow using Lo
 engine kinds. Version `2026-11-13` adds a definition-level `variables` field for invocation-local
 state in finite callable Flows. The compiler injects the reserved `%root` source for it, so authors
 never write a declaration node. `workflow.assign` is the reserved engine kind that writes that state;
-the generic assignment also works inside Loop bodies. Reserved kinds and the `%root` source name
-cannot be registered or authored by plugins. Ordinary nodes inside a Loop body also require their
+the generic assignment also works inside Loop bodies. Version `2026-12-02` adds a definition-level
+`portals` field for read-only values supplied by the host; the compiler injects the reserved `%portal`
+source for it, and nested calls inherit the caller's values. Reserved kinds and the `%root` and
+`%portal` source names cannot be registered or authored by plugins. Ordinary nodes inside a Loop body also require their
 packages in `dependencies`.
 
 ## Registration contract

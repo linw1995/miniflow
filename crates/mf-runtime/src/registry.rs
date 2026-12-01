@@ -205,6 +205,7 @@ impl NodeRegistry {
                     | crate::LOOP_SOURCE_ID
                     | crate::ASSIGN_KIND
                     | crate::ROOT_SOURCE_ID
+                    | crate::PORTAL_SOURCE_ID
             ),
             ReservedKindSnafu {
                 kind: registration.kind

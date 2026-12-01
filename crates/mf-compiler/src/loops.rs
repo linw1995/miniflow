@@ -85,9 +85,9 @@ pub fn validate_scope(
             ));
         }
         match node.kind.as_str() {
-            mf_runtime::ROOT_SOURCE_ID => ensure!(
-                root.is_some()
-                    && node.id.as_str() == mf_runtime::ROOT_SOURCE_ID
+            mf_runtime::ROOT_SOURCE_ID | mf_runtime::PORTAL_SOURCE_ID => ensure!(
+                (root.is_some() || node.kind == mf_runtime::PORTAL_SOURCE_ID)
+                    && node.id.as_str() == node.kind
                     && node.config == json!({}),
                 crate::compiler::InvalidScopeSnafu {
                     path: path_label(&node_path),

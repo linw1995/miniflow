@@ -88,7 +88,9 @@ impl WorkflowInterface {
             .nodes
             .iter()
             .filter(|node| {
-                !incoming.contains(node.id.as_str()) && node.kind != crate::ROOT_SOURCE_ID
+                !incoming.contains(node.id.as_str())
+                    && node.kind != crate::ROOT_SOURCE_ID
+                    && node.kind != crate::PORTAL_SOURCE_ID
             })
             .map(|node| node.id.as_str())
             .collect();

@@ -2,7 +2,7 @@
 
 ## JSON format
 
-Use version `2026-11-28` for new workflows. Each node has a unique nonblank `id`, a registered `kind`, optional
+Use version `2026-12-02` for new workflows. Each node has a unique nonblank `id`, a registered `kind`, optional
 `config`, and optional `inputs`. Inputs reference producer outputs; `edges` declare execution prerequisites. An
 `outputs` entry selects a node port and names the executable's JSON result. Version `2026-10-23` also supports
 display-only [node clusters](#node-clusters).
@@ -1659,6 +1659,39 @@ state does not add a Loop frame or change observation paths, and its engine inst
 run as isolated node targets. `workflow.assign` and the synthetic `%root` source are engine-owned and
 require no provider dependency; ordinary nodes such as the example's parameters and identity still
 require `mfn-core`.
+
+## Portals
+
+Version `2026-12-02` adds `portals`: named, read-only values that a Flow declares once and every
+descendant invocation inherits without forwarding. A portal is supplied out of band, so it does not
+appear in the child's input schema and does not need an edge:
+
+```json
+{
+  "version": "2026-12-02",
+  "portals": [
+    {"name": "compaction", "type": "object"},
+    {"name": "trace", "type": "object", "default": {"enabled": false}}
+  ],
+  "nodes": [],
+  "outputs": [{"name": "policy", "node": "%portal", "port": "compaction"}]
+}
+```
+
+The compiler injects the reserved `%portal` source and rejects an authored node with that ID or kind.
+Read `%portal.<name>` like any other source output. Values come from the host through
+`ExecutionContext::set_portals`, and a nested call inherits the caller's portals automatically; a
+middle Flow that merely forwards a value needs no declaration, configuration, or extra line.
+
+A declared portal without a supplied value uses its `default` when one is present. Otherwise the
+source skips that output, so a reader that needs it fails explicitly with the portal name and the
+missing source. Supplied and default values are validated against the declared `type` before they are
+published. Portals are read-only: there is no assignment kind for them, they create no Loop frame,
+and they do not change observation paths.
+
+Portals require a finite callable Flow. A container body such as a Loop body cannot declare them, and
+the synthetic source cannot be targeted by an edge. Each callable Flow declares the portals it reads,
+so the declaration is also the interface a host or test must satisfy.
 
 ## Structured Loop
 

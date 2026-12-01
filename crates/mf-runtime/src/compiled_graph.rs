@@ -16,6 +16,9 @@ pub struct GraphRelations {
     /// Invocation-local state of a callable Flow, independent of container frames.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<RootScopeRelations>,
+    /// Call-scoped values supplied by the host or an ancestor Flow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portals: Option<PortalScopeRelations>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub streams: BTreeMap<String, crate::OutputReferenceDefinition>,
     /// Assignments to router-local `enables`, keyed by the assignment node.
@@ -38,6 +41,16 @@ pub struct RootScopeRelations {
     pub values: BTreeMap<String, ValueType>,
     pub initial: BTreeMap<String, serde_json::Value>,
     pub writes: BTreeMap<DefinitionId, String>,
+}
+
+/// Portals are read-only call-scoped values with no writes or container frame.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortalScopeRelations {
+    pub input: DefinitionId,
+    pub values: BTreeMap<String, ValueType>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub defaults: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +80,7 @@ pub struct ScopeRelations {
 pub enum ScopeInstruction<'a> {
     RootInput,
     RootWrite(&'a str),
+    PortalInput,
     Input,
     Write(&'a str),
     RouterWrite(&'a RouterWrite),
@@ -77,6 +91,11 @@ impl GraphRelations {
     pub fn instruction(&self, id: &DefinitionId) -> Option<ScopeInstruction<'_>> {
         if let Some(write) = self.router_writes.get(id) {
             return Some(ScopeInstruction::RouterWrite(write));
+        }
+        if let Some(portals) = &self.portals
+            && id == &portals.input
+        {
+            return Some(ScopeInstruction::PortalInput);
         }
         if let Some(root) = &self.root {
             if id == &root.input {

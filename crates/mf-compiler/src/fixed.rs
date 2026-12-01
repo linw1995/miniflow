@@ -64,6 +64,16 @@ pub fn scope(
                 );
                 Some(quote!(mf_runtime::prepared_root_assign(#physical_id, #variable, #ty)))
             }
+            Some(ScopeInstruction::PortalInput) => {
+                let portals = graph.relations.portals.as_ref().unwrap();
+                let types = crate::literals::value_types(&portals.values);
+                let defaults = crate::literals::portal_defaults(&portals.defaults);
+                Some(quote!(mf_runtime::prepared_portal_source(
+                    #physical_id,
+                    &#types,
+                    &#defaults,
+                )))
+            }
             Some(ScopeInstruction::Input) => {
                 let types =
                     crate::literals::value_types(&graph.relations.scope.as_ref().unwrap().values);
