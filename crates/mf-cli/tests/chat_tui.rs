@@ -146,6 +146,15 @@ fn supplied_title_workflow_runs_inside_the_application_lifecycle() {
 }
 
 fn compiled(root: &Path, server: &Server, example: &str) -> std::path::PathBuf {
+    compiled_with(root, server, example, |_| {})
+}
+
+fn compiled_with(
+    root: &Path,
+    server: &Server,
+    example: &str,
+    configure: impl FnOnce(&mut serde_json::Value),
+) -> std::path::PathBuf {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let sources = tempfile::tempdir_in(root).unwrap();
     let definition = example_support::stage_example(sources.path(), example);
@@ -155,6 +164,7 @@ fn compiled(root: &Path, server: &Server, example: &str) -> std::path::PathBuf {
     parameters["model"]["default"] = "wrong-default-model".into();
     parameters["base_url"]["default"] = server.base_url.clone().into();
     parameters["api_key"]["env"] = "MF_CHAT_TUI_KEY".into();
+    configure(&mut value);
     fs::write(&definition, serde_json::to_vec(&value).unwrap()).unwrap();
     let binary = root.join("chat-flow");
     let build = root.join("build");
@@ -225,6 +235,81 @@ fn next_completion(
             _ => thread::sleep(Duration::from_millis(10)),
         }
     }
+}
+
+#[test]
+fn compiled_agent_reads_its_discovered_tool_round_budget_without_a_context_input() {
+    use mf_chat::contract::CompletionState;
+    use mf_tui::{
+        chat::{ChatCommand, ChatController, ChatLaunch, ChatOptions},
+        run::RunOptions,
+    };
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let window = mf_chat::CompactionConfig::default().reserve_tokens + 1;
+    let server = Server::start_with_models(
+        vec![
+            calculator_call("first", "add", 2.0, 3.0),
+            Reply::stream_text("Unexpected continuation"),
+        ],
+        vec![Reply::models(
+            json!([{"id":"fixture-model","context_window":window}]),
+        )],
+    );
+    let binary = compiled_with(root.path(), &server, "chat-calculator-flow.json", |flow| {
+        // This wrapper can publish the checkpoint. It still has no policy input or portal declaration.
+        let outputs = flow["outputs"].as_array_mut().unwrap();
+        outputs.retain(|output| output["name"] != "append");
+        for port in ["append", "replace_context"] {
+            outputs.push(json!({"name":port,"node":"agent","port":port,"optional":true}));
+        }
+    });
+    let db = root.path().join("chat.sqlite");
+    let id = ChatDatabase::open(&db)
+        .unwrap()
+        .create_session("calculator", None, Some("Manual".into()))
+        .unwrap()
+        .id;
+    let controller = ChatController::open(
+        ChatLaunch::prepare(
+            &binary,
+            ChatOptions {
+                database_path: db,
+                profile: "calculator".into(),
+                run: RunOptions {
+                    inputs: Some(
+                        json!({"params.model":"fixture-model", "params.api_key":"synthetic-key"})
+                            .to_string(),
+                    ),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    controller
+        .send(ChatCommand::Submit {
+            session_id: Some(id),
+            prompt: "Add two and three".into(),
+        })
+        .unwrap();
+    let CompletionState::Committed(completion) = next_completion(&controller).state else {
+        panic!("expected a committed business result")
+    };
+    controller.close().unwrap();
+    assert!(
+        completion
+            .result
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("Latest tool-call batch")
+    );
+    assert_eq!(completion.result.display_messages().len(), 2);
+    assert_eq!(completion.result.usages.len(), 1);
+    assert_eq!(server.requests().len(), 1);
 }
 
 #[test]

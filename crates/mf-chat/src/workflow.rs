@@ -534,6 +534,7 @@ impl ConversationBackend for EmbeddedBackend {
         if let Some(error) = context.cancellation().failure() {
             return Err(error.into());
         }
+        bind_compaction_portal(self.contract.alternatives, &request, context)?;
         let mut registry = NodeRegistry::from_inventory()?;
         let sites = mf_runtime::callback::callback_sites(&self.plan.graph);
         let Some(call) = &self.call else {
@@ -617,6 +618,7 @@ impl EmbeddedBackend {
             mf_runtime::StreamOptions {
                 arguments,
                 observation,
+                portals: context.portals().clone(),
                 snapshots: context.snapshot_recorder().cloned(),
                 ..Default::default()
             },
@@ -727,6 +729,22 @@ impl CompactionGenerationContext {
             api_key: parameter("api_key")?,
         }))
     }
+}
+
+fn bind_compaction_portal(
+    alternatives: crate::ResultAlternatives,
+    request: &ConversationInputs,
+    context: &mut ExecutionContext,
+) -> Result<(), ChatError> {
+    // Append-only chatflows cannot publish a checkpoint; their compaction belongs to settlement.
+    if alternatives != crate::ResultAlternatives::Append
+        && let Some(admitted) = &request.context
+    {
+        let mut portals = context.portals().clone();
+        mf_runtime::encode_output(&mut portals, "compaction", admitted.compaction.clone())?;
+        context.set_portals(portals);
+    }
+    Ok(())
 }
 
 struct InvocationPolicy {
@@ -840,6 +858,9 @@ impl InvocationCall {
     ) -> Result<mf_runtime::FlowOutputs, ChatError> {
         let mut started: TurnStarted = host_arguments(context)?;
         self.policy.resolve_context(&mut started.request, context)?;
+        if let Some(alternatives) = self.target.alternatives() {
+            bind_compaction_portal(alternatives, &started.request, context)?;
+        }
         let title_context = TitleGenerationContext::from_inputs(
             &started.request,
             self.policy.title_parameters.as_ref(),

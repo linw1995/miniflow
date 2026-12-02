@@ -55,15 +55,6 @@
               "map": "object"
             },
             "secret": false
-          },
-          "context": {
-            "type": "object",
-            "default": {
-              "compaction": {
-                "enabled": false
-              }
-            },
-            "secret": false
           }
         }
       }
@@ -85,7 +76,6 @@
       "kind": "loop.run",
       "config": {
         "inputs": {
-          "context": "object",
           "api_key": "string",
           "base_url": "string",
           "model": "string",
@@ -280,6 +270,13 @@
               }
             },
             {
+              "id": "require_policy",
+              "kind": "builtin.constant",
+              "config": {
+                "value": true
+              }
+            },
+            {
               "id": "compact",
               "kind": "workflow.call",
               "config": {
@@ -295,8 +292,8 @@
                 "params.usages": {
                   "$ref": "turn.usages"
                 },
-                "params.context": {
-                  "$ref": "%loop.context"
+                "params.require_policy": {
+                  "$ref": "require_policy.value"
                 },
                 "params.model": {
                   "$ref": "%loop.model"
@@ -812,6 +809,7 @@
               "annotation": "Wait for the working context before collecting steering. Keep original additions and account for every model call.",
               "collapsed": true,
               "nodes": [
+                "require_policy",
                 "checkpoint",
                 "boundary",
                 "final_after_turn",
@@ -885,9 +883,6 @@
       "inputs": {
         "working_messages": {
           "$ref": "params.messages"
-        },
-        "context": {
-          "$ref": "params.context"
         },
         "tool_definitions": {
           "$ref": "catalog.tools"

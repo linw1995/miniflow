@@ -57,7 +57,15 @@ fn arguments(inputs: Value) -> WorkflowArguments {
     WorkflowArguments::try_from(inputs).unwrap()
 }
 
-fn memory(mut definition: WorkflowDefinition, inputs: Value) -> (Value, Vec<SnapshotEvent>) {
+fn memory(definition: WorkflowDefinition, inputs: Value) -> (Value, Vec<SnapshotEvent>) {
+    memory_with_portals(definition, inputs, Default::default())
+}
+
+fn memory_with_portals(
+    mut definition: WorkflowDefinition,
+    inputs: Value,
+    portals: mf_runtime::NodeValues,
+) -> (Value, Vec<SnapshotEvent>) {
     // The same definition exposes a streaming answer. A synchronous consumer
     // deliberately subscribes only to its terminal outputs.
     definition.outputs.retain(|output| output.name != "answer");
@@ -67,6 +75,7 @@ fn memory(mut definition: WorkflowDefinition, inputs: Value) -> (Value, Vec<Snap
     let mut context = ExecutionContext::default();
     let events = record_snapshots(&mut context);
     context.set_workflow_arguments(arguments(inputs));
+    context.set_portals(portals);
     let output = flow.execute_in_context(&mut context).unwrap();
     (
         serde_json::to_value(output).unwrap(),
@@ -306,11 +315,8 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
             .unwrap()
     };
     let parameters = node("params")["config"]["parameters"].as_object().unwrap();
-    assert_eq!(parameters.len(), 7);
-    assert_eq!(
-        parameters["context"]["default"]["compaction"]["enabled"],
-        false
-    );
+    assert_eq!(parameters.len(), 6);
+    assert!(!parameters.contains_key("context"));
     assert_eq!(parameters["tools"]["type"], json!({"map":"flow"}));
     assert_eq!(
         parameters["tool_properties"]["type"],
@@ -327,8 +333,8 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
     );
     let repeat = node("repeat");
     let shared_inputs = repeat["config"]["inputs"].as_object().unwrap();
-    assert_eq!(shared_inputs.len(), 7);
-    assert_eq!(shared_inputs["context"], "object");
+    assert_eq!(shared_inputs.len(), 6);
+    assert!(!shared_inputs.contains_key("context"));
     assert_eq!(
         repeat["inputs"]["working_messages"],
         json!({"$ref":"params.messages"})
@@ -604,9 +610,15 @@ fn calculator_parallel_calls_preserve_provider_order_schema_and_usage_in_both_mo
 #[test]
 fn empty_agent_completes_a_direct_answer_without_advertising_tools() {
     let server = Server::start(vec![Reply::text("Direct answer")]);
-    let mut args = inputs(&server);
-    args["params.context"] = json!({"compaction":{"context_window":0,"keep_recent_tokens":0}});
-    let (output, recording) = memory(configured_agent(BTreeMap::new()), args);
+    let (output, recording) = memory_with_portals(
+        configured_agent(BTreeMap::new()),
+        inputs(&server),
+        [(
+            "compaction".into(),
+            json!({"context_window":0,"keep_recent_tokens":0}).into(),
+        )]
+        .into(),
+    );
     assert_success(&output, "Direct answer", 1);
     assert_eq!(output["append"]["messages"], output["messages"]);
     assert!(output.get("replace_context").is_none());
@@ -1103,10 +1115,15 @@ fn failed_summary_keeps_tool_results_and_bills_the_attempt_without_a_retry() {
         failure,
         Reply::text("Used the original result"),
     ]);
-    let mut args = inputs(&server);
-    args["params.context"] =
-        json!({"compaction":{"context_window":64,"reserve_tokens":0,"keep_recent_tokens":0}});
-    let (output, _) = memory(configured_agent(calculator_tools()), args);
+    let (output, _) = memory_with_portals(
+        configured_agent(calculator_tools()),
+        inputs(&server),
+        [(
+            "compaction".into(),
+            json!({"context_window":64,"reserve_tokens":0,"keep_recent_tokens":0}).into(),
+        )]
+        .into(),
+    );
     assert_eq!(output["status"], "succeeded");
     assert!(output.get("replace_context").is_none());
     assert_eq!(output["append"]["messages"], output["messages"]);
@@ -1130,10 +1147,15 @@ fn an_oversized_tool_batch_fails_with_its_evidence_and_no_continuation() {
         json!([call("a", "read", json!({})), call("b", "read", json!({}))]),
         false,
     )]);
-    let mut args = inputs(&server);
-    args["params.context"] =
-        json!({"compaction":{"context_window":192,"reserve_tokens":32,"keep_recent_tokens":0}});
-    let (output, recording) = memory(configured_agent(tools), args);
+    let (output, recording) = memory_with_portals(
+        configured_agent(tools),
+        inputs(&server),
+        [(
+            "compaction".into(),
+            json!({"context_window":192,"reserve_tokens":32,"keep_recent_tokens":0}).into(),
+        )]
+        .into(),
+    );
     let result = &output["append"];
     assert_eq!(result["status"], "failed");
     assert!(

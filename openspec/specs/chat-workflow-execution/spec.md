@@ -206,6 +206,25 @@ not on preview delivery or acknowledgment.
 - **WHEN** the backend fails before producing a valid final result
 - **THEN** no settlement inputs are published and no partial assistant message is saved
 
+### Requirement: Inherit the tool-round compaction policy
+
+For a chatflow that advertises context replacement, the host SHALL supply its resolved compaction
+settings as an invocation-scoped `compaction` portal. The Agent and intermediate callers MUST NOT
+require a policy parameter or forward it through the loop. Embedded and executable chatflows SHALL
+apply the same policy after the complete tool batch and before pulling steering or continuing the model.
+
+#### Scenario: No policy supplied to a standalone Agent
+
+- **WHEN** a standalone Agent completes a tool batch without a supplied policy
+- **THEN** it continues without between-round compaction
+- **AND** invoking the reusable compactor directly retains its standalone defaults
+
+#### Scenario: Preserve append-only settlement
+
+- **WHEN** the top-level chatflow advertises only `append`
+- **THEN** the host does not install the between-round policy in that invocation
+- **AND** eligible host-managed compaction can still run at settlement
+
 ### Requirement: Drain native previews without waiting for subscribers
 
 The host SHALL acknowledge native preview deliveries after handling or discarding them. Channel

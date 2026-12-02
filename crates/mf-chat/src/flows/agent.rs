@@ -72,7 +72,7 @@ mod tests {
         );
         assert!(repeat.config.get("max_iterations").is_none());
         let loop_inputs = repeat.config["inputs"].as_object().unwrap();
-        assert_eq!(loop_inputs["context"], "object");
+        assert!(!loop_inputs.contains_key("context"));
         assert_eq!(loop_inputs["tools"], json!({"map":"flow"}));
         assert_eq!(loop_inputs["tool_properties"], json!({"map":"object"}));
         let body: WorkflowDefinition =

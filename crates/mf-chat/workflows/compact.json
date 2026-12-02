@@ -1,5 +1,14 @@
 {
-  "version": "2026-11-28",
+  "version": "2026-12-02",
+  "portals": [
+    {
+      "name": "compaction",
+      "type": {
+        "nullable": "object"
+      },
+      "default": null
+    }
+  ],
   "dependencies": {
     "core": {
       "package": "mfn-core"
@@ -43,15 +52,12 @@
           },
           "context": {
             "type": "object",
-            "default": {
-              "compaction": {
-                "enabled": true,
-                "context_window": 128000,
-                "reserve_tokens": 16384,
-                "keep_recent_tokens": 20000,
-                "custom_instructions": ""
-              }
-            },
+            "default": {},
+            "secret": false
+          },
+          "require_policy": {
+            "type": "bool",
+            "default": false,
             "secret": false
           },
           "force": {
@@ -77,6 +83,32 @@
       }
     },
     {
+      "id": "policy",
+      "kind": "builtin.code",
+      "config": {
+        "language": "cel",
+        "inputs": {
+          "context": "object",
+          "inherited": "any",
+          "require_policy": "bool"
+        },
+        "code": {
+          "value": "'compaction' in context ? context : {'compaction': inherited != null ? inherited : {'enabled': !require_policy}}"
+        }
+      },
+      "inputs": {
+        "context": {
+          "$ref": "params.context"
+        },
+        "inherited": {
+          "$ref": "%portal.compaction"
+        },
+        "require_policy": {
+          "$ref": "params.require_policy"
+        }
+      }
+    },
+    {
       "id": "settings_valid",
       "kind": "builtin.code",
       "config": {
@@ -95,7 +127,7 @@
       },
       "inputs": {
         "context": {
-          "$ref": "params.context"
+          "$ref": "policy.value"
         }
       }
     },
@@ -713,6 +745,7 @@
       "collapsed": true,
       "nodes": [
         "params",
+        "policy",
         "settings_valid",
         "assert_settings",
         "append_route",

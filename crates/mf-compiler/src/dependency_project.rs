@@ -229,6 +229,7 @@ fn execute_selected(
     };
     let result = mf_runtime::ExecutionContext::run(observation, |state| -> Result<(), Box<dyn std::error::Error>> {
         state.set_cancellation(cancellation.clone());
+        state.set_portals(stdio.portals().clone());
         if let Some(snapshots) = &snapshots { state.set_snapshot_recorder(snapshots.recorder()); }
         #[cfg(mf_streaming)]
         let outputs = {
@@ -291,7 +292,7 @@ fn execute_stream(arguments: mf_runtime::WorkflowArguments, verbose: u8, registr
         })?;
         workflow_manifest()?.validate_prepared_schema(prepared.plan().input_schema())?;
         prepared.plan().input_schema().validate(&arguments)?;
-        let instance = mf_runtime::FlowRuntime::default().start_stream(prepared, mf_runtime::StreamOptions { observation: observation.clone(), snapshots: snapshots.as_ref().map(SnapshotExport::recorder), arguments, cancellation, ..Default::default() })?;
+        let instance = mf_runtime::FlowRuntime::default().start_stream(prepared, mf_runtime::StreamOptions { observation: observation.clone(), snapshots: snapshots.as_ref().map(SnapshotExport::recorder), arguments, portals: stdio.portals().clone(), cancellation, ..Default::default() })?;
         stdio.run(instance)?;
         Ok(())
     })();
@@ -393,6 +394,7 @@ fn execute_workflow(observation: Option<mf_runtime::RunObservation>, snapshots: 
     let result = mf_runtime::ExecutionContext::run(observation, |state| -> Result<_, Box<dyn std::error::Error>> {
         state.set_cancellation(cancellation.clone());
         state.set_workflow_arguments(arguments);
+        state.set_portals(stdio.portals().clone());
         if let Some(snapshots) = &snapshots { state.set_snapshot_recorder(snapshots.recorder()); }
         let flow = workflow::prepare_workflow(registry, state.observation_mut())?;
         workflow_manifest()?.validate_prepared_schema(flow.input_schema())?;

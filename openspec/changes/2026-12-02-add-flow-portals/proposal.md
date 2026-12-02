@@ -19,7 +19,7 @@ variables cannot help: they are invocation-local, so a child cannot observe its 
 ## Non-goals
 
 Flow-level portal providers, per-call overrides, writes, typed inheritance into child parameters,
-persistence, and streaming instances are not included. A middle Flow cannot replace a value for one
+persistence, and portal declarations on streaming roots are not included. A middle Flow cannot replace a value for one
 child only; a nested call inherits the whole installed map.
 
 ## Capabilities

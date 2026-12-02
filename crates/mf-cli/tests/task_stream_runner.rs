@@ -234,6 +234,63 @@ fn installed_finite_runner_calls_a_native_host_without_chat_or_flow_sources() {
 }
 
 #[test]
+fn installed_finite_runner_delivers_hosted_portals_only_to_declaring_descendants() {
+    use mf_tui::runner::{PreparedRunner, RunnerInvocation};
+    let root = tempfile::tempdir().unwrap();
+    let executable = compile(
+        root.path(),
+        json!({
+            "version":"2026-11-28", "dependencies":{"core":{"package":"mfn-core","path":crates_dir().join("builtin-nodes/core")}},
+            "nodes":[{"id":"child", "kind":"workflow.call", "config":{"flow":"child", "body":{
+                "version":"2026-12-02", "portals":[{"name":"policy", "type":"string", "default":"local"}],
+                "nodes":[{"id":"read", "kind":"builtin.identity", "inputs":{"input":{"$ref":"%portal.policy"}}}],
+                "outputs":[{"name":"value", "node":"read", "port":"value"}]
+            }}}], "outputs":[{"name":"value", "node":"child", "port":"value"}]
+        }),
+    );
+    let runner = PreparedRunner::load(&executable, 1024).unwrap();
+    assert!(!runner.is_streaming());
+    assert_eq!(
+        runner.manifest().version,
+        mf_runtime::WorkflowManifestVersion::V2026_12_02
+    );
+    for (portals, expected) in [
+        ([("policy".into(), "host".into())].into(), "host"),
+        (mf_runtime::NodeValues::new(), "local"),
+    ] {
+        let mut records = Vec::new();
+        let completion = RunnerInvocation {
+            runner: &runner,
+            arguments: &Default::default(),
+            verbose: 0,
+            snapshots: false,
+            host_io: Some(&portals),
+            callbacks: Default::default(),
+        }
+        .run(
+            Default::default(),
+            |_| {},
+            |record| {
+                records.push(record);
+                Ok::<_, std::convert::Infallible>(())
+            },
+            || false,
+        )
+        .unwrap();
+        assert!(
+            completion.outcome.status.success(),
+            "{}",
+            completion.outcome.stderr
+        );
+        assert!(completion.outcome.capture_failure.is_none());
+        assert_eq!(
+            serde_json::to_value(records).unwrap(),
+            json!([{"value":expected}])
+        );
+    }
+}
+
+#[test]
 fn installed_runner_routes_startup_records_and_diagnostics_independently() {
     use mf_runtime::{
         DiagnosticLevel, StreamCancellation, WorkflowArguments,
@@ -269,7 +326,11 @@ fn installed_runner_routes_startup_records_and_diagnostics_independently() {
             .unwrap();
         (child, server)
     };
-    let inputs = || WorkflowArguments::from_json(br#"{"count.count":3}"#).unwrap();
+    let inputs = || {
+        WorkflowArguments::from_json(br#"{"count.count":3}"#)
+            .unwrap()
+            .into()
+    };
     let (tx, rx) = mpsc::channel();
     let (warnings, received) = mpsc::channel();
     let host = HostSession {

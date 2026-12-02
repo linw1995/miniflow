@@ -169,7 +169,10 @@ optional `params.append_messages` (default `[]`), `params.usages` (default `[]`)
 (reading optional `context.compaction` policy fields `enabled` `true`, `context_window` `128000`,
 `reserve_tokens` `16384`, `keep_recent_tokens` `20000`, and `custom_instructions` `""`),
 `params.force` (default `false`), `params.model`, `params.base_url`, and `params.api_key`. It returns `status` (`"skipped"`, `"succeeded"`, or `"failed"`), `compacted`,
-`messages`, `summary`, `usages`, `tokens_before`, `read_files`, `modified_files`, `error`, and `blocking_error`. When disabled and not
+`messages`, `summary`, `usages`, `tokens_before`, `read_files`, `modified_files`, `error`, and `blocking_error`.
+An explicit `params.context.compaction` overrides the inherited `%portal.compaction` for this call.
+With neither, direct calls use the defaults above; `params.require_policy = true` instead disables
+unforced compaction. When disabled and not
 forced, it bypasses transcript scanning and forwards `params.messages` unchanged when `append_messages` is empty.
 When compaction runs, it keeps leading system messages and selects a recent suffix without cutting
 between tool calls and their results. If the trailing tool batch alone exceeds the remaining input
@@ -419,7 +422,7 @@ static calls and loop/iteration bodies, not tool values, routed copies, or callb
 Multiple sites with the same name have no implicit winner. Embedders install `HostCallback` values
 with `NodeRegistry::bind_callbacks`; no callback is a JSON startup argument.
 
-A runner with manifest `2026-11-28` works standalone. Without any grant, `./flow` and
+Runners work standalone with either manifest version. Without any grant, `./flow` and
 `mf run ./flow` use the local bodies and do not open a socket. Both disable stdin and
 publish only selected business JSON on stdout (one object or ordered JSON Lines). Pass startup
 parameters or use file sources; diagnostics use stderr. Telemetry uses its separate OTLP endpoint.
@@ -459,6 +462,13 @@ always uses hosted I/O, whether or not the executable declares a steering callba
 | Business outputs | One JSON object or live JSON Lines on stdout | One `{"output":{...}}` per selected record, including a finite result. No copy on stdout. |
 | Runner diagnostics | stderr | `{"diagnostic":{"level":"warning","message":"..."}}` or level `error`. Raw plugin output, panics, early or interrupted launches, and transport failures can still write stderr. |
 | Invocation callback | Authored local body | A declared finite Call requests its bound handler and waits for the matching response. |
+
+When a compiled graph or one of its children declares portals, its manifest version is `2026-12-02`.
+For that version the host can include a separate `portals` map in the startup reply, for example
+`{"inputs":{"values":{}},"portals":{"values":{"compaction":{"enabled":false}}}}`.
+It uses the same sensitivity encoding as `inputs` and shares the 1 MiB budget. The runner installs
+it on the execution context; these keys are not workflow arguments or CLI flags. The host omits
+`portals` for `2026-11-28` runners and when the map is empty.
 
 An input grant is exclusive with every CLI business-input transport, even an empty `--inputs={}`.
 The same schema, environment/default resolution, 1 MiB input budget and stdin rejection apply;
@@ -632,11 +642,11 @@ unchanged.
 
 `mf-chat.agent` calls `mf-chat.tool-catalog` once, then seeds the `loop.run` working messages from
 `params.messages`. Each pass sends that working list to the model. After a complete tool batch,
-`mf-chat.chat-compact` checks the supplied `params.context` policy before steering is pulled. A
+`mf-chat.chat-compact` reads `%portal.compaction` before steering is pulled. A
 blocking budget error ends the pass with failed status and the complete tool exchange in `append`.
 Otherwise, a summary replaces only the working messages; the loop records the original additions
 separately. A completed answer precedes any steering received at that boundary.
-Omitting `params.context` disables between-round compaction. The loop continues while the
+Without a host-supplied policy, the Agent skips between-round compaction. The loop continues while the
 model requests tools or a [steering message](chat.md#queuing-and-steering) arrives at a complete
 reply boundary, without a fixed round limit. `callback:steering` is a finite, zero-argument
 host-bindable Call, not a transport endpoint or model tool. After a completed reply or a completed
@@ -1690,8 +1700,9 @@ descendant calls. Only Flows that read a portal need to declare it. A portal is 
 
 The compiler injects the reserved `%portal` source and rejects an authored node with that ID or kind.
 Read `%portal.<name>` like any other source output. Values come from the host through
-`ExecutionContext::set_portals`, and a nested call inherits the caller's portals automatically; a
-middle Flow that merely forwards a value needs no declaration, configuration, or extra line.
+`ExecutionContext::set_portals` (or `StreamOptions::portals` at stream startup). A nested call
+inherits the caller's portals automatically; intermediate Flows need no declaration or forwarding.
+Hosted executables receive the same map through [hosted I/O](#optional-hosted-io).
 
 A declared portal without a supplied value uses its `default` when one is present. Defaults are local
 and are not installed for descendants. Without a default, `%portal` skips just that port and nodes

@@ -95,6 +95,10 @@ model-context revision, and compaction policy:
 }
 ```
 
+For a chatflow that can publish `replace_context`, the host also installs the resolved compaction
+settings in the read-only `compaction` portal. A nested Flow can read `%portal.compaction` without
+its callers declaring a `context` input. Append-only chatflows retain host-managed compaction at settlement.
+
 A Flow need not declare context, model, endpoint, or credential ports to be a valid chatflow.
 Remaining startup ports are ordinary workflow configuration. Resolve their defaults and environment
 bindings before admission; caller configuration cannot override application-owned conversation inputs.
@@ -429,8 +433,8 @@ with a complete `params.messages` request, `Map(Flow)` tools, and matching `Map(
 It supports addition, subtraction, multiplication, and division. A normal `builtin.object` assembles
 Agent `status`, generated `messages`, `usages`, and `error` into the single `append` output.
 
-The [DeepSeek web Agent](../examples/chat-deepseek-flow.json) forwards `params.context` and both Agent
-result alternatives, enabling compaction between Search and Fetch rounds. The model can issue parallel
+The [DeepSeek web Agent](../examples/chat-deepseek-flow.json) forwards both Agent result alternatives,
+enabling compaction between Search and Fetch rounds without forwarding any policy input. The model can issue parallel
 searches and fetch discovered pages in later rounds. Its root parameters separate `llm_model`, `llm_base_url`, and `llm_api_key` from
 `deepseek_base_url` and `deepseek_api_key`. Keys can come from `OPENAI_API_KEY` and `DEEPSEEK_API_KEY`
 or explicit CLI arguments. Each tool Flow binds its DeepSeek settings with context templates in the
@@ -499,9 +503,9 @@ three compaction modes—mirroring session title generation:
    `HostConfig::automatic_compaction.enabled = false` to disable host compaction; negative token
    settings fail validation when opening `ChatHost`.
 2. **User chatflow reuse:** A chatflow can call `{"builtin": "mf-chat.chat-compact"}` directly,
-   passing `params.context` straight through to inherit resolved policy defaults (including any
-   API-discovered `context_window`) from `context.compaction`, querying `llm.model_info` directly,
-   or overriding thresholds and models, and export `append` / `replace_context`. Declaring
+   inherit the host policy (including a discovered `context_window`) via `%portal.compaction`, and
+   export `append` / `replace_context`. An explicit `params.context.compaction` object on the
+   compactor call takes precedence; it does not modify the portal. Declaring
    `replace_context` causes the host to yield automatically so compaction never runs twice.
 3. **Custom compaction:** A chatflow declaring `replace_context` with custom summarization (such as
    [examples/chat-context-flow.json](../examples/chat-context-flow.json)), or a custom
@@ -509,8 +513,9 @@ three compaction modes—mirroring session title generation:
    `attribution.purpose == "compaction"`, or overrides `builtin_compaction_parameters` to return
    `None`, suppresses host-managed compaction.
 
-**Between tool rounds:** To opt in, pass `params.context` to `mf-chat.agent` and forward its optional
-`append` and `replace_context` outputs. After a whole tool batch, `loop.run` calls `mf-chat.chat-compact`
+**Between tool rounds:** Forward the Agent's optional `append` and `replace_context` outputs so the
+chatflow can publish a checkpoint. The host installs the policy once for this invocation. Neither
+`mf-chat.agent` nor its loop declares or forwards it. After a whole tool batch, `loop.run` calls `mf-chat.chat-compact`
 with the working context, the assistant call and ordered tool results, and that model call's usage.
 If the latest assistant call and all its tool results cannot fit together even without older history,
 the Agent ends the turn with a failed `append` containing the original exchange, usage, and error.
@@ -522,8 +527,8 @@ failed replies do not trigger a summary.
 A successful turn that installed a checkpoint returns `replace_context`: `context_messages` holds the
 checkpoint, any unsuppressed tool exchange, steering, and the final answer in order, while
 `display_messages` keeps the original tool exchanges, steering, and final answer. Otherwise the Agent returns `append`. The [DeepSeek example](../examples/chat-deepseek-flow.json)
-uses this policy. The calculator and coding examples omit the Agent's `params.context` and keep their
-existing host-managed compaction at settlement; the coding Flow's request-only workspace instructions
+uses this policy. As top-level chatflows, the calculator and coding examples advertise only `append`
+and keep their host-managed compaction at settlement; the coding Flow's request-only workspace instructions
 are not published into session history.
 
 `mf-chat.chat-compact` measures the request with `mf-chat.chat-compact-budget` and delegates
@@ -535,7 +540,9 @@ compaction to `mf-chat.chat-compact-run` (`workflows/compact-run.json`), which c
   `params.context` (object carrying optional `compaction` policy fields: `enabled` `true`,
   `context_window` `128000`, `reserve_tokens` `16384`, `keep_recent_tokens` `20000`, and
   `custom_instructions` `""`), `params.force` (`false`), `params.model`, `params.base_url`, and
-  `params.api_key`.
+  `params.api_key`. Between tool rounds the Agent sets `params.require_policy` to `true`: without an
+  explicit or inherited policy it skips compaction. Direct calls default to `false` and retain the
+  standalone defaults above. `params.force` still explicitly requests a compaction attempt.
 - **Outputs:** `status` (`"skipped"`, `"succeeded"`, or `"failed"`), `compacted` (`bool`),
   `messages`, `summary`, `usages` (attributed with `purpose: "compaction"`), `tokens_before`,
   `read_files`, `modified_files`, `error`, and `blocking_error`. A nonempty `blocking_error` means

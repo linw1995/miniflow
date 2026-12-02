@@ -1162,7 +1162,7 @@ impl ExternalBackend {
             arguments: context.workflow_arguments(),
             verbose: self.launch.options.run.verbose,
             snapshots: true,
-            host_io: true,
+            host_io: Some(context.portals()),
             callbacks,
         }
         .run_batches(

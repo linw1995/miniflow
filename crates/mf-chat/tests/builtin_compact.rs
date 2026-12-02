@@ -112,6 +112,41 @@ fn skips_when_disabled_below_threshold_or_nothing_to_summarize() {
 }
 
 #[test]
+fn compaction_policy_precedence_and_standalone_defaults_do_not_depend_on_the_caller() {
+    let registry = NodeRegistry::from_inventory().unwrap();
+    let plan = compile_definition(&compact_wrapper_definition(), &registry).unwrap();
+    let flow = instantiate_compiled(&plan, &registry).unwrap();
+    for (require_policy, inherited, explicit, scans) in [
+        (false, None, None, true),
+        (true, None, None, false),
+        (true, Some(true), None, true),
+        (false, Some(false), None, false),
+        (true, Some(true), Some(false), false),
+        (false, Some(false), Some(true), true),
+    ] {
+        let mut args = json!({
+            "compact.params.messages": [{"role":"user", "content":"Hello"}],
+            "compact.params.api_key": "unused", "compact.params.require_policy": require_policy
+        });
+        if let Some(enabled) = explicit {
+            args["compact.params.context"] = json!({"compaction":{"enabled":enabled}});
+        }
+        let mut context = ExecutionContext::default();
+        if let Some(enabled) = inherited {
+            context.set_portals([("compaction".into(), json!({"enabled":enabled}).into())].into());
+        }
+        context.set_workflow_arguments(WorkflowArguments::try_from(args).unwrap());
+        let outputs = flow.execute_in_context(&mut context).unwrap();
+        assert_eq!(outputs["status"].as_str(), Some("skipped"));
+        assert_eq!(
+            outputs["tokens_before"].as_i64().unwrap() > 0,
+            scans,
+            "{require_policy} {inherited:?} {explicit:?}"
+        );
+    }
+}
+
+#[test]
 fn threshold_compaction_keeps_recent_turn_tracks_files_and_truncates_tool_output() {
     let server = Server::start(vec![Reply::text(
         "## Goal\nInspect and edit files\n\n## Next Steps\n1. Continue",

@@ -34,15 +34,6 @@
               "list": "object"
             }
           },
-          "context": {
-            "type": "object",
-            "default": {
-              "compaction": {
-                "enabled": false
-              }
-            },
-            "secret": false
-          },
           "llm_model": {
             "type": "string",
             "default": "your-model",
@@ -161,9 +152,6 @@
         },
         "params.messages": {
           "$ref": "params.messages"
-        },
-        "params.context": {
-          "$ref": "params.context"
         },
         "params.model": {
           "$ref": "params.llm_model"

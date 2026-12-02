@@ -113,8 +113,8 @@ pub struct RunnerInvocation<'a> {
     pub arguments: &'a WorkflowArguments,
     pub verbose: u8,
     pub snapshots: bool,
-    /// Pull arguments and deliver all outputs (including a finite result) to the record consumer.
-    pub host_io: bool,
+    /// `Some` requests hosted I/O, with these portals on capable runners; `None` uses files/stdout.
+    pub host_io: Option<&'a NodeValues>,
     pub callbacks: mf_runtime::callback::HostCallbacks,
 }
 
@@ -168,8 +168,12 @@ impl RunnerInvocation<'_> {
         schema.validate_stdin(&arguments, false)?;
         let mut command = Command::new(&self.runner.executable);
         let file;
-        let io = if self.host_io {
-            InvocationIo::Hosted(arguments)
+        let io = if let Some(portals) = self.host_io {
+            let mut inputs = mf_runtime::callback_rpc::HostedInputs::from(arguments);
+            if self.runner.manifest.version == mf_runtime::WorkflowManifestVersion::V2026_12_02 {
+                inputs.portals = portals.clone();
+            }
+            InvocationIo::Hosted(inputs)
         } else {
             file = argument_file(&arguments)?;
             command.arg("--inputs-file").arg(file.path());
@@ -274,6 +278,54 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn legacy_hosted_runner_never_receives_portals_in_its_startup_reply() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("runner");
+        let manifest = crate::test_support::sample_manifest();
+        assert_eq!(
+            manifest.version,
+            mf_runtime::WorkflowManifestVersion::V2026_11_28
+        );
+        crate::test_support::write_runner(
+            &path,
+            &manifest,
+            r#"#!/usr/bin/env python3
+import json, os, socket
+sock = socket.socket(socket.AF_UNIX)
+sock.connect(json.loads(os.environ['MF_RUNNER_RPC_V1'])['socket'])
+wire = sock.makefile('rb')
+sock.sendall(b'{"get_inputs":{}}\n')
+assert set(json.loads(wire.readline())) == {'inputs'}
+sock.sendall(b'{"output":{}}\n{"flush":{}}\n')
+assert json.loads(wire.readline()) == {'flushed': True}
+"#,
+        );
+        let runner = PreparedRunner::load(&path, 1024).unwrap();
+        let portals = [("policy".into(), "not a workflow input".into())].into();
+        let completion = RunnerInvocation {
+            runner: &runner,
+            arguments: &Default::default(),
+            verbose: 0,
+            snapshots: false,
+            host_io: Some(&portals),
+            callbacks: Default::default(),
+        }
+        .run(
+            Default::default(),
+            |_| {},
+            |_| Ok::<_, std::convert::Infallible>(()),
+            || false,
+        )
+        .unwrap();
+        assert!(
+            completion.outcome.status.success(),
+            "{}",
+            completion.outcome.stderr
+        );
+        assert!(completion.outcome.capture_failure.is_none());
+    }
+
+    #[test]
     fn loading_freezes_metadata_and_invocations_only_bind_current_inputs() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("runner");
@@ -294,7 +346,7 @@ mod tests {
                 arguments,
                 verbose: 0,
                 snapshots: false,
-                host_io: false,
+                host_io: None,
                 callbacks: Default::default(),
             }
             .run(

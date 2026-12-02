@@ -173,13 +173,12 @@ pub fn configured_agent(tools: BTreeMap<String, FlowTool>) -> WorkflowDefinition
     value["flows"] = json!({"agent":{"builtin":"mf-chat.agent"}});
     let parameters = json!({
         "messages":{"type":{"list":"object"}},
-        "context":{"type":"object","default":{"compaction":{"enabled":false}},"secret":false},
         "model":{"type":"string","default":"your-model","secret":false},
         "base_url":{"type":"string","default":"https://api.openai.com/v1","secret":false},
         "api_key":{"type":"string","env":"OPENAI_API_KEY"}
     });
     let mut inputs = serde_json::Map::new();
-    for name in ["messages", "context", "model", "base_url", "api_key"] {
+    for name in ["messages", "model", "base_url", "api_key"] {
         inputs.insert(format!("params.{name}"), edge("params", name));
     }
     inputs.insert("params.tools".into(), edge("tools", "value"));
