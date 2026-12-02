@@ -112,37 +112,36 @@ fn skips_when_disabled_below_threshold_or_nothing_to_summarize() {
 }
 
 #[test]
-fn compaction_policy_precedence_and_standalone_defaults_do_not_depend_on_the_caller() {
+fn reusable_compactor_uses_only_its_context_argument_for_policy() {
     let registry = NodeRegistry::from_inventory().unwrap();
     let plan = compile_definition(&compact_wrapper_definition(), &registry).unwrap();
     let flow = instantiate_compiled(&plan, &registry).unwrap();
-    for (require_policy, inherited, explicit, scans) in [
-        (false, None, None, true),
-        (true, None, None, false),
-        (true, Some(true), None, true),
-        (false, Some(false), None, false),
-        (true, Some(true), Some(false), false),
-        (false, Some(false), Some(true), true),
-    ] {
+    for enabled in [None, Some(false), Some(true)] {
         let mut args = json!({
             "compact.params.messages": [{"role":"user", "content":"Hello"}],
-            "compact.params.api_key": "unused", "compact.params.require_policy": require_policy
+            "compact.params.api_key": "unused"
         });
-        if let Some(enabled) = explicit {
+        if let Some(enabled) = enabled {
             args["compact.params.context"] = json!({"compaction":{"enabled":enabled}});
         }
-        let mut context = ExecutionContext::default();
-        if let Some(enabled) = inherited {
-            context.set_portals([("compaction".into(), json!({"enabled":enabled}).into())].into());
-        }
-        context.set_workflow_arguments(WorkflowArguments::try_from(args).unwrap());
-        let outputs = flow.execute_in_context(&mut context).unwrap();
-        assert_eq!(outputs["status"].as_str(), Some("skipped"));
+        let args = WorkflowArguments::try_from(args).unwrap();
+        let standalone = flow.execute_with_inputs(args.clone()).unwrap();
+        assert_eq!(standalone["status"].as_str(), Some("skipped"));
         assert_eq!(
-            outputs["tokens_before"].as_i64().unwrap() > 0,
-            scans,
-            "{require_policy} {inherited:?} {explicit:?}"
+            standalone["tokens_before"].as_i64().unwrap() > 0,
+            enabled.unwrap_or(true)
         );
+
+        for portal in [
+            json!({"enabled":false}),
+            json!({"enabled":true}),
+            json!("not a policy"),
+        ] {
+            let mut context = ExecutionContext::default();
+            context.set_portals([("compaction".into(), portal.into())].into());
+            context.set_workflow_arguments(args.clone());
+            assert_eq!(flow.execute_in_context(&mut context).unwrap(), standalone);
+        }
     }
 }
 

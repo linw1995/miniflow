@@ -503,10 +503,9 @@ three compaction modes—mirroring session title generation:
    `HostConfig::automatic_compaction.enabled = false` to disable host compaction; negative token
    settings fail validation when opening `ChatHost`.
 2. **User chatflow reuse:** A chatflow can call `{"builtin": "mf-chat.chat-compact"}` directly,
-   inherit the host policy (including a discovered `context_window`) via `%portal.compaction`, and
-   export `append` / `replace_context`. An explicit `params.context.compaction` object on the
-   compactor call takes precedence; it does not modify the portal. Declaring
-   `replace_context` causes the host to yield automatically so compaction never runs twice.
+   passing the admitted `params.context` (including the resolved model window) or a context built
+   from its own policy. The compactor never reads a portal. Exporting `replace_context` tells
+   the host that the chatflow owns compaction, so the host does not repeat it at settlement.
 3. **Custom compaction:** A chatflow declaring `replace_context` with custom summarization (such as
    [examples/chat-context-flow.json](../examples/chat-context-flow.json)), or a custom
    `ConversationBackend` that returns `MessageUpdate::ReplaceContext`, reports a usage with
@@ -514,9 +513,10 @@ three compaction modes—mirroring session title generation:
    `None`, suppresses host-managed compaction.
 
 **Between tool rounds:** Forward the Agent's optional `append` and `replace_context` outputs so the
-chatflow can publish a checkpoint. The host installs the policy once for this invocation. Neither
-`mf-chat.agent` nor its loop declares or forwards it. After a whole tool batch, `loop.run` calls `mf-chat.chat-compact`
-with the working context, the assistant call and ordered tool results, and that model call's usage.
+chatflow can publish a checkpoint. After a whole tool batch, the Agent reads `%portal.compaction`
+in a local callable Flow and passes it as `params.context.compaction` to `mf-chat.chat-compact`,
+alongside the working messages, the ordered tool exchange, and the model call's usage. An absent
+or null policy becomes `{"enabled": false}` at this call site; no wrapper or loop input is needed.
 If the latest assistant call and all its tool results cannot fit together even without older history,
 the Agent ends the turn with a failed `append` containing the original exchange, usage, and error.
 It does not request a summary, pull steering, retry the model, or replay tools. Otherwise it waits for
@@ -540,9 +540,8 @@ compaction to `mf-chat.chat-compact-run` (`workflows/compact-run.json`), which c
   `params.context` (object carrying optional `compaction` policy fields: `enabled` `true`,
   `context_window` `128000`, `reserve_tokens` `16384`, `keep_recent_tokens` `20000`, and
   `custom_instructions` `""`), `params.force` (`false`), `params.model`, `params.base_url`, and
-  `params.api_key`. Between tool rounds the Agent sets `params.require_policy` to `true`: without an
-  explicit or inherited policy it skips compaction. Direct calls default to `false` and retain the
-  standalone defaults above. `params.force` still explicitly requests a compaction attempt.
+  `params.api_key`. Omitting `params.context` uses the defaults above, regardless of any portals
+  installed by the caller. `params.force` explicitly requests a compaction attempt.
 - **Outputs:** `status` (`"skipped"`, `"succeeded"`, or `"failed"`), `compacted` (`bool`),
   `messages`, `summary`, `usages` (attributed with `purpose: "compaction"`), `tokens_before`,
   `read_files`, `modified_files`, `error`, and `blocking_error`. A nonempty `blocking_error` means

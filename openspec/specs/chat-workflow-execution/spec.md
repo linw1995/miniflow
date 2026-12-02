@@ -209,15 +209,21 @@ not on preview delivery or acknowledgment.
 ### Requirement: Inherit the tool-round compaction policy
 
 For a chatflow that advertises context replacement, the host SHALL supply its resolved compaction
-settings as an invocation-scoped `compaction` portal. The Agent and intermediate callers MUST NOT
-require a policy parameter or forward it through the loop. Embedded and executable chatflows SHALL
-apply the same policy after the complete tool batch and before pulling steering or continuing the model.
+settings as an invocation-scoped `compaction` portal. After a complete tool batch, the Agent SHALL
+bind that policy to the compactor's `params.context.compaction` before pulling steering or continuing
+the model. Embedded and executable chatflows SHALL use the same binding without a policy parameter
+on the Agent, its loop, or intermediate callers.
 
 #### Scenario: No policy supplied to a standalone Agent
 
-- **WHEN** a standalone Agent completes a tool batch without a supplied policy
-- **THEN** it continues without between-round compaction
-- **AND** invoking the reusable compactor directly retains its standalone defaults
+- **WHEN** a standalone Agent completes a tool batch with an absent or null compaction policy
+- **THEN** it passes a disabled policy and continues without between-round compaction
+
+#### Scenario: Invoke the reusable compactor independently
+
+- **WHEN** a caller invokes `mf-chat.chat-compact` in an invocation with a `compaction` portal
+- **THEN** the compactor reads its policy only from `params.context`, not from the portal
+- **AND** omitted policy fields retain their standalone defaults
 
 #### Scenario: Preserve append-only settlement
 

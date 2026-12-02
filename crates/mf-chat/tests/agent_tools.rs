@@ -1194,23 +1194,28 @@ fn an_oversized_tool_batch_fails_with_its_evidence_and_no_continuation() {
 }
 
 #[test]
-fn large_tool_results_continue_the_conversation() {
+fn large_tool_results_continue_the_conversation_without_a_compaction_policy() {
     let tool = literal_tool_result(&"t".repeat(600 * 1024));
-    let server = Server::start(vec![
-        tool_reply(json!([call("large-result", "large", json!({}))]), false),
-        Reply::text("Large result received"),
-    ]);
     let definition = configured_agent(BTreeMap::from([("large".into(), tool)]));
-    let (output, _) = memory(definition, inputs(&server));
-    assert_success(&output, "Large result received", 2);
-    let requests = server.requests();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(
-        requests[1].body["messages"][2]["content"]
-            .as_str()
-            .map(str::len),
-        Some(600 * 1024)
-    );
+    for portals in [
+        Default::default(),
+        [("compaction".into(), Value::Null.into())].into(),
+    ] {
+        let server = Server::start(vec![
+            tool_reply(json!([call("large-result", "large", json!({}))]), false),
+            Reply::text("Large result received"),
+        ]);
+        let (output, _) = memory_with_portals(definition.clone(), inputs(&server), portals);
+        assert_success(&output, "Large result received", 2);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[1].body["messages"][2]["content"]
+                .as_str()
+                .map(str::len),
+            Some(600 * 1024)
+        );
+    }
 }
 
 #[test]

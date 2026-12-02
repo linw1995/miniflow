@@ -1,14 +1,5 @@
 {
-  "version": "2026-12-02",
-  "portals": [
-    {
-      "name": "compaction",
-      "type": {
-        "nullable": "object"
-      },
-      "default": null
-    }
-  ],
+  "version": "2026-11-28",
   "dependencies": {
     "core": {
       "package": "mfn-core"
@@ -55,11 +46,6 @@
             "default": {},
             "secret": false
           },
-          "require_policy": {
-            "type": "bool",
-            "default": false,
-            "secret": false
-          },
           "force": {
             "type": "bool",
             "default": false,
@@ -83,32 +69,6 @@
       }
     },
     {
-      "id": "policy",
-      "kind": "builtin.code",
-      "config": {
-        "language": "cel",
-        "inputs": {
-          "context": "object",
-          "inherited": "any",
-          "require_policy": "bool"
-        },
-        "code": {
-          "value": "'compaction' in context ? context : {'compaction': inherited != null ? inherited : {'enabled': !require_policy}}"
-        }
-      },
-      "inputs": {
-        "context": {
-          "$ref": "params.context"
-        },
-        "inherited": {
-          "$ref": "%portal.compaction"
-        },
-        "require_policy": {
-          "$ref": "params.require_policy"
-        }
-      }
-    },
-    {
       "id": "settings_valid",
       "kind": "builtin.code",
       "config": {
@@ -127,7 +87,7 @@
       },
       "inputs": {
         "context": {
-          "$ref": "policy.value"
+          "$ref": "params.context"
         }
       }
     },
@@ -745,7 +705,6 @@
       "collapsed": true,
       "nodes": [
         "params",
-        "policy",
         "settings_valid",
         "assert_settings",
         "append_route",

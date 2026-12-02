@@ -170,10 +170,9 @@ optional `params.append_messages` (default `[]`), `params.usages` (default `[]`)
 `reserve_tokens` `16384`, `keep_recent_tokens` `20000`, and `custom_instructions` `""`),
 `params.force` (default `false`), `params.model`, `params.base_url`, and `params.api_key`. It returns `status` (`"skipped"`, `"succeeded"`, or `"failed"`), `compacted`,
 `messages`, `summary`, `usages`, `tokens_before`, `read_files`, `modified_files`, `error`, and `blocking_error`.
-An explicit `params.context.compaction` overrides the inherited `%portal.compaction` for this call.
-With neither, direct calls use the defaults above; `params.require_policy = true` instead disables
-unforced compaction. When disabled and not
-forced, it bypasses transcript scanning and forwards `params.messages` unchanged when `append_messages` is empty.
+Compaction settings come only from `params.context`; omitting it uses the defaults above, even if
+the host installed a `compaction` portal. When disabled and not forced, the Flow bypasses transcript
+scanning and forwards `params.messages` unchanged when `append_messages` is empty.
 When compaction runs, it keeps leading system messages and selects a recent suffix without cutting
 between tool calls and their results. If the trailing tool batch alone exceeds the remaining input
 budget, it returns a failed result with a nonempty `blocking_error` and no summary request. Callers
@@ -642,8 +641,9 @@ unchanged.
 
 `mf-chat.agent` calls `mf-chat.tool-catalog` once, then seeds the `loop.run` working messages from
 `params.messages`. Each pass sends that working list to the model. After a complete tool batch,
-`mf-chat.chat-compact` reads `%portal.compaction` before steering is pulled. A
-blocking budget error ends the pass with failed status and the complete tool exchange in `append`.
+the Agent reads `%portal.compaction` in a local callable Flow and supplies `params.context` to
+`mf-chat.chat-compact` before pulling steering. A blocking budget error ends the pass with failed
+status and the complete tool exchange in `append`.
 Otherwise, a summary replaces only the working messages; the loop records the original additions
 separately. A completed answer precedes any steering received at that boundary.
 Without a host-supplied policy, the Agent skips between-round compaction. The loop continues while the

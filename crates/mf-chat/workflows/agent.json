@@ -270,10 +270,49 @@
               }
             },
             {
-              "id": "require_policy",
-              "kind": "builtin.constant",
+              "id": "compaction_context",
+              "kind": "workflow.call",
               "config": {
-                "value": true
+                "flow": "tool-round-context",
+                "body": {
+                  "version": "2026-12-02",
+                  "portals": [
+                    {
+                      "name": "compaction",
+                      "type": {
+                        "nullable": "object"
+                      },
+                      "default": null
+                    }
+                  ],
+                  "nodes": [
+                    {
+                      "id": "wrap",
+                      "kind": "builtin.code",
+                      "config": {
+                        "language": "cel",
+                        "inputs": {
+                          "policy": "any"
+                        },
+                        "code": {
+                          "context": "{'compaction': policy == null ? dyn({'enabled': false}) : policy}"
+                        }
+                      },
+                      "inputs": {
+                        "policy": {
+                          "$ref": "%portal.compaction"
+                        }
+                      }
+                    }
+                  ],
+                  "outputs": [
+                    {
+                      "name": "context",
+                      "node": "wrap",
+                      "port": "context"
+                    }
+                  ]
+                }
               }
             },
             {
@@ -292,8 +331,8 @@
                 "params.usages": {
                   "$ref": "turn.usages"
                 },
-                "params.require_policy": {
-                  "$ref": "require_policy.value"
+                "params.context": {
+                  "$ref": "compaction_context.context"
                 },
                 "params.model": {
                   "$ref": "%loop.model"
@@ -759,6 +798,11 @@
               "to_node": "dispatch"
             },
             {
+              "from_node": "tool_exchange",
+              "from_output": "messages",
+              "to_node": "compaction_context"
+            },
+            {
               "from_node": "route",
               "from_output": "else",
               "to_node": "without_tools"
@@ -809,7 +853,7 @@
               "annotation": "Wait for the working context before collecting steering. Keep original additions and account for every model call.",
               "collapsed": true,
               "nodes": [
-                "require_policy",
+                "compaction_context",
                 "checkpoint",
                 "boundary",
                 "final_after_turn",
