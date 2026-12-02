@@ -210,7 +210,7 @@ not on preview delivery or acknowledgment.
 
 For a chatflow that advertises context replacement, the host SHALL supply its resolved compaction
 settings as an invocation-scoped `compaction` portal. After a complete tool batch, the Agent SHALL
-bind that policy to the compactor's `params.context.compaction` before pulling steering or continuing
+pass that policy object directly to the compactor's `params.compaction` before pulling steering or continuing
 the model. Embedded and executable chatflows SHALL use the same binding without a policy parameter
 on the Agent, its loop, or intermediate callers.
 
@@ -222,7 +222,7 @@ on the Agent, its loop, or intermediate callers.
 #### Scenario: Invoke the reusable compactor independently
 
 - **WHEN** a caller invokes `mf-chat.chat-compact` in an invocation with a `compaction` portal
-- **THEN** the compactor reads its policy only from `params.context`, not from the portal
+- **THEN** the compactor reads policy fields directly from `params.compaction`, not from a conversation context or the portal
 - **AND** omitted policy fields retain their standalone defaults
 
 #### Scenario: Preserve append-only settlement

@@ -697,7 +697,7 @@ impl TitleGenerationContext {
 
 struct CompactionGenerationContext {
     messages: Vec<mfn_llm::ChatMessage>,
-    context: crate::contract::ConversationContext,
+    policy: crate::CompactionContext,
     model: mf_runtime::ValueRef,
     base_url: mf_runtime::ValueRef,
     api_key: mf_runtime::ValueRef,
@@ -723,7 +723,7 @@ impl CompactionGenerationContext {
         };
         Ok(Some(Self {
             messages: request.messages.clone(),
-            context: context.clone(),
+            policy: context.compaction.clone(),
             model: parameter("model")?,
             base_url: parameter("base_url")?,
             api_key: parameter("api_key")?,
@@ -1058,7 +1058,7 @@ struct InvocationOutputs {
     compact_messages: Option<Vec<mfn_llm::ChatMessage>>,
     compact_append_messages: Option<Vec<mfn_llm::ChatMessage>>,
     compact_usages: Option<Vec<crate::CallUsage>>,
-    compact_context: Option<crate::ConversationContext>,
+    compact_policy: Option<crate::CompactionContext>,
     compact_model: Option<mf_runtime::ValueRef>,
     compact_base_url: Option<mf_runtime::ValueRef>,
     compact_api_key: Option<mf_runtime::ValueRef>,
@@ -1096,7 +1096,7 @@ impl InvocationOutputs {
             compact_messages: None,
             compact_append_messages: None,
             compact_usages: None,
-            compact_context: None,
+            compact_policy: None,
             compact_model: None,
             compact_base_url: None,
             compact_api_key: None,
@@ -1116,7 +1116,7 @@ impl InvocationOutputs {
             outputs.compact_messages = Some(compaction.messages);
             outputs.compact_append_messages = Some(messages.clone());
             outputs.compact_usages = Some(result.usages.clone());
-            outputs.compact_context = Some(compaction.context);
+            outputs.compact_policy = Some(compaction.policy);
             outputs.compact_model = Some(compaction.model);
             outputs.compact_base_url = Some(compaction.base_url);
             outputs.compact_api_key = Some(compaction.api_key);
@@ -1745,6 +1745,10 @@ mod tests {
 
     #[test]
     fn terminal_outputs_keep_auxiliary_credentials_on_separate_native_ports() {
+        let policy = crate::CompactionContext {
+            context_window: 96_000,
+            ..Default::default()
+        };
         let request = ConversationInputs {
             messages: vec![mfn_llm::ChatMessage::User {
                 content: "Prompt".into(),
@@ -1752,7 +1756,7 @@ mod tests {
             }],
             context: Some(crate::contract::ConversationContext {
                 model_context: crate::ModelContextRevision { revision: 0 },
-                compaction: crate::CompactionContext::default(),
+                compaction: policy.clone(),
                 title: crate::contract::TitleContext {
                     source: "provisional".into(),
                     revision: 0,
@@ -1786,6 +1790,7 @@ mod tests {
         assert!(!outputs.contains_key("preview"));
         assert_eq!(outputs["title_prompt"].as_str(), Some("Prompt"));
         assert_eq!(outputs["title_text"].as_str(), Some("canonical"));
+        assert_eq!(outputs["compact_policy"], serde_json::json!(policy));
         assert!(!outputs["auxiliary"].contains_secret());
         assert!(!outputs["completed"].contains_secret());
         for (port, parameters) in [

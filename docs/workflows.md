@@ -165,13 +165,13 @@ for inspecting the equivalent composition.
 `mf-chat` also owns `workflows/compact.json` and registers `mf-chat.chat-compact` (backed by internal
 helper Flows `mf-chat.chat-compact-run`, `mf-chat.chat-compact-plan`, and
 `mf-chat.chat-compact-summarize`). It takes `params.messages`,
-optional `params.append_messages` (default `[]`), `params.usages` (default `[]`), `params.context`
-(reading optional `context.compaction` policy fields `enabled` `true`, `context_window` `128000`,
+optional `params.append_messages` (default `[]`), `params.usages` (default `[]`), `params.compaction`
+(a flat policy object with defaults `enabled` `true`, `context_window` `128000`,
 `reserve_tokens` `16384`, `keep_recent_tokens` `20000`, and `custom_instructions` `""`),
 `params.force` (default `false`), `params.model`, `params.base_url`, and `params.api_key`. It returns `status` (`"skipped"`, `"succeeded"`, or `"failed"`), `compacted`,
 `messages`, `summary`, `usages`, `tokens_before`, `read_files`, `modified_files`, `error`, and `blocking_error`.
-Compaction settings come only from `params.context`; omitting it uses the defaults above, even if
-the host installed a `compaction` portal. When disabled and not forced, the Flow bypasses transcript
+For example, `"params.compaction": {"enabled": false}` disables automatic compaction for a direct
+invocation. Omitting the policy uses the defaults above, even if the host installed a `compaction` portal. When disabled and not forced, the Flow bypasses transcript
 scanning and forwards `params.messages` unchanged when `append_messages` is empty.
 When compaction runs, it keeps leading system messages and selects a recent suffix without cutting
 between tool calls and their results. If the trailing tool batch alone exceeds the remaining input
@@ -641,7 +641,7 @@ unchanged.
 
 `mf-chat.agent` calls `mf-chat.tool-catalog` once, then seeds the `loop.run` working messages from
 `params.messages`. Each pass sends that working list to the model. After a complete tool batch,
-the Agent reads `%portal.compaction` in a local callable Flow and supplies `params.context` to
+the Agent reads `%portal.compaction` in a local callable Flow and supplies `params.compaction` to
 `mf-chat.chat-compact` before pulling steering. A blocking budget error ends the pass with failed
 status and the complete tool exchange in `append`.
 Otherwise, a summary replaces only the working messages; the loop records the original additions

@@ -503,8 +503,9 @@ three compaction modes—mirroring session title generation:
    `HostConfig::automatic_compaction.enabled = false` to disable host compaction; negative token
    settings fail validation when opening `ChatHost`.
 2. **User chatflow reuse:** A chatflow can call `{"builtin": "mf-chat.chat-compact"}` directly,
-   passing the admitted `params.context` (including the resolved model window) or a context built
-   from its own policy. The compactor never reads a portal. Exporting `replace_context` tells
+   passing a policy object as `params.compaction`. To reuse the admitted policy (including the
+   resolved model window), select `context.compaction` from the chatflow's `context` input. Do not
+   pass the entire conversation context. The compactor never reads a portal. Exporting `replace_context` tells
    the host that the chatflow owns compaction, so the host does not repeat it at settlement.
 3. **Custom compaction:** A chatflow declaring `replace_context` with custom summarization (such as
    [examples/chat-context-flow.json](../examples/chat-context-flow.json)), or a custom
@@ -514,7 +515,7 @@ three compaction modes—mirroring session title generation:
 
 **Between tool rounds:** Forward the Agent's optional `append` and `replace_context` outputs so the
 chatflow can publish a checkpoint. After a whole tool batch, the Agent reads `%portal.compaction`
-in a local callable Flow and passes it as `params.context.compaction` to `mf-chat.chat-compact`,
+in a local callable Flow and passes it as `params.compaction` to `mf-chat.chat-compact`,
 alongside the working messages, the ordered tool exchange, and the model call's usage. An absent
 or null policy becomes `{"enabled": false}` at this call site; no wrapper or loop input is needed.
 If the latest assistant call and all its tool results cannot fit together even without older history,
@@ -537,10 +538,10 @@ compaction to `mf-chat.chat-compact-run` (`workflows/compact-run.json`), which c
 (`workflows/compact-summarize.json`) Flow:
 
 - **Inputs:** `params.messages` (required), `params.append_messages` (`[]`), `params.usages` (`[]`),
-  `params.context` (object carrying optional `compaction` policy fields: `enabled` `true`,
+  `params.compaction` (a flat object with optional fields: `enabled` `true`,
   `context_window` `128000`, `reserve_tokens` `16384`, `keep_recent_tokens` `20000`, and
   `custom_instructions` `""`), `params.force` (`false`), `params.model`, `params.base_url`, and
-  `params.api_key`. Omitting `params.context` uses the defaults above, regardless of any portals
+  `params.api_key`. Omitting `params.compaction` or passing `{}` uses the defaults above, regardless of any portals
   installed by the caller. `params.force` explicitly requests a compaction attempt.
 - **Outputs:** `status` (`"skipped"`, `"succeeded"`, or `"failed"`), `compacted` (`bool`),
   `messages`, `summary`, `usages` (attributed with `purpose: "compaction"`), `tokens_before`,

@@ -41,7 +41,7 @@
             "default": [],
             "secret": false
           },
-          "context": {
+          "compaction": {
             "type": "object",
             "default": {},
             "secret": false
@@ -74,20 +74,20 @@
       "config": {
         "language": "cel",
         "inputs": {
-          "context": "object"
+          "policy": "object"
         },
         "code": {
-          "ok": "cel.bind(c, 'compaction' in context && type(context.compaction) == map ? context.compaction : {}, (!('compaction' in context) || type(context.compaction) == map) && (!('enabled' in c) || type(c.enabled) == bool) && (!('context_window' in c) || (type(c.context_window) == int && int(c.context_window) >= 0)) && (!('reserve_tokens' in c) || (type(c.reserve_tokens) == int && int(c.reserve_tokens) >= 0)) && (!('keep_recent_tokens' in c) || (type(c.keep_recent_tokens) == int && int(c.keep_recent_tokens) >= 0)) && (!('custom_instructions' in c) || type(c.custom_instructions) == string))",
-          "enabled": "cel.bind(c, 'compaction' in context && type(context.compaction) == map ? context.compaction : {}, 'enabled' in c && type(c.enabled) == bool ? bool(c.enabled) : true)",
-          "context_window": "cel.bind(c, 'compaction' in context && type(context.compaction) == map ? context.compaction : {}, 'context_window' in c && type(c.context_window) == int ? int(c.context_window) : 128000)",
-          "reserve_tokens": "cel.bind(c, 'compaction' in context && type(context.compaction) == map ? context.compaction : {}, 'reserve_tokens' in c && type(c.reserve_tokens) == int ? int(c.reserve_tokens) : 16384)",
-          "keep_recent_tokens": "cel.bind(c, 'compaction' in context && type(context.compaction) == map ? context.compaction : {}, 'keep_recent_tokens' in c && type(c.keep_recent_tokens) == int ? int(c.keep_recent_tokens) : 20000)",
-          "custom_instructions": "cel.bind(c, 'compaction' in context && type(context.compaction) == map ? context.compaction : {}, 'custom_instructions' in c && type(c.custom_instructions) == string ? string(c.custom_instructions) : '')"
+          "ok": "(!('enabled' in policy) || type(policy.enabled) == bool) && (!('context_window' in policy) || (type(policy.context_window) == int && int(policy.context_window) >= 0)) && (!('reserve_tokens' in policy) || (type(policy.reserve_tokens) == int && int(policy.reserve_tokens) >= 0)) && (!('keep_recent_tokens' in policy) || (type(policy.keep_recent_tokens) == int && int(policy.keep_recent_tokens) >= 0)) && (!('custom_instructions' in policy) || type(policy.custom_instructions) == string)",
+          "enabled": "'enabled' in policy && type(policy.enabled) == bool ? bool(policy.enabled) : true",
+          "context_window": "'context_window' in policy && type(policy.context_window) == int ? int(policy.context_window) : 128000",
+          "reserve_tokens": "'reserve_tokens' in policy && type(policy.reserve_tokens) == int ? int(policy.reserve_tokens) : 16384",
+          "keep_recent_tokens": "'keep_recent_tokens' in policy && type(policy.keep_recent_tokens) == int ? int(policy.keep_recent_tokens) : 20000",
+          "custom_instructions": "'custom_instructions' in policy && type(policy.custom_instructions) == string ? string(policy.custom_instructions) : ''"
         }
       },
       "inputs": {
-        "context": {
-          "$ref": "params.context"
+        "policy": {
+          "$ref": "params.compaction"
         }
       }
     },
