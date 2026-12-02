@@ -657,9 +657,9 @@ default returns an empty list. The [round body](../crates/mf-chat/workflows/agen
 steering messages after the completed exchange. The Agent invokes `mf-chat.agent-turn` for each request
 and `mf-chat.tool-uses` for tool-call batches. The latter uses native parallel Iteration for ordered
 tool results. Generated assistant call batches precede their tool results, and the terminal assistant
-is included in the exported `messages` additions. Request history is not echoed. Chatflows opting
-into between-round compaction should forward the Agent's optional `append` and `replace_context`
-outputs so the checkpoint survives the invocation. See [chat compaction](chat.md#automatic-and-reusable-compaction-mf-chatchat-compact).
+is included in the exported `messages` additions. Request history is not echoed. Append-only
+chatflows can use working summaries between tool rounds. Forward the Agent's optional `append` and
+`replace_context` outputs only if that checkpoint should survive the invocation. See [chat compaction](chat.md#automatic-and-reusable-compaction-mf-chatchat-compact).
 
 Completion also returns `status`, final `text`, `usages`, and `error`, while `answer` streams assistant
 text, including tool-call preambles. Captured provider failures retain completed rounds and their
@@ -2254,7 +2254,7 @@ Per-domain ordering and native delivery acknowledgment remain enforced. Successf
 waits for connected work to drain, and terminal values are never reconstructed from increments.
 
 The chat conversation Flow uses a Call with an incremental preview port alongside terminal ports.
-Title generation, compaction, and settlement depend on the terminal values, not preview delivery.
+Host-managed title generation, settlement compaction, and persistence depend on the terminal values, not preview delivery.
 
 ## Streaming through the in-memory API
 

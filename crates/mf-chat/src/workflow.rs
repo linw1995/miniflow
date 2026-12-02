@@ -534,7 +534,6 @@ impl ConversationBackend for EmbeddedBackend {
         if let Some(error) = context.cancellation().failure() {
             return Err(error.into());
         }
-        bind_compaction_portal(self.contract.alternatives, &request, context)?;
         let mut registry = NodeRegistry::from_inventory()?;
         let sites = mf_runtime::callback::callback_sites(&self.plan.graph);
         let Some(call) = &self.call else {
@@ -731,22 +730,6 @@ impl CompactionGenerationContext {
     }
 }
 
-fn bind_compaction_portal(
-    alternatives: crate::ResultAlternatives,
-    request: &ConversationInputs,
-    context: &mut ExecutionContext,
-) -> Result<(), ChatError> {
-    // Append-only chatflows cannot publish a checkpoint; their compaction belongs to settlement.
-    if alternatives != crate::ResultAlternatives::Append
-        && let Some(admitted) = &request.context
-    {
-        let mut portals = context.portals().clone();
-        mf_runtime::encode_output(&mut portals, "compaction", admitted.compaction.clone())?;
-        context.set_portals(portals);
-    }
-    Ok(())
-}
-
 struct InvocationPolicy {
     automatic_titles: bool,
     automatic_compaction: crate::CompactionConfig,
@@ -760,7 +743,7 @@ impl InvocationPolicy {
     fn resolve_context(
         &self,
         request: &mut ConversationInputs,
-        context: &ExecutionContext,
+        context: &mut ExecutionContext,
     ) -> Result<(), ChatError> {
         if let Some(admitted) = &mut request.context {
             admitted.title.enabled = self.automatic_titles;
@@ -769,6 +752,9 @@ impl InvocationPolicy {
                 self.probe_parameters.as_ref(),
                 context,
             );
+            let mut portals = context.portals().clone();
+            mf_runtime::encode_output(&mut portals, "compaction", admitted.compaction.clone())?;
+            context.set_portals(portals);
         }
         context
             .check_future_limits(None)
@@ -858,9 +844,6 @@ impl InvocationCall {
     ) -> Result<mf_runtime::FlowOutputs, ChatError> {
         let mut started: TurnStarted = host_arguments(context)?;
         self.policy.resolve_context(&mut started.request, context)?;
-        if let Some(alternatives) = self.target.alternatives() {
-            bind_compaction_portal(alternatives, &started.request, context)?;
-        }
         let title_context = TitleGenerationContext::from_inputs(
             &started.request,
             self.policy.title_parameters.as_ref(),
@@ -1005,16 +988,13 @@ impl FinishConversationInputs {
 #[derive(Clone)]
 struct CompletionCapture {
     steering: Arc<crate::steering::Deliveries>,
-    calls: Arc<Mutex<crate::CallEventCollector>>,
+    calls: Arc<crate::call_events::TurnCallObservations>,
     delivered: Arc<Mutex<Option<ConversationResult>>>,
 }
 
 impl CompletionCapture {
     fn enrich(&self, result: &mut ConversationResult) {
-        self.calls
-            .lock()
-            .expect("call events were not poisoned")
-            .apply(&mut result.usages);
+        self.calls.apply(&mut result.usages);
     }
 
     fn retain(&self, result: &mut ConversationResult) {
@@ -1292,6 +1272,7 @@ pub fn run_conversation_with_context_windows(
             preview,
             tools: None,
             steering: None,
+            compaction: Default::default(),
             context_windows,
         },
     )
@@ -1306,6 +1287,8 @@ pub struct ConversationPresentation {
     pub steering: Option<crate::SteeringInbox>,
     pub preview: Option<PreviewConsumer>,
     pub tools: Option<crate::ToolExecutionMetrics>,
+    /// A fresh per-invocation handle for in-flight summary requests, independent of preview delivery.
+    pub compaction: crate::CompactionActivity,
     pub context_windows: ModelContextWindowCache,
 }
 
@@ -1327,6 +1310,7 @@ pub fn run_observed_conversation(
         mut preview,
         steering,
         tools,
+        compaction,
         context_windows,
     } = presentation;
     ensure!(
@@ -1345,10 +1329,12 @@ pub fn run_observed_conversation(
         steering.is_none() || backend.supports_steering(),
         crate::error::SteeringClosedSnafu
     );
-    let calls = Arc::new(Mutex::new(crate::CallEventCollector::default()));
-    let collected = calls.clone();
+    let calls = Arc::new(crate::call_events::TurnCallObservations::new(compaction));
+    let collected = Arc::downgrade(&calls);
     let _events = mf_telemetry::events::collect(move |event| {
-        let _ = collected.lock().unwrap().observe(event);
+        if let Some(calls) = collected.upgrade() {
+            calls.observe(event);
+        }
     });
     let _execution = tools.as_ref().map(|tools| {
         let tools = tools.clone();

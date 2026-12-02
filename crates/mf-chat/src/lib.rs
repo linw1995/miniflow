@@ -20,7 +20,7 @@ mod title;
 mod tool_metrics;
 mod turn;
 mod usage;
-pub use call_events::{CallEventCollector, CallEventError};
+pub use call_events::{CallEventCollector, CallEventError, CompactionActivity};
 pub mod workflow;
 
 pub use context::{ModelContext, context_tokens};

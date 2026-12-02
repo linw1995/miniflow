@@ -954,6 +954,101 @@ fn literal_tool_result(content: &str) -> FlowTool {
 }
 
 #[test]
+fn append_only_deepseek_uses_a_working_summary_without_publishing_it() {
+    use mf_chat::{
+        ChatHost, HostConfig, MessageUpdate, WorkflowProfile, display::CompactionStatus,
+    };
+    use mfn_deepseek::test_support as deepseek;
+    use std::{
+        path::Path,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+
+    let release = Arc::new(AtomicBool::new(false));
+    let mut summary = Reply::text("The page was inspected.");
+    summary.fragments = Some(vec![vec![], summary.body.as_bytes().to_vec()]);
+    summary.release_after_prefix = Some(release.clone());
+    let model = Server::start(vec![
+        tool_reply_with_usage(
+            json!([call(
+                "read",
+                "fetch",
+                json!({"url":"https://example.org/page"})
+            )]),
+            true,
+            150,
+        ),
+        summary,
+        Reply::stream_text("Found it."),
+        Reply::stream_text("Next turn."),
+    ]);
+    let web = deepseek::Server::start(vec![deepseek::Reply::fetch("Page", "Original evidence.")]);
+    let profile = WorkflowProfile::from_path("web", Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/chat-deepseek-flow.json"), arguments(json!({
+        "params.llm_model":"fixture-model", "params.llm_base_url":model.base_url, "params.llm_api_key":"model-key",
+        "params.deepseek_base_url":web.base_url, "params.deepseek_api_key":"tool-key"
+    }))).unwrap();
+    let mut config = HostConfig::new(profile);
+    config.automatic_compaction.context_window = Some(120);
+    config.automatic_compaction.reserve_tokens = 0;
+    config.automatic_compaction.keep_recent_tokens = 0;
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("chat.sqlite");
+    let host = ChatHost::open(&db, config.clone()).unwrap();
+    let id = host
+        .database()
+        .create_session("web", None, Some("Manual".into()))
+        .unwrap()
+        .id;
+    let job = host.submit(&id, "Read the page.").unwrap();
+    model.wait_for_requests(2);
+    let active = job.is_compacting();
+    release.store(true, Ordering::Release);
+    let completion = job.join().unwrap();
+    assert!(active);
+    assert!(matches!(
+        completion.result.update,
+        MessageUpdate::Append { .. }
+    ));
+    assert_eq!(
+        completion.result.compaction_status(),
+        Some(CompactionStatus::Attempted)
+    );
+    assert_eq!(completion.result.display_messages().len(), 3);
+    assert_eq!(completion.result.usages.len(), 3);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(messages(&requests[2]).iter().any(|m| {
+        m["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("The page was inspected.")
+    }));
+    assert!(!requests[2].body.to_string().contains("Original evidence."));
+    host.close().unwrap();
+
+    let host = ChatHost::open(&db, config).unwrap();
+    let page = host.database().display_page(&id, 1, Some(0)).unwrap();
+    assert_eq!(
+        page.messages[0].compaction,
+        Some(CompactionStatus::Attempted)
+    );
+    host.submit(&id, "Continue.").unwrap().join().unwrap();
+    let requests = model.requests();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[3].body.to_string().contains("Original evidence."));
+    assert!(
+        !requests[3]
+            .body
+            .to_string()
+            .contains("The page was inspected.")
+    );
+    assert_eq!(web.requests().len(), 1);
+}
+
+#[test]
 fn tool_round_checkpoint_waits_for_the_batch_then_pulls_steering_and_survives_settlement() {
     use mf_chat::{ChatHost, HostConfig, MessageUpdate, WorkflowProfile};
     use std::sync::{

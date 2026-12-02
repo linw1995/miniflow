@@ -19,6 +19,104 @@ fn gated(mut reply: Reply, prefix: String) -> (Reply, Arc<AtomicBool>) {
 }
 
 #[test]
+fn compiled_append_only_agent_reports_summary_activity_before_it_appends() {
+    use mf_chat::{MessageUpdate, contract::CompletionState, display::CompactionStatus};
+    use mf_tui::{
+        chat::{ChatCommand, ChatController, ChatEvent, ChatLaunch, ChatOptions},
+        run::RunOptions,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let (summary, release_summary) = gated(
+        Reply::text("Previous instructions recorded."),
+        String::new(),
+    );
+    let (answer, release_answer) = gated(Reply::stream_text("Five."), String::new());
+    let window = mf_chat::CompactionConfig::default().reserve_tokens + 64;
+    let model = Server::start_with_models(
+        vec![
+            with_prompt_tokens(calculator_call("sum", "add", 2.0, 3.0), 150),
+            summary,
+            answer,
+        ],
+        vec![Reply::models(
+            json!([{"id":"fixture-model", "context_window":window}]),
+        )],
+    );
+    let binary = compiled(root.path(), &model, "chat-calculator-flow.json");
+    let path = root.path().join("chat.sqlite");
+    let id = ChatDatabase::open(&path)
+        .unwrap()
+        .create_session("calculator", None, Some("Manual".into()))
+        .unwrap()
+        .id;
+    let controller = ChatController::open(
+        ChatLaunch::prepare(
+            &binary,
+            ChatOptions {
+                database_path: path,
+                profile: "calculator".into(),
+                run: RunOptions {
+                    inputs: Some(
+                        json!({"params.model":"fixture-model", "params.api_key":"synthetic-key"})
+                            .to_string(),
+                    ),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    controller
+        .send(ChatCommand::Submit {
+            session_id: Some(id.clone()),
+            prompt: "Add two and three. ".repeat(32),
+        })
+        .unwrap();
+    for expected in [true, false] {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let observed = loop {
+            match controller.try_event() {
+                Some(ChatEvent::Compacting { invocation, active }) => {
+                    break invocation.session_id == id && active == expected;
+                }
+                Some(ChatEvent::Finished { .. } | ChatEvent::Error { .. }) => break false,
+                _ if Instant::now() >= deadline => break false,
+                _ => thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        if expected || !observed {
+            release_summary.store(true, Ordering::Release);
+        }
+        if !expected || !observed {
+            release_answer.store(true, Ordering::Release);
+        }
+        assert!(observed, "missing compaction transition to {expected}");
+    }
+    let CompletionState::Committed(completion) = next_completion(&controller).state else {
+        panic!("expected a committed turn")
+    };
+    assert!(matches!(
+        completion.result.update,
+        MessageUpdate::Append { .. }
+    ));
+    assert_eq!(
+        completion.result.compaction_status(),
+        Some(CompactionStatus::Attempted)
+    );
+    let requests = model.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests[2]
+            .body
+            .to_string()
+            .contains("Previous instructions recorded.")
+    );
+    controller.close().unwrap();
+}
+
+#[test]
 fn steering_during_a_running_tool_is_fifo_and_save_only_never_replays_it() {
     use mf_chat::{ChatError, ChatHost, HostConfig, WorkflowProfile};
     use mfn_deepseek as _;

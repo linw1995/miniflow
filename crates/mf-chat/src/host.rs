@@ -51,6 +51,7 @@ struct JobControl {
     cancellation: StreamCancellation,
     completed: Arc<AtomicBool>,
     tool_metrics: ToolExecutionMetrics,
+    compaction: crate::CompactionActivity,
 }
 
 impl JobControl {
@@ -61,6 +62,7 @@ impl JobControl {
             cancellation: StreamCancellation::default(),
             completed: Arc::default(),
             tool_metrics: ToolExecutionMetrics::default(),
+            compaction: Default::default(),
         }
     }
 }
@@ -175,6 +177,11 @@ impl ChatJob {
 
     pub fn tool_metrics(&self) -> &ToolExecutionMetrics {
         &self.control.tool_metrics
+    }
+
+    /// True while a summary request for this turn is in flight, including between tool rounds.
+    pub fn is_compacting(&self) -> bool {
+        self.control.compaction.is_compacting()
     }
 
     /// Keep a handle to recover input not delivered before cancellation or failure.
@@ -556,6 +563,7 @@ impl Inner {
                 preview: preview.take(),
                 steering: control.steering.clone(),
                 tools: Some(control.tool_metrics.clone()),
+                compaction: control.compaction.clone(),
                 context_windows: self.context_windows.clone(),
             };
             let result = self.run_job(request.clone(), &profile, &control, presentation);

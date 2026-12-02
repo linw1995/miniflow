@@ -196,6 +196,7 @@ pub enum ChatEvent {
     },
 }
 
+type ActiveCompaction = Arc<Mutex<Option<(Invocation, mf_chat::CompactionActivity)>>>;
 type ActiveSteering = Arc<Mutex<Option<mf_chat::SteeringInbox>>>;
 type ActiveNextTurns = Arc<Mutex<Option<NextTurnQueue<Arc<str>>>>>;
 
@@ -209,7 +210,7 @@ pub struct ChatController {
     deferred: Mutex<Option<ChatEvent>>,
     preview: Arc<Mutex<Capture>>,
     preview_revision: AtomicU64,
-    compacting: Arc<Mutex<(Option<Invocation>, bool)>>,
+    compacting: ActiveCompaction,
     presented_compacting: AtomicBool,
     presented_invocation: Mutex<Option<Invocation>>,
     supports_model_selection: bool,
@@ -245,7 +246,7 @@ impl ChatController {
         let busy = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(AtomicBool::new(false));
         let preview = Arc::new(Mutex::new(Capture::default()));
-        let compacting = Arc::new(Mutex::new((None, false)));
+        let compacting = ActiveCompaction::default();
         let steering = ActiveSteering::default();
         let supports_steering = launch.contract.supports_steering;
         let next_turns = ActiveNextTurns::default();
@@ -437,17 +438,17 @@ impl ChatController {
 
     fn updated_compacting(&self) -> Option<ChatEvent> {
         let expected = self.presented_invocation.lock().unwrap().clone();
-        let (invocation, active) = {
-            let state = self.compacting.lock().unwrap();
-            (state.0.clone(), state.1)
-        };
-        if expected.is_none() || invocation != expected {
+        let invocation = expected?;
+        let state = self.compacting.lock().unwrap();
+        let (owner, activity) = state.as_ref()?;
+        if owner != &invocation {
             return None;
         }
+        let active = activity.is_compacting();
         if self.presented_compacting.swap(active, Ordering::AcqRel) == active {
             return None;
         }
-        invocation.map(|invocation| ChatEvent::Compacting { invocation, active })
+        Some(ChatEvent::Compacting { invocation, active })
     }
 
     fn updated_preview(&self) -> Option<ChatEvent> {
@@ -522,7 +523,7 @@ struct Controller {
     cancel: Arc<AtomicBool>,
     retained: Option<Retained>,
     preview: Arc<Mutex<Capture>>,
-    compacting: Arc<Mutex<(Option<Invocation>, bool)>>,
+    compacting: ActiveCompaction,
 }
 
 impl Controller {
@@ -864,20 +865,8 @@ impl Controller {
             })
             .with_draft_seal(move || seal.lock().unwrap().seal())
         });
-        *self.compacting.lock().unwrap() = (Some(invocation.clone()), false);
-        let host_calls = Mutex::new(mf_chat::CallEventCollector::default());
-        let compacting = Arc::clone(&self.compacting);
-        let compact_invocation = invocation.clone();
-        let _compaction_events = mf_telemetry::events::collect(move |event| {
-            let mut calls = host_calls.lock().unwrap();
-            if calls.observe(event).is_ok() {
-                let active = calls.has_active_purpose("compaction");
-                let mut state = compacting.lock().unwrap();
-                if state.0.as_ref() == Some(&compact_invocation) {
-                    state.1 = active;
-                }
-            }
-        });
+        let compaction = mf_chat::CompactionActivity::default();
+        *self.compacting.lock().unwrap() = Some((invocation.clone(), compaction.clone()));
         let inbox = self
             .launch
             .contract
@@ -909,6 +898,7 @@ impl Controller {
                 preview: preview_consumer,
                 context_windows: self.model_selection.context_windows(),
                 tools: None,
+                compaction,
             },
         );
         let ended = self.steering.lock().unwrap().take();
@@ -933,7 +923,7 @@ impl Controller {
         ) {
             self.preview.lock().unwrap().seal();
         }
-        *self.compacting.lock().unwrap() = (None, false);
+        self.compacting.lock().unwrap().take();
         let Some(outcome) = captured
             .lock()
             .expect("capture state was not poisoned")

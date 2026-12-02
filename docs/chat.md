@@ -95,9 +95,9 @@ model-context revision, and compaction policy:
 }
 ```
 
-For a chatflow that can publish `replace_context`, the host also installs the resolved compaction
-settings in the read-only `compaction` portal. A nested Flow can read `%portal.compaction` without
-its callers declaring a `context` input. Append-only chatflows retain host-managed compaction at settlement.
+The host installs the resolved settings in the read-only `compaction` portal for every admitted
+chatflow. A nested Agent can use the budget even when the top level exports only `append`.
+No caller needs to declare a `context` input or forward provider settings for this binding.
 
 A Flow need not declare context, model, endpoint, or credential ports to be a valid chatflow.
 Remaining startup ports are ordinary workflow configuration. Resolve their defaults and environment
@@ -506,15 +506,14 @@ three compaction modes—mirroring session title generation:
    passing a policy object as `params.compaction`. To reuse the admitted policy (including the
    resolved model window), select `context.compaction` from the chatflow's `context` input. Do not
    pass the entire conversation context. The compactor never reads a portal. Exporting `replace_context` tells
-   the host that the chatflow owns compaction, so the host does not repeat it at settlement.
+   the host that the chatflow owns context replacement, so the host does not compact it at settlement.
 3. **Custom compaction:** A chatflow declaring `replace_context` with custom summarization (such as
    [examples/chat-context-flow.json](../examples/chat-context-flow.json)), or a custom
    `ConversationBackend` that returns `MessageUpdate::ReplaceContext`, reports a usage with
    `attribution.purpose == "compaction"`, or overrides `builtin_compaction_parameters` to return
    `None`, suppresses host-managed compaction.
 
-**Between tool rounds:** Forward the Agent's optional `append` and `replace_context` outputs so the
-chatflow can publish a checkpoint. After a whole tool batch, the Agent reads `%portal.compaction`
+**Between tool rounds:** After a whole tool batch, the Agent reads `%portal.compaction`
 in a local callable Flow and passes it as `params.compaction` to `mf-chat.chat-compact`,
 alongside the working messages, the ordered tool exchange, and the model call's usage. An absent
 or null policy becomes `{"enabled": false}` at this call site; no wrapper or loop input is needed.
@@ -528,9 +527,18 @@ failed replies do not trigger a summary.
 A successful turn that installed a checkpoint returns `replace_context`: `context_messages` holds the
 checkpoint, any unsuppressed tool exchange, steering, and the final answer in order, while
 `display_messages` keeps the original tool exchanges, steering, and final answer. Otherwise the Agent
-returns `append`. The calculator and coding examples advertise only `append`
-and keep their host-managed compaction at settlement; the coding Flow's request-only workspace instructions
-are not published into session history.
+returns `append`. Forward these optional alternatives to publish the Agent checkpoint for the next user
+turn. Append-only wrappers such as the DeepSeek example instead return the original exchange: the next
+model request in the same turn can use a summary, but the next user turn does not inherit it. Eligible
+append-only chatflows still get the host settlement check if no compaction call was reported.
+
+**Displaying compaction:** `ChatJob::is_compacting()` reports an in-flight summary request for that
+invocation, whether it runs inside the Agent or at settlement. Budget checks and ordinary model or
+title requests do not turn it on. `ConversationResult::compaction_status()` describes the proposed
+update; `display_page` exposes the committed status on the first visible record per turn. An attributed
+summary call with an append is an attempt, not proof of a saved checkpoint. A reported error is shown
+as a failure. Only a replacement with compaction evidence is shown as a compacted session context.
+Live status for an executable requires its source telemetry; a missing event is not inferred from its outputs.
 
 `mf-chat.chat-compact` measures the request with `mf-chat.chat-compact-budget` and delegates
 compaction to `mf-chat.chat-compact-run` (`workflows/compact-run.json`), which composes `mf-chat.chat-compact-plan`

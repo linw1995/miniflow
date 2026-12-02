@@ -4,7 +4,13 @@ use crate::{CallTiming, CallUsage};
 use mf_telemetry::{events::EventRecord, wire::TraceContext};
 use serde::Deserialize;
 use snafu::{ResultExt, Snafu, ensure};
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 #[derive(Debug, Snafu)]
 pub enum CallEventError {
@@ -46,6 +52,58 @@ impl ObservedCall {
             elapsed_us,
             first_token_us,
         })
+    }
+}
+
+/// Live, read-only summary request activity for a single chat invocation.
+#[derive(Clone, Debug, Default)]
+pub struct CompactionActivity(Arc<AtomicBool>);
+
+impl CompactionActivity {
+    pub fn is_compacting(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+pub(super) struct TurnCallObservations {
+    calls: Mutex<CallEventCollector>,
+    activity: CompactionActivity,
+}
+
+impl TurnCallObservations {
+    pub fn new(activity: CompactionActivity) -> Self {
+        Self {
+            calls: Mutex::default(),
+            activity,
+        }
+    }
+
+    pub fn observe(&self, event: &EventRecord) {
+        let mut calls = self.calls.lock().expect("call events were not poisoned");
+        if calls.observe(event).is_ok()
+            && matches!(
+                event.name.as_str(),
+                mfn_llm::REQUEST_STARTED_EVENT | mfn_llm::REQUEST_FINISHED_EVENT
+            )
+        {
+            self.activity
+                .0
+                .store(calls.has_active_purpose("compaction"), Ordering::Release);
+        }
+    }
+
+    pub fn apply(&self, usages: &mut [CallUsage]) {
+        self.calls
+            .lock()
+            .expect("call events were not poisoned")
+            .apply(usages);
+    }
+}
+
+impl Drop for TurnCallObservations {
+    fn drop(&mut self) {
+        // An interrupted provider may never publish a finish event.
+        self.activity.0.store(false, Ordering::Release);
     }
 }
 
@@ -345,6 +403,29 @@ mod tests {
         });
         collector.apply(std::slice::from_mut(&mut legacy));
         assert!(legacy.timing.is_some());
+    }
+
+    #[test]
+    fn compaction_activity_is_per_turn_and_clears_unfinished_and_overlapping_calls() {
+        let activity = CompactionActivity::default();
+        let other = CompactionActivity::default();
+        let observed = TurnCallObservations::new(activity.clone());
+        let record = |name, id| {
+            let mut e = event(name, 1, id);
+            e.body["attribution"] = json!({"purpose":"compaction"});
+            e
+        };
+        observed.observe(&record(mfn_llm::REQUEST_FINISHED_EVENT, "early"));
+        observed.observe(&record(mfn_llm::REQUEST_STARTED_EVENT, "early"));
+        assert!(!activity.is_compacting());
+        for id in ["first", "second"] {
+            observed.observe(&record(mfn_llm::REQUEST_STARTED_EVENT, id));
+        }
+        observed.observe(&record(mfn_llm::REQUEST_FINISHED_EVENT, "first"));
+        assert!(activity.is_compacting());
+        assert!(!other.is_compacting());
+        drop(observed);
+        assert!(!activity.is_compacting());
     }
 
     #[test]

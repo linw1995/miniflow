@@ -281,12 +281,12 @@ fn coding_chat_compacts_only_after_the_agent_returns_its_complete_tool_exchange(
         .iter()
         .map(|(name, _)| call(name, "read", json!({"path":name})))
         .collect();
-    // Even the fixture's three-token usage must cross the threshold on the final reply.
-    let window = mf_chat::CompactionConfig::default().reserve_tokens + 1;
+    // The complete read batch fits the Agent budget; only the final answer crosses it.
+    let window = mf_chat::CompactionConfig::default().reserve_tokens + 32_000;
     let server = Server::start_with_models(
         vec![
             streamed_tool_calls(json!(calls)),
-            Reply::stream_text("Checked both files."),
+            super::with_prompt_tokens(Reply::stream_text("Checked both files."), 33_000),
             Reply::text("Both files were inspected."),
         ],
         vec![Reply::models(

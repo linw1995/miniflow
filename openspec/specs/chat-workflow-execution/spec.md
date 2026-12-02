@@ -192,8 +192,8 @@ Shutdown SHALL stop accepting requests, cancel or complete active workflows, fin
 ### Requirement: Export previews independently of settlement
 
 The application-owned conversation Flow SHALL export provisional previews from the backend call's
-incremental port. Hosts MUST NOT forward model deltas around the graph. Title, compaction, and
-settlement SHALL depend on a validated terminal result from a normally completed backend call,
+incremental port. Hosts MUST NOT forward model deltas around the graph. Host-managed title generation,
+settlement compaction, and persistence SHALL depend on a validated terminal result from a normally completed backend call,
 not on preview delivery or acknowledgment.
 
 #### Scenario: Receive previews during a pending call
@@ -208,8 +208,8 @@ not on preview delivery or acknowledgment.
 
 ### Requirement: Inherit the tool-round compaction policy
 
-For a chatflow that advertises context replacement, the host SHALL supply its resolved compaction
-settings as an invocation-scoped `compaction` portal. After a complete tool batch, the Agent SHALL
+The host SHALL supply its resolved compaction settings as an invocation-scoped `compaction` portal
+regardless of the top-level result alternatives. After a complete tool batch, the Agent SHALL
 pass that policy object directly to the compactor's `params.compaction` before pulling steering or continuing
 the model. Embedded and executable chatflows SHALL use the same binding without a policy parameter
 on the Agent, its loop, or intermediate callers.
@@ -227,9 +227,22 @@ on the Agent, its loop, or intermediate callers.
 
 #### Scenario: Preserve append-only settlement
 
-- **WHEN** the top-level chatflow advertises only `append`
-- **THEN** the host does not install the between-round policy in that invocation
-- **AND** eligible host-managed compaction can still run at settlement
+- **WHEN** a nested Agent uses a working summary and the top-level chatflow returns only the original messages as `append`
+- **THEN** the next model request in that turn can use the summary without publishing it to the next user turn
+- **AND** the complete tool exchange remains in the audit transcript
+- **AND** otherwise eligible host-managed compaction still runs at settlement when no compaction usage was reported
+
+### Requirement: Report compaction activity independently of context publication
+
+The chat host SHALL expose observed, invocation-local live summary request activity for embedded and
+executable chatflows. Clients MUST NOT infer an in-flight summary or a persisted checkpoint from the Flow
+interface. Terminal and reloaded display facts SHALL distinguish a reported attempt from publication.
+
+#### Scenario: Display a working-only summary
+
+- **WHEN** an append-only Agent requests a summary and then resumes the model
+- **THEN** compaction is active while the summary request is in flight, not while the model resumes
+- **AND** the settled turn and its reloaded display report the attempt without claiming a saved checkpoint
 
 ### Requirement: Drain native previews without waiting for subscribers
 
