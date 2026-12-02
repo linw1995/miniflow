@@ -80,11 +80,18 @@ async function copyBlocks(page, expected, top = 150, rightOffset = 325) {
   });
   const { width, height } = page.viewportSize();
   const x = width / 2 + rightOffset;
-  for (let y = top; y < height - 160; y += 8) {
-    if (!await overControl(page, x, y)) continue;
-    await page.mouse.click(x, y);
-    const copied = await page.evaluate(() => window.copied);
-    if (expected.every(value => copied.includes(value))) return;
+  const deadline = Date.now() + 4000;
+  while (true) {
+    await frames(page);
+    for (let y = height - 170; y >= top; y -= 12) {
+      if (!await overControl(page, x, y)) continue;
+      await page.mouse.click(x, y);
+      const copied = await page.evaluate(() => window.copied);
+      if (expected.every(value => copied.includes(value))) return;
+    }
+    // CopyButton briefly replaces its button with a 1.4s confirmation checkmark.
+    if (Date.now() >= deadline) break;
+    await page.waitForTimeout(200);
   }
   assert.fail(`Tool blocks did not display their literal bodies: ${JSON.stringify(await page.evaluate(() => window.copied))}`);
 }
@@ -92,7 +99,10 @@ async function copyBlocks(page, expected, top = 150, rightOffset = 325) {
 async function composePrompt(page) {
   const anchor = async () => { await frames(page); return page.locator("textarea:focus").boundingBox(); };
   const start = await anchor();
-  const { height } = page.viewportSize();
+  const canvas = page.locator("canvas").first();
+  const { width, height } = page.viewportSize();
+  assert.deepEqual(await canvas.evaluate(c => [devicePixelRatio, c.width, c.height]),
+    [2, width * 2, height * 2], "canvas backing pixels must follow the emulated DPR, not the physical display");
   assert.ok(start && start.y > height / 2 && start.y + start.height <= height && start.height > 1,
     "IME anchor must be in the composer, in viewport CSS pixels");
   await page.keyboard.type("first line");
@@ -114,7 +124,6 @@ async function composePrompt(page) {
     assert.ok(Math.abs(marked.x - caret.x) < 2 && Math.abs(marked.y - caret.y) < 2,
       "Composition must stay anchored to the marked text");
     // A CSS-scaled/offset canvas still needs a viewport-space IME anchor.
-    const canvas = page.locator("canvas").first();
     await canvas.evaluate(c => { c.style.transformOrigin = "0 0"; c.style.transform = "translate(12px, 8px) scale(0.8)"; });
     await compose("nin");
     const scaled = await anchor();
@@ -158,14 +167,21 @@ async function browseHistory(page, wait, provider, workspace, blocks) {
     answer = next;
   }
   answer.send(`[Open the latest conversation guide](${provider.origin}/guide#latest)`);
-  const [done] = await Promise.all([wait("state", s => s.phase === "succeeded" && s.history?.start > 0), answer.finish()]);
+  const [done] = await Promise.all([
+    wait("state", s => s.phase === "succeeded" && s.history?.start > 0),
+    // The short tail block sits inside the initial lookahead and fills automatically before scrolling.
+    wait("history", h => h.index === 1),
+    answer.finish(),
+  ]);
   const tail = done.history;
   assert.deepEqual(tail.items.map(r => r.sequence), Array.from({ length: tail.end - tail.start }, (_, i) => tail.start + i));
   assert.ok(tail.items.some(r => r.speaker.tool), "A block boundary can split a tool exchange");
   assert.match(tail.items.find(r => r.speaker.tool).text, /\*\*literal page result \d+\*\*/);
+  await frames(page);
   const { width } = page.viewportSize();
   const loaded = () => blocks.filter(block => typeof block?.at === "number").map(block => block.at);
   const requested = blocks.length;
+  const earlier = wait("history", h => h.index < 1);
   await page.mouse.move(width / 2, 480);
   for (let step = 0; step < 80 && blocks.length === requested; step++) {
     await page.mouse.wheel(0, -500);
@@ -173,7 +189,8 @@ async function browseHistory(page, wait, provider, workspace, blocks) {
     await page.waitForTimeout(80);
   }
   assert.ok(blocks.length > requested, "scrolling up must request an earlier block");
-  await page.waitForTimeout(900);
+  await earlier;
+  await frames(page);
   // The reader stays away from the tail and keeps the newest answer off screen.
   let pill = false;
   for (let y = 520; y < 690 && !pill; y += 4) pill = await overControl(page, width / 2, y);
@@ -227,7 +244,7 @@ async function smoke() {
     ]);
     const url = new URL(line.match(/^Open (http:\/\/127\.0\.0\.1:\d+\/)$/)[1]);
     browser = await chromium.launch({ channel: "chrome", executablePath: process.env.CHROMIUM_PATH,
-      args: ["--enable-unsafe-swiftshader", "--force-device-scale-factor=2"] });
+      args: ["--enable-unsafe-swiftshader", "--force-device-scale-factor=1"] });
     const page = await browser.newPage({ viewport: { width: 1240, height: 920 }, deviceScaleFactor: 2 });
     const errors = [], actions = [], blocks = [];
     page.on("pageerror", e => errors.push(e.message));

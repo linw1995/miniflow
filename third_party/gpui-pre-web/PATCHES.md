@@ -1,7 +1,7 @@
 # Vendored `gpui-pre-web`
 
 `third_party/gpui-pre-web` is the `gpui-pre-web` 0.3.8 registry package with local
-input fixes. `Cargo.toml` patches the crate to this copy so the chat workbench runs
+browser fixes. `Cargo.toml` patches the crate to this copy so the chat workbench runs
 it in the browser; the package name, version and dependency set are unchanged, so
 `Cargo.lock` only drops the registry source for that entry.
 
@@ -25,6 +25,20 @@ painted canvas. Position the textarea using GPUI's candidate bounds after
 layout (including resize), in viewport CSS pixels. This moves only its box;
 writing its value or selection during composition would restart the IME.
 
-Remove this copy once upstream `gpui-pre-web` carries both fixes: delete the
+## Keep logical bounds aligned with emulated DPR
+
+`create_resize_observer_closure` unconditionally computed logical window bounds as
+`devicePixelContentBoxSize / devicePixelRatio`. Under DevTools or CDP
+`deviceScaleFactor` emulation (including headless Chromium and Playwright),
+Chromium reports the physical display's pixel box in `devicePixelContentBoxSize`
+while `window.devicePixelRatio` reflects the emulated scale. Dividing one by the
+other shrinks or enlarges GPUI's logical viewport relative to CSS pointer
+coordinates (`offsetX`/`offsetY`), shifting layout and breaking click hit-testing.
+Only trust `devicePixelContentBoxSize` when it agrees with
+`contentRect * devicePixelRatio` within subpixel edge-snapping tolerance; otherwise
+derive backing pixels from `contentRect * devicePixelRatio` and keep `contentRect`
+as the logical size.
+
+Remove this copy once upstream `gpui-pre-web` carries these fixes: delete the
 directory, the `[patch.crates-io]` entry in the root `Cargo.toml`, and the
 `./third_party` entry in the `flake.nix` source fileset.

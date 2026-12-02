@@ -288,30 +288,30 @@ impl WebWindow {
             };
 
             let dpr = inner.browser_window.device_pixel_ratio();
+            let dpr = if dpr.is_finite() && dpr > 0.0 {
+                dpr
+            } else {
+                1.0
+            };
             let dpr_f32 = dpr as f32;
 
-            let (physical_width, physical_height, logical_width, logical_height) =
-                if inner.has_device_pixel_support {
-                    let size: web_sys::ResizeObserverSize = entry
+            let rect = entry.content_rect();
+            let device_box = inner
+                .has_device_pixel_support
+                .then(|| {
+                    entry
                         .device_pixel_content_box_size()
                         .get(0)
-                        .unchecked_into();
-                    let pw = size.inline_size() as u32;
-                    let ph = size.block_size() as u32;
-                    let lw = pw as f64 / dpr;
-                    let lh = ph as f64 / dpr;
-                    (pw, ph, lw as f32, lh as f32)
-                } else {
-                    // Safari fallback: use contentRect (always CSS px).
-                    let rect = entry.content_rect();
-                    let lw = rect.width() as f32;
-                    let lh = rect.height() as f32;
-                    let pw = (lw as f64 * dpr).round() as u32;
-                    let ph = (lh as f64 * dpr).round() as u32;
-                    (pw, ph, lw, lh)
-                };
+                        .dyn_into::<web_sys::ResizeObserverSize>()
+                        .ok()
+                        .map(|size| (size.inline_size(), size.block_size()))
+                })
+                .flatten();
+            let (physical_width, physical_height, logical_width, logical_height) =
+                resolve_canvas_dimensions(rect.width(), rect.height(), dpr, device_box);
 
-            let scale_changed = inner.notify_scale.replace(false);
+            let scale_changed =
+                inner.notify_scale.replace(false) || inner.state.borrow().scale_factor != dpr_f32;
             let prev = inner.last_physical_size.get();
             let size_changed = prev != (physical_width, physical_height);
 
@@ -692,6 +692,43 @@ impl Drop for MqlHandle {
             .remove_event_listener_with_callback("change", self._closure.as_ref().unchecked_ref())
             .ok();
     }
+}
+
+// Chromium's `devicePixelContentBoxSize` gives exact snapped device pixels on real
+// displays, avoiding 1px blurriness at fractional DPRs or browser zoom. Under CDP
+// or DevTools `deviceScaleFactor` emulation it still reports the physical display's
+// box, so dividing by `dpr` distorts GPUI's logical bounds relative to CSS pointer
+// coordinates. Trust it only when it agrees with `contentRect * dpr` within edge
+// snapping tolerance.
+fn resolve_canvas_dimensions(
+    css_width: f64,
+    css_height: f64,
+    dpr: f64,
+    device_box: Option<(f64, f64)>,
+) -> (u32, u32, f32, f32) {
+    const SNAP_TOLERANCE_PX: f64 = 2.0;
+    let css_width = css_width.max(0.0);
+    let css_height = css_height.max(0.0);
+    let expected_pw = (css_width * dpr).round();
+    let expected_ph = (css_height * dpr).round();
+
+    if let Some((dp_w, dp_h)) = device_box
+        && dp_w.is_finite()
+        && dp_h.is_finite()
+        && (dp_w - expected_pw).abs() <= SNAP_TOLERANCE_PX
+        && (dp_h - expected_ph).abs() <= SNAP_TOLERANCE_PX
+    {
+        let pw = dp_w.round().max(0.0) as u32;
+        let ph = dp_h.round().max(0.0) as u32;
+        return (pw, ph, (pw as f64 / dpr) as f32, (ph as f64 / dpr) as f32);
+    }
+
+    (
+        expected_pw as u32,
+        expected_ph as u32,
+        css_width as f32,
+        css_height as f32,
+    )
 }
 
 // Safari does not support `devicePixelContentBoxSize`, so detect whether it's available.
