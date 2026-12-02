@@ -19,6 +19,8 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "fs"
 mf-runtime.workspace = true
 diesel = { workspace = true, features = ["sqlite"] }
 mf-telemetry.workspace = true
+mfn-coding.workspace = true
+mfn-llm = { workspace = true, features = ["test-support"] }
 reqwest = { workspace = true, features = ["json"] }
 serde_json.workspace = true
 tempfile.workspace = true

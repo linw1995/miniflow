@@ -32,8 +32,6 @@ uuid = { workspace = true, features = ["v4"] }
 [dev-dependencies]
 # Built-in node fixtures.
 mfn-llm = { workspace = true, features = ["test-support"] }
-# The coding Flow's shell node publishes the streamed output these tests observe.
-mfn-coding.workspace = true
 
 # Isolated databases and packaging fixtures.
 toml.workspace = true

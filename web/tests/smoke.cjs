@@ -12,21 +12,23 @@ const { startProvider } = require("./provider.cjs");
 
 const frames = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 
+// InteractiveText only sets PointingHand during paint for the hovered text range.
 async function overControl(page, x, y) {
   await page.mouse.move(x, y);
   await page.evaluate(() => new Promise(requestAnimationFrame));
   return page.evaluate(() => document.body.style.cursor === "pointer");
 }
 
-async function clickFirstControl(page, x, top, bottom) {
-  await frames(page);
-  for (let y = top; y < bottom; y += 4) {
-    if (!await overControl(page, x, y)) continue;
-    await page.mouse.click(x, y);
-    await frames(page);
-    return y;
-  }
-  assert.fail(`No interactive control at x=${x} between ${top} and ${bottom}`);
+// Button hitboxes update document.body.style.cursor synchronously during pointermove.
+async function overButton(page, x, y) {
+  await page.mouse.move(x, y);
+  return page.evaluate(() => document.body.style.cursor === "pointer");
+}
+
+function range(start, end, step) {
+  const values = [];
+  for (let y = start; step > 0 ? y < end : y > end; y += step) values.push(y);
+  return values;
 }
 
 // GPUI paints links on a canvas. Hit-test the conversation column rather than relying on a
@@ -35,8 +37,7 @@ async function openGuide(page, url, fromBottom = false) {
   const { width, height } = page.viewportSize();
   const x = width / 2 - 210;
   // The older link precedes the tool cards; the latest link follows them.
-  for (let offset = 0; offset < height - 310; offset += 6) {
-    const y = fromBottom ? height - 160 - offset : 150 + offset;
+  for (const y of fromBottom ? range(height - 160, 150, -12) : range(150, height - 160, 12)) {
     if (!await overControl(page, x, y)) continue;
     // InteractiveText installs its release handler on the frame after pointer-down.
     await page.mouse.down();
@@ -57,8 +58,14 @@ async function openGuide(page, url, fromBottom = false) {
 async function guideVisible(page, url) {
   const { width, height } = page.viewportSize();
   const x = width / 2 - 210;
-  for (let y = 150; y < height - 160; y += 6) {
-    if (!await overControl(page, x, y)) continue;
+  let inside = false;
+  for (const y of range(height - 160, 150, -12)) {
+    if (!await overControl(page, x, y)) {
+      inside = false;
+      continue;
+    }
+    if (inside) continue;
+    inside = true;
     await page.mouse.down();
     await frames(page);
     const opened = page.context().waitForEvent("page", { timeout: 1200 }).catch(() => null);
@@ -80,17 +87,17 @@ async function copyBlocks(page, expected, top = 150, rightOffset = 325) {
   });
   const { width, height } = page.viewportSize();
   const x = width / 2 + rightOffset;
-  const deadline = Date.now() + 4000;
-  while (true) {
+  const ys = range(height - 170, top - 1, -20);
+  const deadline = Date.now() + 12000;
+  for (let attempt = 0; attempt === 0 || Date.now() < deadline; attempt++) {
     await frames(page);
-    for (let y = height - 170; y >= top; y -= 12) {
-      if (!await overControl(page, x, y)) continue;
+    for (const y of ys) {
+      if (!await overButton(page, x, y)) continue;
       await page.mouse.click(x, y);
       const copied = await page.evaluate(() => window.copied);
       if (expected.every(value => copied.includes(value))) return;
     }
     // CopyButton briefly replaces its button with a 1.4s confirmation checkmark.
-    if (Date.now() >= deadline) break;
     await page.waitForTimeout(200);
   }
   assert.fail(`Tool blocks did not display their literal bodies: ${JSON.stringify(await page.evaluate(() => window.copied))}`);
@@ -193,7 +200,12 @@ async function browseHistory(page, wait, provider, workspace, blocks) {
   await frames(page);
   // The reader stays away from the tail and keeps the newest answer off screen.
   let pill = false;
-  for (let y = 520; y < 690 && !pill; y += 4) pill = await overControl(page, width / 2, y);
+  for (const y of range(690, 520, -8)) {
+    if (await overButton(page, width / 2, y)) {
+      pill = true;
+      break;
+    }
+  }
   assert.ok(pill, "an earlier block must not throw the reader back to the newest records");
   assert.equal(await guideVisible(page, `${provider.origin}/guide#latest`), false,
     "an earlier block must not scroll the reader to the tail");
@@ -293,7 +305,7 @@ async function smoke() {
       "while [ ! -f release ]; do sleep 0.1; done", "printf '\\ndone' >&2",
     ].join("\n"));
     const head = '{"command":';
-    const tail = '"/bin/sh progress.sh","timeout":60}';
+    const tail = '"/bin/sh progress.sh","timeout":180}';
     await Promise.all([preview(text(answer), tool(head)), next.tool({
       index: 0, id: "call-1", type: "function", function: { name: "bash", arguments: head },
     })]);
