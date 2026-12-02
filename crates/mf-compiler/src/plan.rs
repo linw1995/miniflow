@@ -441,7 +441,8 @@ impl CompiledWorkflow {
         .and_then(|flow| flow.with_control_edges(self.graph.definition.control_edges.clone()))
         .and_then(|flow| flow.with_order_edges(self.graph.definition.order_edges.clone()))
         .map_err(crate::WorkflowBuildError::from)?
-        .with_root_scope(self.graph.relations.root.clone());
+        .with_root_scope(self.graph.relations.root.clone())
+        .with_portal_scope(self.graph.relations.portals.clone());
         let flow = if self.graph.definition.version.supports_startup_inputs() {
             flow.with_workflow_inputs()
                 .map_err(crate::WorkflowBuildError::from)?
@@ -1418,6 +1419,7 @@ mod tests {
                 dependencies: BTreeMap::new(),
                 flows: BTreeMap::new(),
                 variables: Vec::new(),
+                portals: Vec::new(),
                 nodes: [
                     ("custom-input", "custom.source"),
                     ("custom-write", "custom.write"),

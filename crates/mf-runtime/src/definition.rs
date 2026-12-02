@@ -49,6 +49,7 @@ pub struct WorkflowDefinition {
     pub dependencies: BTreeMap<String, NodeDependency>,
     pub flows: BTreeMap<String, FlowSource>,
     pub variables: Vec<WorkflowVariableDefinition>,
+    pub portals: Vec<WorkflowPortalDefinition>,
     pub nodes: Vec<NodeDefinition>,
     pub edges: Vec<EdgeDefinition>,
     pub control_edges: Vec<ControlEdgeDefinition>,
@@ -79,6 +80,8 @@ struct DefinitionFields {
     pub flows: BTreeMap<String, FlowSource>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variables: Vec<WorkflowVariableDefinition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub portals: Vec<WorkflowPortalDefinition>,
     pub nodes: Vec<NodeDefinition>,
     #[serde(default)]
     pub edges: Vec<EdgeDefinition>,
@@ -173,10 +176,12 @@ pub enum WorkflowDefinitionVersion {
     V2026_11_13,
     #[serde(rename = "2026-11-28")]
     V2026_11_28,
+    #[serde(rename = "2026-12-02")]
+    V2026_12_02,
 }
 
 impl WorkflowDefinitionVersion {
-    pub const CURRENT: Self = Self::V2026_11_28;
+    pub const CURRENT: Self = Self::V2026_12_02;
 
     pub fn supports_child_streams(self) -> bool {
         self >= Self::V2026_10_28
@@ -212,6 +217,10 @@ impl WorkflowDefinitionVersion {
 
     pub fn supports_workflow_variables(self) -> bool {
         self >= Self::V2026_11_13
+    }
+
+    pub fn supports_workflow_portals(self) -> bool {
+        self >= Self::V2026_12_02
     }
 }
 
@@ -334,6 +343,8 @@ pub const EXIT_LOOP_KIND: &str = "loop.exit";
 pub const LOOP_SOURCE_ID: &str = "%loop";
 /// Synthetic source for the Flow's own variables; authored as a definition field.
 pub const ROOT_SOURCE_ID: &str = "%root";
+/// Synthetic source for call-scoped portals; authored as a definition field.
+pub const PORTAL_SOURCE_ID: &str = "%portal";
 pub const MAX_LOOP_ITERATIONS: u16 = mf_telemetry::MAX_LOOP_ITERATIONS;
 pub const MAX_LOOP_DEPTH: usize = mf_telemetry::MAX_LOOP_DEPTH;
 pub const MAX_SCHEDULED_STEPS: usize = mf_telemetry::MAX_SCHEDULED_STEPS;
@@ -365,6 +376,30 @@ pub struct WorkflowVariableDefinition {
     pub value_type: Value,
     #[serde(deserialize_with = "Value::deserialize")]
     pub initial: Value,
+}
+
+/// Engine-owned declaration of one call-scoped portal.
+///
+/// `default` accepts an explicit null. An omitted default makes the portal
+/// required: the source skips its output when no provider supplies a value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowPortalDefinition {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub value_type: Value,
+    #[serde(
+        default,
+        deserialize_with = "present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub default: Option<Value>,
+}
+
+fn present_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

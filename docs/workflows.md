@@ -2,7 +2,7 @@
 
 ## JSON format
 
-Use version `2026-11-28` for new workflows. Each node has a unique nonblank `id`, a registered `kind`, optional
+Use version `2026-12-02` for new workflows. Each node has a unique nonblank `id`, a registered `kind`, optional
 `config`, and optional `inputs`. Inputs reference producer outputs; `edges` declare execution prerequisites. An
 `outputs` entry selects a node port and names the executable's JSON result. Version `2026-10-23` also supports
 display-only [node clusters](#node-clusters).
@@ -58,6 +58,7 @@ Scope values are available without declaring a source node in `nodes`:
 | Reference source | Declared by | Available values |
 | --- | --- | --- |
 | `%root` | The Flow's definition-level `variables` | That invocation's mutable variables |
+| `%portal` | The Flow's definition-level [`portals`](#portals) | Read-only values supplied by the host, or local defaults |
 | `%loop` | The enclosing `loop.run` node's `config.variables` and `config.inputs` | Loop variables, read-only inputs, and `index` |
 | `%iteration` | The enclosing `builtin.iteration` node | Current `item`, `key`, `index`, and read-only `config.inputs` |
 
@@ -66,7 +67,7 @@ there is no `%loop` node to declare first. Workflow outputs continue to name `no
 `workflow.assign` likewise needs only its target `config.variable` and a `value` input, not a variable
 source declaration. A reader requiring an updated value still needs the assignment's `done` dependency.
 
-Do not add nodes with these reserved IDs or their internal source kinds (`%root`, `%loop`, or
+Do not add nodes with these reserved IDs or their internal source kinds (`%root`, `%portal`, `%loop`, or
 `builtin.iteration_input`); authored declarations are rejected. The compiler supplies internal source
 instructions in compiled graphs. These instructions are an implementation detail, not an authoring step.
 
@@ -1667,6 +1668,40 @@ state does not add a Loop frame or change observation paths, and its engine inst
 run as isolated node targets. `workflow.assign` and the synthetic `%root` source are engine-owned and
 require no provider dependency; ordinary nodes such as the example's parameters and identity still
 require `mfn-core`.
+
+## Portals
+
+Version `2026-12-02` adds `portals`: named, read-only values supplied by the host and inherited by
+descendant calls. Only Flows that read a portal need to declare it. A portal is not a startup input:
+
+```json
+{
+  "version": "2026-12-02",
+  "portals": [
+    {"name": "compaction", "type": "object"},
+    {"name": "trace", "type": "object", "default": {"enabled": false}}
+  ],
+  "nodes": [
+    {"id": "read", "kind": "builtin.identity", "inputs": {"input": {"$ref": "%portal.compaction"}}}
+  ],
+  "outputs": [{"name": "policy", "node": "read", "port": "value"}]
+}
+```
+
+The compiler injects the reserved `%portal` source and rejects an authored node with that ID or kind.
+Read `%portal.<name>` like any other source output. Values come from the host through
+`ExecutionContext::set_portals`, and a nested call inherits the caller's portals automatically; a
+middle Flow that merely forwards a value needs no declaration, configuration, or extra line.
+
+A declared portal without a supplied value uses its `default` when one is present. Defaults are local
+and are not installed for descendants. Without a default, `%portal` skips just that port and nodes
+connected to it skip normally. An optional workflow output is then omitted; selecting the skipped
+port as a required workflow output fails. Supplied values and defaults must match the declared `type`. Portals are read-only: there is no assignment kind for them, they create no Loop frame,
+and they do not change observation paths.
+
+Portals require a finite callable Flow. A container body such as a Loop body cannot declare them, and
+the synthetic source cannot be targeted by an edge. Each callable Flow declares the portals it reads,
+so the declaration is also the interface a host or test must satisfy.
 
 ## Structured Loop
 
