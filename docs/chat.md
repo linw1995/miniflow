@@ -843,6 +843,8 @@ resources on session change, eviction, or exit.
 | Withdraw the newest pending next-turn / steering input | Alt+Up / Alt+Down |
 | Insert a newline | Enter while editing |
 | Browse messages / return to editing | Esc / i |
+| Scroll transcript (loads older records near the top) | PageUp / PageDown, mouse wheel, or Up / Down while browsing |
+| Jump to the latest messages | End while browsing, or Ctrl+P **Jump to the latest messages** |
 | Open commands | Ctrl+P |
 | Select model (when exposed by chatflow) | Ctrl+L |
 | Toggle execution panel | Ctrl+E |
@@ -870,9 +872,10 @@ not publish its snapshot. A retry action starts a fresh execution and may repeat
 Session switching waits for active or retained work to be resolved. Pending input never owns a turn slot.
 The controller reports `NextTurnClaimed` with the entry ID and new invocation when the predecessor
 commits; `Submitted` follows only if durable admission succeeds.
-Drafts survive idle switches. History opens at a bounded latest page; Earlier/Latest
-commands page original records, not model context. Turn-level performance appears once per page and
-is not duplicated on reload.
+Drafts survive idle switches. History opens at the latest stored records, and scrolling up loads
+earlier ranges of original records on demand while keeping the current reading line in place and
+without pulling the viewport back during live output. Turn-level performance appears once at the
+end of each turn and is not duplicated on reload.
 
 The Flow panel is enabled by default and uses the same default summary view as `--tui` and Inspect.
 Wide terminals place it beside the transcript, narrower tall terminals below, and small terminals

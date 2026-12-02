@@ -53,14 +53,11 @@ pub fn load(
     if index < 0 || start >= end {
         return Ok(page);
     }
-    // A lookahead header distinguishes a turn boundary from a block boundary. Its body is never loaded.
-    let limit = (end - start + i64::from(end < tail)) as usize;
-    let records = db.display_page(&session.id, limit, Some(start - 1))?;
+    let records = db.display_range(&session.id, start..end)?;
     // The active submission and its best-effort preview have a separate presentation lane.
     for turn in records.turns().filter(|turn| Some(turn.id) != running) {
-        let last = turn.records.last().unwrap().sequence;
-        for record in turn.records.iter().take_while(|r| r.sequence < end) {
-            let footer = if record.sequence == last {
+        for record in turn.records {
+            let footer = if record.ends_turn {
                 turn.usages.and_then(turn_footer)
             } else {
                 None

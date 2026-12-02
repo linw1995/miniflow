@@ -438,3 +438,113 @@ fn unreadable_unfinished_text_does_not_block_an_authoritative_failure_result() {
         })
     ));
 }
+
+#[test]
+fn display_range_validates_bounds_and_marks_only_actual_turn_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ChatDatabase::open(dir.path().join("chat.sqlite")).unwrap();
+    let session = db.create_session("default", None, None).unwrap().id;
+    let first = db
+        .begin_turn(&session, "first", model(), None)
+        .unwrap()
+        .invocation;
+    let mut reply = ConversationResult::append(
+        serde_json::from_value(json!([
+            {"role":"assistant", "content":"step 1", "tool_calls":[{"id":"t1", "name":"read", "arguments":{}}]},
+            {"role":"tool", "tool_call_id":"t1", "content":"ok"},
+            {"role":"assistant", "content":"final"}
+        ]))
+        .unwrap(),
+    );
+    reply.usages =
+        serde_json::from_value(json!([{"call_id":"answer", "model":"fixture"}])).unwrap();
+    db.complete_turn(first.clone(), reply).unwrap();
+    let failed = db
+        .begin_turn(&session, "second", model(), None)
+        .unwrap()
+        .invocation;
+    DraftWriter::open(&db, failed.clone())
+        .unwrap()
+        .append(&[text("m", "partial")])
+        .unwrap();
+    let mut partial_fail = ConversationResult::assistant("before fail");
+    partial_fail.status = "failed".into();
+    partial_fail.error = Some("stopped".into());
+    db.complete_turn(failed.clone(), partial_fail).unwrap();
+
+    for bad in [
+        -1..1,
+        Range { start: 3, end: 2 },
+        0..(crate::session::MAX_PAGE_SIZE as i64 + 1),
+    ] {
+        assert!(matches!(
+            db.display_range(&session, bad),
+            Err(ChatError::Invalid {
+                field: "history range",
+                ..
+            })
+        ));
+    }
+    let empty = db.display_range(&session, 2..2).unwrap();
+    assert_eq!(empty.range, 2..2);
+    assert!(empty.messages.is_empty());
+
+    // Prefix slice of turn 1: none of seq 0..3 is the turn's last record.
+    let prefix = db.display_range(&session, 0..3).unwrap();
+    assert_eq!(prefix.range, 0..3);
+    assert!(prefix.messages.iter().all(|record| !record.ends_turn));
+
+    // Tail slice covering the end of turn 1 (seq 3) and only the prompt of turn 2 (seq 4).
+    let middle = db.display_range(&session, 3..5).unwrap();
+    assert!(middle.messages[0].ends_turn);
+    assert!(!middle.messages[1].ends_turn);
+    assert!(middle.messages[1].unfinished.is_empty());
+
+    // Final record of turn 2 (seq 5) owns ends_turn and the unfinished draft.
+    let tail = db.display_range(&session, 5..6).unwrap();
+    assert!(tail.messages[0].ends_turn);
+    assert_eq!(
+        tail.messages[0].unfinished[0].text.load().unwrap(),
+        "partial"
+    );
+
+    // Joined pages can hold a prefix indexed while running before the settled tail.
+    let third = db
+        .begin_turn(&session, "third", model(), None)
+        .unwrap()
+        .invocation;
+    let mut running = db.display_range(&session, 6..7).unwrap();
+    assert_eq!(running.messages[0].turn_state, "running");
+    assert!(running.messages[0].usages.is_none());
+    assert!(running.messages[0].compaction.is_none());
+    let mut settled = ConversationResult::assistant("done");
+    settled.update = crate::MessageUpdate::ReplaceContext {
+        context_messages: serde_json::from_value(json!([
+            {"role":"user", "content":"summary", "metadata":{"compaction":{"tokens_before":4200}}},
+            {"role":"assistant", "content":"done"}
+        ]))
+        .unwrap(),
+        display_messages: serde_json::from_value(json!([{"role":"assistant", "content":"done"}]))
+            .unwrap(),
+    };
+    settled.usages = serde_json::from_value(json!([
+        {"call_id":"compact", "model":"fixture", "attribution":{"purpose":"compaction"}},
+        {"call_id":"third-call", "model":"fixture"}
+    ]))
+    .unwrap();
+    db.complete_turn(third.clone(), settled).unwrap();
+    let end = db.display_range(&session, 7..8).unwrap();
+    running.range.end = end.range.end;
+    running.messages.extend(end.messages);
+    let slice = running.turns().next().unwrap();
+    assert_eq!(slice.id, third.turn_id);
+    assert_eq!(slice.state, "succeeded");
+    assert_eq!(slice.usages.unwrap()[1].call_id, "third-call");
+    assert_eq!(
+        slice.compaction,
+        Some(CompactionStatus::Checkpoint {
+            tokens_before: Some(4200)
+        })
+    );
+    assert!(slice.records.last().unwrap().ends_turn);
+}

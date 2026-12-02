@@ -24,6 +24,7 @@ use std::{
     time::Duration,
 };
 
+mod history;
 mod preview;
 use preview::Capture;
 pub use preview::{LivePreview, PreviewError};
@@ -709,9 +710,10 @@ impl Controller {
     }
     fn present_page(&self, session: &Session, before: Option<i64>) -> Result<(), ChatRunError> {
         let end = before.unwrap_or(session.next_sequence);
-        let after = (end > PAGE_SIZE as i64).then_some(end - PAGE_SIZE as i64 - 1);
-        let mut page = self.database.display_page(&session.id, PAGE_SIZE, after)?;
-        page.messages.retain(|record| record.sequence < end);
+        let end = end.clamp(0, session.next_sequence);
+        let page = self
+            .database
+            .display_range(&session.id, (end - PAGE_SIZE as i64).max(0)..end)?;
         self.emit(ChatEvent::Loaded {
             session: session.clone(),
             page,

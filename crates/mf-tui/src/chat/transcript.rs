@@ -7,6 +7,7 @@ use ratatui_image::picker::Picker;
 use std::{
     collections::BTreeMap,
     io::{self, Write},
+    ops::Range,
     path::PathBuf,
 };
 
@@ -43,7 +44,10 @@ pub struct Transcript {
     order: Vec<String>,
     ends: Vec<usize>,
     width: u16,
-    anchor: Option<(String, Position)>,
+    anchor: Option<(String, Position, usize)>,
+    gaps: Vec<(usize, Range<i64>)>,
+    pub history_demand: Option<Range<i64>>,
+    pub viewport: Rect,
     requested_scroll: usize,
     images: Images,
     #[cfg(test)]
@@ -66,6 +70,8 @@ impl Transcript {
         self.ends.clear();
         self.anchor = None;
         self.requested_scroll = 0;
+        self.history_demand = None;
+        self.viewport = Rect::default();
     }
 
     pub fn evict_bodies(&mut self) {
@@ -84,6 +90,8 @@ impl Transcript {
     pub fn begin(&mut self, width: u16) {
         self.images.begin_frame();
         self.width = width;
+        self.gaps.clear();
+        self.history_demand = None;
         self.order.clear();
         self.ends.clear();
         for entry in self.entries.values_mut() {
@@ -118,6 +126,20 @@ impl Transcript {
             .document
             .literal(source, style);
         self.push(key);
+    }
+
+    pub fn history_gap(&mut self, range: Range<i64>) {
+        let key = format!("history-gap:{}", range.end);
+        self.gaps.push((self.order.len(), range));
+        // Keep this temporary row one line tall, even in a narrow split terminal.
+        let label = "... more messages ...";
+        self.plain(
+            key,
+            vec![Line::styled(
+                &label[..label.len().min(self.width.into())],
+                Style::default().fg(ratatui::style::Color::DarkGray),
+            )],
+        );
     }
 
     fn push(&mut self, key: String) {
@@ -195,13 +217,13 @@ impl Transcript {
             None if entry.source.is_some() => Position::default(),
             None => return false,
         };
-        self.anchor = Some((key.to_owned(), position));
+        self.anchor = Some((key.to_owned(), position, 0));
         self.requested_scroll = 1;
         true
     }
 
     pub fn remap_anchor(&mut self, key_for: impl FnOnce(&str) -> Option<String>) {
-        if let Some((key, _)) = &mut self.anchor
+        if let Some((key, _, _)) = &mut self.anchor
             && let Some(mapped) = key_for(key)
         {
             *key = mapped;
@@ -225,11 +247,15 @@ impl Transcript {
         let anchor = self
             .anchor
             .as_ref()
-            .and_then(|(key, position)| {
-                Some((self.order.iter().position(|item| item == key)?, *position))
+            .and_then(|(key, position, inset)| {
+                Some((
+                    self.order.iter().position(|item| item == key)?,
+                    *position,
+                    *inset,
+                ))
             })
             .filter(|_| scroll != 0);
-        if let Some((index, _)) = anchor {
+        if let Some((index, _, _)) = anchor {
             self.measure(index);
         }
         // Measure from the reading position in the direction of travel. Following
@@ -238,9 +264,10 @@ impl Transcript {
         let (tail, top, visible) = loop {
             let total = self.ends.last().copied().unwrap_or_default();
             let tail = total.saturating_sub(height as usize);
-            let origin = anchor.map_or(tail, |(index, position)| {
+            let origin = anchor.map_or(tail, |(index, position, inset)| {
                 let start = index.checked_sub(1).map_or(0, |i| self.ends[i]);
-                start + self.entries[&self.order[index]].document.locate(position)
+                (start + self.entries[&self.order[index]].document.locate(position))
+                    .saturating_sub(inset)
             });
             let old_scroll = if anchor.is_some() {
                 self.requested_scroll
@@ -259,7 +286,7 @@ impl Transcript {
                 .partition_point(|&end| end < top + height as usize)
                 .saturating_add(1)
                 .min(self.order.len());
-            let origin_index = anchor.map_or(self.order.len().saturating_sub(1), |(i, _)| i);
+            let origin_index = anchor.map_or(self.order.len().saturating_sub(1), |(i, _, _)| i);
             let range = first.min(origin_index)..end.max(origin_index + 1).min(self.order.len());
             let pending = |&i: &usize| !self.entries[&self.order[i]].laid_out;
             let next = if anchor.is_none() || scroll > old_scroll {
@@ -276,9 +303,40 @@ impl Transcript {
         self.anchor = if self.requested_scroll == 0 {
             None
         } else {
-            self.row(top)
-                .map(|(key, position, _)| (key.to_owned(), position))
+            // A gap disappears when its records arrive. Pin the first real row at or below top.
+            let mut row = top;
+            loop {
+                let index = self.ends.partition_point(|end| *end <= row);
+                if self.gaps.iter().any(|(gap, _)| *gap == index) {
+                    row = self.ends[index];
+                    continue;
+                }
+                break if row == top {
+                    self.row(top)
+                        .map(|(key, position, _)| (key.to_owned(), position, 0))
+                } else {
+                    self.order
+                        .get(index)
+                        .map(|key| (key.clone(), Position::default(), row - top))
+                };
+            }
         };
+        let bottom = top + height as usize;
+        let prefetch = (height as usize / 2).clamp(1, 12);
+        self.history_demand = self.gaps.iter().find_map(|(index, range)| {
+            let y = self.ends[*index].saturating_sub(1);
+            if y < top.saturating_sub(prefetch) || y >= bottom + prefetch {
+                return None;
+            }
+            let limit = super::PAGE_SIZE as i64;
+            Some(
+                if range.start == 0 || y <= top || self.requested_scroll == 0 {
+                    range.start.max(range.end - limit)..range.end
+                } else {
+                    range.start..range.end.min(range.start.saturating_add(limit))
+                },
+            )
+        });
         for (index, key) in self.order.iter().enumerate() {
             let entry = self.entries.get_mut(key).unwrap();
             if !visible.contains(&index) {
@@ -295,6 +353,7 @@ impl Transcript {
         scroll: usize,
         show_images: bool,
     ) -> usize {
+        self.viewport = area;
         if area.is_empty() {
             self.entries.retain(|_, entry| entry.seen);
             self.evict_bodies();
@@ -634,5 +693,96 @@ mod tests {
         let mut cleanup = vec![];
         transcript.flush_images(&mut cleanup).unwrap();
         assert!(String::from_utf8(cleanup).unwrap().contains("a=d,d=I"));
+    }
+
+    #[test]
+    fn history_gap_requests_older_records_and_prepending_keeps_current_line_anchored() {
+        let mut t = Transcript::default();
+        let older: Vec<_> = (0..12).map(|i| format!("old-{i}")).collect();
+        let newer: Vec<_> = (0..12).map(|i| format!("new-{i}")).collect();
+
+        // Start at the bottom of the newer range; the top gap is offscreen and not requested.
+        let render_tail = |t: &mut Transcript, include_old: bool, scroll: usize| {
+            t.begin(32);
+            if !include_old {
+                t.history_gap(0..120);
+            } else {
+                for (i, text) in older.iter().enumerate() {
+                    t.literal(format!("old:{i}"), text, Style::default());
+                }
+            }
+            for (i, text) in newer.iter().enumerate() {
+                t.literal(format!("new:{i}"), text, Style::default());
+            }
+            let top = t.top(4, scroll);
+            (top, screen(t, top, 4))
+        };
+
+        let (_, bottom) = render_tail(&mut t, false, 0);
+        assert_eq!(bottom, ["new-8", "new-9", "new-10", "new-11"]);
+        assert_eq!(t.history_demand, None);
+
+        // Scroll to the very top so the gap row itself sits at viewport row 0.
+        let (_, at_gap) = render_tail(&mut t, false, 100);
+        assert_eq!(at_gap, ["... more messages ...", "new-0", "new-1", "new-2"]);
+        assert_eq!(t.history_demand, Some(70..120));
+        let scroll = t.requested_scroll;
+
+        // Prepend the older records and remove the gap; new-0..new-2 stay on rows 1..3.
+        let (_, after_prepend) = render_tail(&mut t, true, scroll);
+        assert_eq!(after_prepend, ["old-11", "new-0", "new-1", "new-2"]);
+        assert_eq!(t.history_demand, None);
+
+        // Scrolling up by one line reveals old-10 smoothly.
+        let next_scroll = t.requested_scroll + 1;
+        let (_, up_one) = render_tail(&mut t, true, next_scroll);
+        assert_eq!(up_one, ["old-10", "old-11", "new-0", "new-1"]);
+    }
+
+    #[test]
+    fn interior_gap_fetches_nearest_edge_and_consecutive_gaps_pin_real_row() {
+        let mut t = Transcript::default();
+        t.begin(32);
+        for i in 0..8 {
+            t.literal(format!("head:{i}"), &format!("head-{i}"), Style::default());
+        }
+        t.history_gap(10..150);
+        for i in 0..8 {
+            t.literal(format!("tail:{i}"), &format!("tail-{i}"), Style::default());
+        }
+        // Viewing head rows with interior gap just below requests the start of the gap.
+        let top = t.top(4, 100);
+        assert_eq!(screen(&t, top, 4), ["head-0", "head-1", "head-2", "head-3"]);
+        assert_eq!(t.history_demand, None);
+        let top = t.top(4, t.requested_scroll - 3);
+        assert_eq!(screen(&t, top, 4), ["head-3", "head-4", "head-5", "head-6"]);
+        assert_eq!(t.history_demand, Some(10..60));
+
+        // Consecutive gaps at top still anchor on the first real row below them.
+        t.clear();
+        t.begin(32);
+        t.history_gap(0..50);
+        t.history_gap(50..100);
+        for i in 0..6 {
+            t.literal(format!("row:{i}"), &format!("row-{i}"), Style::default());
+        }
+        let top = t.top(4, 100);
+        assert_eq!(
+            screen(&t, top, 4),
+            [
+                "... more messages ...",
+                "... more messages ...",
+                "row-0",
+                "row-1"
+            ]
+        );
+        let scroll = t.requested_scroll;
+        // Both gaps resolve to empty sequence holes: no panic, row-0 stays visible.
+        t.begin(32);
+        for i in 0..6 {
+            t.literal(format!("row:{i}"), &format!("row-{i}"), Style::default());
+        }
+        let top = t.top(4, scroll);
+        assert_eq!(screen(&t, top, 4), ["row-0", "row-1", "row-2", "row-3"]);
     }
 }
