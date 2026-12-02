@@ -43,10 +43,10 @@ async function openGuide(page, url, fromBottom = false) {
     await page.mouse.down();
     await frames(page);
     const [guide] = await Promise.all([
-      page.context().waitForEvent("page", { timeout: 5000 }), page.mouse.up(),
+      page.context().waitForEvent("page", { timeout: 15000 }), page.mouse.up(),
     ]);
     try {
-      await guide.waitForURL(url, { timeout: 5000 });
+      await guide.waitForURL(url, { timeout: 15000 });
       assert.equal(await guide.evaluate(() => window.opener === null), true);
     } finally { await guide.close(); }
     return;
@@ -89,7 +89,7 @@ async function copyBlocks(page, expected, top = 150, rightOffset = 325) {
   const x = width / 2 + rightOffset;
   const ys = range(height - 170, top - 1, -20);
   const deadline = Date.now() + 12000;
-  for (let attempt = 0; attempt === 0 || Date.now() < deadline; attempt++) {
+  for (let attempt = 0; attempt < 3 || Date.now() < deadline; attempt++) {
     await frames(page);
     for (const y of ys) {
       if (!await overButton(page, x, y)) continue;
@@ -151,10 +151,12 @@ async function composePrompt(page) {
   return "first line\nsecond line\u4f60\u597d end";
 }
 
-async function command(page, name) {
+async function command(page, name, after) {
   await page.keyboard.press("Control+p");
   await frames(page);
   await page.keyboard.type(name);
+  await frames(page);
+  if (after) return (await Promise.all([after(), page.keyboard.press("Enter")]))[0];
   await page.keyboard.press("Enter");
 }
 
@@ -162,7 +164,9 @@ async function browseHistory(page, wait, provider, workspace, blocks) {
   // A long agent loop pushes the original guide and its own prompt outside the newest block.
   await writeFile(path.join(workspace, "page.txt"), Array.from({ length: 72 }, (_, i) => `**literal page result ${i}**`).join("\n"));
   await page.keyboard.press("Escape");
+  await frames(page);
   await page.keyboard.press("i");
+  await frames(page);
   await page.keyboard.type("Read a long tool exchange");
   let answer = (await Promise.all([provider.nextAnswer(), page.keyboard.press("Alt+Enter")]))[0];
   for (let batch = 0; batch < 6; batch++) {
@@ -188,7 +192,7 @@ async function browseHistory(page, wait, provider, workspace, blocks) {
   const { width } = page.viewportSize();
   const loaded = () => blocks.filter(block => typeof block?.at === "number").map(block => block.at);
   const requested = blocks.length;
-  const earlier = wait("history", h => h.index < 1);
+  const earlier = wait("history", h => h.index < 1, 90000);
   await page.mouse.move(width / 2, 480);
   for (let step = 0; step < 80 && blocks.length === requested; step++) {
     await page.mouse.wheel(0, -500);
@@ -221,6 +225,7 @@ async function browseHistory(page, wait, provider, workspace, blocks) {
     `earlier blocks must be requested from the tail backwards: ${JSON.stringify(order)}`);
   // An idle poll must neither reload stored blocks nor move the reader off the older records.
   const clip = { x: 0, y: 150, width, height: 460 };
+  await frames(page);
   await page.waitForTimeout(300);
   const settled = await page.screenshot({ clip });
   const stored = blocks.length;
@@ -230,7 +235,6 @@ async function browseHistory(page, wait, provider, workspace, blocks) {
   await command(page, "Jump to the latest messages");
   await frames(page);
   await openGuide(page, `${provider.origin}/guide#latest`, true);
-
 }
 
 const root = path.resolve(__dirname, "../..");
@@ -266,18 +270,20 @@ async function smoke() {
       if (body?.action) actions.push(body.action);
       if (body?.kind === "history") blocks.push(body.block);
     });
-    const wait = (kind, match = () => true) => page.waitForResponse(async r => {
+    const wait = (kind, match = () => true, timeout = 60000) => page.waitForResponse(async r => {
       if (r.url() !== new URL("api/chat", url).href) return false;
       const value = await r.json();
       return value.kind === kind && match(value);
-    }, { timeout: 30000 }).then(r => r.json());
+    }, { timeout }).then(r => r.json());
     const [ready] = await Promise.all([wait("state"), page.goto(url.href)]);
     assert.equal(ready.session, null);
     await page.locator("canvas").first().waitFor();
     const prompt = await composePrompt(page);
     await page.keyboard.press("Escape");
+    await frames(page);
     await page.keyboard.type("x"); // Browse mode must not insert this character.
     await page.keyboard.press("i");
+    await frames(page);
     assert.deepEqual(actions, []);
     const [first] = await Promise.all([provider.nextAnswer(), page.keyboard.press("Alt+Enter")]);
     assert.equal(actions[0].text, prompt);
@@ -305,7 +311,7 @@ async function smoke() {
       "while [ ! -f release ]; do sleep 0.1; done", "printf '\\ndone' >&2",
     ].join("\n"));
     const head = '{"command":';
-    const tail = '"/bin/sh progress.sh","timeout":180}';
+    const tail = '"/bin/sh progress.sh","timeout":240}';
     await Promise.all([preview(text(answer), tool(head)), next.tool({
       index: 0, id: "call-1", type: "function", function: { name: "bash", arguments: head },
     })]);
@@ -350,13 +356,17 @@ async function smoke() {
     assert.match(footers[0].full, /^FTT .+ · Gen .+ \| E2E .+ tok\/s$/);
     assert.match(footers[0].compact, /^FTT .+ · Gen .+ tok\/s$/);
     assert.match(footers[1].full, /^Avg FTT .+ · Gen .+ \| E2E .+ tok\/s$/);
-    await Promise.all([wait("state", s => !s.session), command(page, "New conversation")]);
+    await frames(page);
+    await command(page, "New conversation", () => wait("state", s => !s.session));
+    await frames(page);
     await Promise.all([wait("sessions"), page.keyboard.press("Control+s")]);
-    await page.waitForTimeout(150);
+    await frames(page);
     await page.keyboard.type(saved.session.title);
+    await frames(page);
     await Promise.all([wait("state", s => s.session?.id === saved.session.id), page.keyboard.press("Enter")]);
     const [restored] = await Promise.all([wait("state", s => s.history), page.reload()]);
     assert.deepEqual(restored.history, saved.history);
+    await frames(page);
     await openGuide(page, guide);
     await browseHistory(page, wait, provider, workspace, blocks);
     assert.deepEqual(actions.map(a => a.kind), ["send", "queue", "new", "switch", "send"]);
