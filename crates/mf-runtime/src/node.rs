@@ -739,6 +739,15 @@ pub enum NodeExecutionError {
         #[snafu(source(from(crate::WorkflowVariablesError, Box::new)))]
         source: Box<crate::WorkflowVariablesError>,
     },
+    #[snafu(
+        display("workflow portal `{portal}`: {source}"),
+        visibility(pub(super))
+    )]
+    PortalType {
+        portal: String,
+        #[snafu(source(from(TypeMismatch, Box::new)))]
+        source: Box<TypeMismatch>,
+    },
     #[snafu(display("node execution failed: {message}"), visibility(pub))]
     ExecutionFailed { message: String },
     /// A checked domain failure that packed tool calls may return as business data.

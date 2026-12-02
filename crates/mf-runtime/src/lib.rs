@@ -23,6 +23,7 @@ mod loop_node;
 mod node;
 mod node_target;
 mod number;
+mod portals;
 mod registry;
 mod runner;
 mod runner_arguments;
@@ -48,8 +49,8 @@ pub use callable_stream::StreamOperatorFactories;
 pub use cancellation::Cancelled;
 pub use cancellation::StreamCancellation;
 pub use compiled_graph::{
-    CompiledGraph, GraphRelations, RootScopeRelations, RouterWrite, ScopeInstruction,
-    ScopeRelations,
+    CompiledGraph, GraphRelations, PortalScopeRelations, RootScopeRelations, RouterWrite,
+    ScopeInstruction, ScopeRelations,
 };
 pub use config_template::{ConfigTemplate, ConfigTemplateError};
 pub use context::{
@@ -63,8 +64,9 @@ pub use definition::{
     FlowSource, LOOP_KIND, LOOP_SOURCE_ID, LoopComparisonOperator, LoopConditionDefinition,
     LoopDefinition, LoopVariableDefinition, MAX_CALL_DEPTH, MAX_LOOP_DEPTH, MAX_LOOP_ITERATIONS,
     MAX_SCHEDULED_STEPS, NodeDefinition, NodeDependency, NodeDependencyError, OrderEdgeDefinition,
-    OutputReferenceDefinition, ROOT_SOURCE_ID, WorkflowDefinition, WorkflowDefinitionVersion,
-    WorkflowOutputDefinition, WorkflowVariableDefinition, validate_exclusive_inputs,
+    OutputReferenceDefinition, PORTAL_SOURCE_ID, ROOT_SOURCE_ID, WorkflowDefinition,
+    WorkflowDefinitionVersion, WorkflowOutputDefinition, WorkflowPortalDefinition,
+    WorkflowVariableDefinition, validate_exclusive_inputs,
 };
 pub use execution_domains::{ExecutionDomain, ExecutionDomains};
 pub use execution_inputs::{
@@ -91,8 +93,8 @@ pub use iteration::{
 };
 pub use loop_node::{
     LoopVariableError, loop_variable_types, prepared_loop_assign, prepared_loop_exit,
-    prepared_loop_source_types, prepared_root_assign, prepared_root_source, prepared_router_assign,
-    prepared_scope_source,
+    prepared_loop_source_types, prepared_portal_source, prepared_root_assign, prepared_root_source,
+    prepared_router_assign, prepared_scope_source,
 };
 pub use mf_runtime_derive::{NodeConfig, NodeEnum, NodeInputs, NodeOutputs, NodeValue};
 pub use mf_telemetry::event::{FlowOrigin, NodeIdentity, ScopePathEntry, SkipCause};
@@ -118,6 +120,7 @@ pub use node_target::{
     UnknownSnafu as NodeTargetUnknownSnafu, target_ports,
 };
 pub use number::{compare_json_numbers, number_to_f64, number_to_i64, number_to_u64};
+pub use portals::{WorkflowPortalsError, portal_scope};
 pub use registry::{
     BuiltinFlowRegistration, BuiltinFlowRegistry, BuiltinFlowRegistryError, NodeRegistry,
     NodeRegistryError, RegisteredFlow,

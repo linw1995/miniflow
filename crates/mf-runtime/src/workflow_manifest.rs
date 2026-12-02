@@ -64,6 +64,11 @@ pub enum GraphDescriptionError {
         #[snafu(source(from(crate::WorkflowVariablesError, Box::new)))]
         source: Box<crate::WorkflowVariablesError>,
     },
+    #[snafu(display("invalid compiled workflow portals: {source}"))]
+    Portals {
+        #[snafu(source(from(crate::WorkflowPortalsError, Box::new)))]
+        source: Box<crate::WorkflowPortalsError>,
+    },
     #[snafu(
         display("invalid graph observation projection: {source}"),
         visibility(pub)
@@ -621,6 +626,7 @@ fn validate_relations(graph: &CompiledGraph) -> Result<(), GraphDescriptionError
             }
         );
     }
+    graph.validate_portals().context(PortalsSnafu)?;
     let Some(scope) = &graph.relations.scope else {
         return Ok(());
     };

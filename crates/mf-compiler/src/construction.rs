@@ -255,11 +255,17 @@ pub struct FlowBuilder {
     orders: Vec<crate::OrderEdgeDefinition>,
     input_schema: crate::WorkflowInputSchema,
     root_scope: Option<mf_runtime::RootScopeRelations>,
+    portal_scope: Option<mf_runtime::PortalScopeRelations>,
 }
 
 impl FlowBuilder {
     pub fn with_root_scope(mut self, scope: Option<mf_runtime::RootScopeRelations>) -> Self {
         self.root_scope = scope;
+        self
+    }
+
+    pub fn with_portal_scope(mut self, scope: Option<mf_runtime::PortalScopeRelations>) -> Self {
+        self.portal_scope = scope;
         self
     }
 
@@ -388,9 +394,9 @@ impl FlowBuilder {
         execution: crate::StreamExecution,
     ) -> Result<crate::PreparedStream, StreamBuildError> {
         ensure!(
-            self.root_scope.is_none(),
+            self.root_scope.is_none() && self.portal_scope.is_none(),
             InvalidPlanSnafu {
-                message: "workflow variables require a finite callable Flow",
+                message: "workflow variables and portals require a finite callable Flow",
             }
         );
         let data = self;
@@ -435,14 +441,20 @@ pub fn into_task(node: FlowNode) -> Result<mf_runtime::TaskFlowNode, FlowBuildEr
 }
 impl FlowBuilder {
     pub fn with_workflow_inputs(mut self) -> Result<Self, crate::WorkflowInputError> {
-        let root_input = self.root_scope.as_ref().map(|root| &root.input);
+        let sources = [
+            self.root_scope.as_ref().map(|root| &root.input),
+            self.portal_scope.as_ref().map(|portals| &portals.input),
+        ];
         let initial: BTreeSet<_> = self
             .execution_order
             .iter()
             .enumerate()
             .filter(|(position, id)| {
                 self.dependencies[*position].is_empty()
-                    && root_input.is_none_or(|root| *root != self.nodes[id.index()].definition_id)
+                    && sources
+                        .iter()
+                        .flatten()
+                        .all(|source| **source != self.nodes[id.index()].definition_id)
             })
             .map(|(_, id)| id.index())
             .collect();
@@ -663,6 +675,7 @@ impl FlowBuilder {
             orders: Vec::new(),
             input_schema: crate::WorkflowInputSchema::default(),
             root_scope: None,
+            portal_scope: None,
         };
         flow.prepare_execution();
         Ok(flow)

@@ -205,6 +205,7 @@ impl NodeRegistry {
                     | crate::LOOP_SOURCE_ID
                     | crate::ASSIGN_KIND
                     | crate::ROOT_SOURCE_ID
+                    | crate::PORTAL_SOURCE_ID
             ),
             ReservedKindSnafu {
                 kind: registration.kind
@@ -640,11 +641,15 @@ mod tests {
             kind: crate::ROOT_SOURCE_ID,
             factory: crate::NodeFactory::Plain(first_factory),
         };
+        static PORTAL_SOURCE: NodeRegistration = NodeRegistration {
+            kind: crate::PORTAL_SOURCE_ID,
+            factory: crate::NodeFactory::Plain(first_factory),
+        };
         static ASSIGN: NodeRegistration = NodeRegistration {
             kind: crate::ASSIGN_KIND,
             factory: crate::NodeFactory::Plain(first_factory),
         };
-        for registration in [&RESERVED, &ROOT_SOURCE, &ASSIGN] {
+        for registration in [&RESERVED, &ROOT_SOURCE, &PORTAL_SOURCE, &ASSIGN] {
             assert!(matches!(
                 NodeRegistry::from_registrations([registration]),
                 Err(NodeRegistryError::ReservedKind { .. })
