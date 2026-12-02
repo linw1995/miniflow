@@ -163,6 +163,36 @@
           "$ref": "params.llm_api_key"
         }
       }
+    },
+    {
+      "id": "result",
+      "kind": "builtin.object",
+      "config": {
+        "fields": {
+          "status": "string",
+          "messages": {
+            "list": "object"
+          },
+          "usages": {
+            "list": "object"
+          },
+          "error": "string"
+        }
+      },
+      "inputs": {
+        "status": {
+          "$ref": "agent.status"
+        },
+        "messages": {
+          "$ref": "agent.messages"
+        },
+        "usages": {
+          "$ref": "agent.usages"
+        },
+        "error": {
+          "$ref": "agent.error"
+        }
+      }
     }
   ],
   "edges": [
@@ -190,15 +220,8 @@
     },
     {
       "name": "append",
-      "node": "agent",
-      "port": "append",
-      "optional": true
-    },
-    {
-      "name": "replace_context",
-      "node": "agent",
-      "port": "replace_context",
-      "optional": true
+      "node": "result",
+      "port": "value"
     }
   ]
 }

@@ -433,9 +433,9 @@ with a complete `params.messages` request, `Map(Flow)` tools, and matching `Map(
 It supports addition, subtraction, multiplication, and division. A normal `builtin.object` assembles
 Agent `status`, generated `messages`, `usages`, and `error` into the single `append` output.
 
-The [DeepSeek web Agent](../examples/chat-deepseek-flow.json) forwards both Agent result alternatives,
-enabling compaction between Search and Fetch rounds without forwarding any policy input. The model can issue parallel
-searches and fetch discovered pages in later rounds. Its root parameters separate `llm_model`, `llm_base_url`, and `llm_api_key` from
+The [DeepSeek web Agent](../examples/chat-deepseek-flow.json) uses the same contract with separate
+Search and Fetch tool Flows. The model can issue parallel searches and fetch discovered pages in later
+rounds. Its root parameters separate `llm_model`, `llm_base_url`, and `llm_api_key` from
 `deepseek_base_url` and `deepseek_api_key`. Keys can come from `OPENAI_API_KEY` and `DEEPSEEK_API_KEY`
 or explicit CLI arguments. Each tool Flow binds its DeepSeek settings with context templates in the
 producing Flow constant's `config.inputs`; only unconfigured public inputs become model arguments.
@@ -527,8 +527,8 @@ failed replies do not trigger a summary.
 
 A successful turn that installed a checkpoint returns `replace_context`: `context_messages` holds the
 checkpoint, any unsuppressed tool exchange, steering, and the final answer in order, while
-`display_messages` keeps the original tool exchanges, steering, and final answer. Otherwise the Agent returns `append`. The [DeepSeek example](../examples/chat-deepseek-flow.json)
-uses this policy. As top-level chatflows, the calculator and coding examples advertise only `append`
+`display_messages` keeps the original tool exchanges, steering, and final answer. Otherwise the Agent
+returns `append`. The calculator and coding examples advertise only `append`
 and keep their host-managed compaction at settlement; the coding Flow's request-only workspace instructions
 are not published into session history.
 
