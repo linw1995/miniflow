@@ -337,9 +337,14 @@ fn stopped_turn_returns_input_and_retry_runs_a_new_turn() {
                 text: "later".into(),
             },
         );
-        if cancel {
+        let expected_stopped_preview = if cancel {
+            // The backend can reach its gate before the workbench receives all deltas.
+            let visible = live_preview(&mut w, "question").preview;
             assert_eq!(apply(&mut w, Action::Cancel).phase, Phase::Stopping);
-        }
+            visible
+        } else {
+            Vec::new()
+        };
         let mut result = ConversationResult::append(vec![]);
         result.status = "failed".into();
         result.error = Some("busy".into());
@@ -353,11 +358,7 @@ fn stopped_turn_returns_input_and_retry_runs_a_new_turn() {
                 Phase::Failed
             }
         );
-        if cancel {
-            assert_eq!(stopped.preview, expected_preview("question"));
-        } else {
-            assert!(stopped.preview.is_empty());
-        }
+        assert_eq!(stopped.preview, expected_stopped_preview);
         let returned = stopped.returned.unwrap();
         assert_eq!(returned.text, "later");
         apply(&mut w, Action::AcceptReturned { id: returned.id });
