@@ -4,9 +4,9 @@ use mf_runtime::{BuiltinFlowRegistry, WorkflowArguments};
 use serde_json::json;
 
 #[test]
-fn agent_turn_is_provider_owned_and_keeps_the_streaming_chat_contract() {
+fn chat_owns_the_agent_turn_and_keeps_the_streaming_chat_contract() {
     let builtins = BuiltinFlowRegistry::from_inventory().unwrap();
-    let registration = builtins.get("mfn-llm.agent-turn").unwrap();
+    let registration = builtins.get("mf-chat.agent-turn").unwrap();
     let definition = (registration.definition)().unwrap();
     assert!(
         definition
@@ -67,7 +67,7 @@ fn calculator_profile_loads_real_tool_bodies_without_specialized_nodes() {
     }));
     let agent = &plan.graph.children[&"agent".into()]["body"];
     let builtins = BuiltinFlowRegistry::from_inventory().unwrap();
-    let registration = builtins.get("mfn-llm.agent").unwrap();
+    let registration = builtins.get("mf-chat.agent").unwrap();
     let definition = (registration.definition)().unwrap();
     assert_eq!(
         agent

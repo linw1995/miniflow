@@ -81,6 +81,37 @@ enum Incoming {
 #[serde(deny_unknown_fields)]
 struct Startup {
     inputs: WireValues,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    portals: Option<WireValues>,
+}
+
+/// The authenticated host supplies portals separately from schema-validated workflow arguments.
+#[derive(Default)]
+pub struct HostedInputs {
+    pub arguments: WorkflowArguments,
+    pub portals: NodeValues,
+}
+
+impl HostedInputs {
+    fn validate_size(&self) -> Result<(), CallbackError> {
+        if self.portals.is_empty() {
+            self.arguments.check_encoded_size()?;
+        } else {
+            let bytes =
+                serde_json::to_vec(&(&self.arguments, &self.portals)).context(CodecSnafu)?;
+            WorkflowArguments::check_size(bytes.len())?;
+        }
+        Ok(())
+    }
+}
+
+impl From<WorkflowArguments> for HostedInputs {
+    fn from(arguments: WorkflowArguments) -> Self {
+        Self {
+            arguments,
+            portals: NodeValues::new(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -96,7 +127,7 @@ pub type Consumer<T> = Box<dyn FnMut(T, &StreamCancellation) -> Result<(), Callb
 #[derive(Default)]
 pub struct HostSession {
     pub callbacks: HostCallbacks,
-    pub inputs: Option<WorkflowArguments>,
+    pub inputs: Option<HostedInputs>,
     pub output: Option<Consumer<NodeValues>>,
     pub diagnostics: Option<Consumer<RunnerDiagnostic>>,
 }
@@ -104,7 +135,7 @@ pub struct HostSession {
 impl HostSession {
     fn validate_inputs(&self) -> Result<(), CallbackError> {
         if let Some(inputs) = &self.inputs {
-            inputs.check_encoded_size()?;
+            inputs.validate_size()?;
         }
         Ok(())
     }
@@ -163,7 +194,9 @@ fn dispatch(
                 })?;
                 channel.send(
                     &Startup {
-                        inputs: WireValues::encode(&inputs.0),
+                        inputs: WireValues::encode(&inputs.arguments.0),
+                        portals: (!inputs.portals.is_empty())
+                            .then(|| WireValues::encode(&inputs.portals)),
                     },
                     MAX_CALLBACK_FRAME,
                     false,
@@ -314,7 +347,7 @@ impl Client {
             .collect()
     }
 
-    pub fn take_inputs(&mut self) -> Result<Option<WorkflowArguments>, CallbackError> {
+    pub fn take_inputs(&mut self) -> Result<Option<HostedInputs>, CallbackError> {
         if !std::mem::take(&mut self.io.inputs) {
             return Ok(None);
         }
@@ -322,8 +355,15 @@ impl Client {
             let cancel = &self.link.execution;
             channel.send(&Event::GetInputs {}, MAX_CALLBACK_FRAME, false, cancel)?;
             let reply: Startup = channel.reply(cancel)?;
-            let inputs = WorkflowArguments(reply.inputs.decode()?);
-            inputs.check_encoded_size()?;
+            let inputs = HostedInputs {
+                arguments: WorkflowArguments(reply.inputs.decode()?),
+                portals: reply
+                    .portals
+                    .map(WireValues::decode)
+                    .transpose()?
+                    .unwrap_or_default(),
+            };
+            inputs.validate_size()?;
             Ok(Some(inputs))
         })
     }

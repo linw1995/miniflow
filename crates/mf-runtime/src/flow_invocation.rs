@@ -193,6 +193,15 @@ impl FlowInvocation {
         }
     }
 
+    /// Nonblocking completion check. Call `join` for the result; an undrained
+    /// streaming producer can still be waiting for delivery.
+    pub fn is_finished(&self) -> bool {
+        match &self.backend {
+            InvocationBackend::Finite { shared, .. } => shared.state.lock().unwrap().done,
+            InvocationBackend::Event(instance) => instance.as_ref().unwrap().is_finished(),
+        }
+    }
+
     pub fn recv(&self) -> Result<Option<FlowEmission>, WorkflowRunError> {
         match &self.backend {
             InvocationBackend::Finite { shared, .. } => {

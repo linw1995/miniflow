@@ -28,7 +28,8 @@ fn compact_wrapper_definition() -> WorkflowDefinition {
             { "name": "tokens_before", "node": "compact", "port": "tokens_before" },
             { "name": "read_files", "node": "compact", "port": "read_files" },
             { "name": "modified_files", "node": "compact", "port": "modified_files" },
-            { "name": "error", "node": "compact", "port": "error" }
+            { "name": "error", "node": "compact", "port": "error" },
+            { "name": "blocking_error", "node": "compact", "port": "blocking_error" }
         ]
     }))
     .unwrap()
@@ -60,16 +61,14 @@ fn skips_when_disabled_below_threshold_or_nothing_to_summarize() {
     for (label, extra) in [
         (
             "disabled",
-            json!({ "compact.params.context": { "compaction": { "enabled": false } } }),
+            json!({ "compact.params.compaction": { "enabled": false } }),
         ),
         (
             "below_threshold",
             json!({
-                "compact.params.context": {
-                    "compaction": {
-                        "context_window": 10000,
-                        "reserve_tokens": 1000
-                    }
+                "compact.params.compaction": {
+                    "context_window": 10000,
+                    "reserve_tokens": 1000
                 }
             }),
         ),
@@ -77,10 +76,8 @@ fn skips_when_disabled_below_threshold_or_nothing_to_summarize() {
             "fits_keep_recent",
             json!({
                 "compact.params.force": true,
-                "compact.params.context": {
-                    "compaction": {
-                        "keep_recent_tokens": 20000
-                    }
+                "compact.params.compaction": {
+                    "keep_recent_tokens": 20000
                 }
             }),
         ),
@@ -107,6 +104,46 @@ fn skips_when_disabled_below_threshold_or_nothing_to_summarize() {
             "{label}"
         );
         assert_eq!(outputs["error"].as_str(), Some(""), "{label}");
+    }
+}
+
+#[test]
+fn reusable_compactor_reads_only_its_explicit_compaction_parameter() {
+    let registry = NodeRegistry::from_inventory().unwrap();
+    let plan = compile_definition(&compact_wrapper_definition(), &registry).unwrap();
+    let flow = instantiate_compiled(&plan, &registry).unwrap();
+    let ports = &flow.input_schema().inputs["compact"];
+    assert_eq!(
+        ports["params.compaction"].value_type,
+        mf_runtime::ValueType::Object
+    );
+    assert!(!ports.contains_key("params.context"));
+    for enabled in [None, Some(false), Some(true)] {
+        let mut args = json!({
+            "compact.params.messages": [{"role":"user", "content":"Hello"}],
+            "compact.params.api_key": "unused"
+        });
+        if let Some(enabled) = enabled {
+            args["compact.params.compaction"] = json!({"enabled":enabled});
+        }
+        let args = WorkflowArguments::try_from(args).unwrap();
+        let standalone = flow.execute_with_inputs(args.clone()).unwrap();
+        assert_eq!(standalone["status"].as_str(), Some("skipped"));
+        assert_eq!(
+            standalone["tokens_before"].as_i64().unwrap() > 0,
+            enabled.unwrap_or(true)
+        );
+
+        for portal in [
+            json!({"enabled":false}),
+            json!({"enabled":true}),
+            json!("not a policy"),
+        ] {
+            let mut context = ExecutionContext::default();
+            context.set_portals([("compaction".into(), portal.into())].into());
+            context.set_workflow_arguments(args.clone());
+            assert_eq!(flow.execute_in_context(&mut context).unwrap(), standalone);
+        }
     }
 }
 
@@ -148,13 +185,11 @@ fn threshold_compaction_keeps_recent_turn_tracks_files_and_truncates_tool_output
                 "usage": { "input_tokens": 700, "output_tokens": 200, "total_tokens": 900 }
             }
         ],
-        "compact.params.context": {
-            "compaction": {
-                "context_window": 1000,
-                "reserve_tokens": 200,
-                "keep_recent_tokens": 12,
-                "custom_instructions": "Preserve file paths."
-            }
+        "compact.params.compaction": {
+            "context_window": 1000,
+            "reserve_tokens": 200,
+            "keep_recent_tokens": 12,
+            "custom_instructions": "Preserve file paths."
         },
         "compact.params.model": "fixture-model",
         "compact.params.base_url": server.base_url,
@@ -229,11 +264,9 @@ fn split_turn_summarizes_history_then_turn_prefix_and_merges_usages() {
     ]);
     let outputs = call_compact(json!({
         "compact.params.messages": messages,
-        "compact.params.context": {
-            "compaction": {
-                "enabled": false,
-                "keep_recent_tokens": 50
-            }
+        "compact.params.compaction": {
+            "enabled": false,
+            "keep_recent_tokens": 50
         },
         "compact.params.force": true,
         "compact.params.model": "fixture-model",
@@ -287,7 +320,7 @@ fn split_turn_without_prior_history_only_calls_turn_prefix_model() {
     let outputs = call_compact(json!({
         "compact.params.messages": messages,
         "compact.params.force": true,
-        "compact.params.context": { "compaction": { "keep_recent_tokens": 4 } },
+        "compact.params.compaction": { "keep_recent_tokens": 4 },
         "compact.params.model": "fixture-model",
         "compact.params.base_url": server.base_url,
         "compact.params.api_key": "synthetic-key"
@@ -318,7 +351,7 @@ fn repeated_compaction_uses_update_prompt_and_cumulates_file_operations() {
             { "role": "assistant", "content": "Read lib.rs" }
         ],
         "compact.params.force": true,
-        "compact.params.context": { "compaction": { "keep_recent_tokens": 0 } },
+        "compact.params.compaction": { "keep_recent_tokens": 0 },
         "compact.params.model": "fixture-model",
         "compact.params.base_url": server.base_url,
         "compact.params.api_key": "synthetic-key"
@@ -337,7 +370,7 @@ fn repeated_compaction_uses_update_prompt_and_cumulates_file_operations() {
     let noop = call_compact(json!({
         "compact.params.messages": serde_json::to_value(&first["messages"]).unwrap(),
         "compact.params.force": true,
-        "compact.params.context": { "compaction": { "keep_recent_tokens": 0 } },
+        "compact.params.compaction": { "keep_recent_tokens": 0 },
         "compact.params.model": "fixture-model",
         "compact.params.base_url": server.base_url,
         "compact.params.api_key": "synthetic-key"
@@ -359,7 +392,7 @@ fn repeated_compaction_uses_update_prompt_and_cumulates_file_operations() {
             { "role": "assistant", "content": "Wrote lib.rs" }
         ],
         "compact.params.force": true,
-        "compact.params.context": { "compaction": { "keep_recent_tokens": 0 } },
+        "compact.params.compaction": { "keep_recent_tokens": 0 },
         "compact.params.model": "fixture-model",
         "compact.params.base_url": server.base_url,
         "compact.params.api_key": "synthetic-key"
@@ -420,7 +453,7 @@ fn failures_preserve_usages_keep_original_messages_and_short_circuit_split_turns
         let outputs = call_compact(json!({
             "compact.params.messages": conversation,
             "compact.params.force": true,
-            "compact.params.context": { "compaction": { "keep_recent_tokens": 40 } },
+            "compact.params.compaction": { "keep_recent_tokens": 40 },
             "compact.params.model": "fixture-model",
             "compact.params.base_url": server.base_url,
             "compact.params.api_key": "synthetic-key"
@@ -465,7 +498,7 @@ fn split_turn_prefix_failure_retains_both_usages_and_original_messages() {
     let outputs = call_compact(json!({
         "compact.params.messages": conversation,
         "compact.params.force": true,
-        "compact.params.context": { "compaction": { "keep_recent_tokens": 40 } },
+        "compact.params.compaction": { "keep_recent_tokens": 40 },
         "compact.params.model": "fixture-model",
         "compact.params.base_url": server.base_url,
         "compact.params.api_key": "synthetic-key"
@@ -506,7 +539,7 @@ fn large_transcripts_compact_through_cel_without_size_caps() {
             { "role": "assistant", "content": "Processed log" }
         ],
         "compact.params.force": true,
-        "compact.params.context": { "compaction": { "keep_recent_tokens": 0 } },
+        "compact.params.compaction": { "keep_recent_tokens": 0 },
         "compact.params.model": "fixture-model",
         "compact.params.base_url": server.base_url,
         "compact.params.api_key": "synthetic-key"
@@ -564,13 +597,13 @@ fn chat_host_composes_builtin_compact_into_replace_context_across_reopen() {
                 }
             },
             {
-                "id": "compact_context",
+                "id": "compact_policy",
                 "kind": "builtin.code",
                 "config": {
                     "language": "cel",
                     "inputs": { "enabled": "bool" },
                     "code": {
-                        "value": "{'compaction': {'enabled': enabled, 'keep_recent_tokens': 8}}"
+                        "value": "{'enabled': enabled, 'keep_recent_tokens': 8}"
                     }
                 },
                 "inputs": {
@@ -585,7 +618,7 @@ fn chat_host_composes_builtin_compact_into_replace_context_across_reopen() {
                     "params.messages": {"$ref":"params.messages"},
                     "params.append_messages": {"$ref":"model.messages"},
                     "params.usages": {"$ref":"model.usages"},
-                    "params.context": {"$ref":"compact_context.value"},
+                    "params.compaction": {"$ref":"compact_policy.value"},
                     "params.force": {"$ref":"params.compact"},
                     "params.model": {"$ref":"params.model"},
                     "params.base_url": {"$ref":"params.base_url"},
@@ -777,11 +810,8 @@ fn disabled_fast_path_preserves_secret_messages_without_tainting_metadata() {
     args.0
         .insert("compact.params.messages".into(), secret_messages);
     args.0.insert(
-        "compact.params.context".into(),
-        ValueRef::object([(
-            "compaction".into(),
-            ValueRef::object([("enabled".into(), false.into())]),
-        )]),
+        "compact.params.compaction".into(),
+        ValueRef::object([("enabled".into(), false.into())]),
     );
     args.0
         .insert("compact.params.api_key".into(), "synthetic-key".into());
@@ -816,11 +846,9 @@ fn rejects_negative_compaction_settings() {
                 { "role": "user", "content": "Hello" },
                 { "role": "assistant", "content": "Hi" }
             ],
-            "compact.params.context": {
-                "compaction": {
-                    "enabled": false,
-                    setting: -1
-                }
+            "compact.params.compaction": {
+                "enabled": false,
+                setting: -1
             },
             "compact.params.api_key": "synthetic-key"
         });
@@ -834,9 +862,7 @@ fn rejects_negative_compaction_settings() {
             { "role": "user", "content": "Hello" },
             { "role": "assistant", "content": "Hi" }
         ],
-        "compact.params.context": {
-            "compaction": "invalid"
-        },
+        "compact.params.compaction": "invalid",
         "compact.params.api_key": "synthetic-key"
     });
     assert!(try_call_compact(WorkflowArguments::try_from(bad_type).unwrap()).is_err());
@@ -854,7 +880,7 @@ fn detects_legacy_summary_wrapper_and_preserves_previous_summary_on_split_turn()
             { "role": "assistant", "content": "Kept assistant tail" }
         ],
         "compact.params.force": true,
-        "compact.params.context": { "compaction": { "keep_recent_tokens": 4 } },
+        "compact.params.compaction": { "keep_recent_tokens": 4 },
         "compact.params.model": "fixture-model",
         "compact.params.base_url": server.base_url,
         "compact.params.api_key": "synthetic-key"
@@ -908,12 +934,10 @@ fn cut_point_never_starts_kept_messages_on_tool_result_and_usage_filters_auxilia
                 "usage": { "total_tokens": 7777 }
             }
         ],
-        "compact.params.context": {
-            "compaction": {
-                "context_window": 700,
-                "reserve_tokens": 100,
-                "keep_recent_tokens": 50
-            }
+        "compact.params.compaction": {
+            "context_window": 700,
+            "reserve_tokens": 100,
+            "keep_recent_tokens": 50
         },
         "compact.params.model": "fixture-model",
         "compact.params.base_url": server.base_url,
@@ -931,10 +955,131 @@ fn cut_point_never_starts_kept_messages_on_tool_result_and_usage_filters_auxilia
 }
 
 #[test]
+fn budget_caps_the_kept_suffix_when_keep_recent_would_exceed_the_window() {
+    let server = Server::start(vec![Reply::text("## Goal\nBudgeted checkpoint")]);
+    let outputs = call_compact(json!({
+        "compact.params.messages": [
+            { "role": "user", "content": "Earlier turn" },
+            { "role": "assistant", "content": "Earlier reply" },
+            { "role": "user", "content": "Inspect the log" },
+            { "role": "assistant", "content": "Processed log" }
+        ],
+        "compact.params.force": true,
+        "compact.params.compaction": { "context_window": 10, "reserve_tokens": 0, "keep_recent_tokens": 50 },
+        "compact.params.model": "fixture-model",
+        "compact.params.base_url": server.base_url,
+        "compact.params.api_key": "synthetic-key"
+    }));
+    assert_eq!(outputs["status"].as_str(), Some("succeeded"));
+    assert_eq!(outputs["compacted"].as_bool(), Some(true));
+    // `keep_recent_tokens` alone would keep the whole 15-token transcript, but the 10-token
+    // budget only fits the last turn.
+    let rebuilt = serde_json::to_value(&outputs["messages"]).unwrap();
+    let rebuilt = rebuilt.as_array().unwrap();
+    assert_eq!(rebuilt.len(), 3);
+    assert!(
+        rebuilt[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("<summary>")
+    );
+    assert_eq!(
+        rebuilt[1],
+        json!({"role":"user", "content":"Inspect the log"})
+    );
+    assert_eq!(
+        rebuilt[2],
+        json!({"role":"assistant", "content":"Processed log"})
+    );
+    let sent = request_messages(&server.requests()[0])[1]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(sent.contains("Earlier turn") && sent.contains("Earlier reply"));
+    assert!(!sent.contains("Inspect the log"));
+}
+
+#[test]
+fn the_latest_tool_batch_must_fit_as_a_unit_after_system_messages_and_reserve() {
+    let server = Server::start(vec![Reply::text("Earlier work")]);
+    let history = json!([
+        {"role":"system", "content":"s".repeat(40)},
+        {"role":"user", "content":"Earlier question"},
+        {"role":"assistant", "content":"", "tool_calls":[{"id":"old", "name":"read", "arguments":{}}]},
+        {"role":"tool", "tool_call_id":"old", "content":"old evidence; ".repeat(100)}
+    ]);
+    let batch = json!([
+        {"role":"assistant", "content":"", "tool_calls":[
+            {"id":"a", "name":"read", "arguments":{}}, {"id":"b", "name":"read", "arguments":{}}
+        ]},
+        {"role":"tool", "tool_call_id":"a", "content":"a".repeat(40)},
+        {"role":"tool", "tool_call_id":"b", "content":"b".repeat(60)}
+    ]);
+    let mut args = json!({
+        "compact.params.messages":history, "compact.params.append_messages":batch,
+        "compact.params.base_url":server.base_url, "compact.params.api_key":"synthetic-key",
+        "compact.params.usages":[{"usage":{"total_tokens":1}}]
+    });
+    let combined = [
+        history.as_array().unwrap().as_slice(),
+        batch.as_array().unwrap(),
+    ]
+    .concat();
+    // The latest call costs 3 tokens, its results cost 10 + 15, and the system prompt costs 10.
+    // A low provider usage estimate must not skip this independent lower bound.
+    for (window, keep_recent, force) in [
+        (44, 50, false),
+        (44, 0, true),
+        (10, 50, false),
+        (7, 0, false),
+        (6, 50, false),
+    ] {
+        args["compact.params.compaction"] =
+            json!({"context_window":window, "reserve_tokens":7, "keep_recent_tokens":keep_recent});
+        args["compact.params.force"] = json!(force);
+        let outputs = call_compact(args.clone());
+        assert_eq!(outputs["status"].as_str(), Some("failed"));
+        assert_eq!(outputs["compacted"].as_bool(), Some(false));
+        assert_eq!(outputs["summary"].as_str(), Some(""));
+        assert_eq!(serde_json::to_value(&outputs["usages"]).unwrap(), json!([]));
+        assert_eq!(
+            serde_json::to_value(&outputs["messages"]).unwrap(),
+            json!(combined)
+        );
+        let error = outputs["error"].as_str().unwrap();
+        assert!(error.contains("28 tokens"), "{error}");
+        assert!(
+            error.contains(&format!("only {}", (window - 17).max(0))),
+            "{error}"
+        );
+        assert_eq!(outputs["blocking_error"].as_str(), Some(error));
+        assert!(server.requests().is_empty());
+    }
+    // Equality fits. Only the older batch goes into the checkpoint, even if it was much larger.
+    args["compact.params.usages"] = json!([]);
+    args["compact.params.compaction"] =
+        json!({"context_window":45,"reserve_tokens":7,"keep_recent_tokens":50});
+    let outputs = call_compact(args);
+    assert_eq!(outputs["status"].as_str(), Some("succeeded"));
+    assert_eq!(outputs["blocking_error"].as_str(), Some(""));
+    let kept = serde_json::to_value(&outputs["messages"]).unwrap();
+    assert_eq!(kept[0], history[0]);
+    assert!(
+        kept[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Earlier work")
+    );
+    assert_eq!(&kept.as_array().unwrap()[2..], batch.as_array().unwrap());
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[test]
 fn compact_and_helper_flows_declare_annotated_clusters_covering_all_nodes() {
     let registry = mf_runtime::BuiltinFlowRegistry::from_inventory().unwrap();
     for flow_name in [
         "mf-chat.chat-compact",
+        "mf-chat.chat-compact-budget",
         "mf-chat.chat-compact-run",
         "mf-chat.chat-compact-plan",
         "mf-chat.chat-compact-summarize",
@@ -1380,19 +1525,13 @@ fn conversation_finish_retains_compaction_for_save_only_retry() {
     host.close().unwrap();
 }
 
-#[test]
-fn chatflow_reusing_builtin_compact_receives_host_policy_and_suppresses_host_compaction() {
-    let server = Server::start(vec![
-        usage_reply("First answer", 40),
-        usage_reply("Second answer", 95),
-        Reply::text("## Goal\nUser-flow reused compaction"),
-    ]);
-    let definition: WorkflowDefinition = serde_json::from_value(json!({
+fn chatflow_reusing_compactor() -> WorkflowDefinition {
+    serde_json::from_value(json!({
         "version": "2026-11-13",
         "dependencies": {
-            "core": { "package": "mfn-core", "path": "../../crates/builtin-nodes/core" },
-            "code": { "package": "mfn-code", "path": "../../crates/builtin-nodes/code" },
-            "llm": { "package": "mfn-llm", "path": "../../crates/builtin-nodes/llm" }
+            "core": { "package": "mfn-core", "version": format!("={}", env!("CARGO_PKG_VERSION")) },
+            "code": { "package": "mfn-code", "version": format!("={}", env!("CARGO_PKG_VERSION")) },
+            "llm": { "package": "mfn-llm", "version": format!("={}", env!("CARGO_PKG_VERSION")) }
         },
         "flows": {
             "compact": { "builtin": "mf-chat.chat-compact" }
@@ -1448,6 +1587,16 @@ fn chatflow_reusing_builtin_compact_receives_host_policy_and_suppresses_host_com
                 }
             },
             {
+                "id": "policy",
+                "kind": "builtin.code",
+                "config": {
+                    "language": "cel",
+                    "inputs": { "context": "object" },
+                    "code": { "value": "context.compaction" }
+                },
+                "inputs": { "context": {"$ref":"params.context"} }
+            },
+            {
                 "id": "compact",
                 "kind": "workflow.call",
                 "config": { "flow": "compact" },
@@ -1455,7 +1604,7 @@ fn chatflow_reusing_builtin_compact_receives_host_policy_and_suppresses_host_com
                     "params.messages": {"$ref":"params.messages"},
                     "params.append_messages": {"$ref":"turn.append_messages"},
                     "params.usages": {"$ref":"chat.usages"},
-                    "params.context": {"$ref":"params.context"},
+                    "params.compaction": {"$ref":"policy.value"},
                     "params.model": {"$ref":"params.model"},
                     "params.base_url": {"$ref":"params.base_url"},
                     "params.api_key": {"$ref":"params.api_key"}
@@ -1501,19 +1650,19 @@ fn chatflow_reusing_builtin_compact_receives_host_policy_and_suppresses_host_com
                 "config": {
                     "language": "cel",
                     "inputs": {
-                        "append_messages": { "list": "object" },
-                        "turn_usages": { "list": "object" },
                         "context_messages": { "list": "object" },
+                        "display_messages": { "list": "object" },
+                        "turn_usages": { "list": "object" },
                         "compact_usages": { "list": "object" }
                     },
                     "code": {
-                        "value": "{'status': 'succeeded', 'context_messages': context_messages, 'display_messages': append_messages, 'usages': turn_usages + compact_usages}"
+                        "value": "{'status': 'succeeded', 'context_messages': context_messages, 'display_messages': display_messages, 'usages': turn_usages + compact_usages}"
                     }
                 },
                 "inputs": {
-                    "append_messages": {"$ref":"turn.append_messages"},
-                    "turn_usages": {"$ref":"chat.usages"},
                     "context_messages": {"$ref":"compact.messages"},
+                    "display_messages": {"$ref":"turn.append_messages"},
+                    "turn_usages": {"$ref":"chat.usages"},
                     "compact_usages": {"$ref":"compact.usages"}
                 }
             }
@@ -1528,7 +1677,17 @@ fn chatflow_reusing_builtin_compact_receives_host_policy_and_suppresses_host_com
             { "name": "replace_context", "node": "replace_result", "port": "value", "optional": true }
         ]
     }))
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn chatflow_reusing_builtin_compact_receives_host_policy_and_suppresses_host_compaction() {
+    let server = Server::start(vec![
+        usage_reply("First answer", 40),
+        usage_reply("Second answer", 95),
+        Reply::text("## Goal\nUser-flow reused compaction"),
+    ]);
+    let definition = chatflow_reusing_compactor();
 
     let profile = WorkflowProfile::new(
         "default",
@@ -1889,148 +2048,7 @@ fn user_workflow_reusing_compact_receives_discovered_context_window_in_context()
             {"id": "fixture-model", "max_model_len": 100}
         ]))],
     );
-    let definition: WorkflowDefinition = serde_json::from_value(json!({
-        "version": "2026-11-13",
-        "dependencies": {
-            "core": { "package": "mfn-core", "version": format!("={}", env!("CARGO_PKG_VERSION")) },
-            "code": { "package": "mfn-code", "version": format!("={}", env!("CARGO_PKG_VERSION")) },
-            "llm": { "package": "mfn-llm", "version": format!("={}", env!("CARGO_PKG_VERSION")) }
-        },
-        "flows": {
-            "compact": { "builtin": "mf-chat.chat-compact" }
-        },
-        "nodes": [
-            {
-                "id": "params",
-                "kind": "builtin.parameters",
-                "config": {
-                    "parameters": {
-                        "messages": { "type": { "list": "object" } },
-                        "context": {
-                            "type": "object",
-                            "default": {
-                                "title": { "source": "provisional", "revision": 0, "attempted": false, "enabled": true },
-                                "model_context": { "revision": 0 },
-                                "compaction": { "enabled": true, "context_window": 128000, "reserve_tokens": 16384, "keep_recent_tokens": 20000, "custom_instructions": "" }
-                            }
-                        },
-                        "model": { "type": "string", "default": "fixture-model", "secret": false },
-                        "base_url": { "type": "string", "default": "https://api.openai.com/v1", "secret": false },
-                        "api_key": { "type": "string", "default": "synthetic-key", "secret": true }
-                    }
-                }
-            },
-            {
-                "id": "chat",
-                "kind": "builtin.llm",
-                "config": {
-                    "model": { "$ref": "params.model" },
-                    "base_url": { "$ref": "params.base_url" },
-                    "api_key": { "$ref": "params.api_key" },
-                    "capture_errors": true
-                },
-                "inputs": {
-                    "messages": {"$ref":"params.messages"}
-                }
-            },
-            {
-                "id": "turn",
-                "kind": "builtin.code",
-                "config": {
-                    "language": "cel",
-                    "inputs": {
-                        "text": "string"
-                    },
-                    "code": {
-                        "append_messages": "[{'role': 'assistant', 'content': text}]"
-                    }
-                },
-                "inputs": {
-                    "text": {"$ref":"chat.text"}
-                }
-            },
-            {
-                "id": "compact",
-                "kind": "workflow.call",
-                "config": { "flow": "compact" },
-                "inputs": {
-                    "params.messages": {"$ref":"params.messages"},
-                    "params.append_messages": {"$ref":"turn.append_messages"},
-                    "params.usages": {"$ref":"chat.usages"},
-                    "params.context": {"$ref":"params.context"},
-                    "params.model": {"$ref":"params.model"},
-                    "params.base_url": {"$ref":"params.base_url"},
-                    "params.api_key": {"$ref":"params.api_key"}
-                }
-            },
-            {
-                "id": "route",
-                "kind": "builtin.if_else",
-                "config": {
-                    "branches": [{
-                        "id": "replaced",
-                        "condition": {
-                            "source": { "output": "compact.compacted", "path": "" },
-                            "operator": "eq",
-                            "value": true
-                        }
-                    }]
-                }
-            },
-            {
-                "id": "append_result",
-                "kind": "builtin.code",
-                "config": {
-                    "language": "cel",
-                    "inputs": {
-                        "append_messages": { "list": "object" },
-                        "turn_usages": { "list": "object" },
-                        "compact_usages": { "list": "object" }
-                    },
-                    "code": {
-                        "value": "{'status': 'succeeded', 'messages': append_messages, 'usages': turn_usages + compact_usages}"
-                    }
-                },
-                "inputs": {
-                    "append_messages": {"$ref":"turn.append_messages"},
-                    "turn_usages": {"$ref":"chat.usages"},
-                    "compact_usages": {"$ref":"compact.usages"}
-                }
-            },
-            {
-                "id": "replace_result",
-                "kind": "builtin.code",
-                "config": {
-                    "language": "cel",
-                    "inputs": {
-                        "context_messages": { "list": "object" },
-                        "display_messages": { "list": "object" },
-                        "turn_usages": { "list": "object" },
-                        "compact_usages": { "list": "object" }
-                    },
-                    "code": {
-                        "value": "{'status': 'succeeded', 'context_messages': context_messages, 'display_messages': display_messages, 'usages': turn_usages + compact_usages}"
-                    }
-                },
-                "inputs": {
-                    "context_messages": {"$ref":"compact.messages"},
-                    "display_messages": {"$ref":"turn.append_messages"},
-                    "turn_usages": {"$ref":"chat.usages"},
-                    "compact_usages": {"$ref":"compact.usages"}
-                }
-            }
-        ],
-        "edges": [
-            { "from_node": "compact", "to_node": "route" },
-            { "from_node": "route", "from_output": "replaced", "to_node": "replace_result" },
-            { "from_node": "route", "from_output": "else", "to_node": "append_result" }
-        ],
-        "outputs": [
-            { "name": "append", "node": "append_result", "port": "value", "optional": true },
-            { "name": "replace_context", "node": "replace_result", "port": "value", "optional": true }
-        ]
-    }))
-    .unwrap();
+    let definition = chatflow_reusing_compactor();
 
     let profile = WorkflowProfile::new(
         "reuse-discovered",

@@ -1,6 +1,5 @@
 #![cfg(unix)]
 
-mod common;
 #[path = "common/snapshots.rs"]
 mod snapshots;
 #[path = "common/tool_values.rs"]
@@ -9,60 +8,26 @@ mod tool_values;
 extern crate mfn_code as _;
 extern crate mfn_core as _;
 
+use mf_chat::flows::agent::{agent_definition, agent_turn_definition};
 use mf_compiler::{
     NodeRegistry, WorkflowDefinition, compile_definition, instantiate_compiled, instantiate_stream,
     resolve_flows,
 };
 use mf_runtime::{
-    CompiledGraph, ExecutionContext, FlowOutputs, FlowRuntime, SnapshotOutcome, StreamOptions,
-    WorkflowArguments, WorkflowRunError,
+    CompiledGraph, ExecutionContext, FlowRuntime, NodeSnapshot, SnapshotEvent, SnapshotOutcome,
+    StreamOptions, WorkflowArguments,
 };
-use mfn_llm::{
-    flows::{agent_definition, agent_turn_definition},
-    test_support::{Reply, Server, messages},
-};
+use mfn_llm::test_support::{Reply, Server, messages};
 use serde_json::{Value, json};
-use snapshots::Snapshots;
+use snapshots::record_snapshots;
 use std::collections::BTreeMap;
-use tool_values::{FlowTool, configured_agent};
-
-fn local_dependencies(definition: &mut WorkflowDefinition) {
-    fn select_sources(value: &mut Value, dependencies: &Value) {
-        match value {
-            Value::Object(fields) => {
-                if fields.contains_key("nodes") && fields.contains_key("version") {
-                    fields.insert("dependencies".into(), dependencies.clone());
-                }
-                for value in fields.values_mut() {
-                    select_sources(value, dependencies);
-                }
-            }
-            Value::Array(values) => {
-                for value in values {
-                    select_sources(value, dependencies);
-                }
-            }
-            _ => {}
-        }
-    }
-    let dependencies = json!({
-        "core": {"package":"mfn-core", "path":common::crates_dir().join("builtin-nodes/core")},
-        "code": {"package":"mfn-code", "path":common::crates_dir().join("builtin-nodes/code")},
-        "llm": {"package":"mfn-llm", "path":common::crates_dir().join("builtin-nodes/llm")}
-    });
-    let mut value = serde_json::to_value(&*definition).unwrap();
-    select_sources(&mut value, &dependencies);
-    *definition = serde_json::from_value(value).unwrap();
-}
+use tool_values::{FlowTool, configured_agent, local_dependencies, select_local_sources};
 
 fn calculator_tools() -> BTreeMap<String, FlowTool> {
-    let mut body = WorkflowDefinition::from_json(include_str!(
+    let body = WorkflowDefinition::from_json(include_str!(
         "../../../examples/agent-calculator/calculator.json"
     ))
     .unwrap();
-    // The included example's relative dependency belongs to its source directory,
-    // not the compiler test's directory.
-    local_dependencies(&mut body);
     let parameters = serde_json::from_value(json!({
         "operation":{"description":"The arithmetic operation."},
         "left":{"description":"First operand."},
@@ -92,26 +57,30 @@ fn arguments(inputs: Value) -> WorkflowArguments {
     WorkflowArguments::try_from(inputs).unwrap()
 }
 
-fn memory(definition: WorkflowDefinition, inputs: Value) -> (Value, Snapshots) {
-    let (result, recording) = memory_result(definition, inputs);
-    (serde_json::to_value(result.unwrap()).unwrap(), recording)
+fn memory(definition: WorkflowDefinition, inputs: Value) -> (Value, Vec<SnapshotEvent>) {
+    memory_with_portals(definition, inputs, Default::default())
 }
 
-fn memory_result(
+fn memory_with_portals(
     mut definition: WorkflowDefinition,
     inputs: Value,
-) -> (Result<FlowOutputs, WorkflowRunError>, Snapshots) {
+    portals: mf_runtime::NodeValues,
+) -> (Value, Vec<SnapshotEvent>) {
     // The same definition exposes a streaming answer. A synchronous consumer
     // deliberately subscribes only to its terminal outputs.
     definition.outputs.retain(|output| output.name != "answer");
     let registry = NodeRegistry::from_inventory().unwrap();
     let plan = compile_definition(&definition, &registry).unwrap();
     let flow = instantiate_compiled(&plan, &registry).unwrap();
-    let recording = Snapshots::memory();
     let mut context = ExecutionContext::default();
-    context.set_snapshot_recorder(recording.recorder());
+    let events = record_snapshots(&mut context);
     context.set_workflow_arguments(arguments(inputs));
-    (flow.execute_in_context(&mut context), recording)
+    context.set_portals(portals);
+    let output = flow.execute_in_context(&mut context).unwrap();
+    (
+        serde_json::to_value(output).unwrap(),
+        events.try_iter().collect(),
+    )
 }
 
 fn finite_stream(mut definition: WorkflowDefinition, inputs: Value) -> Vec<Value> {
@@ -151,6 +120,11 @@ fn call(id: &str, name: &str, arguments: Value) -> Value {
 }
 
 fn tool_reply(calls: Value, stream: bool) -> Reply {
+    tool_reply_with_usage(calls, stream, 2)
+}
+
+fn tool_reply_with_usage(calls: Value, stream: bool, prompt_tokens: u64) -> Reply {
+    let usage = json!({"prompt_tokens":prompt_tokens, "completion_tokens":1, "total_tokens":prompt_tokens + 1});
     if stream {
         let mut indexed = calls;
         for (index, call) in indexed.as_array_mut().unwrap().iter_mut().enumerate() {
@@ -160,7 +134,7 @@ fn tool_reply(calls: Value, stream: bool) -> Reply {
             "model":"example-model", "choices":[{"index":0, "delta":{"tool_calls":indexed}, "finish_reason":null}]});
         let finish = json!({"id":"agent-tools", "object":"chat.completion.chunk", "created":0,
             "model":"example-model", "choices":[{"index":0, "delta":{}, "finish_reason":"tool_calls"}],
-            "usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}});
+            "usage":usage});
         let mut reply = Reply::stream_text("");
         reply.body = format!("data: {chunk}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
         reply
@@ -170,7 +144,7 @@ fn tool_reply(calls: Value, stream: bool) -> Reply {
             "model":"example-model", "choices":[{"index":0,
                 "message":{"role":"assistant", "content":null, "tool_calls":calls},
                 "finish_reason":"tool_calls"}],
-            "usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}),
+            "usage":usage}),
         )
     }
 }
@@ -220,19 +194,19 @@ fn assert_calculator_schema(tools: &Value) {
     );
 }
 
-fn assert_catalog_once_outside_loop(recording: &Snapshots, tool_count: usize) {
-    let history = recording.history();
+fn root_agent_snapshot(history: &[SnapshotEvent]) -> &NodeSnapshot {
+    &history
+        .iter()
+        .rfind(|entry| entry.scope.is_empty() && entry.node.as_ref() == "agent")
+        .unwrap()
+        .snapshot
+}
+
+fn assert_catalog_once_outside_loop(history: &[SnapshotEvent], tool_count: usize) {
     let started = history
         .iter()
         .enumerate()
-        .filter(|(_, entry)| {
-            entry
-                .snapshot
-                .node(&entry.scope, &entry.node)
-                .unwrap()
-                .outcome
-                == SnapshotOutcome::Started
-        })
+        .filter(|(_, entry)| entry.snapshot.outcome == SnapshotOutcome::Started)
         .collect::<Vec<_>>();
     let catalogs = started
         .iter()
@@ -273,7 +247,7 @@ fn assert_catalog_once_outside_loop(recording: &Snapshots, tool_count: usize) {
     }
     // Runtime capabilities stay native through the caller map and Loop state;
     // snapshots expose neither executable bodies nor the chat credential.
-    let snapshot = repeat.snapshot.node(&repeat.scope, &repeat.node).unwrap();
+    let snapshot = &repeat.snapshot;
     let tools = snapshot.inputs.get("tools").unwrap().as_object().unwrap();
     assert_eq!(tools.len(), tool_count);
     // Each capability stays a native Flow; the callable properties travel beside it.
@@ -297,8 +271,7 @@ fn assert_catalog_once_outside_loop(recording: &Snapshots, tool_count: usize) {
         assert_eq!(record["interface"]["callable"].as_bool(), Some(true));
     }
     for entry in history {
-        let snapshot = entry.snapshot.node(&entry.scope, &entry.node).unwrap();
-        let serialized = serde_json::to_string(snapshot).unwrap();
+        let serialized = serde_json::to_string(&entry.snapshot).unwrap();
         assert!(
             !serialized.contains("synthetic-agent-key"),
             "{}: {serialized}",
@@ -343,6 +316,7 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
     };
     let parameters = node("params")["config"]["parameters"].as_object().unwrap();
     assert_eq!(parameters.len(), 6);
+    assert!(!parameters.contains_key("context"));
     assert_eq!(parameters["tools"]["type"], json!({"map":"flow"}));
     assert_eq!(
         parameters["tool_properties"]["type"],
@@ -355,12 +329,16 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
     let catalog_flow = node("catalog")["config"]["flow"].as_str().unwrap();
     assert_eq!(
         value["flows"][catalog_flow]["builtin"],
-        "mfn-llm.tool-catalog"
+        "mf-chat.tool-catalog"
     );
     let repeat = node("repeat");
     let shared_inputs = repeat["config"]["inputs"].as_object().unwrap();
-    assert_eq!(shared_inputs.len(), 7);
-    assert_eq!(shared_inputs["prefix"], json!({"list":"object"}));
+    assert_eq!(shared_inputs.len(), 6);
+    assert!(!shared_inputs.contains_key("context"));
+    assert_eq!(
+        repeat["inputs"]["working_messages"],
+        json!({"$ref":"params.messages"})
+    );
     assert_eq!(shared_inputs["tools"], json!({"map":"flow"}));
     assert_eq!(shared_inputs["tool_properties"], json!({"map":"object"}));
     assert_eq!(shared_inputs["tool_definitions"], json!({"list":"object"}));
@@ -371,7 +349,9 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
             .map(|variable| &variable["name"])
             .collect::<Vec<_>>(),
         [
+            &json!("working_messages"),
             &json!("generated"),
+            &json!("checkpointed"),
             &json!("usages"),
             &json!("text"),
             &json!("outcome"),
@@ -380,7 +360,7 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
     );
     assert!(variables.iter().all(|variable| variable["type"] != "flow"));
     let body = &repeat["config"]["body"];
-    assert_eq!(body["outputs"].as_array().unwrap().len(), 5);
+    assert_eq!(body["outputs"].as_array().unwrap().len(), variables.len());
     assert!(
         body["nodes"]
             .as_array()
@@ -395,7 +375,7 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
         .find(|node| node["id"] == "dispatch")
         .unwrap();
     let dispatch_flow = dispatch["config"]["flow"].as_str().unwrap();
-    assert_eq!(body["flows"][dispatch_flow]["builtin"], "mfn-llm.tool-uses");
+    assert_eq!(body["flows"][dispatch_flow]["builtin"], "mf-chat.tool-uses");
     assert_eq!(
         dispatch["inputs"]
             .as_object()
@@ -412,7 +392,7 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
     );
     assert_eq!(
         dispatch["inputs"]["params.model_call_id"],
-        json!({"$ref":"collect_usages.model_call_id"})
+        json!({"$ref":"reply.model_call_id"})
     );
     assert!(dispatch["config"].get("body").is_none());
 
@@ -630,15 +610,24 @@ fn calculator_parallel_calls_preserve_provider_order_schema_and_usage_in_both_mo
 #[test]
 fn empty_agent_completes_a_direct_answer_without_advertising_tools() {
     let server = Server::start(vec![Reply::text("Direct answer")]);
-    let (output, recording) = memory(configured_agent(BTreeMap::new()), inputs(&server));
+    let (output, recording) = memory_with_portals(
+        configured_agent(BTreeMap::new()),
+        inputs(&server),
+        [(
+            "compaction".into(),
+            json!({"context_window":0,"keep_recent_tokens":0}).into(),
+        )]
+        .into(),
+    );
     assert_success(&output, "Direct answer", 1);
+    assert_eq!(output["append"]["messages"], output["messages"]);
+    assert!(output.get("replace_context").is_none());
     assert_eq!(
         output["messages"],
         json!([{"role":"assistant","content":"Direct answer"}])
     );
     assert_catalog_once_outside_loop(&recording, 0);
-    let snapshot = recording.current();
-    let agent = snapshot.node(&[], "agent").unwrap();
+    let agent = root_agent_snapshot(&recording);
     assert_eq!(agent.inputs["params.messages"].as_str(), Some("[REDACTED]"));
     assert_eq!(
         agent.outputs["messages"],
@@ -689,8 +678,9 @@ fn large_transcripts_can_continue_after_a_tool_round() {
 #[test]
 fn agent_turn_forwards_finite_stream_answer_and_terminal_usage() {
     let server = Server::start(vec![Reply::stream_text("Direct streamed answer")]);
-    let mut definition = agent_turn_definition().unwrap();
-    local_dependencies(&mut definition);
+    let mut value = serde_json::to_value(agent_turn_definition().unwrap()).unwrap();
+    select_local_sources(&mut value, &local_dependencies());
+    let definition = serde_json::from_value(value).unwrap();
     let mut args = inputs(&server);
     args["params.messages"] = json!([{"role":"user", "content":"Hello"}]);
     let outputs = finite_stream(definition, args);
@@ -728,14 +718,14 @@ fn provider_failure_is_a_failed_agent_result_without_another_turn() {
 
 #[test]
 fn later_model_failure_retains_completed_rounds_without_a_placeholder() {
-    for captured in [true, false] {
-        let mut failure = Reply::json(json!({"error":{"message":"Unavailable"}}));
-        failure.status = 503;
-        if !captured {
-            let mut payload: Value = serde_json::from_str(&Reply::text("").body).unwrap();
-            payload["choices"][0]["finish_reason"] = "content_filter".into();
-            failure = Reply::json(payload);
-        }
+    let mut unavailable = Reply::json(json!({"error":{"message":"Unavailable"}}));
+    unavailable.status = 503;
+    let mut overflow =
+        Reply::json(json!({"error":{"code":"context_length_exceeded","message":"Input too long"}}));
+    overflow.status = 400;
+    let mut filtered: Value = serde_json::from_str(&Reply::text("").body).unwrap();
+    filtered["choices"][0]["finish_reason"] = "content_filter".into();
+    for failure in [unavailable, overflow, Reply::json(filtered)] {
         let server = Server::start(vec![
             tool_reply(
                 json!([call(
@@ -964,23 +954,363 @@ fn literal_tool_result(content: &str) -> FlowTool {
 }
 
 #[test]
-fn large_tool_results_continue_the_conversation() {
-    let tool = literal_tool_result(&"t".repeat(600 * 1024));
-    let server = Server::start(vec![
-        tool_reply(json!([call("large-result", "large", json!({}))]), false),
-        Reply::text("Large result received"),
+fn append_only_deepseek_uses_a_working_summary_without_publishing_it() {
+    use mf_chat::{
+        ChatHost, HostConfig, MessageUpdate, WorkflowProfile, display::CompactionStatus,
+    };
+    use mfn_deepseek::test_support as deepseek;
+    use std::{
+        path::Path,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+
+    let release = Arc::new(AtomicBool::new(false));
+    let mut summary = Reply::text("The page was inspected.");
+    summary.fragments = Some(vec![vec![], summary.body.as_bytes().to_vec()]);
+    summary.release_after_prefix = Some(release.clone());
+    let model = Server::start(vec![
+        tool_reply_with_usage(
+            json!([call(
+                "read",
+                "fetch",
+                json!({"url":"https://example.org/page"})
+            )]),
+            true,
+            150,
+        ),
+        summary,
+        Reply::stream_text("Found it."),
+        Reply::stream_text("Next turn."),
     ]);
-    let definition = configured_agent(BTreeMap::from([("large".into(), tool)]));
-    let (output, _) = memory(definition, inputs(&server));
-    assert_success(&output, "Large result received", 2);
-    let requests = server.requests();
-    assert_eq!(requests.len(), 2);
+    let web = deepseek::Server::start(vec![deepseek::Reply::fetch("Page", "Original evidence.")]);
+    let profile = WorkflowProfile::from_path("web", Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/chat-deepseek-flow.json"), arguments(json!({
+        "params.llm_model":"fixture-model", "params.llm_base_url":model.base_url, "params.llm_api_key":"model-key",
+        "params.deepseek_base_url":web.base_url, "params.deepseek_api_key":"tool-key"
+    }))).unwrap();
+    let mut config = HostConfig::new(profile);
+    config.automatic_compaction.context_window = Some(120);
+    config.automatic_compaction.reserve_tokens = 0;
+    config.automatic_compaction.keep_recent_tokens = 0;
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("chat.sqlite");
+    let host = ChatHost::open(&db, config.clone()).unwrap();
+    let id = host
+        .database()
+        .create_session("web", None, Some("Manual".into()))
+        .unwrap()
+        .id;
+    let job = host.submit(&id, "Read the page.").unwrap();
+    model.wait_for_requests(2);
+    let active = job.is_compacting();
+    release.store(true, Ordering::Release);
+    let completion = job.join().unwrap();
+    assert!(active);
+    assert!(matches!(
+        completion.result.update,
+        MessageUpdate::Append { .. }
+    ));
     assert_eq!(
-        requests[1].body["messages"][2]["content"]
-            .as_str()
-            .map(str::len),
-        Some(600 * 1024)
+        completion.result.compaction_status(),
+        Some(CompactionStatus::Attempted)
     );
+    assert_eq!(completion.result.display_messages().len(), 3);
+    assert_eq!(completion.result.usages.len(), 3);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(messages(&requests[2]).iter().any(|m| {
+        m["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("The page was inspected.")
+    }));
+    assert!(!requests[2].body.to_string().contains("Original evidence."));
+    host.close().unwrap();
+
+    let host = ChatHost::open(&db, config).unwrap();
+    let page = host.database().display_page(&id, 1, Some(0)).unwrap();
+    assert_eq!(
+        page.messages[0].compaction,
+        Some(CompactionStatus::Attempted)
+    );
+    host.submit(&id, "Continue.").unwrap().join().unwrap();
+    let requests = model.requests();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[3].body.to_string().contains("Original evidence."));
+    assert!(
+        !requests[3]
+            .body
+            .to_string()
+            .contains("The page was inspected.")
+    );
+    assert_eq!(web.requests().len(), 1);
+}
+
+#[test]
+fn tool_round_checkpoint_waits_for_the_batch_then_pulls_steering_and_survives_settlement() {
+    use mf_chat::{ChatHost, HostConfig, MessageUpdate, WorkflowProfile};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    const STEERING: &str = "Use the checkpoint and verify the result.";
+    let release = Arc::new(AtomicBool::new(false));
+    let mut summary = Reply::text("The two tools returned all the evidence.");
+    summary.fragments = Some(vec![vec![], summary.body.as_bytes().to_vec()]);
+    summary.release_after_prefix = Some(release.clone());
+    let calculate = |id| {
+        call(
+            id,
+            "calculator",
+            json!({"operation":"add","left":2.0,"right":3.0}),
+        )
+    };
+    let server = Server::start(vec![
+        tool_reply_with_usage(
+            json!([call("source", "read", json!({})), calculate("first")]),
+            true,
+            110,
+        ),
+        summary,
+        tool_reply(json!([calculate("verify")]), true),
+        Reply::stream_text("Verified"),
+        Reply::stream_text("Next answer"),
+    ]);
+    let evidence = "original evidence; ".repeat(16);
+    let mut tools = calculator_tools();
+    tools.insert("read".into(), literal_tool_result(&evidence));
+    let mut definition = configured_agent(tools);
+    definition
+        .outputs
+        .retain(|port| matches!(port.name.as_ref(), "answer" | "append" | "replace_context"));
+    let profile = WorkflowProfile::new("tools", definition, arguments(json!({
+        "params.model":"example-model", "params.api_key":"synthetic-key", "params.base_url":server.base_url
+    }))).unwrap();
+    let mut config = HostConfig::new(profile);
+    config.automatic_compaction.context_window = Some(120);
+    config.automatic_compaction.reserve_tokens = 0;
+    config.automatic_compaction.keep_recent_tokens = 0;
+    let root = tempfile::tempdir().unwrap();
+    let host = ChatHost::open(root.path().join("chat.sqlite"), config).unwrap();
+    let session = host
+        .database()
+        .create_session("tools", None, Some("Named".into()))
+        .unwrap()
+        .id;
+    let job = host.submit(&session, "Read and calculate").unwrap();
+    server.wait_for_requests(2);
+    let steering = job.steer(STEERING);
+    release.store(true, Ordering::Release);
+    steering.unwrap();
+    let result = job.join().unwrap().result;
+    assert_eq!(
+        result
+            .usages
+            .iter()
+            .map(|u| u.attribution.as_ref().unwrap().purpose.as_deref().unwrap())
+            .collect::<Vec<_>>(),
+        ["conversation", "compaction", "conversation", "conversation"]
+    );
+    let MessageUpdate::ReplaceContext {
+        context_messages,
+        display_messages,
+    } = result.update
+    else {
+        panic!("expected the working checkpoint")
+    };
+    let display = serde_json::to_value(display_messages).unwrap();
+    assert_eq!(display.as_array().unwrap().len(), 7);
+    assert_eq!(
+        display[1],
+        json!({"role":"tool", "tool_call_id":"source", "content":evidence})
+    );
+    assert_eq!(display[2]["tool_call_id"], "first");
+    assert_eq!(display[3], json!({"role":"user", "content":STEERING}));
+    assert_eq!(display[5]["tool_call_id"], "verify");
+    assert_eq!(display[6]["content"], "Verified");
+    assert!(!display.to_string().contains("<summary>"));
+    let context = serde_json::to_value(&context_messages).unwrap();
+    assert_eq!(
+        context,
+        json!([
+            context[0].clone(),
+            {"role":"user", "content":STEERING},
+            {"role":"assistant", "content":"", "tool_calls":[
+                {"id":"verify", "name":"calculator", "arguments":{"operation":"add","left":2.0,"right":3.0}}
+            ]},
+            {"role":"tool", "tool_call_id":"verify", "content":"5.0"},
+            {"role":"assistant", "content":"Verified"}
+        ])
+    );
+    assert!(
+        context[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("<summary>\nThe two tools")
+    );
+    assert_eq!(
+        host.database().model_context(&session).unwrap().messages,
+        context_messages
+    );
+    host.submit(&session, "Next question")
+        .unwrap()
+        .join()
+        .unwrap();
+    let requests = server.requests();
+    assert_eq!(requests.len(), 5);
+    let prompt = messages(&requests[1])[1]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(prompt.contains(&evidence) && prompt.contains("[Tool result]: 5.0"));
+    assert!(!prompt.contains(STEERING));
+    let continued = messages(&requests[2]);
+    assert_eq!(continued.len(), 2);
+    assert!(
+        continued[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("<summary>\nThe two tools")
+    );
+    assert_eq!(continued[1], display[3]);
+    for request in &requests[2..] {
+        assert!(!request.body["messages"].to_string().contains(&evidence));
+    }
+    assert_eq!(requests[3].body["messages"][3]["tool_call_id"], "verify");
+    let next_turn = requests[4].body["messages"].as_array().unwrap();
+    assert_eq!(next_turn[4]["role"], "assistant");
+    assert_eq!(
+        next_turn[4]["content"],
+        json!([{"type":"text","text":"Verified"}])
+    );
+    assert_eq!(
+        next_turn[5],
+        json!({"role":"user","content":"Next question"})
+    );
+    host.close().unwrap();
+}
+
+#[test]
+fn failed_summary_keeps_tool_results_and_bills_the_attempt_without_a_retry() {
+    let mut failure = Reply::json(json!({"error":{"message":"summary unavailable"}}));
+    failure.status = 503;
+    let server = Server::start(vec![
+        tool_reply_with_usage(
+            json!([call(
+                "first",
+                "calculator",
+                json!({"operation":"add","left":2.0,"right":3.0})
+            )]),
+            false,
+            64,
+        ),
+        failure,
+        Reply::text("Used the original result"),
+    ]);
+    let (output, _) = memory_with_portals(
+        configured_agent(calculator_tools()),
+        inputs(&server),
+        [(
+            "compaction".into(),
+            json!({"context_window":64,"reserve_tokens":0,"keep_recent_tokens":0}).into(),
+        )]
+        .into(),
+    );
+    assert_eq!(output["status"], "succeeded");
+    assert!(output.get("replace_context").is_none());
+    assert_eq!(output["append"]["messages"], output["messages"]);
+    let usages = output["append"]["usages"].as_array().unwrap();
+    assert_eq!(usages.len(), 3);
+    assert_eq!(usages[1]["attribution"]["purpose"], "compaction");
+    assert!(usages[1]["error"].is_string());
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[2].body["messages"][2],
+        json!({"role":"tool", "tool_call_id":"first", "content":"5.0"})
+    );
+}
+
+#[test]
+fn an_oversized_tool_batch_fails_with_its_evidence_and_no_continuation() {
+    let content = "r".repeat(384);
+    let tools = BTreeMap::from([("read".into(), literal_tool_result(&content))]);
+    let server = Server::start(vec![tool_reply(
+        json!([call("a", "read", json!({})), call("b", "read", json!({}))]),
+        false,
+    )]);
+    let (output, recording) = memory_with_portals(
+        configured_agent(tools),
+        inputs(&server),
+        [(
+            "compaction".into(),
+            json!({"context_window":192,"reserve_tokens":32,"keep_recent_tokens":0}).into(),
+        )]
+        .into(),
+    );
+    let result = &output["append"];
+    assert_eq!(result["status"], "failed");
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("Latest tool-call batch")
+    );
+    assert!(output.get("replace_context").is_none());
+    assert_eq!(result["usages"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        result["usages"][0]["attribution"]["purpose"],
+        "conversation"
+    );
+    assert_eq!(
+        result["messages"],
+        json!([
+            {"role":"assistant", "content":"", "tool_calls":[
+                {"id":"a", "name":"read", "arguments":{}}, {"id":"b", "name":"read", "arguments":{}}
+            ]},
+            {"role":"tool", "tool_call_id":"a", "content":content},
+            {"role":"tool", "tool_call_id":"b", "content":content}
+        ])
+    );
+    assert_eq!(server.requests().len(), 1);
+    let starts = |node: &str| {
+        recording
+            .iter()
+            .filter(|event| {
+                event.node.as_ref() == node && event.snapshot.outcome == SnapshotOutcome::Started
+            })
+            .count()
+    };
+    assert_eq!(starts("encode"), 2);
+    assert_eq!(starts("steering"), 0);
+}
+
+#[test]
+fn large_tool_results_continue_the_conversation_without_a_compaction_policy() {
+    let tool = literal_tool_result(&"t".repeat(600 * 1024));
+    let definition = configured_agent(BTreeMap::from([("large".into(), tool)]));
+    for portals in [
+        Default::default(),
+        [("compaction".into(), Value::Null.into())].into(),
+    ] {
+        let server = Server::start(vec![
+            tool_reply(json!([call("large-result", "large", json!({}))]), false),
+            Reply::text("Large result received"),
+        ]);
+        let (output, _) = memory_with_portals(definition.clone(), inputs(&server), portals);
+        assert_success(&output, "Large result received", 2);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[1].body["messages"][2]["content"]
+                .as_str()
+                .map(str::len),
+            Some(600 * 1024)
+        );
+    }
 }
 
 #[test]
@@ -1014,18 +1344,16 @@ fn secret_tool_results_reach_the_model_but_not_agent_snapshots_or_catalog() {
     );
     assert_eq!(output["messages"][1]["content"], SECRET);
     assert_eq!(
-        recording.current().node(&[], "agent").unwrap().outputs["messages"].as_str(),
+        root_agent_snapshot(&recording).outputs["messages"].as_str(),
         Some("[REDACTED]")
     );
-    let history = recording.history();
     assert!(
-        history
+        recording
             .iter()
             .any(|entry| entry.node.as_ref() == "dispatch")
     );
-    for entry in history {
-        let snapshot = entry.snapshot.node(&entry.scope, &entry.node).unwrap();
-        let serialized = serde_json::to_string(snapshot).unwrap();
+    for entry in recording {
+        let serialized = serde_json::to_string(&entry.snapshot).unwrap();
         assert!(!serialized.contains(SECRET), "{}: {serialized}", entry.node);
     }
 }
@@ -1049,7 +1377,6 @@ fn malformed_provider_calls_fail_without_tool_dispatch_or_retry() {
         assert_eq!(server.requests().len(), 1);
         assert!(
             recording
-                .history()
                 .iter()
                 .all(|entry| entry.node.as_ref() != "calculate")
         );

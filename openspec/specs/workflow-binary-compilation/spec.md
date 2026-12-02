@@ -1035,6 +1035,13 @@ Raw stderr SHALL remain available. The supervisor MUST check transport failures 
 - **THEN** the launched runner pulls them exactly once before provider construction, preserving sensitivity and enforcing the standard input budget and schema
 - **AND** mixing the grant with CLI business inputs fails before reading an argument file or executing a node
 
+#### Scenario: Install hosted portals without adding startup arguments
+
+- **WHEN** a runner with manifest `2026-12-02` pulls startup inputs for a graph with a portal-reading descendant
+- **THEN** the authenticated host MAY supply a separate `portals` envelope in the same reply, preserving private paths and sharing the argument size budget
+- **AND** the runner installs those values on the invocation context, not in the input schema, manifest, CLI arguments, or launch environment
+- **AND** a host launching a `2026-11-28` runner omits this envelope
+
 #### Scenario: Consume live output without per-record round trips
 
 - **WHEN** a host grants business output and the runner produces an increment before the final result

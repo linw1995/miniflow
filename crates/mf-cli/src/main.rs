@@ -41,7 +41,7 @@ enum Command {
     Compile(CompileOptions),
     /// List linked built-in Flows, or inspect one without executing it.
     Flows {
-        /// Qualified built-in Flow name, such as mfn-llm.agent.
+        /// Qualified built-in Flow name, such as mf-chat.agent.
         name: Option<String>,
     },
     /// Run a workflow executable.
@@ -761,13 +761,13 @@ mod tests {
             panic!("expected flows")
         };
         assert!(name.is_none());
-        let Command::Flows { name } = Cli::try_parse_from(["mf", "flows", "mfn-llm.agent"])
+        let Command::Flows { name } = Cli::try_parse_from(["mf", "flows", "mf-chat.agent"])
             .unwrap()
             .command
         else {
             panic!("expected flows")
         };
-        assert_eq!(name.as_deref(), Some("mfn-llm.agent"));
+        assert_eq!(name.as_deref(), Some("mf-chat.agent"));
         assert!(Cli::try_parse_from(["mf", "flows", "one", "two"]).is_err());
     }
 

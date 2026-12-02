@@ -3,7 +3,7 @@
 use mf_runtime::{
     Outputs, StreamCancellation, WorkflowArguments,
     callback::*,
-    callback_rpc::{Grant, HostSession, IoGrant, connect, serve_session},
+    callback_rpc::{Grant, HostSession, HostedInputs, IoGrant, connect, serve_session},
 };
 use serde_json::{Value, json};
 use std::{
@@ -75,13 +75,16 @@ fn hosted_events_and_pulled_inputs_do_not_consume_callback_ids() {
             HostCallback::new(|args, _| Ok(args.0.clone().into())),
         )]
         .into(),
-        inputs: Some(WorkflowArguments(
-            [(
-                "params.token".into(),
-                mf_runtime::ValueRef::from("token").into_secret(),
-            )]
+        inputs: Some(
+            WorkflowArguments(
+                [(
+                    "params.token".into(),
+                    mf_runtime::ValueRef::from("token").into_secret(),
+                )]
+                .into(),
+            )
             .into(),
-        )),
+        ),
         output: Some(Box::new(move |record: NodeValues, _| {
             tx.send(record).unwrap();
             Ok(())
@@ -125,23 +128,76 @@ fn hosted_events_and_pulled_inputs_do_not_consume_callback_ids() {
 }
 
 #[test]
+fn hosted_portals_preserve_private_values_outside_the_argument_namespace() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = dir.path().join("rpc");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let policy = mf_runtime::ValueRef::object([(
+        "token".into(),
+        mf_runtime::ValueRef::from("private").into_secret(),
+    )]);
+    let host = HostSession {
+        inputs: Some(HostedInputs {
+            arguments: WorkflowArguments([("policy".into(), "argument".into())].into()),
+            portals: [("policy".into(), policy)].into(),
+        }),
+        ..Default::default()
+    };
+    let server = thread::spawn(move || {
+        serve_session(listener.accept().unwrap().0, host, &Default::default())
+    });
+    let mut client = connect(
+        Grant {
+            parent: std::process::id(),
+            socket,
+            bindings: vec![],
+            io: IoGrant {
+                inputs: true,
+                ..Default::default()
+            },
+        },
+        &Default::default(),
+        &StreamCancellation::default(),
+    )
+    .unwrap();
+    let startup = client.take_inputs().unwrap().unwrap();
+    assert_eq!(startup.arguments.0["policy"].as_str(), Some("argument"));
+    let token = &startup.portals["policy"]["token"];
+    assert_eq!(token.as_str(), Some("private"));
+    assert!(token.is_secret());
+    assert!(client.take_inputs().unwrap().is_none());
+    client.finish().unwrap();
+    server.join().unwrap().unwrap();
+}
+
+#[test]
 fn preauthenticated_sessions_also_reject_oversized_startup_inputs() {
     let (server, peer) = UnixStream::pair().unwrap();
     drop(peer);
     let session = HostSession {
-        inputs: Some(WorkflowArguments(
-            [(
-                "key".into(),
-                "x".repeat(mf_runtime::MAX_WORKFLOW_INPUT_BYTES).into(),
-            )]
+        inputs: Some(
+            WorkflowArguments(
+                [(
+                    "key".into(),
+                    "x".repeat(mf_runtime::MAX_WORKFLOW_INPUT_BYTES).into(),
+                )]
+                .into(),
+            )
             .into(),
-        )),
+        ),
         ..Default::default()
     };
     assert!(matches!(
         serve_session(server, session, &Default::default()),
         Err(CallbackError::Inputs { .. })
     ));
+}
+
+fn finish_rejected_request(peer: &UnixStream) {
+    // The host can reject the frame and close before the peer half-closes on Darwin.
+    if let Err(error) = peer.shutdown(Shutdown::Write) {
+        assert_eq!(error.kind(), std::io::ErrorKind::NotConnected, "{error}");
+    }
 }
 
 #[test]
@@ -208,7 +264,7 @@ fn ungranted_or_incomplete_io_fails_without_replaying_any_event() {
         for line in lines {
             writeln!(peer, "{line}").unwrap();
         }
-        peer.shutdown(Shutdown::Write).unwrap();
+        finish_rejected_request(&peer);
         let error = worker.join().unwrap().unwrap_err();
         assert!(error.to_string().contains(diagnostic), "{error}");
     }
@@ -340,7 +396,7 @@ fn malformed_partials_unknown_bindings_and_reused_ids_do_not_dispatch() {
             )
         });
         peer.write_all(input.as_bytes()).unwrap();
-        peer.shutdown(Shutdown::Write).unwrap();
+        finish_rejected_request(&peer);
         let error = worker.join().unwrap().unwrap_err();
         assert!(error.to_string().contains(expected), "{error}");
     }

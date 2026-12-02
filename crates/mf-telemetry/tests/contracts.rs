@@ -1291,6 +1291,26 @@ fn observation_sources_capture_the_active_trace_identity() {
 }
 
 #[test]
+fn remote_delivery_uses_the_captured_collector_and_preserves_source_facts() {
+    use mf_telemetry::events::{self, EventCollector, EventRecord};
+    use std::sync::mpsc;
+    let (send, received) = mpsc::channel();
+    let collector = {
+        let _scope = events::collect(move |event| send.send(event.clone()).unwrap());
+        EventCollector::current().unwrap()
+    };
+    let remote = EventRecord::now("fixture.remote", json!({"call_id":"remote"})).unwrap();
+    let original = remote.clone();
+    std::thread::spawn(move || {
+        assert!(EventCollector::current().is_none());
+        collector.observe(&remote);
+    })
+    .join()
+    .unwrap();
+    assert_eq!(received.into_iter().collect::<Vec<_>>(), [original]);
+}
+
+#[test]
 fn nested_event_collectors_forward_to_outer_collectors() {
     use mf_telemetry::events;
     use std::sync::{Arc, Mutex};

@@ -182,6 +182,7 @@ pub struct StreamOptions {
     pub observation: Option<StreamObservation>,
     pub snapshots: Option<crate::SnapshotRecorder>,
     pub arguments: crate::WorkflowArguments,
+    pub portals: crate::NodeValues,
     pub cancellation: crate::StreamCancellation,
     pub stdin: Option<crate::TextInput>,
 }
@@ -192,6 +193,7 @@ impl Default for StreamOptions {
             observation: None,
             snapshots: None,
             arguments: crate::WorkflowArguments::default(),
+            portals: Default::default(),
             cancellation: Default::default(),
             stdin: None,
         }
@@ -796,11 +798,12 @@ impl PreparedStream {
 
     pub fn start_with_runtime_options(
         self,
-        options: StreamOptions,
+        mut options: StreamOptions,
         runtime_options: crate::RuntimeOptions,
     ) -> Result<StreamInstance, StreamError> {
         let observation = options.observation.clone();
         let mut context = ExecutionContext::default();
+        context.set_portals(std::mem::take(&mut options.portals));
         context.set_cancellation(options.cancellation.clone());
         context.configure_worker_limit(runtime_options.max_parallel_domains);
         let result = self.start_inner(options, runtime_options, context, false);
@@ -1000,6 +1003,10 @@ impl PreparedStream {
 }
 
 impl StreamInstance {
+    pub fn is_finished(&self) -> bool {
+        self.shared.state.lock().unwrap().done
+    }
+
     pub fn cancellation(&self) -> crate::StreamCancellation {
         self.shared.cancellation.clone()
     }

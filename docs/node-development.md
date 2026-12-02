@@ -22,8 +22,9 @@ tool calls in its current assistant message and its `tool_calls` output. The req
 output is the generated zero-or-one-message addition: it is empty for captured failures without a
 message, never an input echo or placeholder. Agent composition accumulates these additions and
 ordered tool results, including the terminal assistant, without conflating them with request history.
-The reusable `mfn-llm.agent` consumes complete `params.messages` and exports only its generated
-assistant/tool additions. `mf-chat` uses these shared values for independent display and model-context
+The reusable `mf-chat.agent` consumes complete `params.messages` and exports its generated
+assistant/tool additions as `append`, or `replace_context` with a compacted working list and the same
+display additions. `mf-chat` uses these shared values for independent display and model-context
 views; it does not define another message schema or infer records from internal model nodes.
 Explicit results follow `messages`
 in the provider request and must match pending assistant call IDs. Flows own history and persistence.
@@ -87,8 +88,10 @@ it to that factory, which constructs the complete Loop executor. A Flow using Lo
 engine kinds. Version `2026-11-13` adds a definition-level `variables` field for invocation-local
 state in finite callable Flows. The compiler injects the reserved `%root` source for it, so authors
 never write a declaration node. `workflow.assign` is the reserved engine kind that writes that state;
-the generic assignment also works inside Loop bodies. Reserved kinds and the `%root` source name
-cannot be registered or authored by plugins. Ordinary nodes inside a Loop body also require their
+the generic assignment also works inside Loop bodies. Version `2026-12-02` adds a definition-level
+`portals` field for read-only values supplied by the host; the compiler injects the reserved `%portal`
+source for it, and nested calls inherit the caller's values. Reserved kinds and the `%root` and
+`%portal` source names cannot be registered or authored by plugins. Ordinary nodes inside a Loop body also require their
 packages in `dependencies`.
 
 ## Registration contract

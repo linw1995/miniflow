@@ -108,6 +108,84 @@ pub fn prepared_root_source(id: &str, types: &BTreeMap<String, ValueType>) -> Fl
     prepared_source(id, types, true)
 }
 
+/// Publishes the call-scoped portals installed by the host or an ancestor Flow.
+///
+/// A portal with no supplied value falls back to its declared default, or skips
+/// its output so a required reader fails explicitly.
+pub fn prepared_portal_source(
+    id: &str,
+    types: &BTreeMap<String, ValueType>,
+    defaults: &BTreeMap<String, serde_json::Value>,
+) -> FlowNode {
+    FlowNode::new(
+        id,
+        crate::PreparedNode::new(
+            PortalSourceNode {
+                types: types.clone(),
+                defaults: defaults.clone(),
+            },
+            NodeMetadata::default(),
+        )
+        .expect("portal source metadata has no port declarations"),
+    )
+}
+
+struct PortalSourceNode {
+    types: BTreeMap<String, ValueType>,
+    defaults: BTreeMap<String, serde_json::Value>,
+}
+
+impl NodePortContract for PortalSourceNode {
+    fn ports(&self) -> NodePorts {
+        NodePorts {
+            inputs: Vec::new(),
+            outputs: self
+                .types
+                .iter()
+                .map(|(name, value_type)| {
+                    PortSpec::owned(name, value_type.clone(), self.defaults.contains_key(name))
+                })
+                .collect(),
+        }
+    }
+}
+
+impl TaskNode for PortalSourceNode {
+    fn supports_success_dependencies(&self) -> bool {
+        false
+    }
+    fn execute(
+        &self,
+        _: Inputs,
+        ctx: &mut ExecutionContext,
+    ) -> Result<NodeResult, NodeExecutionError> {
+        let installed = ctx.portals();
+        let mut outputs = Outputs::new();
+        let mut skipped = std::collections::BTreeSet::new();
+        for (name, value_type) in &self.types {
+            let value = installed
+                .get(name)
+                .cloned()
+                .or_else(|| self.defaults.get(name).cloned().map(crate::ValueRef::from));
+            let Some(value) = value else {
+                skipped.insert(name.clone());
+                continue;
+            };
+            value_type
+                .validate_shared(&value)
+                .context(crate::node::PortalTypeSnafu {
+                    portal: name.as_str(),
+                })?;
+            outputs.insert(name.clone(), value);
+        }
+        Ok(NodeResult {
+            outputs,
+            skipped,
+            ..Default::default()
+        })
+    }
+}
+
 fn prepared_source(id: &str, types: &BTreeMap<String, ValueType>, root: bool) -> FlowNode {
     FlowNode::new(
         id,

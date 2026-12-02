@@ -1,4 +1,4 @@
-//! Fixed, provider-owned Flows. Tools are native input values, not graph templates.
+//! Chat-owned Agent and tool Flows. Tools are native input values, not graph templates.
 
 use mf_runtime::{DefinitionParseError, WorkflowDefinition};
 
@@ -13,7 +13,7 @@ pub fn tool_uses_definition() -> Result<WorkflowDefinition, DefinitionParseError
     WorkflowDefinition::from_json(include_str!(concat!(env!("OUT_DIR"), "/tool-uses.json")))
 }
 
-/// Assemble a request, forwarding the initial prefix directly when no suffix exists yet.
+/// Join two message batches, forwarding the prefix unchanged when the suffix is empty.
 fn agent_request_definition() -> Result<WorkflowDefinition, DefinitionParseError> {
     WorkflowDefinition::from_json(include_str!(concat!(
         env!("OUT_DIR"),
@@ -65,42 +65,27 @@ mod tests {
             .iter()
             .find(|node| node.id.as_str() == "repeat")
             .unwrap();
+        assert_eq!(repeat.kind, mf_runtime::LOOP_KIND);
+        assert_eq!(
+            repeat.config["until"],
+            json!({"variable":"outcome","operator":"ne","value":"continue"})
+        );
         assert!(repeat.config.get("max_iterations").is_none());
         let loop_inputs = repeat.config["inputs"].as_object().unwrap();
-        assert_eq!(loop_inputs.len(), 7);
-        assert_eq!(loop_inputs["prefix"], json!({"list":"object"}));
+        assert!(!loop_inputs.contains_key("context"));
         assert_eq!(loop_inputs["tools"], json!({"map":"flow"}));
         assert_eq!(loop_inputs["tool_properties"], json!({"map":"object"}));
-        let variables = repeat.config["variables"].as_array().unwrap();
-        assert_eq!(variables.len(), 5);
-        assert!(
-            variables
-                .iter()
-                .all(|variable| variable["name"] != "messages")
-        );
-        assert!(
-            variables.iter().any(|variable| {
-                variable["name"] == "usages" && variable["initial"] == json!([])
-            })
-        );
         let body: WorkflowDefinition =
             serde_json::from_value(repeat.config["body"].clone()).unwrap();
-        for node_id in ["append_assistant", "append_tool_results"] {
-            let node = body
-                .nodes
-                .iter()
-                .find(|node| node.id.as_str() == node_id)
-                .unwrap();
-            assert!(node.config["code"].get("messages").is_none(), "{node_id}");
-            assert!(node.config["inputs"].get("messages").is_none(), "{node_id}");
-            assert!(
-                node.config["inputs"].get("assistant").is_none(),
-                "{node_id}"
-            );
-        }
-        assert!(body.edges.iter().all(|edge| {
-            !(edge.from_node.as_str() == "request" && edge.to_node.as_str() == "append_assistant")
-        }));
+        assert_eq!(
+            body.flows["compact"],
+            serde_json::from_value(json!({"builtin":"mf-chat.chat-compact"})).unwrap()
+        );
+        let sites = body
+            .nodes
+            .iter()
+            .filter_map(|node| node.config["flow"].as_str()?.strip_prefix("callback:"));
+        assert_eq!(sites.collect::<Vec<_>>(), ["steering"]);
         let serialized = serde_json::to_string(&definition).unwrap();
         for synthetic in [
             "flow_0",
@@ -111,7 +96,14 @@ mod tests {
         ] {
             assert!(!serialized.contains(synthetic), "{synthetic}");
         }
-        assert_eq!(definition.outputs.len(), 8);
+        for alternative in ["append", "replace_context"] {
+            assert!(
+                definition
+                    .outputs
+                    .iter()
+                    .any(|port| port.name == alternative && port.optional)
+            );
+        }
         assert!(
             definition
                 .outputs
@@ -120,12 +112,6 @@ mod tests {
                     && output.node.as_str() == "repeat"
                     && output.port == "tool_output"
                     && output.optional)
-        );
-        assert!(
-            definition
-                .nodes
-                .iter()
-                .any(|node| node.kind == mf_runtime::LOOP_KIND)
         );
     }
 
@@ -162,33 +148,7 @@ mod tests {
     }
 
     #[test]
-    fn definitions_bind_workspace_dependency_versions() {
-        let expected = format!("={}", env!("CARGO_PKG_VERSION"));
-        for definition in [
-            tool_catalog_definition().unwrap(),
-            tool_uses_definition().unwrap(),
-            agent_request_definition().unwrap(),
-            agent_turn_definition().unwrap(),
-            agent_definition().unwrap(),
-        ] {
-            assert!(!definition.dependencies.is_empty());
-            for dependency in definition.dependencies.values() {
-                assert_eq!(dependency.version.as_deref(), Some(expected.as_str()));
-            }
-        }
-        for source in [
-            include_str!("../workflows/tool-catalog.json"),
-            include_str!("../workflows/tool-uses.json"),
-            include_str!("../workflows/agent-request.json"),
-            include_str!("../workflows/agent-turn.json"),
-            include_str!("../workflows/agent.json"),
-        ] {
-            assert!(!source.contains("=0.1.0"));
-        }
-    }
-
-    #[test]
-    fn provider_agent_turn_keeps_its_streaming_answer() {
+    fn agent_turn_keeps_its_streaming_answer() {
         let turn = agent_turn_definition().unwrap();
         assert!(
             turn.outputs

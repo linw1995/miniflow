@@ -661,78 +661,33 @@ enum Action {
     Quit,
 }
 
-fn compaction_tokens_before(messages: &[mf_chat::ChatMessage]) -> Option<u64> {
-    messages.iter().find_map(|message| {
-        let mf_chat::ChatMessage::User {
-            metadata: Some(metadata),
-            ..
-        } = message
-        else {
-            return None;
-        };
-        metadata.get("compaction")?.get("tokens_before")?.as_u64()
-    })
-}
-
-/// Returns `Some(true)` if all compaction calls succeeded, `Some(false)` if any failed,
-/// or `None` if no compaction call was reported.
-fn compaction_call_outcome(usages: &[mf_chat::CallUsage]) -> Option<bool> {
-    let mut saw_compaction = false;
-    let mut failed = false;
-    for usage in usages {
-        if usage
-            .attribution
-            .as_ref()
-            .and_then(|attribution| attribution.purpose.as_deref())
-            == Some("compaction")
-        {
-            saw_compaction = true;
-            if usage.error.is_some() {
-                failed = true;
-            }
+fn compaction_label(status: display::CompactionStatus) -> String {
+    match status {
+        display::CompactionStatus::Checkpoint {
+            tokens_before: Some(tokens),
+        } => {
+            format!(
+                "context compacted from {} tokens",
+                format_token_count(tokens)
+            )
         }
-    }
-    saw_compaction.then_some(!failed)
-}
-
-fn compacted_label(tokens_before: Option<u64>) -> String {
-    match tokens_before {
-        Some(tokens) => format!(
-            "[context compacted from {} tokens]",
-            format_token_count(tokens)
-        ),
-        None => "[context compacted]".into(),
+        display::CompactionStatus::Checkpoint {
+            tokens_before: None,
+        } => "context compacted".into(),
+        display::CompactionStatus::Attempted => "compaction attempted; no checkpoint saved".into(),
+        display::CompactionStatus::Failed => "compaction failed".into(),
     }
 }
 
 fn committed_notice(result: &mf_chat::ConversationResult) -> String {
     if result.status == "failed" {
-        return "Failed result saved; model context unchanged".into();
-    }
-    match &result.update {
-        mf_chat::MessageUpdate::ReplaceContext {
-            context_messages, ..
-        } => {
-            let tokens_before = compaction_tokens_before(context_messages);
-            if tokens_before.is_some() || compaction_call_outcome(&result.usages).is_some() {
-                match tokens_before {
-                    Some(tokens) => format!(
-                        "Saved; context compacted from {} tokens",
-                        format_token_count(tokens)
-                    ),
-                    None => "Saved; context compacted".into(),
-                }
-            } else {
-                "Saved; model context replaced".into()
-            }
-        }
-        mf_chat::MessageUpdate::Append { .. } => {
-            if compaction_call_outcome(&result.usages) == Some(false) {
-                "Saved; compaction failed".into()
-            } else {
-                "Saved".into()
-            }
-        }
+        "Failed result saved; model context unchanged".into()
+    } else if let Some(status) = result.compaction_status() {
+        format!("Saved; {}", compaction_label(status))
+    } else if matches!(result.update, mf_chat::MessageUpdate::ReplaceContext { .. }) {
+        "Saved; model context replaced".into()
+    } else {
+        "Saved".into()
     }
 }
 
@@ -753,24 +708,19 @@ impl PresentedResult {
                 }
                 .into(),
             )
-        } else if let mf_chat::MessageUpdate::ReplaceContext {
-            context_messages, ..
-        } = &result.update
-        {
-            if !saved {
-                Some("[not saved] Model context replacement pending".into())
-            } else {
-                let tokens_before = compaction_tokens_before(context_messages);
-                if tokens_before.is_some() || compaction_call_outcome(&result.usages).is_some() {
-                    Some(compacted_label(tokens_before))
-                } else {
-                    Some("[model context replaced]".into())
-                }
-            }
         } else if !saved {
-            Some("[not saved] Model context update pending".into())
-        } else if compaction_call_outcome(&result.usages) == Some(false) {
-            Some("[compaction failed; model context unchanged]".into())
+            Some(
+                if matches!(result.update, mf_chat::MessageUpdate::ReplaceContext { .. }) {
+                    "[not saved] Model context replacement pending"
+                } else {
+                    "[not saved] Model context update pending"
+                }
+                .into(),
+            )
+        } else if let Some(status) = result.compaction_status() {
+            Some(format!("[{}]", compaction_label(status)))
+        } else if matches!(result.update, mf_chat::MessageUpdate::ReplaceContext { .. }) {
+            Some("[model context replaced]".into())
         } else {
             None
         }
@@ -918,7 +868,7 @@ struct ChatView {
     active: Option<ActivePrompt>,
     /// Whether that turn is still executing, separate from what is presented.
     running: bool,
-    host_compacting: bool,
+    compacting: bool,
     retained: bool,
     reply: Option<PresentedResult>,
     preview: LivePreview,
@@ -1016,7 +966,7 @@ impl ChatView {
             pending: None,
             active: None,
             running: false,
-            host_compacting: false,
+            compacting: false,
             retained: false,
             reply: None,
             preview: LivePreview::default(),
@@ -1074,7 +1024,7 @@ impl ChatView {
         self.page = None;
         self.active = None;
         self.running = false;
-        self.host_compacting = false;
+        self.compacting = false;
         self.preview = LivePreview::default();
         self.expanded_tools.clear();
         self.focused_tool = None;
@@ -1202,7 +1152,7 @@ impl ChatView {
                     placement,
                 });
                 self.running = true;
-                self.host_compacting = false;
+                self.compacting = false;
                 self.observation = None;
                 self.retained = false;
                 self.outcome.clear();
@@ -1229,7 +1179,7 @@ impl ChatView {
                         .as_ref()
                         .is_some_and(|current| current.invocation == invocation)
                 {
-                    self.host_compacting = active;
+                    self.compacting = active;
                 }
             }
             ChatEvent::NextTurnClaimed { invocation, .. } => {
@@ -1283,7 +1233,7 @@ impl ChatView {
                         .retain(|key| !key.starts_with(&canonical) && !key.starts_with(&anonymous));
                 }
                 self.running = false;
-                self.host_compacting = false;
+                self.compacting = false;
                 let handing_off = matches!(self.pending, Some(Admission::Queued(_)));
                 if !handing_off {
                     self.pending = None;
@@ -1750,12 +1700,7 @@ impl ChatView {
     }
 
     fn is_compacting(&self) -> bool {
-        self.running
-            && (self.host_compacting
-                || self
-                    .observation
-                    .as_ref()
-                    .is_some_and(|run| run.reader.call_events().has_active_purpose("compaction")))
+        self.running && self.compacting
     }
 
     fn shows_previews(&self) -> bool {
@@ -2262,14 +2207,12 @@ impl ChatView {
                     Style::default().fg(Color::Yellow),
                 ));
             } else if state == "succeeded"
-                && let Some(outcome) = slice.usages.and_then(compaction_call_outcome)
+                && let Some(status) = slice.compaction
             {
-                let label = if outcome {
-                    "[context compacted]"
-                } else {
-                    "[compaction failed; model context unchanged]"
-                };
-                metadata.push(Line::styled(label, Style::default().fg(Color::Yellow)));
+                metadata.push(Line::styled(
+                    format!("[{}]", compaction_label(status)),
+                    Style::default().fg(Color::Yellow),
+                ));
             }
             metadata.push(Line::default());
             transcript.plain(format!("turn:{turn}:saved:metadata"), metadata);
@@ -5134,6 +5077,27 @@ mod tests {
     }
 
     #[test]
+    fn appended_summary_usage_does_not_announce_a_saved_checkpoint() {
+        let mut result = mf_chat::ConversationResult::assistant("Answer");
+        result.usages = serde_json::from_value(serde_json::json!([{
+            "call_id": "summary", "model": "fixture", "attribution": {"purpose":"compaction"}
+        }]))
+        .unwrap();
+        assert_eq!(
+            committed_notice(&result),
+            "Saved; compaction attempted; no checkpoint saved"
+        );
+        assert_eq!(
+            PresentedResult::status(&result, true).as_deref(),
+            Some("[compaction attempted; no checkpoint saved]")
+        );
+        assert_eq!(
+            PresentedResult::status(&result, false).as_deref(),
+            Some("[not saved] Model context update pending")
+        );
+    }
+
+    #[test]
     fn live_compacting_status_renders_for_host_and_clears_after_settlement() {
         let root = tempfile::tempdir().unwrap();
         let launch = super::super::tests::launch(root.path());
@@ -5270,7 +5234,10 @@ mod tests {
             &controller,
         );
         let loaded = render(&view, 100, 30);
-        assert!(loaded.contains("[context compacted]"), "{loaded}");
+        assert!(
+            loaded.contains("[context compacted from 12.4k tokens]"),
+            "{loaded}"
+        );
         controller.close().unwrap();
     }
 
@@ -5325,10 +5292,7 @@ mod tests {
             &controller,
         );
         let screen = render(&view, 100, 30);
-        assert!(
-            screen.contains("[compaction failed; model context unchanged]"),
-            "{screen}"
-        );
+        assert!(screen.contains("[compaction failed]"), "{screen}");
         assert!(screen.contains("Saved; compaction failed"), "{screen}");
 
         // Turn 2: custom compaction without metadata.compaction.tokens_before still reports compacted.
@@ -5402,10 +5366,7 @@ mod tests {
             &controller,
         );
         let loaded = render(&view, 100, 40);
-        assert!(
-            loaded.contains("[compaction failed; model context unchanged]"),
-            "{loaded}"
-        );
+        assert!(loaded.contains("[compaction failed]"), "{loaded}");
         assert!(loaded.contains("[context compacted]"), "{loaded}");
         controller.close().unwrap();
     }

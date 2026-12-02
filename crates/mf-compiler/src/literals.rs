@@ -261,8 +261,28 @@ pub fn root_scope(root: &mf_runtime::RootScopeRelations) -> TokenStream {
     })
 }
 
+pub fn portal_defaults(
+    defaults: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> TokenStream {
+    let entries = defaults.iter().map(|(name, value)| {
+        let value = json(value);
+        quote!((#name.into(), #value))
+    });
+    quote!(std::collections::BTreeMap::from([#(#entries),*]))
+}
+
+pub fn portal_scope(portals: &mf_runtime::PortalScopeRelations) -> TokenStream {
+    let input = portals.input.as_str();
+    let values = value_types(&portals.values);
+    let defaults = portal_defaults(&portals.defaults);
+    quote!(mf_runtime::PortalScopeRelations {
+        input: #input.into(), values: #values, defaults: #defaults,
+    })
+}
+
 pub fn relations(relations: &mf_runtime::GraphRelations) -> TokenStream {
     let root = option(relations.root.as_ref(), root_scope);
+    let portals = option(relations.portals.as_ref(), portal_scope);
     let scope = option(relations.scope.as_ref(), |scope| {
         let input = scope.input.as_str();
         let values = value_types(&scope.values);
@@ -297,7 +317,7 @@ pub fn relations(relations: &mf_runtime::GraphRelations) -> TokenStream {
     let key = option(relations.key.as_ref(), |name| quote!(#name.into()));
     let static_binding = relations.static_binding;
     quote!(mf_runtime::GraphRelations {
-        scope: #scope, root: #root,
+        scope: #scope, root: #root, portals: #portals,
         streams: std::collections::BTreeMap::from([#(#streams),*]),
         router_writes: std::collections::BTreeMap::from([#(#routers),*]),
         host: #host, key: #key, static_binding: #static_binding,

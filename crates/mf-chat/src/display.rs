@@ -13,12 +13,13 @@ pub use text::Text;
 use crate::{
     CallUsage, ChatDatabase, ChatError, ChatMessage, Invocation,
     error::*,
-    schema::{messages, turns},
+    schema::{context_revisions, messages, turns},
     session, storage,
 };
 use diesel::{connection::SimpleConnection, dsl::sql, prelude::*, sql_types};
 use snafu::{OptionExt, ResultExt, ensure};
 use std::{
+    collections::BTreeMap,
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -83,6 +84,63 @@ impl Message {
     }
 }
 
+/// Presentation facts, not a Flow output. A summary request alone does not prove that its
+/// result was accepted or that the turn published a replacement context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactionStatus {
+    Attempted,
+    Failed,
+    Checkpoint { tokens_before: Option<u64> },
+}
+
+impl CompactionStatus {
+    fn from_facts(
+        usages: &[CallUsage],
+        checkpoint: bool,
+        tokens_before: Option<u64>,
+    ) -> Option<Self> {
+        let mut attempted = false;
+        let mut failed = false;
+        for call in usages.iter().filter(|call| {
+            call.attribution.as_ref().and_then(|a| a.purpose.as_deref()) == Some("compaction")
+        }) {
+            attempted = true;
+            failed |= call.error.is_some();
+        }
+        if checkpoint && (tokens_before.is_some() || (attempted && !failed)) {
+            Some(Self::Checkpoint { tokens_before })
+        } else if failed {
+            Some(Self::Failed)
+        } else {
+            attempted.then_some(Self::Attempted)
+        }
+    }
+}
+
+impl crate::ConversationResult {
+    /// Classifies the proposed update. It is not a saved checkpoint until settlement commits.
+    pub fn compaction_status(&self) -> Option<CompactionStatus> {
+        let checkpoint = matches!(self.update, crate::MessageUpdate::ReplaceContext { .. })
+            && self.status == "succeeded";
+        let tokens_before = match &self.update {
+            crate::MessageUpdate::ReplaceContext {
+                context_messages, ..
+            } => context_messages.iter().find_map(|message| {
+                let ChatMessage::User {
+                    metadata: Some(metadata),
+                    ..
+                } = message
+                else {
+                    return None;
+                };
+                metadata.get("compaction")?.get("tokens_before")?.as_u64()
+            }),
+            _ => None,
+        };
+        CompactionStatus::from_facts(&self.usages, checkpoint, tokens_before)
+    }
+}
+
 #[derive(Debug)]
 pub struct Record {
     pub id: Arc<str>,
@@ -92,6 +150,8 @@ pub struct Record {
     pub turn_state: String,
     pub unfinished: Vec<Arc<PreviewSegment>>,
     pub usages: Option<Vec<CallUsage>>,
+    /// Turn-level fact, attached to the first visible record of that turn on the page.
+    pub compaction: Option<CompactionStatus>,
 }
 
 impl Record {
@@ -111,6 +171,7 @@ pub struct TurnSlice<'a> {
     pub state: &'a str,
     pub records: &'a [Record],
     pub usages: Option<&'a [CallUsage]>,
+    pub compaction: Option<CompactionStatus>,
     pub unfinished: &'a [Arc<PreviewSegment>],
 }
 
@@ -123,6 +184,7 @@ impl Page {
                 state: &first.turn_state,
                 records,
                 usages: first.usages.as_deref(),
+                compaction: first.compaction,
                 unfinished: &records.last().unwrap().unfinished,
             }
         })
@@ -287,11 +349,38 @@ impl Header {
             sequence: self.sequence,
             unfinished: Vec::new(),
             usages: None,
+            compaction: None,
             turn_id: self.turn_id,
             turn_state: self.state,
             message,
         })
     }
+}
+
+fn page_checkpoints(
+    conn: &mut SqliteConnection,
+    session: &str,
+    turn_ids: &[&str],
+) -> Result<BTreeMap<String, Option<u64>>, ChatError> {
+    // Project only the optional counter for actual replacement revisions, not entire snapshots.
+    let tokens_before = sql::<sql_types::Nullable<sql_types::BigInt>>(
+        "(SELECT value ->> '$.metadata.compaction.tokens_before' FROM json_each(context_revisions.snapshot)
+          WHERE value ->> '$.role' = 'user' AND json_type(value, '$.metadata.compaction.tokens_before') = 'integer'
+          AND value ->> '$.metadata.compaction.tokens_before' >= 0 LIMIT 1)",
+    );
+    let rows = context_revisions::table
+        .filter(context_revisions::session_id.eq(session))
+        .filter(context_revisions::turn_id.eq_any(turn_ids))
+        .filter(context_revisions::operation.eq("checkpoint"))
+        .select((context_revisions::turn_id.assume_not_null(), tokens_before))
+        .load::<(String, Option<i64>)>(conn)
+        .context(DatabaseSnafu {
+            operation: "read display checkpoint markers",
+        })?;
+    Ok(rows
+        .into_iter()
+        .map(|(turn, tokens)| (turn, tokens.and_then(|n| u64::try_from(n).ok())))
+        .collect())
 }
 
 impl ChatDatabase {
@@ -315,14 +404,21 @@ impl ChatDatabase {
                 },
                 &reader,
             )?;
-            let mut usages = session::page_usages(
-                conn,
-                id,
-                messages.iter().map(|r| r.turn_id.as_str()).collect(),
-            )?;
+            let turn_ids: Vec<_> = messages
+                .chunk_by(Record::same_turn)
+                .map(|records| records[0].turn_id.as_str())
+                .collect();
+            let mut checkpoints = page_checkpoints(conn, id, &turn_ids)?;
+            let mut usages = session::page_usages(conn, id, turn_ids)?;
             for records in messages.chunk_by_mut(Record::same_turn) {
                 let first = &mut records[0];
                 first.usages = usages.remove(&first.turn_id);
+                let checkpoint = checkpoints.remove(&first.turn_id);
+                first.compaction = CompactionStatus::from_facts(
+                    first.usages.as_deref().unwrap_or_default(),
+                    checkpoint.is_some(),
+                    checkpoint.flatten(),
+                );
                 let tail = records.last_mut().expect("nonempty turn group");
                 if matches!(
                     tail.turn_state.as_str(),

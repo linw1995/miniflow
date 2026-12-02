@@ -41,6 +41,7 @@ pub fn definition(count: usize, payload: usize) -> WorkflowDefinition {
         execution: None,
         flows: Default::default(),
         variables: Vec::new(),
+        portals: Vec::new(),
         dependencies: BTreeMap::new(),
         nodes,
         edges,

@@ -193,6 +193,15 @@ fn tool_call(id: &str, name: &str, arguments: serde_json::Value) -> Reply {
     reply
 }
 
+fn with_prompt_tokens(mut reply: Reply, tokens: u64) -> Reply {
+    let usage = |prompt: u64| {
+        serde_json::json!({"prompt_tokens":prompt, "completion_tokens":1, "total_tokens":prompt + 1}).to_string()
+    };
+    assert!(reply.body.contains(&usage(2)));
+    reply.body = reply.body.replace(&usage(2), &usage(tokens));
+    reply
+}
+
 fn next_completion(
     controller: &mf_tui::chat::ChatController,
 ) -> mf_chat::contract::ReconciledCompletion {
@@ -225,6 +234,74 @@ fn next_completion(
             _ => thread::sleep(Duration::from_millis(10)),
         }
     }
+}
+
+#[test]
+fn compiled_agent_reads_its_discovered_tool_round_budget_without_a_context_input() {
+    use mf_chat::contract::CompletionState;
+    use mf_tui::{
+        chat::{ChatCommand, ChatController, ChatLaunch, ChatOptions},
+        run::RunOptions,
+    };
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let window = mf_chat::CompactionConfig::default().reserve_tokens + 1;
+    let server = Server::start_with_models(
+        vec![
+            calculator_call("first", "add", 2.0, 3.0),
+            Reply::stream_text("Unexpected continuation"),
+        ],
+        vec![Reply::models(
+            json!([{"id":"fixture-model","context_window":window}]),
+        )],
+    );
+    let binary = compiled(root.path(), &server, "chat-calculator-flow.json");
+    let db = root.path().join("chat.sqlite");
+    let id = ChatDatabase::open(&db)
+        .unwrap()
+        .create_session("calculator", None, Some("Manual".into()))
+        .unwrap()
+        .id;
+    let controller = ChatController::open(
+        ChatLaunch::prepare(
+            &binary,
+            ChatOptions {
+                database_path: db,
+                profile: "calculator".into(),
+                run: RunOptions {
+                    inputs: Some(
+                        json!({"params.model":"fixture-model", "params.api_key":"synthetic-key"})
+                            .to_string(),
+                    ),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    controller
+        .send(ChatCommand::Submit {
+            session_id: Some(id),
+            prompt: "Add two and three".into(),
+        })
+        .unwrap();
+    let CompletionState::Committed(completion) = next_completion(&controller).state else {
+        panic!("expected a committed business result")
+    };
+    controller.close().unwrap();
+    assert!(
+        completion
+            .result
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("Latest tool-call batch")
+    );
+    assert_eq!(completion.result.display_messages().len(), 2);
+    assert_eq!(completion.result.usages.len(), 1);
+    assert_eq!(server.requests().len(), 1);
 }
 
 #[test]

@@ -1037,7 +1037,7 @@ fn tui_previews_a_builtin_flow_without_an_executable() {
     )
     .unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_mf"))
-        .args(["flows", "mfn-llm.agent"])
+        .args(["flows", "mf-chat.agent"])
         .stdin(Stdio::from(pty.slave.try_clone().unwrap()))
         .stderr(Stdio::from(pty.slave.try_clone().unwrap()))
         .stdout(Stdio::piped())

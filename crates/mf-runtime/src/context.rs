@@ -239,6 +239,7 @@ pub struct ExecutionContext {
     snapshots: Option<crate::SnapshotRecorder>,
     scope_prefix: Vec<LoopPathEntry>,
     inputs: crate::ExecutionInputs,
+    portals: BTreeMap<String, crate::ValueRef>,
     stdin: Option<std::sync::Arc<std::sync::Mutex<crate::TextInput>>>,
     cancellation: crate::StreamCancellation,
     worker_handle: Option<RuntimeWorkerHandle>,
@@ -267,6 +268,7 @@ impl Default for ExecutionContext {
             snapshots: None,
             scope_prefix: Vec::new(),
             inputs: crate::ExecutionInputs::default(),
+            portals: BTreeMap::new(),
             stdin: None,
             cancellation: crate::StreamCancellation::default(),
             worker_handle: None,
@@ -366,6 +368,7 @@ impl ExecutionContext {
             snapshots: self.snapshots.clone(),
             scope_prefix: self.scope_prefix.clone(),
             inputs: crate::ExecutionInputs::default(),
+            portals: self.portals.clone(),
             worker_handle: self.worker_handle.clone(),
             execution_workers: self.execution_workers.clone(),
             worker_limit: self.worker_limit,
@@ -388,6 +391,7 @@ impl ExecutionContext {
         self.node_state = source.node_state.clone();
         self.scope_prefix = source.scope_prefix.clone();
         self.scope_exit_cutoff = source.scope_exit_cutoff.clone();
+        self.portals = source.portals.clone();
         self.snapshots = source.snapshots.clone();
         self.stdin = source.stdin.clone();
         self.cancellation = source.cancellation.clone();
@@ -402,6 +406,19 @@ impl ExecutionContext {
 
     pub fn set_workflow_arguments(&mut self, arguments: crate::WorkflowArguments) {
         self.inputs.set_arguments(arguments);
+    }
+
+    /// Installs call-scoped portal values for this invocation and its descendants.
+    ///
+    /// Portal values are read-only. A nested call replaces the whole map instead of
+    /// merging it, so a child cannot observe a partially shadowed ancestor.
+    pub fn set_portals(&mut self, portals: BTreeMap<String, crate::ValueRef>) {
+        self.portals = portals;
+    }
+
+    /// Borrows the portal values supplied by the host or the nearest ancestor call.
+    pub fn portals(&self) -> &BTreeMap<String, crate::ValueRef> {
+        &self.portals
     }
 
     /// Borrows the explicit startup arguments of the current Flow call.
@@ -613,6 +630,7 @@ impl ExecutionContext {
             snapshots: self.snapshots.clone(),
             scope_prefix: self.scope_prefix.clone(),
             inputs: self.inputs.clone(),
+            portals: self.portals.clone(),
             stdin: self.stdin.clone(),
             cancellation: self.cancellation.clone(),
             worker_handle: self.worker_handle.clone(),
@@ -783,6 +801,7 @@ impl ExecutionContext {
         }
         child.snapshots = self.snapshots.clone();
         child.scope_prefix = self.invocation_path();
+        child.portals = self.portals.clone();
         child
     }
 
@@ -1294,6 +1313,41 @@ impl ExecutionContext {
         );
         self.pending_node_write = Some((source.into(), field.into(), value));
         Ok(())
+    }
+
+    /// Executes one Loop pass inside its scope and closes its observation even on unwind.
+    pub fn run_loop_pass<T>(
+        &mut self,
+        scope: ExecutionScope,
+        run: impl FnOnce(&mut Self) -> Result<T, WorkflowRunError>,
+    ) -> Result<(T, Outputs, bool), WorkflowRunError> {
+        use mf_telemetry::event::LoopPassOutcome;
+        self.run_scope(scope, |state| {
+            let path = state.invocation_path();
+            let mut pass = state.observation_mut().and_then(|observation| {
+                let pass = observation.begin_loop_pass(path.clone());
+                if pass.is_none() && observation.supports_loops() {
+                    observation.loop_pass_started(path.clone());
+                }
+                pass
+            });
+            let _guard = pass.as_ref().map(|pass| pass.enter());
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(state)));
+            let outcome = if !matches!(&result, Ok(Ok(_))) {
+                LoopPassOutcome::Failed
+            } else if state.scope_exit_requested() {
+                LoopPassOutcome::Exit
+            } else {
+                LoopPassOutcome::Completed
+            };
+            if let Some(pass) = &mut pass {
+                pass.finish(outcome);
+            } else if let Some(observation) = state.observation_mut().filter(|o| o.supports_loops())
+            {
+                observation.loop_pass_finished(path, outcome);
+            }
+            result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
     }
 
     pub fn run_scope<T>(

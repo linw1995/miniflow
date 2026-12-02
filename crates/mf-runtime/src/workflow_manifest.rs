@@ -25,6 +25,9 @@ pub enum WorkflowManifestVersion {
     /// Embedded definitions use node-local whole-output references.
     #[serde(rename = "2026-11-28")]
     V2026_11_28,
+    /// Hosted startup may also carry a separate, sensitivity-preserving portal map.
+    #[serde(rename = "2026-12-02")]
+    V2026_12_02,
 }
 
 /// Read-only public projection, independent of compiler IR and executable layouts.
@@ -64,6 +67,11 @@ pub enum GraphDescriptionError {
         #[snafu(source(from(crate::WorkflowVariablesError, Box::new)))]
         source: Box<crate::WorkflowVariablesError>,
     },
+    #[snafu(display("invalid compiled workflow portals: {source}"))]
+    Portals {
+        #[snafu(source(from(crate::WorkflowPortalsError, Box::new)))]
+        source: Box<crate::WorkflowPortalsError>,
+    },
     #[snafu(
         display("invalid graph observation projection: {source}"),
         visibility(pub)
@@ -99,8 +107,20 @@ impl WorkflowManifest {
         graph: &CompiledGraph,
         input_schema: WorkflowInputSchema,
     ) -> Result<Self, WorkflowManifestError> {
+        fn reads_portals(graph: &CompiledGraph) -> bool {
+            graph.relations.portals.is_some()
+                || graph
+                    .children
+                    .values()
+                    .flat_map(BTreeMap::values)
+                    .any(reads_portals)
+        }
         let manifest = Self {
-            version: WorkflowManifestVersion::V2026_11_28,
+            version: if reads_portals(graph) {
+                WorkflowManifestVersion::V2026_12_02
+            } else {
+                WorkflowManifestVersion::V2026_11_28
+            },
             definition: graph.definition.clone(),
             entry: "workflow.json".into(),
             sources: [(
@@ -621,6 +641,7 @@ fn validate_relations(graph: &CompiledGraph) -> Result<(), GraphDescriptionError
             }
         );
     }
+    graph.validate_portals().context(PortalsSnafu)?;
     let Some(scope) = &graph.relations.scope else {
         return Ok(());
     };

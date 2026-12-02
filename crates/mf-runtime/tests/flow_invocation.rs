@@ -227,6 +227,8 @@ fn event_factory_is_fresh_and_flushes_without_fabricating_terminal_results() {
         .map(|_| body.start_in_context(ExecutionContext::default()).unwrap())
         .collect();
     for invocation in invocations {
+        // Until the receiver drains the Event selections, the body cannot finish.
+        assert!(!invocation.is_finished());
         let mut seen = Vec::new();
         while let Some(emission) = invocation.recv().unwrap() {
             seen.push((
@@ -264,6 +266,7 @@ fn event_factory_is_fresh_and_flushes_without_fabricating_terminal_results() {
                 )
             ]
         );
+        assert!(invocation.is_finished());
         assert_eq!(invocation.join().unwrap(), None);
     }
     assert_eq!(count.load(Ordering::SeqCst), 3);

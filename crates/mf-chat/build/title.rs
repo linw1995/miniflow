@@ -1,5 +1,9 @@
 use serde_json::{Value, json};
-use snafu::{OptionExt, Snafu, ensure};
+use snafu::{OptionExt, ResultExt, Snafu, ensure};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub))]
@@ -10,10 +14,25 @@ pub enum TitleBuildError {
         status: std::process::ExitStatus,
         stderr: String,
     },
+    #[snafu(display("could not prepare Flow provider metadata at {path:?}: {source}"))]
+    ManifestIo { path: PathBuf, source: io::Error },
     #[snafu(display("title provider `{package}` is not a normal, unconditional Cargo dependency"))]
     MissingProvider { package: String },
     #[snafu(display("title provider `{package}` must declare a portable registry version"))]
     VersionUnavailable { package: String },
+}
+
+/// Keep Cargo's dependency normalization, but do not let a vendor directory's enclosing
+/// workspace claim an unpacked crate. Cargo archives already contain a standalone manifest.
+pub fn metadata_manifest(manifest: &Path, out: &Path) -> Result<PathBuf, TitleBuildError> {
+    if !manifest.with_file_name("Cargo.toml.orig").is_file() {
+        return Ok(manifest.to_owned());
+    }
+    let isolated = out.join("Cargo.toml");
+    let normalized = fs::read_to_string(manifest).context(ManifestIoSnafu { path: manifest })?;
+    fs::write(&isolated, format!("{normalized}\n[workspace]\n"))
+        .context(ManifestIoSnafu { path: &isolated })?;
+    Ok(isolated)
 }
 
 pub fn bind_dependencies(definition: &mut Value, manifest: &Value) -> Result<(), TitleBuildError> {

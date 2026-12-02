@@ -1,10 +1,14 @@
 #![allow(dead_code)]
 //! Caller-owned native tool values for integration tests, not production graph generators.
 
+use mf_chat as _;
 use mf_compiler::WorkflowDefinition;
 use mfn_llm::tools::ParameterDescription;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Debug)]
 pub struct FlowTool {
@@ -17,29 +21,38 @@ fn edge(node: &str, port: &str) -> Value {
     json!({"$ref":format!("{node}.{port}")})
 }
 
-fn local_dependencies() -> Value {
+pub fn crates_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_owned()
+}
+
+pub fn local_dependencies() -> Value {
+    let crates = crates_dir();
     json!({
-        "core":{"package":"mfn-core", "path":crate::common::crates_dir().join("builtin-nodes/core")},
-        "code":{"package":"mfn-code", "path":crate::common::crates_dir().join("builtin-nodes/code")},
-        "llm":{"package":"mfn-llm", "path":crate::common::crates_dir().join("builtin-nodes/llm")}
+        "chat":{"package":"mf-chat", "path":crates.join("mf-chat")},
+        "core":{"package":"mfn-core", "path":crates.join("builtin-nodes/core")},
+        "code":{"package":"mfn-code", "path":crates.join("builtin-nodes/code")},
+        "llm":{"package":"mfn-llm", "path":crates.join("builtin-nodes/llm")}
     })
 }
 
 // Tool bodies may themselves contain inline Flows. Keep every source declaration
 // consistent with the caller's local packages, including fixture example bodies.
-fn select_local_sources(value: &mut Value) {
+pub fn select_local_sources(value: &mut Value, dependencies: &Value) {
     match value {
         Value::Object(fields) => {
             if fields.contains_key("version") && fields.contains_key("nodes") {
-                fields.insert("dependencies".into(), local_dependencies());
+                fields.insert("dependencies".into(), dependencies.clone());
             }
             for value in fields.values_mut() {
-                select_local_sources(value);
+                select_local_sources(value, dependencies);
             }
         }
         Value::Array(values) => {
             for value in values {
-                select_local_sources(value);
+                select_local_sources(value, dependencies);
             }
         }
         _ => {}
@@ -53,6 +66,7 @@ fn select_local_sources(value: &mut Value) {
 /// caller-owned description and parameter documentation. Flow values never enter
 /// JSON or CEL.
 fn caller(tools: BTreeMap<String, FlowTool>) -> Value {
+    let dependencies = local_dependencies();
     let mut nodes = Vec::new();
     let mut flow_fields = BTreeMap::new();
     let mut flow_inputs = BTreeMap::new();
@@ -64,7 +78,7 @@ fn caller(tools: BTreeMap<String, FlowTool>) -> Value {
         let parameters = format!("{producer}_parameters");
         let properties = format!("{producer}_properties");
         let mut body = serde_json::to_value(tool.body).unwrap();
-        select_local_sources(&mut body);
+        select_local_sources(&mut body, &dependencies);
         nodes.extend([
             json!({
                 "id":producer,"kind":"builtin.constant", "config":{"type":"flow","value":body}
@@ -95,7 +109,7 @@ fn caller(tools: BTreeMap<String, FlowTool>) -> Value {
         "config":{"fields":property_fields},"inputs":property_inputs
     }));
     json!({
-        "version":"2026-10-28", "dependencies":local_dependencies(),
+        "version":"2026-10-28", "dependencies":dependencies,
         "nodes":nodes,"outputs":[]
     })
 }
@@ -126,8 +140,8 @@ pub fn without_specialized_routes(graph: &mf_runtime::CompiledGraph) -> mf_runti
 pub fn configured_tools(tools: BTreeMap<String, FlowTool>) -> WorkflowDefinition {
     let mut value = caller(tools);
     value["flows"] = json!({
-        "tool-catalog":{"builtin":"mfn-llm.tool-catalog"},
-        "tool-uses":{"builtin":"mfn-llm.tool-uses"}
+        "tool-catalog":{"builtin":"mf-chat.tool-catalog"},
+        "tool-uses":{"builtin":"mf-chat.tool-uses"}
     });
     value["nodes"].as_array_mut().unwrap().extend([
         json!({"id":"params","kind":"builtin.parameters","config":{"parameters":{
@@ -156,7 +170,7 @@ pub fn configured_tools(tools: BTreeMap<String, FlowTool>) -> WorkflowDefinition
 
 pub fn configured_agent(tools: BTreeMap<String, FlowTool>) -> WorkflowDefinition {
     let mut value = caller(tools);
-    value["flows"] = json!({"agent":{"builtin":"mfn-llm.agent"}});
+    value["flows"] = json!({"agent":{"builtin":"mf-chat.agent"}});
     let parameters = json!({
         "messages":{"type":{"list":"object"}},
         "model":{"type":"string","default":"your-model","secret":false},
@@ -182,7 +196,9 @@ pub fn configured_agent(tools: BTreeMap<String, FlowTool>) -> WorkflowDefinition
         {"name":"text","node":"agent","port":"text"},
         {"name":"messages","node":"agent","port":"messages"},
         {"name":"usages","node":"agent","port":"usages"},
-        {"name":"error","node":"agent","port":"error","optional":true}
+        {"name":"error","node":"agent","port":"error","optional":true},
+        {"name":"append","node":"agent","port":"append","optional":true},
+        {"name":"replace_context","node":"agent","port":"replace_context","optional":true}
     ]);
     WorkflowDefinition::from_json(&value.to_string()).unwrap()
 }

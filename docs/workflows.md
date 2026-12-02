@@ -2,7 +2,7 @@
 
 ## JSON format
 
-Use version `2026-11-28` for new workflows. Each node has a unique nonblank `id`, a registered `kind`, optional
+Use version `2026-12-02` for new workflows. Each node has a unique nonblank `id`, a registered `kind`, optional
 `config`, and optional `inputs`. Inputs reference producer outputs; `edges` declare execution prerequisites. An
 `outputs` entry selects a node port and names the executable's JSON result. Version `2026-10-23` also supports
 display-only [node clusters](#node-clusters).
@@ -58,6 +58,7 @@ Scope values are available without declaring a source node in `nodes`:
 | Reference source | Declared by | Available values |
 | --- | --- | --- |
 | `%root` | The Flow's definition-level `variables` | That invocation's mutable variables |
+| `%portal` | The Flow's definition-level [`portals`](#portals) | Read-only values supplied by the host, or local defaults |
 | `%loop` | The enclosing `loop.run` node's `config.variables` and `config.inputs` | Loop variables, read-only inputs, and `index` |
 | `%iteration` | The enclosing `builtin.iteration` node | Current `item`, `key`, `index`, and read-only `config.inputs` |
 
@@ -66,7 +67,7 @@ there is no `%loop` node to declare first. Workflow outputs continue to name `no
 `workflow.assign` likewise needs only its target `config.variable` and a `value` input, not a variable
 source declaration. A reader requiring an updated value still needs the assignment's `done` dependency.
 
-Do not add nodes with these reserved IDs or their internal source kinds (`%root`, `%loop`, or
+Do not add nodes with these reserved IDs or their internal source kinds (`%root`, `%portal`, `%loop`, or
 `builtin.iteration_input`); authored declarations are rejected. The compiler supplies internal source
 instructions in compiled graphs. These instructions are an implementation detail, not an authoring step.
 
@@ -164,16 +165,20 @@ for inspecting the equivalent composition.
 `mf-chat` also owns `workflows/compact.json` and registers `mf-chat.chat-compact` (backed by internal
 helper Flows `mf-chat.chat-compact-run`, `mf-chat.chat-compact-plan`, and
 `mf-chat.chat-compact-summarize`). It takes `params.messages`,
-optional `params.append_messages` (default `[]`), `params.usages` (default `[]`), `params.context`
-(reading optional `context.compaction` policy fields `enabled` `true`, `context_window` `128000`,
+optional `params.append_messages` (default `[]`), `params.usages` (default `[]`), `params.compaction`
+(a flat policy object with defaults `enabled` `true`, `context_window` `128000`,
 `reserve_tokens` `16384`, `keep_recent_tokens` `20000`, and `custom_instructions` `""`),
 `params.force` (default `false`), `params.model`, `params.base_url`, and `params.api_key`. It returns `status` (`"skipped"`, `"succeeded"`, or `"failed"`), `compacted`,
-`messages`, `summary`, `usages`, `tokens_before`, `read_files`, `modified_files`, and `error`. When disabled and not
-forced, it bypasses transcript scanning and forwards `params.messages` unchanged when `append_messages` is empty.
-When compaction runs, it keeps leading system messages and recent turns up to `keep_recent_tokens` without cutting on
-a tool result, summarizes prior history and any split-turn prefix using structured prompts attributed to `"compaction"`,
-tracks cumulative `read`, `write`, and `edit` file operations across repeated compactions, and preserves the original
-messages and captured usages if summarization fails.
+`messages`, `summary`, `usages`, `tokens_before`, `read_files`, `modified_files`, `error`, and `blocking_error`.
+For example, `"params.compaction": {"enabled": false}` disables automatic compaction for a direct
+invocation. Omitting the policy uses the defaults above, even if the host installed a `compaction` portal. When disabled and not forced, the Flow bypasses transcript
+scanning and forwards `params.messages` unchanged when `append_messages` is empty.
+When compaction runs, it keeps leading system messages and selects a recent suffix without cutting
+between tool calls and their results. If the trailing tool batch alone exceeds the remaining input
+budget, it returns a failed result with a nonempty `blocking_error` and no summary request. Callers
+must not use the unchanged messages to continue in that case. Otherwise it can summarize prior
+history and any split-turn prefix, track cumulative file operations, and preserve the original
+messages and captured usages if a summary request fails.
 
 Rust callers loading local references use `mf_compiler::load_workflow(path)?.definition` or
 `resolve_flows(&definition, Some(directory))?.definition` before preparing the graph. Definitions with
@@ -416,7 +421,7 @@ static calls and loop/iteration bodies, not tool values, routed copies, or callb
 Multiple sites with the same name have no implicit winner. Embedders install `HostCallback` values
 with `NodeRegistry::bind_callbacks`; no callback is a JSON startup argument.
 
-A runner with manifest `2026-11-28` works standalone. Without any grant, `./flow` and
+Runners work standalone with either manifest version. Without any grant, `./flow` and
 `mf run ./flow` use the local bodies and do not open a socket. Both disable stdin and
 publish only selected business JSON on stdout (one object or ordered JSON Lines). Pass startup
 parameters or use file sources; diagnostics use stderr. Telemetry uses its separate OTLP endpoint.
@@ -434,7 +439,7 @@ For example, the runner writes `{"id":1,"binding":"lookup","args":{"values":{"qu
 and the host replies `{"id":1,"value":{"values":{"value":"b42"}}}`. Calls are serial, with one
 shared sequence starting at 1 per connection. Both envelopes preserve sensitivity using optional
 `private` paths inside `args` or `value` (lists of keys or decimal array indices); native handles
-cannot cross the socket. Each message is bounded to 2 MiB including LF. A broken granted connection,
+cannot cross the socket. Requests and replies are bounded to 2 MiB including LF. A broken granted connection,
 malformed message, wrong ID, or failed handler fails the invocation without fallback or replay.
 A host delivery receipt means the complete response was written, not that the workflow committed.
 
@@ -457,6 +462,13 @@ always uses hosted I/O, whether or not the executable declares a steering callba
 | Runner diagnostics | stderr | `{"diagnostic":{"level":"warning","message":"..."}}` or level `error`. Raw plugin output, panics, early or interrupted launches, and transport failures can still write stderr. |
 | Invocation callback | Authored local body | A declared finite Call requests its bound handler and waits for the matching response. |
 
+When a compiled graph or one of its children declares portals, its manifest version is `2026-12-02`.
+For that version the host can include a separate `portals` map in the startup reply, for example
+`{"inputs":{"values":{}},"portals":{"values":{"compaction":{"enabled":false}}}}`.
+It uses the same sensitivity encoding as `inputs` and shares the 1 MiB budget. The runner installs
+it on the execution context; these keys are not workflow arguments or CLI flags. The host omits
+`portals` for `2026-11-28` runners and when the map is empty.
+
 An input grant is exclusive with every CLI business-input transport, even an empty `--inputs={}`.
 The same schema, environment/default resolution, 1 MiB input budget and stdin rejection apply;
 startup and callback arguments support the same `private` paths. Business output values have the
@@ -465,7 +477,7 @@ same JSON representation as stdout, not native privacy labels. For example, a ch
 Neither is a callback, a model-context commit, or an OTLP record.
 
 Consumers run in wire order. A slow consumer backpressures the writer; events do not consume callback
-IDs or require per-record responses. Control frames are limited to 2 MiB and output frames to 32 MiB,
+IDs or require per-record responses. Control frames are limited to 2 MiB and business frames to 32 MiB,
 including LF. With output or diagnostics granted, the runner ends the exchange with `{"flush":{}}`;
 the host replies `{"flushed":true}` only after all prior events have been accepted. This one drain
 receipt prevents child exit racing a delayed or failed sink. EOF alone is not a receipt. The host
@@ -549,7 +561,7 @@ A callable body publishes `allowed` (unconfigured, non-secret input names
 mapped to JSON Schema) and `required` (effective required names, already excluding configured inputs
 and inputs with an environment or default). `plain` reports the sole required string `content` output that encodes as plain text.
 
-`mfn-llm.agent` accepts a fixed `params.tools: Map(Flow)` plus `params.tool_properties: Map(Object)`
+`mf-chat.agent` accepts a fixed `params.tools: Map(Flow)` plus `params.tool_properties: Map(Object)`
 holding, per business name, the caller-owned `description`, optional `parameters` documentation, and
 the constant's `interface`. Supplying more tools changes only those collections, not the Agent
 definition, Loop variables, catalog nodes, or dispatch ports. The Rust `agent_definition()`,
@@ -566,7 +578,7 @@ only declared inputs are documented, and no public input
 is runtime-only. Dispatch consumes original calls and the same properties map. It tags each `progress`
 update with the model call ID, tool call ID, and tool name before forwarding it as `tool_output`.
 
-`mfn-llm.tool-uses` is an ordinary composed Flow. Per call it classifies the request with CEL, then a
+`mf-chat.tool-uses` is an ordinary composed Flow. Per call it classifies the request with CEL, then a
 `builtin.if_else` activates an explicitly authored `builtin.router` or a small CEL error producer.
 The router owns the caller's statically bound tool branches and selects one enabled child at runtime,
 reusing Call's invocation implementation rather than generating Call nodes. An `exclusive` input joins the selected result for
@@ -627,22 +639,28 @@ workflow's directory. There is no runtime JSON catalog override or lexical `flow
 dispatch remains terminal-only; native dynamic Calls and existing observed-item nested-scope limits are
 unchanged.
 
-The Agent accepts complete `params.messages` as a read-only Loop prefix and calls `mfn-llm.tool-catalog`
-once before the first request. The Loop carries only the generated suffix and continues while the
+`mf-chat.agent` calls `mf-chat.tool-catalog` once, then seeds the `loop.run` working messages from
+`params.messages`. Each pass sends that working list to the model. After a complete tool batch,
+the Agent reads `%portal.compaction` in a local callable Flow and supplies `params.compaction` to
+`mf-chat.chat-compact` before pulling steering. A blocking budget error ends the pass with failed
+status and the complete tool exchange in `append`.
+Otherwise, a summary replaces only the working messages; the loop records the original additions
+separately. A completed answer precedes any steering received at that boundary.
+Without a host-supplied policy, the Agent skips between-round compaction. The loop continues while the
 model requests tools or a [steering message](chat.md#queuing-and-steering) arrives at a complete
 reply boundary, without a fixed round limit. `callback:steering` is a finite, zero-argument
 host-bindable Call, not a transport endpoint or model tool. After a completed reply or a completed
 tool batch, the Agent calls it with no arguments to pull any pending `messages: List(Object)`. It
-skips the call on failed outcomes and never sends or lets the callback rewrite its transcript.
-A completed text answer continues only on nonempty input; a failed outcome never continues. Without
-a host binding the local default returns an empty list, leaving the suffix unchanged. The
-[request Flow](../crates/builtin-nodes/llm/workflows/agent-request.json) forwards the prefix unchanged
-when the suffix is empty, avoiding CEL conversion of the request history on the first model request.
-After a completed tool round, it joins the prefix and the generated messages with CEL, while the
-append steps update only the generated suffix. The Agent invokes `mfn-llm.agent-turn` for each request
-and `mfn-llm.tool-uses` for tool-call batches. The latter uses native parallel Iteration for ordered
+skips steering on failed outcomes. The steering callback never receives or rewrites the transcript.
+A completed text answer continues only if steering returns messages. Without a host binding, the
+default returns an empty list. The [round body](../crates/mf-chat/workflows/agent.json) appends
+steering messages after the completed exchange. The Agent invokes `mf-chat.agent-turn` for each request
+and `mf-chat.tool-uses` for tool-call batches. The latter uses native parallel Iteration for ordered
 tool results. Generated assistant call batches precede their tool results, and the terminal assistant
-is included in the exported `messages` additions. Request history is not echoed.
+is included in the exported `messages` additions. Request history is not echoed. Append-only
+chatflows can use working summaries between tool rounds. Forward the Agent's optional `append` and
+`replace_context` outputs only if that checkpoint should survive the invocation. See [chat compaction](chat.md#automatic-and-reusable-compaction-mf-chatchat-compact).
+
 Completion also returns `status`, final `text`, `usages`, and `error`, while `answer` streams assistant
 text, including tool-call preambles. Captured provider failures retain completed rounds and their
 usages with failed status; an unresolved batch is permitted only at the end of a failed prefix.
@@ -725,8 +743,8 @@ See [the chat protocol](chat.md#shared-conversation-contract) for publication an
 Run the concrete addition/unknown-tool example, or emit its definition for standalone compilation:
 
 ```sh
-nix develop --command cargo run -p mf-compiler --example flow_tools
-nix develop --command cargo run -p mf-compiler --example flow_tools -- target/flow-tools.json
+nix develop --command cargo run -p mf-chat --example flow_tools
+nix develop --command cargo run -p mf-chat --example flow_tools -- target/flow-tools.json
 nix develop --command cargo run -p mf-cli --features development-support -- compile target/flow-tools.json --output target/flow-tools-runner --build-dir target/flow-tools-build
 nix develop --command ./target/flow-tools-runner --params.calls='[{"id":"one","name":"add","arguments":{"left":2,"right":3}}]'
 ```
@@ -1439,13 +1457,14 @@ The `message` output contains the current assistant response. Two required proje
 | Output | Meaning |
 | --- | --- |
 | `tool_calls` | Ordered calls, each with `id`, `name`, JSON `arguments`; `[]` when absent |
-| `outcome` | `completed`, `tool_calls`, `truncated`, `refused`, `incomplete`, or `failed` |
+| `outcome` | `completed`, `tool_calls`, `truncated`, `refused`, `incomplete`, `context_overflow`, or `failed` |
 
 `status: succeeded` means the request produced a valid response, including a tool request. Only
 `outcome: tool_calls` identifies a complete batch for caller-managed dispatch. Tool-only responses
 have empty `text`. `truncated` represents the output length limit, `refused` represents provider
 content filtering, and `incomplete` represents no usable answer or an unrecognized finish reason
-without tool calls. `failed` accompanies `capture_errors` failures. Plain requests without tools
+without tool calls. With `capture_errors`, a provider error with code `context_length_exceeded`
+returns `context_overflow`; other captured failures return `failed`. Both have failed status. Plain requests without tools
 retain their existing rejection of empty text and unsolicited tool calls.
 
 The returned `message` contains only the current assistant response. Its `content` is a string,
@@ -1660,6 +1679,41 @@ run as isolated node targets. `workflow.assign` and the synthetic `%root` source
 require no provider dependency; ordinary nodes such as the example's parameters and identity still
 require `mfn-core`.
 
+## Portals
+
+Version `2026-12-02` adds `portals`: named, read-only values supplied by the host and inherited by
+descendant calls. Only Flows that read a portal need to declare it. A portal is not a startup input:
+
+```json
+{
+  "version": "2026-12-02",
+  "portals": [
+    {"name": "compaction", "type": "object"},
+    {"name": "trace", "type": "object", "default": {"enabled": false}}
+  ],
+  "nodes": [
+    {"id": "read", "kind": "builtin.identity", "inputs": {"input": {"$ref": "%portal.compaction"}}}
+  ],
+  "outputs": [{"name": "policy", "node": "read", "port": "value"}]
+}
+```
+
+The compiler injects the reserved `%portal` source and rejects an authored node with that ID or kind.
+Read `%portal.<name>` like any other source output. Values come from the host through
+`ExecutionContext::set_portals` (or `StreamOptions::portals` at stream startup). A nested call
+inherits the caller's portals automatically; intermediate Flows need no declaration or forwarding.
+Hosted executables receive the same map through [hosted I/O](#optional-hosted-io).
+
+A declared portal without a supplied value uses its `default` when one is present. Defaults are local
+and are not installed for descendants. Without a default, `%portal` skips just that port and nodes
+connected to it skip normally. An optional workflow output is then omitted; selecting the skipped
+port as a required workflow output fails. Supplied values and defaults must match the declared `type`. Portals are read-only: there is no assignment kind for them, they create no Loop frame,
+and they do not change observation paths.
+
+Portals require a finite callable Flow. A container body such as a Loop body cannot declare them, and
+the synthetic source cannot be targeted by an edge. Each callable Flow declares the portals it reads,
+so the declaration is also the interface a host or test must satisfy.
+
 ## Structured Loop
 
 The complete [Loop output example](../examples/loop-outputs.json) below returns `{"count":3}` with
@@ -1805,9 +1859,6 @@ assignments to other variables remain supported, including their existing explic
 retaining completed immediate assignments. A failed pass never publishes partial Loop outputs;
 external side effects are not rolled back. Values retain their native identity and secret labels.
 TaskStream deltas remain separate under `stream_outputs` and cannot be selected as terminal updates.
-
-The built-in Agent uses this form for `generated`, `usages`, `text`, `outcome`, and `error`; no assignment
-nodes are needed in its body. Streaming `answer` remains independent of those terminal updates.
 
 ### Forwarding child streams
 
@@ -2203,7 +2254,7 @@ Per-domain ordering and native delivery acknowledgment remain enforced. Successf
 waits for connected work to drain, and terminal values are never reconstructed from increments.
 
 The chat conversation Flow uses a Call with an incremental preview port alongside terminal ports.
-Title generation, compaction, and settlement depend on the terminal values, not preview delivery.
+Host-managed title generation, settlement compaction, and persistence depend on the terminal values, not preview delivery.
 
 ## Streaming through the in-memory API
 

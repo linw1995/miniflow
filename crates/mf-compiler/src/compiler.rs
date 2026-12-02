@@ -294,6 +294,15 @@ pub enum WorkflowCompileError {
         #[snafu(source(from(mf_runtime::WorkflowVariablesError, Box::new)))]
         source: Box<mf_runtime::WorkflowVariablesError>,
     },
+    #[snafu(
+        display("invalid workflow portals at {path}: {source}"),
+        visibility(pub)
+    )]
+    WorkflowPortals {
+        path: String,
+        #[snafu(source(from(mf_runtime::WorkflowPortalsError, Box::new)))]
+        source: Box<mf_runtime::WorkflowPortalsError>,
+    },
 }
 
 #[derive(Clone)]
@@ -1614,6 +1623,7 @@ fn canonical_definition(
         execution: definition.execution.clone(),
         flows: definition.flows.clone(),
         variables: definition.variables.clone(),
+        portals: definition.portals.clone(),
         dependencies: definition.dependencies.clone(),
         nodes,
         edges,
@@ -1895,6 +1905,11 @@ fn validate_relations(
             }
         );
     }
+    graph
+        .validate_portals()
+        .with_context(|_| WorkflowPortalsSnafu {
+            path: crate::loops::path_label(path),
+        })?;
     let Some(frame) = &graph.relations.scope else {
         return Ok(());
     };
@@ -2144,7 +2159,9 @@ pub fn prepare_compiled_plan(
     .and_then(|flow| flow.with_control_edges(plan.graph.definition.control_edges.clone()))
     .and_then(|flow| flow.with_order_edges(plan.graph.definition.order_edges.clone()))
     .context(FlowConstructionSnafu)?;
-    let builder = builder.with_root_scope(plan.graph.relations.root.clone());
+    let builder = builder
+        .with_root_scope(plan.graph.relations.root.clone())
+        .with_portal_scope(plan.graph.relations.portals.clone());
     let builder = if plan.graph.definition.version.supports_startup_inputs()
         && plan.graph.relations.is_callable()
     {
@@ -2495,7 +2512,9 @@ fn prepare_subgraph_body(
     } else {
         builder
     };
-    let builder = builder.with_root_scope(graph.relations.root.clone());
+    let builder = builder
+        .with_root_scope(graph.relations.root.clone())
+        .with_portal_scope(graph.relations.portals.clone());
     let prepared = if scheduled {
         ensure!(
             body.version.supports_child_streams(),
@@ -2698,6 +2717,14 @@ fn resolve_nodes_in_scope(
                 Some(ScopeInstruction::RootWrite(target)) => {
                     let root = graph.relations.root.as_ref().expect("validated root write");
                     return Ok(mf_runtime::prepared_root_assign(node.id.as_str(), target, root.values[target].clone()));
+                }
+                Some(ScopeInstruction::PortalInput) => {
+                    let portals = graph.relations.portals.as_ref().expect("validated portal source");
+                    return Ok(mf_runtime::prepared_portal_source(
+                        portals.input.as_str(),
+                        &portals.values,
+                        &portals.defaults,
+                    ));
                 }
                 Some(ScopeInstruction::Input) => {
                     let frame = graph.relations.scope.as_ref().expect("validated scope input");

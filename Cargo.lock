@@ -4373,6 +4373,7 @@ dependencies = [
  "mf-telemetry",
  "mfn-code",
  "mfn-core",
+ "mfn-deepseek",
  "mfn-llm",
  "serde",
  "serde_json",
