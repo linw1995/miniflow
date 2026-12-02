@@ -1,4 +1,4 @@
-use mf_chat::{PreviewConsumer, PreviewDelta};
+use mf_chat::{PreviewConsumer, PreviewDelta, PreviewPart};
 use mf_web_protocol::PreviewBlock;
 use std::sync::{Arc, Mutex};
 
@@ -32,16 +32,9 @@ pub struct TurnPreview {
     used: usize,
 }
 
-#[derive(PartialEq)]
-enum Part {
-    Text,
-    Arguments(u64),
-    Output(String),
-}
-
 struct Entry {
     model: String,
-    part: Part,
+    part: PreviewPart<String>,
     name: Option<String>,
     body: String,
     snapshot_budget: usize,
@@ -49,31 +42,17 @@ struct Entry {
 
 impl TurnPreview {
     pub fn push(&mut self, delta: PreviewDelta) {
-        let (model, part, name, fragment) = match delta {
-            PreviewDelta::Text { delta } => (delta.model_call_id, Part::Text, None, delta.text),
-            PreviewDelta::ToolCall { delta } => (
-                delta.model_call_id,
-                Part::Arguments(delta.index),
-                delta.name,
-                delta.arguments,
-            ),
-            PreviewDelta::ToolOutput { delta } => (
-                delta.context.model_call_id,
-                Part::Output(delta.context.tool_call_id),
-                Some(delta.context.name),
-                delta.value,
-            ),
-        };
+        let fragment = delta.fragment();
         let entry = match self
             .entries
             .iter()
-            .position(|e| e.model == model && e.part == part)
+            .position(|e| fragment.matches_stream(&e.model, e.part.as_deref()))
         {
             Some(i) => &mut self.entries[i],
             None => {
-                let key_bytes = model.len()
-                    + match &part {
-                        Part::Output(id) => id.len(),
+                let key_bytes = fragment.model_call_id.len()
+                    + match fragment.part {
+                        PreviewPart::Output(id) => id.len(),
                         _ => 0,
                     };
                 if self.entries.len() == MAX_BLOCKS || key_bytes >= MAX_BYTES - self.used {
@@ -81,8 +60,8 @@ impl TurnPreview {
                 }
                 self.used += key_bytes;
                 self.entries.push_mut(Entry {
-                    model,
-                    part,
+                    model: fragment.model_call_id.to_owned(),
+                    part: fragment.part.into_owned(),
                     name: None,
                     body: String::new(),
                     snapshot_budget: 0,
@@ -90,44 +69,43 @@ impl TurnPreview {
             }
         };
         if entry.name.is_none()
-            && let Some(name) = name
+            && let Some(name) = fragment.name
             && name.len() <= MAX_BYTES - self.used
         {
             self.used += name.len();
-            entry.name = Some(name);
+            entry.name = Some(name.to_owned());
         }
         // A replacement reuses its high-water reservation. The overall budget never
         // reopens: no later fragment can append past a clipped UTF-8 suffix.
         let room = MAX_BYTES - self.used;
-        let take = if matches!(entry.part, Part::Output(_)) {
+        let body = fragment.body;
+        let take = if fragment.part.is_snapshot() {
             entry.body.clear();
-            let take = fragment.len().min(entry.snapshot_budget + room);
+            let take = body.len().min(entry.snapshot_budget + room);
             let growth = take.saturating_sub(entry.snapshot_budget);
             self.used += growth;
             entry.snapshot_budget += growth;
             take
         } else {
-            let take = fragment.len().min(room);
+            let take = body.len().min(room);
             self.used += take;
             take
         };
-        entry
-            .body
-            .push_str(&fragment[..fragment.floor_char_boundary(take)]);
+        entry.body.push_str(&body[..body.floor_char_boundary(take)]);
     }
 
     pub fn blocks(&self) -> Vec<PreviewBlock> {
         self.entries
             .iter()
             .map(|entry| match entry.part {
-                Part::Text => PreviewBlock::Text {
+                PreviewPart::Text => PreviewBlock::Text {
                     text: entry.body.clone(),
                 },
-                Part::Arguments(_) => PreviewBlock::ToolCall {
+                PreviewPart::Arguments(_) => PreviewBlock::ToolCall {
                     name: entry.name.clone(),
                     arguments: entry.body.clone(),
                 },
-                Part::Output(_) => PreviewBlock::ToolOutput {
+                PreviewPart::Output(_) => PreviewBlock::ToolOutput {
                     name: entry.name.clone(),
                     output: entry.body.clone(),
                 },

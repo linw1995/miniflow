@@ -158,18 +158,10 @@ impl Workbench {
                 self.require_idle()?;
                 validate_input(&text)?;
                 if self.session.is_none() {
-                    let title = text
-                        .trim()
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .chars()
-                        .take(72)
-                        .collect();
-                    let s = self.host.database().create_provisional_session(
+                    let s = self.host.database().create_session_from_prompt(
                         &self.profile,
-                        None,
-                        title,
+                        &text,
+                        72,
                     )?;
                     self.session = Some(Session {
                         id: s.id,

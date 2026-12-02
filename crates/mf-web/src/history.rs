@@ -55,56 +55,50 @@ pub fn load(
     }
     // A lookahead header distinguishes a turn boundary from a block boundary. Its body is never loaded.
     let limit = (end - start + i64::from(end < tail)) as usize;
-    let mut records = db
-        .display_page(&session.id, limit, Some(start - 1))?
-        .messages
-        .into_iter()
-        .peekable();
-    let mut footer = None;
-    while let Some(record) = records.next() {
-        if record.sequence >= end {
-            break;
+    let records = db.display_page(&session.id, limit, Some(start - 1))?;
+    // The active submission and its best-effort preview have a separate presentation lane.
+    for turn in records.turns().filter(|turn| Some(turn.id) != running) {
+        let last = turn.records.last().unwrap().sequence;
+        for record in turn.records.iter().take_while(|r| r.sequence < end) {
+            let footer = if record.sequence == last {
+                turn.usages.and_then(turn_footer)
+            } else {
+                None
+            };
+            page.items.push(row(record, footer)?);
         }
-        let turn_end = records
-            .peek()
-            .is_none_or(|next| next.turn_id != record.turn_id);
-        if let Some(usages) = record.usages {
-            footer = turn_footer(&usages);
-        }
-        // The active submission and its best-effort preview have a separate presentation lane.
-        if Some(record.turn_id.as_str()) == running {
-            continue;
-        }
-        let text = clipped(record.message.content().load()?);
-        let mut calls = Vec::new();
-        let speaker = match record.message {
-            display::Message::User { placement, .. } => match placement {
-                display::UserPlacement::Prompt => Speaker::User,
-                display::UserPlacement::Steering => Speaker::Steering,
-                display::UserPlacement::Queued => Speaker::Queued,
-            },
-            display::Message::System(_) => Speaker::System,
-            display::Message::Assistant { tools, .. } => {
-                for tool in tools {
-                    calls.push(Tool {
-                        id: tool.id,
-                        name: tool.name,
-                        arguments: clipped(tool.arguments.load()?),
-                    });
-                }
-                Speaker::Assistant
-            }
-            display::Message::ToolResult { id, .. } => Speaker::Tool { id },
-        };
-        page.items.push(Row {
-            footer: if turn_end { footer.take() } else { None },
-            sequence: record.sequence,
-            id: record.id.to_string(),
-            turn: record.turn_id,
-            text,
-            calls,
-            speaker,
-        });
     }
     Ok(page)
+}
+
+fn row(record: &display::Record, footer: Option<TurnFooter>) -> Result<Row, ChatError> {
+    let mut calls = Vec::new();
+    let speaker = match &record.message {
+        display::Message::User { placement, .. } => match placement {
+            display::UserPlacement::Prompt => Speaker::User,
+            display::UserPlacement::Steering => Speaker::Steering,
+            display::UserPlacement::Queued => Speaker::Queued,
+        },
+        display::Message::System(_) => Speaker::System,
+        display::Message::Assistant { tools, .. } => {
+            for tool in tools {
+                calls.push(Tool {
+                    id: tool.id.clone(),
+                    name: tool.name.clone(),
+                    arguments: clipped(tool.arguments.load()?),
+                });
+            }
+            Speaker::Assistant
+        }
+        display::Message::ToolResult { id, .. } => Speaker::Tool { id: id.clone() },
+    };
+    Ok(Row {
+        sequence: record.sequence,
+        id: record.id.to_string(),
+        turn: record.turn_id.clone(),
+        text: clipped(record.message.content().load()?),
+        calls,
+        speaker,
+        footer,
+    })
 }
