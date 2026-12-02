@@ -322,6 +322,16 @@ impl ChatHost {
         self.enqueue_next(session_id, prompt.into(), None)
     }
 
+    /// Queue a separate turn with a nonblocking preview consumer installed before handoff.
+    pub fn queue_next_with_preview(
+        &self,
+        session_id: &str,
+        prompt: impl Into<String>,
+        preview: crate::PreviewConsumer,
+    ) -> Result<QueuedTurn, ChatError> {
+        self.enqueue_next(session_id, prompt.into(), Some(preview))
+    }
+
     /// Subscribe before handoff so even the first preview belongs to this queued turn.
     pub fn queue_next_stream(
         &self,
@@ -329,7 +339,7 @@ impl ChatHost {
         prompt: impl Into<String>,
     ) -> Result<(QueuedTurn, crate::PreviewReceiver), ChatError> {
         let (consumer, receiver) = crate::PreviewConsumer::channel();
-        let receipt = self.enqueue_next(session_id, prompt.into(), Some(consumer))?;
+        let receipt = self.queue_next_with_preview(session_id, prompt, consumer)?;
         Ok((receipt, receiver))
     }
 
@@ -360,6 +370,16 @@ impl ChatHost {
             .map(|request| request.prompt)
     }
 
+    /// Starts a turn with a nonblocking preview consumer fed directly by the Flow worker.
+    pub fn submit_with_preview(
+        &self,
+        session_id: &str,
+        prompt: &str,
+        preview: crate::PreviewConsumer,
+    ) -> Result<ChatJob, ChatError> {
+        self.start(session_id, prompt, None, Some(preview))
+    }
+
     /// Starts a turn with a bounded, best-effort preview subscription.
     /// Unread or discarded previews do not prevent settlement.
     pub fn submit_stream(
@@ -368,8 +388,23 @@ impl ChatHost {
         prompt: &str,
     ) -> Result<(ChatJob, crate::PreviewReceiver), ChatError> {
         let (consumer, receiver) = crate::PreviewConsumer::channel();
-        let job = self.start(session_id, prompt, None, Some(consumer))?;
+        let job = self.submit_with_preview(session_id, prompt, consumer)?;
         Ok((job, receiver))
+    }
+
+    /// Retries a turn with a nonblocking preview consumer fed directly by the Flow worker.
+    pub fn retry_with_preview(
+        &self,
+        turn_id: &str,
+        preview: crate::PreviewConsumer,
+    ) -> Result<ChatJob, ChatError> {
+        let (original, prompt) = self.database().retry_prompt(turn_id)?;
+        self.start(
+            &original.session_id,
+            &prompt,
+            Some(turn_id.into()),
+            Some(preview),
+        )
     }
 
     /// Retries a turn with the same preview policy as [`Self::submit_stream`].
@@ -377,14 +412,8 @@ impl ChatHost {
         &self,
         turn_id: &str,
     ) -> Result<(ChatJob, crate::PreviewReceiver), ChatError> {
-        let (original, prompt) = self.database().retry_prompt(turn_id)?;
         let (consumer, receiver) = crate::PreviewConsumer::channel();
-        let job = self.start(
-            &original.session_id,
-            &prompt,
-            Some(turn_id.into()),
-            Some(consumer),
-        )?;
+        let job = self.retry_with_preview(turn_id, consumer)?;
         Ok((job, receiver))
     }
 

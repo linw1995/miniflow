@@ -1,5 +1,5 @@
-use crate::{history, preview::TurnPreview};
-use mf_chat::{ChatError, ChatHost, ChatJob, PreviewReceiver, QueuedTurn, UncommittedCompletion};
+use crate::{history, preview::LivePreview};
+use mf_chat::{ChatError, ChatHost, ChatJob, QueuedTurn, UncommittedCompletion};
 use mf_web_protocol::{
     Action, History, HistoryBlock, MAX_INPUT_BYTES, Phase, PreviewBlock, Reply, Request,
     ReturnedInput, Session, Snapshot,
@@ -20,15 +20,14 @@ pub enum Error {
 struct Active {
     job: ChatJob,
     prompt: String,
-    stream: PreviewReceiver,
-    preview: TurnPreview,
+    preview: LivePreview,
     started: Instant,
 }
 
 struct Followup {
     receipt: QueuedTurn,
     text: String,
-    stream: PreviewReceiver,
+    preview: LivePreview,
 }
 
 /// One local workbench. SQLite and execution handles never cross into the browser.
@@ -178,19 +177,25 @@ impl Workbench {
                     });
                     self.history_version += 1;
                 }
-                let (job, stream) = self
-                    .host
-                    .submit_stream(&self.session.as_ref().unwrap().id, &text)?;
-                self.begin(job, text, stream);
+                let (consumer, preview) = LivePreview::subscribe();
+                let job = self.host.submit_with_preview(
+                    &self.session.as_ref().unwrap().id,
+                    &text,
+                    consumer,
+                )?;
+                self.begin(job, text, preview);
             }
             Action::Queue { text } => {
                 validate_input(&text)?;
                 let id = &self.running()?.job.invocation().session_id;
-                let (receipt, stream) = self.host.queue_next_stream(id, text.clone())?;
+                let (consumer, preview) = LivePreview::subscribe();
+                let receipt = self
+                    .host
+                    .queue_next_with_preview(id, text.clone(), consumer)?;
                 self.followups.push_back(Followup {
                     receipt,
                     text,
-                    stream,
+                    preview,
                 });
             }
             Action::Steer { text } => {
@@ -230,8 +235,9 @@ impl Workbench {
                 );
                 let id = self.turn.as_deref().context(StaleSnafu)?;
                 let (_, text) = self.host.database().retry_prompt(id)?;
-                let (job, stream) = self.host.retry_stream(id)?;
-                self.begin(job, text, stream);
+                let (consumer, preview) = LivePreview::subscribe();
+                let job = self.host.retry_with_preview(id, consumer)?;
+                self.begin(job, text, preview);
             }
             Action::Save | Action::Discard => {
                 let pending = self.retained.as_deref().context(InvalidSnafu {
@@ -280,13 +286,12 @@ impl Workbench {
         self.active.as_ref().context(StaleSnafu)
     }
 
-    fn begin(&mut self, job: ChatJob, prompt: String, stream: PreviewReceiver) {
+    fn begin(&mut self, job: ChatJob, prompt: String, preview: LivePreview) {
         self.turn = Some(job.invocation().turn_id.clone());
         self.active = Some(Active {
             job,
             prompt,
-            stream,
-            preview: TurnPreview::default(),
+            preview,
             started: Instant::now(),
         });
         self.phase = Phase::Running;
@@ -309,9 +314,6 @@ impl Workbench {
 
     fn advance(&mut self) {
         let Some(run) = &mut self.active else { return };
-        for event in std::iter::from_fn(|| run.stream.try_recv().ok()).take(64) {
-            run.preview.push(event.delta);
-        }
         if !run.job.poll() {
             return;
         }
@@ -336,7 +338,7 @@ impl Workbench {
                 if let Some(next) = self.followups.pop_front() {
                     // The host has already committed or closed this handoff before join returns.
                     match next.receipt.wait() {
-                        Ok(job) => self.begin(job, next.text, next.stream),
+                        Ok(job) => self.begin(job, next.text, next.preview),
                         Err(_) => returned.push(next.text),
                     }
                 }

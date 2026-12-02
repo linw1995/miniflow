@@ -1,8 +1,29 @@
-use mf_chat::PreviewDelta;
+use mf_chat::{PreviewConsumer, PreviewDelta};
 use mf_web_protocol::PreviewBlock;
+use std::sync::{Arc, Mutex};
 
 const MAX_BYTES: usize = 256 * 1024;
 const MAX_BLOCKS: usize = 64;
+
+pub struct LivePreview(Arc<Mutex<TurnPreview>>);
+
+impl LivePreview {
+    /// Fold deltas on delivery: a slow browser samples the latest bounded state, not a queue
+    /// that can fill with older fragments. Neither rendering nor I/O holds the buffer lock.
+    pub fn subscribe() -> (PreviewConsumer, Self) {
+        let state = Arc::new(Mutex::new(TurnPreview::default()));
+        let writer = Arc::clone(&state);
+        let consumer = PreviewConsumer::new(move |event, _| {
+            writer.lock().unwrap().push(event.delta);
+            Ok(())
+        });
+        (consumer, Self(state))
+    }
+
+    pub fn blocks(&self) -> Vec<PreviewBlock> {
+        self.0.lock().unwrap().blocks()
+    }
+}
 
 /// First-seen order gives each stream a stable position within the turn.
 #[derive(Default)]

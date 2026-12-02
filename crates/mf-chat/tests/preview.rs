@@ -644,3 +644,63 @@ fn streaming_retries_use_new_invocations_and_preserve_failed_history() {
     );
     assert_eq!(backend.0.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn queued_stream_receives_previews_from_the_follow_up_turn() {
+    struct GatedBackend {
+        started: std::sync::mpsc::Sender<()>,
+        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+    impl ConversationBackend for GatedBackend {
+        fn invoke(
+            &self,
+            _: &Invocation,
+            input: ConversationInputs,
+            _: &mut ExecutionContext,
+            preview: Option<&mut dyn FnMut(mf_chat::PreviewDelta) -> Result<(), ChatError>>,
+            _: Option<&mf_telemetry::observation::Observer>,
+        ) -> Result<ConversationResult, ChatError> {
+            if input.prompt()? == "first" {
+                let _ = self.started.send(());
+                if let Some(release) = self.release.lock().unwrap().take() {
+                    let _ = release.recv();
+                }
+            } else if let Some(consume) = preview {
+                consume(
+                    mf_chat::TextDelta {
+                        text: "queued-delta".into(),
+                        model_call_id: "queued-model".into(),
+                    }
+                    .into(),
+                )?;
+            }
+            Ok(ConversationResult::assistant("done"))
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let backend = Arc::new(GatedBackend {
+        started: started_tx,
+        release: Mutex::new(Some(release_rx)),
+    });
+    let profile = WorkflowProfile::with_backend("queued", backend).unwrap();
+    let host = ChatHost::open(root.path().join("chat.sqlite"), HostConfig::new(profile)).unwrap();
+    let session = host
+        .database()
+        .create_session("queued", None, None)
+        .unwrap();
+    let first = host.submit(&session.id, "first").unwrap();
+    started_rx.recv().unwrap();
+    let (queued, receiver) = host.queue_next_stream(&session.id, "second").unwrap();
+    release_tx.send(()).unwrap();
+    assert_eq!(first.join().unwrap().result.final_text(), Some("done"));
+    let second = queued.wait().unwrap();
+    let event = receiver.recv().unwrap();
+    assert_eq!(&event.invocation, second.invocation());
+    assert!(
+        matches!(event.delta, mf_chat::PreviewDelta::Text { delta } if delta.text == "queued-delta")
+    );
+    assert!(receiver.recv().is_err());
+    assert_eq!(second.join().unwrap().result.final_text(), Some("done"));
+}

@@ -267,9 +267,13 @@ async function smoke() {
     const [followup] = await Promise.all([preview(text(answer)), next.send(answer)]);
     assert.notEqual(followup.turn, partial.turn);
     assert.equal(followup.submission, "Continue");
-    // The tool cannot finish until its first stdout snapshot has been read from the UI.
+    // Keep stdout still and update only stderr, below the fold of a normal Ely code block.
+    const stdout = Array.from({ length: 12 }, (_, i) => `**literal stdout ${i}**`).join("\n");
+    const stderr = "**literal stderr phase one**";
     await writeFile(path.join(workspace, "progress.sh"), [
-      "printf '**literal tool output**'", "while [ ! -f release ]; do sleep 0.1; done", "printf ' done'",
+      `printf '%s' '${stdout}'`, `printf '%s' '${stderr}' >&2`,
+      "while [ ! -f advance ]; do sleep 0.1; done", "printf ' / phase two' >&2",
+      "while [ ! -f release ]; do sleep 0.1; done", "printf '\\ndone' >&2",
     ].join("\n"));
     const head = '{"command":';
     const tail = '"/bin/sh progress.sh","timeout":60}';
@@ -278,11 +282,23 @@ async function smoke() {
     })]);
     const args = head + tail;
     await Promise.all([preview(text(answer), tool(args)), next.tool({ index: 0, function: { arguments: tail } })]);
-    const out = { kind: "tool_output", name: "bash", output: "stdout:\n**literal tool output**" };
+    await copyBlocks(page, [args]);
+    const out = { kind: "tool_output", name: "bash", output: `stdout:\n${stdout}\nstderr:\n${stderr}` };
     await Promise.all([preview(text(answer), tool(args), out), next.finish("tool_calls")]);
-    await copyBlocks(page, [args, out.output]);
+    await copyBlocks(page, [out.output]);
+    await page.mouse.move(0, 0);
+    await frames(page);
+    // Exclude the cursor, header buttons and editor; only the literal output should repaint.
+    const { width, height } = page.viewportSize();
+    const clip = { x: width / 2 - 200, y: 155, width: 360, height: height - 335 };
+    const firstPaint = await page.screenshot({ clip });
+    const second = { ...out, output: out.output + " / phase two" };
+    await Promise.all([preview(text(answer), tool(args), second), writeFile(path.join(workspace, "advance"), "")]);
+    await frames(page);
+    assert.ok(!(await page.screenshot({ clip })).equals(firstPaint), "updating stderr must repaint visible output before Bash exits");
+    await copyBlocks(page, [second.output]);
     const [last] = await Promise.all([provider.nextAnswer(), writeFile(path.join(workspace, "release"), "")]);
-    const finalOutput = { ...out, output: out.output + " done" };
+    const finalOutput = { ...out, output: second.output + "\ndone" };
     const lastBody = "Follow-up complete.";
     const [live] = await Promise.all([preview(text(answer), tool(args), finalOutput, text(lastBody)), last.send(lastBody)]);
     assert.equal(live.turn, followup.turn);
@@ -295,7 +311,9 @@ async function smoke() {
     assert.deepEqual(rows[3].calls.map(c => [c.id, c.name, JSON.parse(c.arguments)]), [
       ["call-1", "bash", JSON.parse(args)],
     ]);
-    assert.match(rows[4].text, /\*\*literal tool output\*\* done/);
+    const result = JSON.parse(rows[4].text);
+    assert.equal(result.stdout, stdout);
+    assert.equal(result.stderr, stderr + " / phase two\ndone");
     // Both surfaces read the footer text the native side formats from the same call facts.
     const footers = rows.map(r => r.footer).filter(Boolean);
     assert.equal(footers.length, 2);

@@ -6,7 +6,7 @@ use crate::{
 };
 use ely_gpui_component::{
     agent::ToolCallCard,
-    buttons::{Button, ButtonVariant, IconButton},
+    buttons::{Button, ButtonVariant, CopyButton, IconButton},
     chat::{
         CodeBlock, MessageAvatar, MessageBubble, MessageFooter, MessageHeader, PromptInput, Role,
         StepState, StreamingCursor, SuggestionChips, WelcomeScreen,
@@ -14,7 +14,7 @@ use ely_gpui_component::{
     data_display::{Badge, Tone},
     documents::MarkdownRenderer,
     feedback::Alert,
-    layout::Page,
+    layout::{Page, Panel},
     navigation::{Command, CommandPalette},
     primitives::{FocusScope, IconName, Severity},
     shell::{StatusBar, StatusBarItem, Toolbar, ToolbarGroup},
@@ -23,7 +23,7 @@ use ely_gpui_component::{
 };
 use gpui::{
     AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, Styled, Window, div, px,
+    Render, SharedString, Styled, Window, div, px, relative,
 };
 use mf_web_protocol::{Action, Phase, PreviewBlock, Row, Snapshot, Speaker, TurnFooter};
 
@@ -116,7 +116,26 @@ fn action(view: &Entity<Workbench>, key: &'static str, label: &'static str, busy
         })
 }
 
-fn live_lane(lane: &LiveLane, view: &Entity<Workbench>, columns: u16, _cx: &mut App) -> AnyElement {
+/// CodeBlock folds after its first lines, hiding changes at the end of a running tool's output.
+fn tool_output_preview(id: String, name: Option<&str>, output: SharedString, cx: &App) -> Panel {
+    let theme = cx.theme();
+    Panel::new(format!("{} / Output (latest)", name.unwrap_or("Tool")))
+        .w_full()
+        .min_w_0()
+        .action(CopyButton::new(id, output.clone()))
+        .child(
+            div()
+                .px_3()
+                .py_2()
+                .bg(theme.colors.sunken)
+                .font_family(theme.mono_family.clone())
+                .text_size(theme.text_size(TextSize::Sm))
+                .line_height(relative(1.55))
+                .child(output),
+        )
+}
+
+fn live_lane(lane: &LiveLane, view: &Entity<Workbench>, columns: u16, cx: &mut App) -> AnyElement {
     let mut column = div().w_full().flex().flex_col().gap_4();
     if let Some(text) = &lane.submission {
         column = column.child(MessageBubble::new(Role::User).child(text.clone()));
@@ -145,12 +164,10 @@ fn live_lane(lane: &LiveLane, view: &Entity<Workbench>, columns: u16, _cx: &mut 
                 PreviewBlock::ToolCall { name, arguments } => CodeBlock::new(id, arguments.clone())
                     .language(format!("{} / Arguments", name.as_deref().unwrap_or("Tool")))
                     .into_any_element(),
-                PreviewBlock::ToolOutput { name, output } => CodeBlock::new(id, output.clone())
-                    .language(format!(
-                        "{} / Output preview",
-                        name.as_deref().unwrap_or("Tool")
-                    ))
-                    .into_any_element(),
+                PreviewBlock::ToolOutput { name, output } => {
+                    tool_output_preview(id, name.as_deref(), output.clone().into(), cx)
+                        .into_any_element()
+                }
             });
         }
         if lane.phase.running() {

@@ -4372,6 +4372,7 @@ dependencies = [
  "mf-runtime",
  "mf-telemetry",
  "mfn-code",
+ "mfn-coding",
  "mfn-core",
  "mfn-llm",
  "serde",

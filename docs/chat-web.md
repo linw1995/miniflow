@@ -83,9 +83,10 @@ Assistant replies use Ely's Markdown renderer for both live and saved text; user
 open, in a separate tab. Direct sends, retries and queued follow-ups show a best-effort preview
 from whichever streams the Flow exports: `answer` for assistant text, `tool_call_delta` for raw
 arguments and `tool_output` for the latest output snapshot. Each appears in the conversation as it
-arrives; a later model call does not replace an earlier one. Tool output is not a completion
-signal. Flows with only `append` show their result on settlement. New fragments follow the bottom
-unless you scroll up to read.
+arrives; a later model call does not replace an earlier one. Live `tool_output` snapshots stay
+unfolded as literal monospace text so rolling stdout and stderr tails remain visible while a command
+runs, and are not a completion signal. Flows with only `append` show their result on settlement. New
+fragments follow the bottom unless you scroll up to read.
 
 This surface is the conversation only: the
 workflow, turn and queue state live in the status bar, the heading and the pending strip, not in a

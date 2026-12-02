@@ -145,13 +145,15 @@ impl ConversationBackend for Gated {
         _: Option<&mf_telemetry::observation::Observer>,
     ) -> Result<ConversationResult, ChatError> {
         if let Some(preview) = preview {
-            preview(
-                mf_chat::TextDelta {
-                    model_call_id: "preview".into(),
-                    text: format!("**{}**", request.prompt()?),
-                }
-                .into(),
-            )?;
+            for ch in format!("**{}**", request.prompt()?).chars() {
+                preview(
+                    mf_chat::TextDelta {
+                        model_call_id: "preview".into(),
+                        text: ch.to_string(),
+                    }
+                    .into(),
+                )?;
+            }
             preview(mf_chat::PreviewDelta::ToolCall {
                 delta: mf_chat::ToolCallDelta {
                     model_call_id: "preview".into(),
@@ -208,7 +210,6 @@ fn call(calls: &Receiver<Call>, expected: &str) -> Sender<ConversationResult> {
     call.finish
 }
 
-/// The fixture emits its text, a tool call and that call's output in one batch.
 fn expected_preview(prompt: &str) -> Vec<PreviewBlock> {
     vec![
         PreviewBlock::Text {
@@ -240,12 +241,19 @@ fn live_preview(w: &mut Workbench, prompt: &str) -> Box<Snapshot> {
 }
 
 #[test]
-fn a_running_turn_shows_its_tool_call_and_output_without_a_progress_banner() {
+fn a_burst_between_polls_does_not_hide_later_tool_output() {
     let dir = tempfile::tempdir().unwrap();
     let (mut w, calls) = gated(&dir.path().join("chat.sqlite"));
-    apply(&mut w, Action::Send { text: "one".into() });
-    let finish = call(&calls, "one");
-    let running = live_preview(&mut w, "one");
+    // The fixture emits one delta per character before the tool call and its output.
+    let prompt = "x".repeat(128);
+    apply(
+        &mut w,
+        Action::Send {
+            text: prompt.clone(),
+        },
+    );
+    let finish = call(&calls, &prompt);
+    let running = live_preview(&mut w, &prompt);
     assert_eq!(running.detail, None);
     finish
         .send(ConversationResult::assistant("one saved"))
