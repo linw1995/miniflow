@@ -84,6 +84,7 @@ struct Context {
     traces: Mutex<TraceStore>,
     logs: Mutex<LogStore>,
     calls: Mutex<mf_chat::CallEventCollector>,
+    parent_events: Option<mf_telemetry::events::EventCollector>,
     tools: mf_chat::ToolExecutionMetrics,
     workflow_id: WorkflowId,
     run: RunId,
@@ -110,6 +111,7 @@ fn session_context(
         traces: Mutex::new(TraceStore::default()),
         logs: Mutex::new(LogStore::default()),
         calls: Mutex::new(mf_chat::CallEventCollector::default()),
+        parent_events: mf_telemetry::events::EventCollector::current(),
         tools: mf_chat::ToolExecutionMetrics::default(),
         workflow_id,
         run: run_id,
@@ -510,6 +512,9 @@ fn receive_observation_event(record: LogRecord, context: &Context) -> Result<(),
         .lock()
         .expect("call observations were not poisoned")
         .observe(&event)?;
+    if let Some(parent) = &context.parent_events {
+        parent.observe(&event);
+    }
     Ok(())
 }
 

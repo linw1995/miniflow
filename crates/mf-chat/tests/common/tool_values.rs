@@ -196,7 +196,9 @@ pub fn configured_agent(tools: BTreeMap<String, FlowTool>) -> WorkflowDefinition
         {"name":"text","node":"agent","port":"text"},
         {"name":"messages","node":"agent","port":"messages"},
         {"name":"usages","node":"agent","port":"usages"},
-        {"name":"error","node":"agent","port":"error","optional":true}
+        {"name":"error","node":"agent","port":"error","optional":true},
+        {"name":"append","node":"agent","port":"append","optional":true},
+        {"name":"replace_context","node":"agent","port":"replace_context","optional":true}
     ]);
     WorkflowDefinition::from_json(&value.to_string()).unwrap()
 }

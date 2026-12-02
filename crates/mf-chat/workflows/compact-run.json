@@ -58,6 +58,11 @@
           "api_key": {
             "type": "string",
             "env": "OPENAI_API_KEY"
+          },
+          "budget": {
+            "type": "int",
+            "default": -1,
+            "secret": false
           }
         }
       }
@@ -80,6 +85,9 @@
         },
         "params.custom_instructions": {
           "$ref": "params.custom_instructions"
+        },
+        "params.budget": {
+          "$ref": "params.budget"
         }
       }
     },
@@ -116,14 +124,21 @@
       "kind": "builtin.code",
       "config": {
         "language": "cel",
-        "inputs": {},
+        "inputs": {
+          "blocking_error": "string"
+        },
         "code": {
-          "status": "'skipped'",
+          "status": "blocking_error == '' ? 'skipped' : 'failed'",
           "compacted": "false",
           "summary": "''",
-          "error": "''",
+          "error": "blocking_error",
           "read_files": "[].map(x, string(x))",
           "modified_files": "[].map(x, string(x))"
+        }
+      },
+      "inputs": {
+        "blocking_error": {
+          "$ref": "plan.blocking_error"
         }
       }
     },
@@ -653,6 +668,11 @@
     }
   ],
   "outputs": [
+    {
+      "name": "blocking_error",
+      "node": "plan",
+      "port": "blocking_error"
+    },
     {
       "name": "status",
       "node": "status",

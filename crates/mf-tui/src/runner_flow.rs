@@ -70,7 +70,7 @@ fn execute(
         verbose: 0,
         // Existing runner JSON cannot carry the caller's native privacy labels.
         snapshots: false,
-        host_io: false,
+        host_io: None,
         callbacks: Default::default(),
     }
     .run(

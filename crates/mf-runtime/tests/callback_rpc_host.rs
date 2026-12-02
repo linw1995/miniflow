@@ -52,7 +52,10 @@ fn hosted_inputs_are_bounded_before_spawn_and_absent_from_the_environment() {
             command,
             &Default::default(),
             HostSession {
-                inputs: Some(WorkflowArguments([("key".into(), value.into())].into())),
+                inputs: Some(mf_runtime::callback_rpc::HostedInputs {
+                    arguments: WorkflowArguments([("key".into(), value.clone().into())].into()),
+                    portals: [("portal".into(), value.into())].into(),
+                }),
                 ..Default::default()
             },
         )
@@ -100,7 +103,7 @@ fn hosted_inputs_are_bounded_before_spawn_and_absent_from_the_environment() {
     assert!(matches!(
         prepare(
             &mut command,
-            "x".repeat(mf_runtime::MAX_WORKFLOW_INPUT_BYTES)
+            "x".repeat(mf_runtime::MAX_WORKFLOW_INPUT_BYTES / 2)
         ),
         Err(mf_runtime::callback::CallbackError::Inputs { .. })
     ));

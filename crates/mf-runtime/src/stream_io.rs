@@ -174,6 +174,7 @@ pub struct RunnerDiagnostic {
 /// Reserves the runner's standard streams even when an invocation routes business output elsewhere.
 pub struct RunnerStdio {
     output: File,
+    portals: crate::NodeValues,
     #[cfg(unix)]
     rpc: Option<crate::callback_rpc::Client>,
 }
@@ -195,7 +196,11 @@ impl RunnerStdio {
             {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Self { output, rpc: None })
+            Ok(Self {
+                output,
+                rpc: None,
+                portals: Default::default(),
+            })
         };
         reserve().context(StdioSnafu)
     }
@@ -221,11 +226,21 @@ impl RunnerStdio {
         ),
         crate::callback::CallbackError,
     > {
+        self.portals.clear();
         self.rpc = crate::callback_rpc::from_env(sites, cancellation)?;
         let Some(client) = &mut self.rpc else {
             return Ok(Default::default());
         };
-        Ok((client.callbacks(), client.take_inputs()?))
+        let inputs = client.take_inputs()?.map(|inputs| {
+            self.portals = inputs.portals;
+            inputs.arguments
+        });
+        Ok((client.callbacks(), inputs))
+    }
+
+    /// Out-of-band invocation values, empty for standalone runners.
+    pub fn portals(&self) -> &crate::NodeValues {
+        &self.portals
     }
 
     pub fn diagnostic(
@@ -324,6 +339,7 @@ mod tests {
     fn output_supports_dev_null_but_preserves_cancellation_and_write_failures() {
         let output = RunnerStdio {
             rpc: None,
+            portals: Default::default(),
             output: File::options().write(true).open("/dev/null").unwrap(),
         };
         let cancel = StreamCancellation::default();
@@ -342,6 +358,7 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         let read_only = RunnerStdio {
             rpc: None,
+            portals: Default::default(),
             output: File::open(file.path()).unwrap(),
         };
         assert!(matches!(

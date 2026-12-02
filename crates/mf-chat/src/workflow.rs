@@ -617,6 +617,7 @@ impl EmbeddedBackend {
             mf_runtime::StreamOptions {
                 arguments,
                 observation,
+                portals: context.portals().clone(),
                 snapshots: context.snapshot_recorder().cloned(),
                 ..Default::default()
             },
@@ -695,7 +696,7 @@ impl TitleGenerationContext {
 
 struct CompactionGenerationContext {
     messages: Vec<mfn_llm::ChatMessage>,
-    context: crate::contract::ConversationContext,
+    policy: crate::CompactionContext,
     model: mf_runtime::ValueRef,
     base_url: mf_runtime::ValueRef,
     api_key: mf_runtime::ValueRef,
@@ -721,7 +722,7 @@ impl CompactionGenerationContext {
         };
         Ok(Some(Self {
             messages: request.messages.clone(),
-            context: context.clone(),
+            policy: context.compaction.clone(),
             model: parameter("model")?,
             base_url: parameter("base_url")?,
             api_key: parameter("api_key")?,
@@ -742,7 +743,7 @@ impl InvocationPolicy {
     fn resolve_context(
         &self,
         request: &mut ConversationInputs,
-        context: &ExecutionContext,
+        context: &mut ExecutionContext,
     ) -> Result<(), ChatError> {
         if let Some(admitted) = &mut request.context {
             admitted.title.enabled = self.automatic_titles;
@@ -751,6 +752,9 @@ impl InvocationPolicy {
                 self.probe_parameters.as_ref(),
                 context,
             );
+            let mut portals = context.portals().clone();
+            mf_runtime::encode_output(&mut portals, "compaction", admitted.compaction.clone())?;
+            context.set_portals(portals);
         }
         context
             .check_future_limits(None)
@@ -984,16 +988,13 @@ impl FinishConversationInputs {
 #[derive(Clone)]
 struct CompletionCapture {
     steering: Arc<crate::steering::Deliveries>,
-    calls: Arc<Mutex<crate::CallEventCollector>>,
+    calls: Arc<crate::call_events::TurnCallObservations>,
     delivered: Arc<Mutex<Option<ConversationResult>>>,
 }
 
 impl CompletionCapture {
     fn enrich(&self, result: &mut ConversationResult) {
-        self.calls
-            .lock()
-            .expect("call events were not poisoned")
-            .apply(&mut result.usages);
+        self.calls.apply(&mut result.usages);
     }
 
     fn retain(&self, result: &mut ConversationResult) {
@@ -1037,7 +1038,7 @@ struct InvocationOutputs {
     compact_messages: Option<Vec<mfn_llm::ChatMessage>>,
     compact_append_messages: Option<Vec<mfn_llm::ChatMessage>>,
     compact_usages: Option<Vec<crate::CallUsage>>,
-    compact_context: Option<crate::ConversationContext>,
+    compact_policy: Option<crate::CompactionContext>,
     compact_model: Option<mf_runtime::ValueRef>,
     compact_base_url: Option<mf_runtime::ValueRef>,
     compact_api_key: Option<mf_runtime::ValueRef>,
@@ -1075,7 +1076,7 @@ impl InvocationOutputs {
             compact_messages: None,
             compact_append_messages: None,
             compact_usages: None,
-            compact_context: None,
+            compact_policy: None,
             compact_model: None,
             compact_base_url: None,
             compact_api_key: None,
@@ -1095,7 +1096,7 @@ impl InvocationOutputs {
             outputs.compact_messages = Some(compaction.messages);
             outputs.compact_append_messages = Some(messages.clone());
             outputs.compact_usages = Some(result.usages.clone());
-            outputs.compact_context = Some(compaction.context);
+            outputs.compact_policy = Some(compaction.policy);
             outputs.compact_model = Some(compaction.model);
             outputs.compact_base_url = Some(compaction.base_url);
             outputs.compact_api_key = Some(compaction.api_key);
@@ -1271,6 +1272,7 @@ pub fn run_conversation_with_context_windows(
             preview,
             tools: None,
             steering: None,
+            compaction: Default::default(),
             context_windows,
         },
     )
@@ -1285,6 +1287,8 @@ pub struct ConversationPresentation {
     pub steering: Option<crate::SteeringInbox>,
     pub preview: Option<PreviewConsumer>,
     pub tools: Option<crate::ToolExecutionMetrics>,
+    /// A fresh per-invocation handle for in-flight summary requests, independent of preview delivery.
+    pub compaction: crate::CompactionActivity,
     pub context_windows: ModelContextWindowCache,
 }
 
@@ -1306,6 +1310,7 @@ pub fn run_observed_conversation(
         mut preview,
         steering,
         tools,
+        compaction,
         context_windows,
     } = presentation;
     ensure!(
@@ -1324,10 +1329,12 @@ pub fn run_observed_conversation(
         steering.is_none() || backend.supports_steering(),
         crate::error::SteeringClosedSnafu
     );
-    let calls = Arc::new(Mutex::new(crate::CallEventCollector::default()));
-    let collected = calls.clone();
+    let calls = Arc::new(crate::call_events::TurnCallObservations::new(compaction));
+    let collected = Arc::downgrade(&calls);
     let _events = mf_telemetry::events::collect(move |event| {
-        let _ = collected.lock().unwrap().observe(event);
+        if let Some(calls) = collected.upgrade() {
+            calls.observe(event);
+        }
     });
     let _execution = tools.as_ref().map(|tools| {
         let tools = tools.clone();
@@ -1724,6 +1731,10 @@ mod tests {
 
     #[test]
     fn terminal_outputs_keep_auxiliary_credentials_on_separate_native_ports() {
+        let policy = crate::CompactionContext {
+            context_window: 96_000,
+            ..Default::default()
+        };
         let request = ConversationInputs {
             messages: vec![mfn_llm::ChatMessage::User {
                 content: "Prompt".into(),
@@ -1731,7 +1742,7 @@ mod tests {
             }],
             context: Some(crate::contract::ConversationContext {
                 model_context: crate::ModelContextRevision { revision: 0 },
-                compaction: crate::CompactionContext::default(),
+                compaction: policy.clone(),
                 title: crate::contract::TitleContext {
                     source: "provisional".into(),
                     revision: 0,
@@ -1765,6 +1776,7 @@ mod tests {
         assert!(!outputs.contains_key("preview"));
         assert_eq!(outputs["title_prompt"].as_str(), Some("Prompt"));
         assert_eq!(outputs["title_text"].as_str(), Some("canonical"));
+        assert_eq!(outputs["compact_policy"], serde_json::json!(policy));
         assert!(!outputs["auxiliary"].contains_secret());
         assert!(!outputs["completed"].contains_secret());
         for (port, parameters) in [

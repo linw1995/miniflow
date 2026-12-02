@@ -81,7 +81,21 @@ impl EventRecord {
     }
 }
 
-type CollectEvent = Arc<dyn Fn(&EventRecord) + Send + Sync>;
+/// The invocation-local sink, without its exporter. A receiver can deliver validated child events
+/// with their original identity and timestamp without exporting them a second time.
+#[derive(Clone)]
+pub struct EventCollector(Arc<dyn Fn(&EventRecord) + Send + Sync>);
+
+impl EventCollector {
+    pub fn current() -> Option<Self> {
+        Context::current().get::<Self>().cloned()
+    }
+
+    pub fn observe(&self, event: &EventRecord) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.0)(event)));
+    }
+}
+
 type EmitEvent = Arc<dyn Fn(&'static str, &EventRecord) + Send + Sync>;
 
 /// Collect source events in the current observation context and its descendants.
@@ -89,22 +103,23 @@ pub fn collect(
     collect: impl Fn(&EventRecord) + Send + Sync + 'static,
 ) -> opentelemetry::ContextGuard {
     let context = Context::current();
-    let collector: CollectEvent = match context.get::<CollectEvent>().cloned() {
-        Some(parent) => Arc::new(move |event| {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| collect(event)));
-            parent(event);
-        }),
-        None => Arc::new(collect),
+    let collector = EventCollector(Arc::new(collect));
+    let collector = match context.get::<EventCollector>().cloned() {
+        Some(parent) => EventCollector(Arc::new(move |event| {
+            collector.observe(event);
+            parent.observe(event);
+        })),
+        None => collector,
     };
-    context.with_value::<CollectEvent>(collector).attach()
+    context.with_value(collector).attach()
 }
 
 /// Record one source timestamp for local collection and the active observation exporter.
 pub fn record(name: &'static str, body: Value) -> Option<u64> {
     let event = EventRecord::now(name, body)?;
     let context = Context::current();
-    if let Some(collect) = context.get::<CollectEvent>() {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| collect(&event)));
+    if let Some(collector) = context.get::<EventCollector>() {
+        collector.observe(&event);
     }
     if let Some(emit) = context.get::<EmitEvent>() {
         emit(name, &event);

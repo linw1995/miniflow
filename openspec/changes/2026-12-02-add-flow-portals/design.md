@@ -33,8 +33,8 @@ the same contract without re-entering authoring lowering. Values themselves are 
 may supply different ones per invocation.
 
 Portals add no Loop frame, no write instruction, and no observation ancestry. They require a finite
-callable Flow: container bodies cannot declare them, streaming instances cannot carry them, and the
-synthetic source cannot be an isolated node target. `%portal` is reserved against plugin
+callable Flow: container bodies and streaming roots cannot declare them, and the synthetic source
+cannot be an isolated node target. A streaming root can carry host values to a finite callable descendant. `%portal` is reserved against plugin
 registration, and earlier definition versions reject the field.
 
 ## Deferred providers

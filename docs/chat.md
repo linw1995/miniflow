@@ -95,6 +95,10 @@ model-context revision, and compaction policy:
 }
 ```
 
+The host installs the resolved settings in the read-only `compaction` portal for every admitted
+chatflow. A nested Agent can use the budget even when the top level exports only `append`.
+No caller needs to declare a `context` input or forward provider settings for this binding.
+
 A Flow need not declare context, model, endpoint, or credential ports to be a valid chatflow.
 Remaining startup ports are ordinary workflow configuration. Resolve their defaults and environment
 bindings before admission; caller configuration cannot override application-owned conversation inputs.
@@ -499,18 +503,42 @@ three compaction modes—mirroring session title generation:
    `HostConfig::automatic_compaction.enabled = false` to disable host compaction; negative token
    settings fail validation when opening `ChatHost`.
 2. **User chatflow reuse:** A chatflow can call `{"builtin": "mf-chat.chat-compact"}` directly,
-   passing `params.context` straight through to inherit resolved policy defaults (including any
-   API-discovered `context_window`) from `context.compaction`, querying `llm.model_info` directly,
-   or overriding thresholds and models, and export `append` / `replace_context`. Declaring
-   `replace_context` causes the host to yield automatically so compaction never runs twice.
+   passing a policy object as `params.compaction`. To reuse the admitted policy (including the
+   resolved model window), select `context.compaction` from the chatflow's `context` input. Do not
+   pass the entire conversation context. The compactor never reads a portal. Exporting `replace_context` tells
+   the host that the chatflow owns context replacement, so the host does not compact it at settlement.
 3. **Custom compaction:** A chatflow declaring `replace_context` with custom summarization (such as
    [examples/chat-context-flow.json](../examples/chat-context-flow.json)), or a custom
    `ConversationBackend` that returns `MessageUpdate::ReplaceContext`, reports a usage with
    `attribution.purpose == "compaction"`, or overrides `builtin_compaction_parameters` to return
    `None`, suppresses host-managed compaction.
 
-The Agent's tool loop does not start summaries or retry a rejected request. Host-managed
-compaction runs after the chatflow returns its terminal result, not between tool rounds.
+**Between tool rounds:** After a whole tool batch, the Agent reads `%portal.compaction`
+in a local callable Flow and passes it as `params.compaction` to `mf-chat.chat-compact`,
+alongside the working messages, the ordered tool exchange, and the model call's usage. An absent
+or null policy becomes `{"enabled": false}` at this call site; no wrapper or loop input is needed.
+If the latest assistant call and all its tool results cannot fit together even without older history,
+the Agent ends the turn with a failed `append` containing the original exchange, usage, and error.
+It does not request a summary, pull steering, retry the model, or replay tools. Otherwise it waits for
+compaction, pulls any pending steering, and makes the next model request. A skipped or unsuccessful
+summary leaves that request uncompressed; attempted summaries still count in `usages`. Text-only and
+failed replies do not trigger a summary.
+
+A successful turn that installed a checkpoint returns `replace_context`: `context_messages` holds the
+checkpoint, any unsuppressed tool exchange, steering, and the final answer in order, while
+`display_messages` keeps the original tool exchanges, steering, and final answer. Otherwise the Agent
+returns `append`. Forward these optional alternatives to publish the Agent checkpoint for the next user
+turn. Append-only wrappers such as the DeepSeek example instead return the original exchange: the next
+model request in the same turn can use a summary, but the next user turn does not inherit it. Eligible
+append-only chatflows still get the host settlement check if no compaction call was reported.
+
+**Displaying compaction:** `ChatJob::is_compacting()` reports an in-flight summary request for that
+invocation, whether it runs inside the Agent or at settlement. Budget checks and ordinary model or
+title requests do not turn it on. `ConversationResult::compaction_status()` describes the proposed
+update; `display_page` exposes the committed status on the first visible record per turn. An attributed
+summary call with an append is an attempt, not proof of a saved checkpoint. A reported error is shown
+as a failure. Only a replacement with compaction evidence is shown as a compacted session context.
+Live status for an executable requires its source telemetry; a missing event is not inferred from its outputs.
 
 `mf-chat.chat-compact` measures the request with `mf-chat.chat-compact-budget` and delegates
 compaction to `mf-chat.chat-compact-run` (`workflows/compact-run.json`), which composes `mf-chat.chat-compact-plan`
@@ -518,13 +546,15 @@ compaction to `mf-chat.chat-compact-run` (`workflows/compact-run.json`), which c
 (`workflows/compact-summarize.json`) Flow:
 
 - **Inputs:** `params.messages` (required), `params.append_messages` (`[]`), `params.usages` (`[]`),
-  `params.context` (object carrying optional `compaction` policy fields: `enabled` `true`,
+  `params.compaction` (a flat object with optional fields: `enabled` `true`,
   `context_window` `128000`, `reserve_tokens` `16384`, `keep_recent_tokens` `20000`, and
   `custom_instructions` `""`), `params.force` (`false`), `params.model`, `params.base_url`, and
-  `params.api_key`.
+  `params.api_key`. Omitting `params.compaction` or passing `{}` uses the defaults above, regardless of any portals
+  installed by the caller. `params.force` explicitly requests a compaction attempt.
 - **Outputs:** `status` (`"skipped"`, `"succeeded"`, or `"failed"`), `compacted` (`bool`),
   `messages`, `summary`, `usages` (attributed with `purpose: "compaction"`), `tokens_before`,
-  `read_files`, `modified_files`, and `error`.
+  `read_files`, `modified_files`, `error`, and `blocking_error`. A nonempty `blocking_error` means
+  the caller must stop rather than continue with the original messages.
 - **Policy:** Negative token settings fail explicitly. When `!enabled && !force`, the Flow takes a
   fast path that skips transcript scanning and preserves `messages` directly. Otherwise it estimates
   context tokens from the last valid non-auxiliary usage plus trailing messages (falling back to a
@@ -532,8 +562,15 @@ compaction to `mf-chat.chat-compact-run` (`workflows/compact-run.json`), which c
   `tokens_before > context_window - reserve_tokens`, keeps leading system messages and recent turns
   without cutting on a tool result, handles split turns with a separate turn-prefix summary, truncates
   summarized tool results to 2,000 characters, and updates previous compaction summaries and
-  cumulative `read`/`write`/`edit` file lists stored in `metadata.compaction`. Summarization failures
-  or truncated replies keep the original messages unchanged and return captured usages and `error`.
+  cumulative `read`/`write`/`edit` file lists stored in `metadata.compaction`.
+- **Tool-batch limit:** Independently of reported usage, the planner checks the trailing assistant
+  tool call and all its results against `context_window - reserve_tokens` minus the leading system
+  messages. Equality fits. A larger batch returns `status: "failed"`, the original messages, no
+  summary usage, and the reason in both `error` and `blocking_error`. Neither `force` nor
+  `keep_recent_tokens = 0` bypasses this check. Older batches can still be summarized together. These
+  estimates exclude the new summary, tool schemas, and pending steering; they do not guarantee that
+  the provider will accept the next request. An unsuccessful summary request instead returns its
+  captured usage and `error`, with an empty `blocking_error`.
 
 ## History metadata
 

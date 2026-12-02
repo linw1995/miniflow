@@ -538,7 +538,7 @@ struct StreamCaptureState {
 pub enum InvocationIo {
     Standard(crate::runner::RunnerOutput),
     /// No argument file or stdout decoder: the consumer receives native business records.
-    Hosted(WorkflowArguments),
+    Hosted(mf_runtime::callback_rpc::HostedInputs),
 }
 
 pub struct LocalRun {

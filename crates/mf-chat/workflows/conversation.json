@@ -224,8 +224,8 @@
         "params.usages": {
           "$ref": "workflow.compact_usages"
         },
-        "params.context": {
-          "$ref": "workflow.compact_context"
+        "params.compaction": {
+          "$ref": "workflow.compact_policy"
         },
         "params.model": {
           "$ref": "workflow.compact_model"
