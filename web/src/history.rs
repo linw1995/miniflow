@@ -29,15 +29,9 @@ pub struct Transcript {
     /// The newest stored sequence; grows when a turn commits.
     tail: i64,
     lookups: Lookups,
-    /// Bumped whenever records or block membership change.
-    version: u64,
 }
 
 impl Transcript {
-    pub fn version(&self) -> u64 {
-        self.version
-    }
-
     /// Whether records have been loaded at all.
     pub fn is_empty(&self) -> bool {
         self.tail == 0
@@ -78,7 +72,6 @@ impl Transcript {
         }
         self.pages.insert(page.index, (page.start, page.end));
         self.tail = self.tail.max(page.end);
-        self.version += 1;
     }
 
     fn index(&mut self, row: &Row) {

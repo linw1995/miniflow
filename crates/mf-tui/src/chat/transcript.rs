@@ -66,12 +66,17 @@ impl Transcript {
     pub fn clear(&mut self) {
         self.clear_images();
         self.entries.clear();
-        self.order.clear();
-        self.ends.clear();
+        self.clear_row_index();
         self.anchor = None;
         self.requested_scroll = 0;
-        self.history_demand = None;
         self.viewport = Rect::default();
+    }
+
+    fn clear_row_index(&mut self) {
+        self.order.clear();
+        self.ends.clear();
+        self.gaps.clear();
+        self.history_demand = None;
     }
 
     pub fn evict_bodies(&mut self) {
@@ -90,10 +95,7 @@ impl Transcript {
     pub fn begin(&mut self, width: u16) {
         self.images.begin_frame();
         self.width = width;
-        self.gaps.clear();
-        self.history_demand = None;
-        self.order.clear();
-        self.ends.clear();
+        self.clear_row_index();
         for entry in self.entries.values_mut() {
             entry.seen = false;
             entry.laid_out = false;
@@ -693,6 +695,21 @@ mod tests {
         let mut cleanup = vec![];
         transcript.flush_images(&mut cleanup).unwrap();
         assert!(String::from_utf8(cleanup).unwrap().contains("a=d,d=I"));
+    }
+
+    #[test]
+    fn clearing_a_session_drops_its_history_gap_index() {
+        let mut t = Transcript::default();
+        t.begin(32);
+        t.history_gap(0..75);
+        t.literal("old".into(), "old session", Style::default());
+        t.top(2, 0);
+        assert_eq!(t.history_demand, Some(25..75));
+
+        t.clear();
+        let top = t.top(2, 0);
+        assert!(screen(&t, top, 2).is_empty());
+        assert_eq!(t.history_demand, None);
     }
 
     #[test]

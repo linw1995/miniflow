@@ -4,12 +4,12 @@ use gloo_net::http::Request as Http;
 use gloo_timers::future::TimeoutFuture;
 use gpui::{
     AppContext, Context, Entity, FocusHandle, Focusable, FollowMode, ListAlignment, ListOffset,
-    ListState, Subscription, Window, px,
+    ListState, Subscription, Task, Window, px,
 };
 use mf_web_protocol::{
     Action, HISTORY_BLOCK, History, HistoryBlock, Phase, Reply, Request, Session, Snapshot,
 };
-use std::{collections::BTreeSet, ops::Range, rc::Rc};
+use std::{collections::BTreeMap, ops::Range, rc::Rc};
 
 /// How many positions above the viewport to keep filled while the reader scrolls up.
 const LOOKAHEAD: usize = 16;
@@ -29,7 +29,6 @@ pub struct Workbench {
     pub state: Option<Box<Snapshot>>,
     pub transcript: Rc<Transcript>,
     pub entries: Rc<Vec<crate::history::Entry>>,
-    structure: (u64, bool),
     pub list: ListState,
     /// The reader scrolled away from the newest records.
     pub away: bool,
@@ -44,7 +43,8 @@ pub struct Workbench {
     generation: u64,
     restored: Option<u64>,
     drafts: std::collections::HashMap<Option<String>, String>,
-    loading: BTreeSet<i64>,
+    /// Dropping these tasks on switch also cancels their callbacks if we return to the same session.
+    loading: BTreeMap<i64, Task<()>>,
     _changes: Subscription,
 }
 
@@ -55,13 +55,6 @@ async fn exchange(request: &Request) -> Result<Reply, gloo_net::Error> {
         .await?
         .json()
         .await
-}
-
-fn common_prefix(left: &[crate::history::Entry], right: &[crate::history::Entry]) -> usize {
-    left.iter()
-        .zip(right)
-        .take_while(|(left, right)| left == right)
-        .count()
 }
 
 /// Where the old top entry sits in the new list after earlier blocks filled its gap. A reader
@@ -119,7 +112,6 @@ impl Workbench {
             state: None,
             transcript: Rc::default(),
             entries: Rc::default(),
-            structure: (0, false),
             list: list.clone(),
             away: false,
             fresh: 0,
@@ -132,7 +124,7 @@ impl Workbench {
             generation: 0,
             restored: None,
             drafts: std::collections::HashMap::new(),
-            loading: BTreeSet::new(),
+            loading: BTreeMap::new(),
             _changes: changes,
         };
         let weak = cx.entity().downgrade();
@@ -226,41 +218,28 @@ impl Workbench {
         let Some(session) = self.session() else {
             return;
         };
-        if !self.loading.insert(block) {
-            return;
-        }
-        self.fetch(session, block, cx);
-    }
-
-    fn fetch(&mut self, session: String, block: i64, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            let reply = exchange(&Request::History {
-                session: session.clone(),
-                block: HistoryBlock::At(block),
+        self.loading.entry(block).or_insert_with(|| {
+            cx.spawn(async move |this, cx| {
+                let reply = exchange(&Request::History {
+                    session,
+                    block: HistoryBlock::At(block),
+                })
+                .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.loading.remove(&block);
+                    match reply {
+                        Ok(Reply::History(page)) => view.update_history(Some(page), false, cx),
+                        Ok(Reply::Error { message }) => view.error = Some(message),
+                        Ok(_) => {}
+                        Err(error) => view.error = Some(error.to_string()),
+                    }
+                    cx.notify();
+                });
             })
-            .await;
-            let _ = this.update(cx, |view, cx| {
-                view.loading.remove(&block);
-                // A session switch invalidates the request; its reply must not leak into it.
-                if view.session().as_deref() != Some(session.as_str()) {
-                    return;
-                }
-                match reply {
-                    Ok(Reply::History(page)) => view.merge(page, cx),
-                    Ok(Reply::Error { message }) => view.error = Some(message),
-                    Ok(_) => {}
-                    Err(error) => view.error = Some(error.to_string()),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        });
     }
 
     fn load_visible(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session() else {
-            return;
-        };
         let window = self.window();
         let mut gaps = self.entries[window]
             .iter()
@@ -272,33 +251,24 @@ impl Workbench {
         } else {
             gaps.next_back()
         };
-        let Some(block) = block else {
-            return;
-        };
-        if !self.loading.insert(block) {
-            return;
+        if let Some(block) = block {
+            self.load_now(block, cx);
         }
-        self.fetch(session, block, cx);
     }
 
-    fn merge(&mut self, page: History, cx: &mut Context<Self>) {
-        let tail = self.transcript.tail();
-        let arrived = page.items.iter().filter(|row| row.sequence >= tail).count();
-        Rc::make_mut(&mut self.transcript).absorb(page);
-        if self.away {
-            self.fresh += arrived;
+    fn update_history(&mut self, page: Option<History>, switched: bool, cx: &mut Context<Self>) {
+        if switched {
+            self.loading.clear();
+            self.transcript = Rc::default();
+            self.error = None;
         }
-        self.sync_entries(cx);
-    }
-
-    /// Rebuild the list's positions and keep the reader where they were reading.
-    fn sync_entries(&mut self, cx: &mut Context<Self>) {
-        let live = self
-            .state
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.session.is_some());
-        let version = (self.transcript.version(), live);
-        if self.structure == version {
+        if let Some(page) = page {
+            if !switched && self.away {
+                let tail = self.transcript.tail();
+                self.fresh += page.items.iter().filter(|row| row.sequence >= tail).count();
+            }
+            Rc::make_mut(&mut self.transcript).absorb(page);
+        } else if !switched {
             // The live turn grows between commits; its cached height must not clip new text.
             let count = self.entries.len();
             if count > 0 {
@@ -307,40 +277,36 @@ impl Workbench {
             return;
         }
         let mut entries = self.transcript.entries();
-        if live {
+        if self.state.as_ref().is_some_and(|s| s.session.is_some()) {
             entries.push(crate::history::Entry::Live);
         }
-        let entries = Rc::new(entries);
-        let previous = self.entries.clone();
-        let top = self.list.logical_scroll_top();
-        let anchor = previous.get(top.item_ix).copied();
-        let offset = if matches!(anchor, Some(crate::history::Entry::Gap(_))) {
-            px(0.)
+        // Sequence numbers (and therefore row heights and anchors) are only meaningful within a session.
+        if !switched && entries == *self.entries {
+            let count = self.entries.len();
+            if count > 0 {
+                self.list.remeasure_items(count - 1..count);
+            }
         } else {
-            top.offset_in_item
-        };
-        let following = !self.away;
-        let prefix = common_prefix(&previous, &entries);
-        if prefix == previous.len() {
-            // New records only ever arrive at the end, so nothing the reader sees moves.
-            self.list.splice(prefix..prefix, entries.len() - prefix);
-            self.list.remeasure_items(prefix..entries.len());
-        } else {
-            let at = anchor.and_then(|anchor| resolve(&entries, &self.transcript, anchor));
+            let top = self.list.logical_scroll_top();
             self.list
                 .reset_with_uniform_height(entries.len(), px(HINT_HEIGHT));
-            if let Some(at) = at
-                && !following
+            if !switched
+                && self.away
+                && let Some(&anchor) = self.entries.get(top.item_ix)
+                && let Some(at) = resolve(&entries, &self.transcript, anchor)
             {
                 self.list.scroll_to(ListOffset {
                     item_ix: at,
-                    offset_in_item: offset,
+                    offset_in_item: if matches!(anchor, crate::history::Entry::Gap(_)) {
+                        px(0.)
+                    } else {
+                        top.offset_in_item
+                    },
                 });
             }
+            self.entries = Rc::new(entries);
         }
-        self.entries = entries;
-        self.structure = version;
-        if following {
+        if !self.away {
             self.list.scroll_to_end();
         }
         self.load_visible(cx);
@@ -351,9 +317,19 @@ impl Workbench {
         if !poll && self.busy {
             return;
         }
+        let switching = matches!(
+            request,
+            Request::Apply {
+                action: Action::New | Action::Switch { .. },
+                ..
+            }
+        );
         self.generation += 1;
         let generation = self.generation;
         self.busy = !poll;
+        if switching {
+            self.loading.clear();
+        }
         if !poll {
             self.error = None;
             cx.notify();
@@ -376,13 +352,6 @@ impl Workbench {
                         }
                         let previous = view.session();
                         let session = state.session.as_ref().map(|s| s.id.clone());
-                        let switching = matches!(
-                            request,
-                            Request::Apply {
-                                action: Action::New | Action::Switch { .. },
-                                ..
-                            }
-                        );
                         let session_changed = previous != session;
                         if session_changed && (switching || previous.is_some()) {
                             view.drafts
@@ -399,25 +368,12 @@ impl Workbench {
                                     ..
                                 }
                             );
-                        if session_changed {
-                            view.transcript = Rc::default();
-                            view.loading.clear();
-                        }
                         if resume {
                             view.follow(cx);
                         }
-                        if let Some(history) = state.history.take() {
-                            let tail = view.transcript.tail();
-                            let arrived = history
-                                .items
-                                .iter()
-                                .filter(|row| row.sequence >= tail)
-                                .count();
-                            Rc::make_mut(&mut view.transcript).absorb(history);
-                            if view.away {
-                                view.fresh += arrived;
-                            }
-                            view.history_version = Some(state.history_version);
+                        let history = state.history.take();
+                        if session_changed || history.is_some() {
+                            view.history_version = history.as_ref().map(|_| state.history_version);
                         }
                         if let Some(r) = &state.returned
                             && view.restored != Some(r.id)
@@ -434,7 +390,7 @@ impl Workbench {
                         }
                         let returned = state.returned.as_ref().map(|r| r.id);
                         view.state = Some(state);
-                        view.sync_entries(cx);
+                        view.update_history(history, session_changed, cx);
                         if let Some(id) = returned {
                             view.apply(Action::AcceptReturned { id }, cx);
                         }

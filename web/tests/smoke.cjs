@@ -160,13 +160,28 @@ async function command(page, name, after) {
   await page.keyboard.press("Enter");
 }
 
-async function browseHistory(page, wait, provider, workspace, blocks) {
-  // A long agent loop pushes the original guide and its own prompt outside the newest block.
-  await writeFile(path.join(workspace, "page.txt"), Array.from({ length: 72 }, (_, i) => `**literal page result ${i}**`).join("\n"));
+async function switchSession(page, wait, id) {
+  const [menu] = await Promise.all([wait("sessions"), page.keyboard.press("Control+s")]);
+  const index = menu.items.findIndex(session => session.id === id);
+  assert.ok(index >= 0, "target session must be in the picker");
+  await frames(page);
+  for (let i = 0; i < index; i++) await page.keyboard.press("ArrowDown");
+  await frames(page);
+  await Promise.all([wait("state", s => s.session?.id === id && s.history), page.keyboard.press("Enter")]);
+  await frames(page);
+}
+
+async function refocusEditor(page) {
   await page.keyboard.press("Escape");
   await frames(page);
   await page.keyboard.press("i");
   await frames(page);
+}
+
+async function browseHistory(page, wait, provider, workspace, blocks) {
+  // A long agent loop pushes the original guide and its own prompt outside the newest block.
+  await writeFile(path.join(workspace, "page.txt"), Array.from({ length: 72 }, (_, i) => `**literal page result ${i}**`).join("\n"));
+  await refocusEditor(page);
   await page.keyboard.type("Read a long tool exchange");
   let answer = (await Promise.all([provider.nextAnswer(), page.keyboard.press("Alt+Enter")]))[0];
   for (let batch = 0; batch < 6; batch++) {
@@ -235,6 +250,44 @@ async function browseHistory(page, wait, provider, workspace, blocks) {
   await command(page, "Jump to the latest messages");
   await frames(page);
   await openGuide(page, `${provider.origin}/guide#latest`, true);
+}
+
+// Deliver a real stale history response after A -> B -> A, when checking the session ID alone would accept it.
+async function lateHistoryReply(page, wait, long, short) {
+  await page.evaluate(id => {
+    const send = window.fetch;
+    window.fetch = async (request, ...args) => {
+      if (request instanceof Request && new URL(request.url).pathname === "/api/chat") {
+        const text = await request.text();
+        const body = JSON.parse(text);
+        const forwarded = new Request(request.url, { method: request.method, headers: request.headers, body: text });
+        if (body.kind === "history" && body.session === id) {
+          window.fetch = send;
+          await new Promise(resolve => { window.startOldRead = resolve; });
+          const response = await send(forwarded, ...args);
+          await new Promise(resolve => { window.deliverOldRead = resolve; });
+          return response;
+        }
+        return send(forwarded, ...args);
+      }
+      return send(request, ...args);
+    };
+  }, long);
+  await switchSession(page, wait, long);
+  await page.waitForFunction(() => !!window.startOldRead);
+  await switchSession(page, wait, short);
+  await Promise.all([page.waitForResponse(r => r.status() === 409), page.evaluate(() => window.startOldRead())]);
+  await page.waitForFunction(() => !!window.deliverOldRead);
+
+  await Promise.all([wait("history", h => h.index === 1), switchSession(page, wait, long)]);
+  await frames(page);
+  const { width, height } = page.viewportSize();
+  const clip = { x: 0, y: 155, width, height: height - 320 };
+  const before = await page.screenshot({ clip });
+  await page.evaluate(() => window.deliverOldRead());
+  await page.waitForTimeout(100);
+  await frames(page);
+  assert.ok((await page.screenshot({ clip })).equals(before), "a previous visit's history error must not change the current transcript");
 }
 
 const root = path.resolve(__dirname, "../..");
@@ -359,19 +412,30 @@ async function smoke() {
     await frames(page);
     await command(page, "New conversation", () => wait("state", s => !s.session));
     await frames(page);
-    await Promise.all([wait("sessions"), page.keyboard.press("Control+s")]);
-    await frames(page);
-    await page.keyboard.type(saved.session.title);
-    await frames(page);
-    await Promise.all([wait("state", s => s.session?.id === saved.session.id), page.keyboard.press("Enter")]);
+    await page.keyboard.type("A shorter conversation");
+    const [shortAnswer] = await Promise.all([provider.nextAnswer(), page.keyboard.press("Alt+Enter")]);
+    const shortGuide = guide + "#short";
+    shortAnswer.send(`[Open the short conversation guide](${shortGuide})`);
+    const [short] = await Promise.all([wait("state", s => s.phase === "succeeded" && s.history), shortAnswer.finish()]);
+    assert.equal(short.history.items.length, 2);
+    // Reload the short session so both it and the session we switch to have loaded one block.
     const [restored] = await Promise.all([wait("state", s => s.history), page.reload()]);
-    assert.deepEqual(restored.history, saved.history);
+    assert.deepEqual(restored.history, short.history);
     await frames(page);
-    await openGuide(page, guide);
+    const draft = "Unsent short-session draft";
+    await page.keyboard.type(draft);
+    await switchSession(page, wait, saved.session.id);
+    await openGuide(page, guide); // This link is beyond the short session's last row.
     await browseHistory(page, wait, provider, workspace, blocks);
-    assert.deepEqual(actions.map(a => a.kind), ["send", "queue", "new", "switch", "send"]);
+    assert.equal(actions.at(-1).text, "Read a long tool exchange");
+    await switchSession(page, wait, short.session.id);
+    await openGuide(page, shortGuide, true);
+    await refocusEditor(page);
+    assert.equal(await page.locator("textarea:focus").inputValue(), draft);
+    await lateHistoryReply(page, wait, saved.session.id, short.session.id);
+    assert.deepEqual(actions.map(a => a.kind), ["send", "queue", "new", "send", "switch", "send", "switch", "switch", "switch", "switch"]);
     assert.deepEqual(errors, []);
-    console.log("PASS Ely/WASM: IME anchor and candidate keys, streaming Markdown, live tool arguments and output, queue, turn rates, infinite history");
+    console.log("PASS Ely/WASM: IME anchor and candidate keys, streaming Markdown, live tool arguments and output, queue, turn rates, infinite history and session switching");
   } finally {
     try { await browser?.close(); } finally {
       provider.close();
