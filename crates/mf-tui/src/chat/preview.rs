@@ -69,29 +69,12 @@ impl Capture {
             return Ok(());
         }
         event.validate()?;
-        let matches_part = |s: &PreviewSegment| match &event.delta {
-            mf_chat::PreviewDelta::Text { delta } => {
-                s.model_call_id == delta.model_call_id && s.tool.is_none() && s.output.is_none()
-            }
-            mf_chat::PreviewDelta::ToolCall { delta } => {
-                s.model_call_id == delta.model_call_id
-                    && s.tool.as_ref().is_some_and(|t| t.index == delta.index)
-            }
-            mf_chat::PreviewDelta::ToolOutput { delta } => {
-                s.output.as_ref() == Some(&delta.context)
-            }
-        };
+        let fragment = event.delta.fragment();
         let Some(segment) = self.pending.pop_front() else {
             return Ok(());
         };
         self.frame.revision = self.revision.saturating_add(1);
-        let matches_snapshot = match &event.delta {
-            mf_chat::PreviewDelta::ToolOutput { delta } if segment.output.is_some() => {
-                segment.text.load()? == delta.value
-            }
-            _ => true,
-        };
-        if !matches_part(&segment) || !matches_snapshot {
+        if !segment.matches_receipt(&fragment)? {
             self.pending.clear();
             self.frame.warning = Some(Arc::new(ReceiptMismatchSnafu.build()));
             return Ok(());
@@ -101,7 +84,7 @@ impl Capture {
             .segments
             .iter_mut()
             .rev()
-            .find(|old| matches_part(old));
+            .find(|old| old.same_stream(&fragment));
         if let Some(previous) = previous {
             *previous = Arc::new(segment);
         } else {

@@ -106,6 +106,48 @@ fn output(model: &str, id: &str, value: &str) -> PreviewDelta {
     }
 }
 
+#[test]
+fn staged_receipts_use_the_same_stream_keys_as_live_fragments() {
+    use crate::PreviewPart;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = ChatDatabase::open(dir.path().join("chat.sqlite")).unwrap();
+    let session = db.create_session("default", None, None).unwrap();
+    let turn = db.begin_turn(&session.id, "ask", model(), None).unwrap();
+    let mut writer = DraftWriter::open(&db, turn.invocation).unwrap();
+    let deltas = [
+        text("m", "answer"),
+        tool("m", 0, None, "{"),
+        output("m", "id", "stdout"),
+    ];
+    let segments = writer.append(&deltas).unwrap();
+    for ((segment, delta), part) in segments.iter().zip(&deltas).zip([
+        PreviewPart::Text,
+        PreviewPart::Arguments(0),
+        PreviewPart::Output("id"),
+    ]) {
+        let fragment = delta.fragment();
+        let stored_key = fragment.part.into_owned();
+        assert_eq!(stored_key.as_deref(), part);
+        assert!(segment.matches_receipt(&fragment).unwrap());
+    }
+    assert!(!segments[0].same_stream(&text("m2", "answer").fragment()));
+    assert!(segments[1].same_stream(&tool("m", 0, Some("id"), "}").fragment()));
+    assert!(!segments[1].same_stream(&deltas[2].fragment()));
+    assert!(!segments[2].same_stream(&output("m", "other", "stdout").fragment()));
+
+    let mut next = output("m", "id", "stderr");
+    assert!(segments[2].same_stream(&next.fragment()));
+    assert!(!segments[2].matches_receipt(&next.fragment()).unwrap());
+    let PreviewDelta::ToolOutput { delta } = &mut next else {
+        unreachable!()
+    };
+    delta.context.name = "other tool".into();
+    delta.value = "stdout".into();
+    assert!(segments[2].same_stream(&next.fragment()));
+    assert!(!segments[2].matches_receipt(&next.fragment()).unwrap());
+}
+
 fn chunk_count(path: &Path) -> i64 {
     diesel::select(sql::<sql_types::BigInt>(
         "(SELECT count(*) FROM preview_chunks)",
@@ -199,6 +241,50 @@ fn recovered_drafts_survive_later_turns_without_entering_requests_or_audit() {
     assert_eq!(db.messages(&session, 10, None).unwrap().messages.len(), 4);
     assert_eq!(db.model_context(&session).unwrap().messages.len(), 2);
     assert!(db.call(&first.call_id).unwrap().terminal_result.is_none());
+}
+
+#[test]
+fn page_turns_keep_usage_and_unfinished_output_with_their_own_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ChatDatabase::open(dir.path().join("chat.sqlite")).unwrap();
+    let session = db.create_session("default", None, None).unwrap().id;
+    assert_eq!(
+        db.display_page(&session, 2, None).unwrap().turns().count(),
+        0
+    );
+    let first = db
+        .begin_turn(&session, "first", model(), None)
+        .unwrap()
+        .invocation;
+    let mut reply = ConversationResult::assistant("saved");
+    reply.usages =
+        serde_json::from_value(json!([{"call_id":"answer", "model":"fixture"}])).unwrap();
+    db.complete_turn(first.clone(), reply).unwrap();
+    let second = db
+        .begin_turn(&session, "second", model(), None)
+        .unwrap()
+        .invocation;
+    DraftWriter::open(&db, second.clone())
+        .unwrap()
+        .append(&[text("m", "partial")])
+        .unwrap();
+    db.fail_turn(second.clone(), "cancelled", "stopped")
+        .unwrap();
+
+    // Start inside the first turn, so the first prompt is not part of this page.
+    let page = db.display_page(&session, 2, Some(0)).unwrap();
+    let mut turns = page.turns();
+    let saved = turns.next().unwrap();
+    assert_eq!(saved.id, first.turn_id);
+    assert_eq!(saved.records.len(), 1);
+    assert_eq!(saved.records[0].sequence, 1);
+    assert_eq!(saved.usages.unwrap()[0].call_id, "answer");
+    assert!(saved.unfinished.is_empty());
+    let stopped = turns.next().unwrap();
+    assert_eq!(stopped.id, second.turn_id);
+    assert_eq!(stopped.state, "cancelled");
+    assert_eq!(stopped.unfinished[0].text.load().unwrap(), "partial");
+    assert!(turns.next().is_none());
 }
 
 #[test]

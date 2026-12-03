@@ -3,6 +3,7 @@
 use super::{Reader, Text};
 use crate::{
     ChatDatabase, ChatError, ChatMessage, ConversationResult, Invocation, PreviewDelta,
+    PreviewFragment, PreviewPart,
     error::*,
     schema::{model_calls, turns},
     storage,
@@ -21,6 +22,31 @@ pub struct PreviewSegment {
     pub text: Text,
     pub tool: Option<ToolCallPreview>,
     pub output: Option<crate::ToolOutputContext>,
+}
+
+impl PreviewSegment {
+    pub fn same_stream(&self, fragment: &PreviewFragment<'_>) -> bool {
+        let part = if let Some(output) = &self.output {
+            PreviewPart::Output(output.tool_call_id.as_str())
+        } else if let Some(tool) = &self.tool {
+            PreviewPart::Arguments(tool.index)
+        } else {
+            PreviewPart::Text
+        };
+        fragment.matches_stream(&self.model_call_id, part)
+    }
+
+    /// Receipts for rolling output must match the actual snapshot, not just its stream.
+    pub fn matches_receipt(&self, fragment: &PreviewFragment<'_>) -> Result<bool, ChatError> {
+        Ok(self.same_stream(fragment)
+            && match &self.output {
+                Some(output) => {
+                    Some(output.name.as_str()) == fragment.name
+                        && self.text.load()? == fragment.body
+                }
+                None => true,
+            })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -130,12 +156,13 @@ impl DraftWriter {
                 .iter()
                 .map(|delta| {
                     delta.validate()?;
+                    let fragment = delta.fragment();
                     let mut segment =
-                        append_chunk(conn, &inv.turn_id, delta)?.segment(&self.reader)?;
-                    if let PreviewDelta::ToolOutput { delta } = delta {
+                        append_chunk(conn, &inv.turn_id, &fragment)?.segment(&self.reader)?;
+                    if fragment.part.is_snapshot() {
                         // Rolling snapshots replace the row. A previously published frame
                         // must not read a newer snapshot before its application receipt.
-                        segment.text = Text::inline(delta.value.clone());
+                        segment.text = Text::inline(fragment.body.to_owned());
                     }
                     Ok(segment)
                 })
@@ -160,40 +187,27 @@ impl DraftWriter {
 fn append_chunk(
     conn: &mut SqliteConnection,
     turn: &str,
-    delta: &PreviewDelta,
+    fragment: &PreviewFragment<'_>,
 ) -> Result<Header, ChatError> {
-    let (model, part, id, name, fragment) = match delta {
-        PreviewDelta::Text { delta } => {
-            (&delta.model_call_id, String::new(), None, None, &delta.text)
-        }
-        PreviewDelta::ToolOutput { delta } => (
-            &delta.context.model_call_id,
-            format!("output:{}", delta.context.tool_call_id),
-            Some(delta.context.tool_call_id.as_str()),
-            Some(delta.context.name.as_str()),
-            &delta.value,
-        ),
-        PreviewDelta::ToolCall { delta } => (
-            &delta.model_call_id,
-            delta.index.to_string(),
-            delta.id.as_deref(),
-            delta.name.as_deref(),
-            &delta.arguments,
-        ),
+    // Keep the durable part encoding independent of Rust enum discriminants.
+    let part = match fragment.part {
+        PreviewPart::Text => String::new(),
+        PreviewPart::Arguments(index) => index.to_string(),
+        PreviewPart::Output(id) => format!("output:{id}"),
     };
-    // Empty denotes assistant text; decimal tool indices preserve all u64 values.
+    let body = fragment.body;
     let header = diesel::sql_query("INSERT INTO preview_segments (turn_id, model_call_id, part, tool_id, name, bytes)
                 VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(turn_id, model_call_id, part) DO UPDATE SET bytes = CASE WHEN ? THEN excluded.bytes ELSE bytes + excluded.bytes END,
                     tool_id = coalesce(excluded.tool_id, tool_id), name = coalesce(excluded.name, name)
                 RETURNING id, model_call_id, part, tool_id, name, bytes")
-                .bind::<SqlText,_>(turn).bind::<SqlText,_>(model).bind::<SqlText,_>(part)
-                .bind::<Nullable<SqlText>,_>(id.filter(|s| !s.trim().is_empty()))
-                .bind::<Nullable<SqlText>,_>(name.filter(|s| !s.trim().is_empty()))
-                .bind::<BigInt,_>(fragment.len() as i64)
-                .bind::<diesel::sql_types::Bool,_>(matches!(delta, PreviewDelta::ToolOutput { .. }))
+                .bind::<SqlText,_>(turn).bind::<SqlText,_>(fragment.model_call_id).bind::<SqlText,_>(part)
+                .bind::<Nullable<SqlText>,_>(fragment.tool_id.filter(|s| !s.trim().is_empty()))
+                .bind::<Nullable<SqlText>,_>(fragment.name.filter(|s| !s.trim().is_empty()))
+                .bind::<BigInt,_>(body.len() as i64)
+                .bind::<diesel::sql_types::Bool,_>(fragment.part.is_snapshot())
                 .get_result::<Header>(conn).context(DatabaseSnafu { operation: "update turn preview" })?;
-    if matches!(delta, PreviewDelta::ToolOutput { .. }) {
+    if fragment.part.is_snapshot() {
         diesel::sql_query("DELETE FROM preview_chunks WHERE segment_id = ?")
             .bind::<BigInt, _>(header.id)
             .execute(conn)
@@ -201,13 +215,13 @@ fn append_chunk(
                 operation: "replace tool output preview",
             })?;
     }
-    if !fragment.is_empty() {
+    if !body.is_empty() {
         diesel::sql_query(
             "INSERT INTO preview_chunks (segment_id, end_byte, value) VALUES (?, ?, ?)",
         )
         .bind::<BigInt, _>(header.id)
         .bind::<BigInt, _>(header.bytes)
-        .bind::<SqlText, _>(fragment)
+        .bind::<SqlText, _>(body)
         .execute(conn)
         .context(DatabaseSnafu {
             operation: "append turn preview",

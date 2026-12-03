@@ -154,9 +154,41 @@ pub struct Record {
     pub compaction: Option<CompactionStatus>,
 }
 
+impl Record {
+    fn same_turn(&self, other: &Self) -> bool {
+        self.turn_id == other.turn_id
+    }
+}
+
 #[derive(Debug)]
 pub struct Page {
     pub messages: Vec<Record>,
+}
+
+/// A nonempty slice of a turn. A page boundary can cut through the turn at either end.
+pub struct TurnSlice<'a> {
+    pub id: &'a str,
+    pub state: &'a str,
+    pub records: &'a [Record],
+    pub usages: Option<&'a [CallUsage]>,
+    pub compaction: Option<CompactionStatus>,
+    pub unfinished: &'a [Arc<PreviewSegment>],
+}
+
+impl Page {
+    pub fn turns(&self) -> impl Iterator<Item = TurnSlice<'_>> {
+        self.messages.chunk_by(Record::same_turn).map(|records| {
+            let first = &records[0];
+            TurnSlice {
+                id: &first.turn_id,
+                state: &first.turn_state,
+                records,
+                usages: first.usages.as_deref(),
+                compaction: first.compaction,
+                unfinished: &records.last().unwrap().unfinished,
+            }
+        })
+    }
 }
 
 // Each index shares a query-only connection, not a database ownership lock. Keeping
@@ -373,12 +405,12 @@ impl ChatDatabase {
                 &reader,
             )?;
             let turn_ids: Vec<_> = messages
-                .chunk_by(|a, b| a.turn_id == b.turn_id)
+                .chunk_by(Record::same_turn)
                 .map(|records| records[0].turn_id.as_str())
                 .collect();
             let mut checkpoints = page_checkpoints(conn, id, &turn_ids)?;
             let mut usages = session::page_usages(conn, id, turn_ids)?;
-            for records in messages.chunk_by_mut(|a, b| a.turn_id == b.turn_id) {
+            for records in messages.chunk_by_mut(Record::same_turn) {
                 let first = &mut records[0];
                 first.usages = usages.remove(&first.turn_id);
                 let checkpoint = checkpoints.remove(&first.turn_id);

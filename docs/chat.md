@@ -420,9 +420,10 @@ The [nested title example](../examples/chat-nested-title-flow.json) calls the re
 combines usages. See [reusable Flows](workflows.md#reusable-flows) for that helper's separate interface.
 Neither example needs a root title output.
 
-The terminal uses the first prompt line as a provisional name. `create_provisional_session` provides
-the same behavior programmatically; an explicit title passed to `create_session` is manual. Manual
-names take precedence. Title candidates are trimmed, nonempty, free of control characters, and at
+The terminal uses `create_session_from_prompt` to take the first 48 characters of the first line
+of the trimmed prompt as the provisional name. `create_provisional_session` accepts an explicit
+replaceable name; a title passed to `create_session` is manual and takes precedence.
+Title candidates are trimmed, nonempty, free of control characters, and at
 most 120 characters. Invalid or stale candidates do not prevent saving the main result. The original
 candidate remains in the canonical result for replay; read the saved session for the applied title.
 

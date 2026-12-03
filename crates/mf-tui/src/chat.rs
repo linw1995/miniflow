@@ -653,18 +653,10 @@ impl Controller {
                 let session = if let Some(id) = session_id {
                     self.database.session(&id)?
                 } else {
-                    let title: String = prompt
-                        .trim()
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .chars()
-                        .take(48)
-                        .collect();
-                    self.database.create_provisional_session(
+                    self.database.create_session_from_prompt(
                         &self.launch.options.profile,
-                        None,
-                        title,
+                        &prompt,
+                        48,
                     )?
                 };
                 self.submit(session, prompt, None)?;
