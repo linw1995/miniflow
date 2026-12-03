@@ -24,6 +24,7 @@ use std::{
     time::Duration,
 };
 
+mod history;
 mod preview;
 use preview::Capture;
 pub use preview::{LivePreview, PreviewError};
