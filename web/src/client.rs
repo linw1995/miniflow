@@ -57,6 +57,51 @@ async fn exchange(request: &Request) -> Result<Reply, gloo_net::Error> {
         .await
 }
 
+/// Whether two snapshots paint the same UI. `elapsed_ms` is ignored because the view does not
+/// render it, and `history` is handled separately before storing the snapshot.
+fn same_display(left: &Snapshot, right: &Snapshot) -> bool {
+    let Snapshot {
+        revision,
+        workflow,
+        session,
+        phase,
+        turn,
+        elapsed_ms: _,
+        submission,
+        preview,
+        retained_footer,
+        detail,
+        can_steer,
+        followups,
+        steering,
+        returned,
+        history_version,
+        history: _,
+    } = left;
+    *revision == right.revision
+        && *workflow == right.workflow
+        && session.as_ref().map(|s| (&s.id, &s.title))
+            == right.session.as_ref().map(|s| (&s.id, &s.title))
+        && *phase == right.phase
+        && *turn == right.turn
+        && *submission == right.submission
+        && *preview == right.preview
+        && retained_footer
+            .as_ref()
+            .map(|f| (&f.full, &f.compact, f.wide_at))
+            == right
+                .retained_footer
+                .as_ref()
+                .map(|f| (&f.full, &f.compact, f.wide_at))
+        && *detail == right.detail
+        && *can_steer == right.can_steer
+        && *followups == right.followups
+        && *steering == right.steering
+        && returned.as_ref().map(|r| (r.id, &r.text))
+            == right.returned.as_ref().map(|r| (r.id, &r.text))
+        && *history_version == right.history_version
+}
+
 /// Where the old top entry sits in the new list after earlier blocks filled its gap. A reader
 /// who scrolled into the placeholder wants the records it stood for, so the first one that
 /// paints anchors the list; a placeholder whose records all collapse into earlier cards leaves
@@ -193,9 +238,9 @@ impl Workbench {
             if !away {
                 self.fresh = 0;
             }
+            cx.notify();
         }
         self.load_visible(cx);
-        cx.notify();
     }
 
     /// The positions the reader can currently see, widened by a screen of lookahead.
@@ -344,6 +389,21 @@ impl Workbench {
                 view.busy = false;
                 match reply {
                     Ok(Reply::State(mut state)) => {
+                        // Steady-state polls while a command runs must not remeasure Markdown
+                        // and repaint the whole canvas at 10 Hz when nothing visible changed.
+                        if poll
+                            && clear.is_none()
+                            && state.history.is_none()
+                            && state.returned.is_none()
+                            && view
+                                .state
+                                .as_deref()
+                                .is_some_and(|prev| same_display(prev, &state))
+                        {
+                            view.state = Some(state);
+                            view.schedule_poll(cx);
+                            return;
+                        }
                         if clear
                             .as_ref()
                             .is_some_and(|sent| view.field.read(cx).text() == sent)

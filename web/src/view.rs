@@ -170,7 +170,8 @@ fn live_lane(lane: &LiveLane, view: &Entity<Workbench>, columns: u16, cx: &mut A
                 }
             });
         }
-        if lane.phase.running() {
+        // StreamingCursor drives continuous rAF frames; reserve it for waiting before any preview arrives.
+        if lane.phase.running() && lane.preview.is_empty() {
             live = live.child(StreamingCursor::new("answer-cursor"));
         }
         if let Some(footer) = &lane.footer {

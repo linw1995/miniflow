@@ -323,11 +323,19 @@ async function smoke() {
       if (body?.action) actions.push(body.action);
       if (body?.kind === "history") blocks.push(body.block);
     });
-    const wait = (kind, match = () => true, timeout = 60000) => page.waitForResponse(async r => {
-      if (r.url() !== new URL("api/chat", url).href) return false;
-      const value = await r.json();
-      return value.kind === kind && match(value);
-    }, { timeout }).then(r => r.json());
+    const wait = (kind, match = () => true, timeout = 60000) => {
+      let last;
+      return page.waitForResponse(async r => {
+        if (r.url() !== new URL("api/chat", url).href) return false;
+        const value = await r.json();
+        if (value.kind !== kind) return false;
+        last = value;
+        return match(value);
+      }, { timeout }).then(r => r.json(), err => {
+        err.message = `${err.message} (last ${kind}: ${JSON.stringify(last)})`;
+        throw err;
+      });
+    };
     const [ready] = await Promise.all([wait("state"), page.goto(url.href)]);
     assert.equal(ready.session, null);
     await page.locator("canvas").first().waitFor();
@@ -364,7 +372,7 @@ async function smoke() {
       "while [ ! -f release ]; do sleep 0.1; done", "printf '\\ndone' >&2",
     ].join("\n"));
     const head = '{"command":';
-    const tail = '"/bin/sh progress.sh","timeout":240}';
+    const tail = '"/bin/sh progress.sh","timeout":600}';
     await Promise.all([preview(text(answer), tool(head)), next.tool({
       index: 0, id: "call-1", type: "function", function: { name: "bash", arguments: head },
     })]);
@@ -376,9 +384,9 @@ async function smoke() {
     await copyBlocks(page, [out.output]);
     await page.mouse.move(0, 0);
     await frames(page);
-    // Exclude the cursor, header buttons and editor; only the literal output should repaint.
+    // Exclude header buttons and editor; only the literal output should repaint.
     const { width, height } = page.viewportSize();
-    const clip = { x: width / 2 - 200, y: 155, width: 360, height: height - 335 };
+    const clip = { x: width / 2 - 200, y: 155, width: 360, height: height - 305 };
     const firstPaint = await page.screenshot({ clip });
     const second = { ...out, output: out.output + " / phase two" };
     await Promise.all([preview(text(answer), tool(args), second), writeFile(path.join(workspace, "advance"), "")]);
