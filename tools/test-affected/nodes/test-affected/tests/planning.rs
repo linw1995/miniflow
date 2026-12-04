@@ -1217,8 +1217,6 @@ mf-compiler = { path = "../core" }
         ("web/src/view.rs", vec![]),
         ("web/tests/smoke.cjs", vec![]),
         ("web/Cargo.toml", vec![]),
-        ("third_party/gpui-pre-web/src/window.rs", vec![]),
-        ("third_party/gpui-pre-web/PATCHES.md", vec![]),
         ("scripts/pr_validation.py", vec![]),
         ("tools/test-affected/README.md", vec![]),
         ("core/Cargo.toml", vec!["mf-cli", "mf-compiler"]),

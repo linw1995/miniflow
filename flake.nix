@@ -52,8 +52,6 @@
               ./docs/workflows.md
               ./examples
               ./tools/test-affected
-              # The root Cargo.toml patches gpui-pre-web to this copy.
-              ./third_party
               ./crates/mf-chat/migrations
               ./crates/mf-chat/workflows
               ./crates/mf-chat/tests/fixtures
@@ -77,6 +75,7 @@
           # Crane vendors all sources in the workspace lock, including the WASM member.
           outputHashes = {
             "git+https://github.com/ZacharyZhang-NY/Ely-GPUI-Components?rev=5d6efd46ec0c93b381ec7578561a1273c366025b#5d6efd46ec0c93b381ec7578561a1273c366025b" = "sha256-ZqV0dSmTvIUClcHCsiWa/P2fIXKvjSKiERyWJ2wZ8mk=";
+            "git+https://github.com/linw1995/gpui-pre-web?rev=25af65ba7dd2b7746c2a5e04798dbaf9a7948c95#25af65ba7dd2b7746c2a5e04798dbaf9a7948c95" = "sha256-Sqq9oEwvbb+ZdtrvtHWH9/MmmxoTTBpGmX5bZjUluYc=";
           };
           strictDeps = true;
           nativeBuildInputs = [ pkgs.cmake ];

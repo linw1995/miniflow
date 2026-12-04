@@ -14,7 +14,6 @@ on:
       - 'examples/agent-coding/**'
       - 'crates/builtin-nodes/coding/**'
       - 'crates/builtin-nodes/llm/**'
-      - 'third_party/gpui-pre-web/**'
       - 'scripts/build-chat-web.sh'
       - 'Cargo.*'
       - 'flake.*'

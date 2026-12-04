@@ -3068,6 +3068,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-web"
 version = "0.3.8"
+source = "git+https://github.com/linw1995/gpui-pre-web?rev=25af65ba7dd2b7746c2a5e04798dbaf9a7948c95#25af65ba7dd2b7746c2a5e04798dbaf9a7948c95"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",

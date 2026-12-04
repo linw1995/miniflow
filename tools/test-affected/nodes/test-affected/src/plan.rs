@@ -538,7 +538,6 @@ fn deferred_input(path: &str) -> bool {
     path.starts_with("docs/")
         || path.starts_with("openspec/")
         || path.starts_with("web/")
-        || path.starts_with("third_party/gpui-pre-web/")
         || path.starts_with(".github/")
         || matches!(
             path,
