@@ -3,7 +3,7 @@ use crate::run::{ObservationView, SignalGuard, TerminalGuard, terminal_area};
 use crossterm::{
     event::{
         self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers,
+        KeyModifiers, MouseEvent, MouseEventKind,
     },
     execute,
 };
@@ -520,9 +520,7 @@ pub fn run_chat(path: &Path, options: ChatOptions) -> Result<u8, ChatRunError> {
                             operation: "resize terminal",
                         })?;
                 }
-                Event::Mouse(mouse) if view.mode == Mode::Inspect => {
-                    view.inspector.handle_mouse(mouse);
-                }
+                Event::Mouse(mouse) => view.mouse(mouse),
                 Event::Paste(text) if view.mode == Mode::Input => view
                     .editor
                     .insert(&text.replace("\r\n", "\n").replace('\r', "\n")),
@@ -655,7 +653,6 @@ enum Action {
     Save,
     Discard,
     Inspect,
-    Earlier,
     Latest,
     ToggleExecution,
     Quit,
@@ -846,8 +843,7 @@ struct ActivePrompt {
 
 struct ChatView {
     session: Option<Session>,
-    page: Option<display::Page>,
-    earlier: bool,
+    history: history::History,
     editor: Editor,
     drafts: BTreeMap<String, Editor>,
     mode: Mode,
@@ -946,8 +942,7 @@ impl ChatView {
     ) -> Result<Self, ChatRunError> {
         Ok(Self {
             session: None,
-            page: None,
-            earlier: false,
+            history: history::History::default(),
             editor: Editor::default(),
             drafts: BTreeMap::new(),
             mode: Mode::Input,
@@ -998,13 +993,13 @@ impl ChatView {
             }
         }
     }
-    fn load(&mut self, controller: &ChatController, before: Option<i64>) {
+    fn load_latest(&mut self, controller: &ChatController) {
         if let Some(session) = &self.session {
             self.send(
                 controller,
                 ChatCommand::Load {
                     session_id: session.id.clone(),
-                    before,
+                    before: None,
                 },
             );
         }
@@ -1021,7 +1016,7 @@ impl ChatView {
         self.session = session;
         self.context_tokens = self.session.is_none().then_some(0);
         self.transcript.get_mut().clear();
-        self.page = None;
+        self.history.clear();
         self.active = None;
         self.running = false;
         self.compacting = false;
@@ -1031,7 +1026,6 @@ impl ChatView {
         self.reply = None;
         self.retained = false;
         self.latest_invocation = None;
-        self.earlier = false;
         self.observation = None;
         self.scroll.set(0);
         self.outcome.clear();
@@ -1118,14 +1112,13 @@ impl ChatView {
                             })
                         });
                     self.session = Some(session);
-                    self.page = Some(page);
+                    self.history.insert(page);
                     self.context_tokens = context_tokens;
                     if settled {
                         self.active = None;
                         self.preview = LivePreview::default();
                         self.reply = None;
                     }
-                    self.scroll.set(0);
                 }
             }
             ChatEvent::Submitted {
@@ -1157,7 +1150,6 @@ impl ChatView {
                 self.retained = false;
                 self.outcome.clear();
                 self.notice.clear();
-                self.scroll.set(0);
             }
             ChatEvent::Preview {
                 invocation,
@@ -1318,9 +1310,8 @@ impl ChatView {
                 if !stderr.is_empty() {
                     append_diagnostic(&mut self.outcome, &stderr);
                 }
-                self.earlier = false;
                 if !handing_off {
-                    self.load(controller, None);
+                    self.load_latest(controller);
                 }
             }
             ChatEvent::Error { admission, source } => {
@@ -1336,7 +1327,7 @@ impl ChatView {
                     }
                     self.outcome.clear();
                     append_diagnostic(&mut self.outcome, &detail);
-                    self.load(controller, None);
+                    self.load_latest(controller);
                 }
                 self.notice = detail;
             }
@@ -1352,12 +1343,15 @@ impl ChatView {
         }
     }
     fn retry_turn(&self) -> Option<String> {
-        if self.earlier {
+        if self.running || self.pending.is_some() {
             return None;
         }
-        self.page
-            .as_ref()?
-            .messages
+        let session = self.session.as_ref()?;
+        let tail = self.history.pages().last()?;
+        if tail.range.end < session.next_sequence {
+            return None;
+        }
+        tail.messages
             .last()
             .filter(|m| {
                 matches!(
@@ -1378,16 +1372,8 @@ impl ChatView {
         if self.observation.is_some() {
             actions.push((Action::Inspect, "Inspect current run"));
         }
-        if self
-            .page
-            .as_ref()
-            .and_then(|p| p.messages.first())
-            .is_some_and(|m| m.sequence > 0)
-        {
-            actions.push((Action::Earlier, "Earlier messages"));
-        }
-        if self.earlier {
-            actions.push((Action::Latest, "Latest messages"));
+        if self.scroll.get() != 0 {
+            actions.push((Action::Latest, "Jump to the latest messages"));
         }
         if self.supports_model_selection {
             actions.push((Action::SelectModel, "Select model (Ctrl+L)"));
@@ -1446,6 +1432,7 @@ impl ChatView {
                     self.pending = Some(Admission::Retry);
                     self.observation = None;
                     self.notice = "Starting retry...".into();
+                    self.scroll_to_latest();
                 }
             }
             Action::Save => {
@@ -1458,17 +1445,7 @@ impl ChatView {
                 self.transcript.get_mut().evict_bodies();
                 self.mode = Mode::Inspect;
             }
-            Action::Earlier => {
-                if let Some(first) = self.page.as_ref().and_then(|p| p.messages.first()) {
-                    let before = first.sequence;
-                    self.earlier = true;
-                    self.load(controller, Some(before));
-                }
-            }
-            Action::Latest => {
-                self.earlier = false;
-                self.load(controller, None);
-            }
+            Action::Latest => self.scroll_to_latest(),
             Action::ToggleExecution => self.show_execution = !self.show_execution,
             Action::Quit => return true,
         }
@@ -1568,7 +1545,7 @@ impl ChatView {
             self.outcome.clear();
             self.mode = Mode::Input;
             self.notice = "Starting...".into();
-            self.earlier = false;
+            self.scroll_to_latest();
         }
     }
     fn present_result(
@@ -1709,7 +1686,7 @@ impl ChatView {
 
     fn tool_keys(&self) -> Vec<String> {
         let mut keys = Vec::new();
-        for turn in self.page.iter().flat_map(display::Page::turns) {
+        for turn in self.history.pages().iter().flat_map(display::Page::turns) {
             for group in message_groups(turn.records.iter().map(|record| &record.message)) {
                 keys.extend(group.tool_ids().map(|id| tool_key(turn.id, id)));
             }
@@ -1790,6 +1767,38 @@ impl ChatView {
             }
             if self.transcript.get_mut().focus(key) {
                 self.scroll.set(1);
+            }
+        }
+    }
+
+    fn scroll_to_latest(&mut self) {
+        self.history.retry_on_scroll();
+        self.scroll.set(0);
+    }
+
+    fn scroll_by(&mut self, up: bool, lines: usize) {
+        self.history.retry_on_scroll();
+        self.scroll.set(if up {
+            self.scroll.get().saturating_add(lines)
+        } else {
+            self.scroll.get().saturating_sub(lines)
+        });
+    }
+
+    fn mouse(&mut self, mouse: MouseEvent) {
+        if self.mode == Mode::Inspect {
+            self.inspector.handle_mouse(mouse);
+        } else if matches!(self.mode, Mode::Input | Mode::Browse)
+            && self
+                .transcript
+                .get_mut()
+                .viewport
+                .contains((mouse.column, mouse.row).into())
+        {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => self.scroll_by(true, 3),
+                MouseEventKind::ScrollDown => self.scroll_by(false, 3),
+                _ => {}
             }
         }
     }
@@ -1915,8 +1924,8 @@ impl ChatView {
                     self.submit(controller)
                 }
                 KeyCode::Enter => self.editor.insert("\n"),
-                KeyCode::PageUp => self.scroll.set(self.scroll.get().saturating_add(10)),
-                KeyCode::PageDown => self.scroll.set(self.scroll.get().saturating_sub(10)),
+                KeyCode::PageUp => self.scroll_by(true, 10),
+                KeyCode::PageDown => self.scroll_by(false, 10),
                 _ => self.editor.key(key),
             },
             Mode::Browse => match key.code {
@@ -1925,10 +1934,11 @@ impl ChatView {
                 KeyCode::Char(' ') => self.toggle_tool(),
                 KeyCode::Enter => self.submit(controller),
                 KeyCode::Char('i') | KeyCode::Esc => self.mode = Mode::Input,
-                KeyCode::Up => self.scroll.set(self.scroll.get().saturating_add(1)),
-                KeyCode::Down => self.scroll.set(self.scroll.get().saturating_sub(1)),
-                KeyCode::PageUp => self.scroll.set(self.scroll.get().saturating_add(10)),
-                KeyCode::PageDown => self.scroll.set(self.scroll.get().saturating_sub(10)),
+                KeyCode::Up => self.scroll_by(true, 1),
+                KeyCode::Down => self.scroll_by(false, 1),
+                KeyCode::PageUp => self.scroll_by(true, 10),
+                KeyCode::PageDown => self.scroll_by(false, 10),
+                KeyCode::End => self.scroll_to_latest(),
                 _ => {}
             },
         }
@@ -2026,7 +2036,7 @@ impl ChatView {
         };
         if let Some(session) = page.sessions.get(self.selected).cloned() {
             self.switch(Some(session));
-            self.load(controller, None);
+            self.load_latest(controller);
         } else {
             let next = if self.selected == page.sessions.len() {
                 page.next_after.clone()
@@ -2071,13 +2081,29 @@ impl ChatView {
             }
             self.mode = Mode::Input;
         }
+        if let Err(error) = self.history.poll() {
+            self.notice = error.to_string();
+        }
         let pending = self.pending_inputs(controller);
         terminal
             .draw(|frame| self.render(frame, &pending))
             .context(IoSnafu {
                 operation: "draw chat",
             })?;
+        self.request_visible_history(controller);
         Ok(())
+    }
+
+    fn request_visible_history(&mut self, controller: &ChatController) {
+        if matches!(self.mode, Mode::Input | Mode::Browse)
+            && let Some(session) = &self.session
+            && let Some(range) = self.transcript.get_mut().history_demand.take()
+            && let Err(error) = self
+                .history
+                .request(&controller._database, &session.id, range)
+        {
+            self.notice = error.to_string();
+        }
     }
     fn render(&self, frame: &mut ratatui::Frame, pending: &PendingInputs) {
         let area = frame.area();
@@ -2153,73 +2179,83 @@ impl ChatView {
             .map_or("", |invocation| invocation.turn_id.as_str());
         let executions = self.tool_executions();
         let no_executions = BTreeMap::new();
-        for slice in self.page.iter().flat_map(display::Page::turns) {
-            let turn = slice.id;
-            let records = slice.records;
-            let executions = if turn == current_turn {
-                &executions
-            } else {
-                &no_executions
-            };
-            for group in message_groups(records.iter().map(|record| &record.message)) {
-                let key = format!("message:{}", records[group.index].id);
-                render_message_group(
-                    &mut transcript,
-                    &key,
-                    &group,
-                    turn,
-                    executions,
-                    &self.expanded_tools,
-                    self.focused_tool.as_deref(),
-                );
+        let mut end = 0;
+        for page in self.history.pages() {
+            if end < page.range.start {
+                transcript.history_gap(end..page.range.start);
             }
-            let mut metadata = vec![];
-            if !slice.unfinished.is_empty() {
-                for message in live_messages(turn, slice.unfinished, &no_executions).messages {
-                    let key = format!("turn:{turn}:unfinished:{}", message.model_call_id);
-                    group_gap(&mut transcript, &key);
-                    render_assistant(
+            end = page.range.end;
+            for slice in page.turns() {
+                let turn = slice.id;
+                let records = slice.records;
+                let executions = if turn == current_turn {
+                    &executions
+                } else {
+                    &no_executions
+                };
+                for group in message_groups(records.iter().map(|record| &record.message)) {
+                    let key = format!("message:{}", records[group.index].id);
+                    render_message_group(
                         &mut transcript,
                         &key,
-                        message.text,
-                        message.tools,
-                        None,
+                        &group,
+                        turn,
+                        executions,
                         &self.expanded_tools,
                         self.focused_tool.as_deref(),
                     );
                 }
-                metadata.push(Line::styled(
-                    "Response unfinished",
-                    Style::default().fg(Color::Yellow),
-                ));
+                if !slice.ends_turn {
+                    continue;
+                }
+                let mut metadata = vec![];
+                if !slice.unfinished.is_empty() {
+                    for message in live_messages(turn, slice.unfinished, &no_executions).messages {
+                        let key = format!("turn:{turn}:unfinished:{}", message.model_call_id);
+                        group_gap(&mut transcript, &key);
+                        render_assistant(
+                            &mut transcript,
+                            &key,
+                            message.text,
+                            message.tools,
+                            None,
+                            &self.expanded_tools,
+                            self.focused_tool.as_deref(),
+                        );
+                    }
+                    metadata.push(Line::styled(
+                        "Response unfinished",
+                        Style::default().fg(Color::Yellow),
+                    ));
+                }
+                if let Some(usages) = slice.usages {
+                    let calls = crate::performance::conversation_calls(usages);
+                    metadata.push(Line::styled(
+                        crate::performance::footer(&calls, body.width),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                let state = slice.state;
+                if matches!(state, "failed" | "cancelled" | "interrupted") {
+                    metadata.push(Line::styled(
+                        format!("[{state}; model context unchanged]"),
+                        Style::default().fg(Color::Yellow),
+                    ));
+                } else if state == "succeeded"
+                    && let Some(status) = slice.compaction
+                {
+                    metadata.push(Line::styled(
+                        format!("[{}]", compaction_label(status)),
+                        Style::default().fg(Color::Yellow),
+                    ));
+                }
+                metadata.push(Line::default());
+                transcript.plain(format!("turn:{turn}:saved:metadata"), metadata);
             }
-            if let Some(usages) = slice.usages {
-                let calls = crate::performance::conversation_calls(usages);
-                metadata.push(Line::styled(
-                    crate::performance::footer(&calls, body.width),
-                    Style::default().fg(Color::DarkGray),
-                ));
-            }
-            let state = slice.state;
-            if matches!(state, "failed" | "cancelled" | "interrupted") {
-                metadata.push(Line::styled(
-                    format!("[{state}; model context unchanged]"),
-                    Style::default().fg(Color::Yellow),
-                ));
-            } else if state == "succeeded"
-                && let Some(status) = slice.compaction
-            {
-                metadata.push(Line::styled(
-                    format!("[{}]", compaction_label(status)),
-                    Style::default().fg(Color::Yellow),
-                ));
-            }
-            metadata.push(Line::default());
-            transcript.plain(format!("turn:{turn}:saved:metadata"), metadata);
         }
         let turn = current_turn;
         if let Some(prompt) = &self.active
-            && !self.page.as_ref().is_some_and(|page| {
+            && !self.history.pages().iter().any(|page| {
                 page.messages
                     .iter()
                     .any(|record| record.turn_id == prompt.invocation.turn_id)
@@ -2492,6 +2528,54 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
     }
+    fn page_up_to_gap(view: &mut ChatView, controller: &ChatController) -> String {
+        for _ in 0..100 {
+            view.key(
+                KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+                controller,
+            );
+            let screen = render(view, 80, 24);
+            if view.transcript.borrow().history_demand.is_some() {
+                return screen;
+            }
+        }
+        panic!("scrolling never requested history");
+    }
+
+    fn read_visible_history(view: &mut ChatView, controller: &ChatController) {
+        let range = view.transcript.borrow().history_demand.clone().unwrap();
+        view.request_visible_history(controller);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            view.history.poll().unwrap();
+            if view
+                .history
+                .pages()
+                .iter()
+                .any(|p| p.range.start <= range.start && p.range.end >= range.end)
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "missing {range:?}: {}",
+                view.notice
+            );
+            thread::yield_now();
+        }
+    }
+
+    fn assert_saved_rows_stay(before: &str, after: &str, marker: &str) {
+        assert!(before.contains(marker), "{before}");
+        for (y, line) in before
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains(marker))
+        {
+            assert_eq!(after.lines().nth(y), Some(line), "{after}");
+        }
+    }
+
     fn row_of(screen: &str, needle: &str) -> usize {
         screen
             .lines()
@@ -3394,15 +3478,31 @@ mod tests {
         assert!(!screen.contains("lookup") && !screen.contains("calculate"));
         assert!(!screen.contains("Assistant") && !screen.lines().any(|line| line.trim() == "You"));
         assert!(screen.contains("**literal tool**") && screen.contains("![inert](tool.png)"));
-        assert_eq!(screen.matches("FTT").count(), 1);
-        let page = controller
+        // The turn's final record (sequence 4) is still unloaded, so no premature footer appears.
+        assert_eq!(screen.matches("FTT").count(), 0);
+        let tail = controller
             ._database
-            .display_page(&session.id, 50, None)
+            .display_range(&session.id, 4..5)
             .unwrap();
         view.event(
             ChatEvent::Loaded {
                 session: session.clone(),
-                page,
+                page: tail,
+                context_tokens: None,
+            },
+            &controller,
+        );
+        let screen = render(&view, 120, 50);
+        assert!(screen.contains("[-] Tool result [second]"));
+        assert_eq!(screen.matches("FTT").count(), 1);
+        let prefix = controller
+            ._database
+            .display_range(&session.id, 0..2)
+            .unwrap();
+        view.event(
+            ChatEvent::Loaded {
+                session: session.clone(),
+                page: prefix,
                 context_tokens: None,
             },
             &controller,
@@ -3411,20 +3511,35 @@ mod tests {
         assert_grouped_tools(&screen, false, true);
         assert_eq!(screen.matches("FTT").count(), 1);
         assert!(!screen.contains("PRIVATE_CONTEXT_ONLY"));
-        let page = controller
+        view.switch(Some(session.clone()));
+        let middle = controller
             ._database
             .display_page(&session.id, 2, Some(0))
             .unwrap();
         view.event(
             ChatEvent::Loaded {
-                session,
-                page,
+                session: session.clone(),
+                page: middle,
                 context_tokens: None,
             },
             &controller,
         );
         let screen = render(&view, 120, 35);
-        assert_grouped_tools(&screen, false, true);
+        assert_eq!(screen.matches("FTT").count(), 0);
+        let rest = controller
+            ._database
+            .display_range(&session.id, 3..5)
+            .unwrap();
+        view.event(
+            ChatEvent::Loaded {
+                session,
+                page: rest,
+                context_tokens: None,
+            },
+            &controller,
+        );
+        let screen = render(&view, 120, 70);
+        assert_grouped_tools(&screen, false, false);
         assert_eq!(screen.matches("FTT").count(), 1);
         assert_eq!(
             controller
@@ -4124,7 +4239,7 @@ mod tests {
         view.key(toggle, &controller);
         controller.cancel();
         pump(&mut view, &controller, |view| {
-            view.active.is_none() && view.page.is_some()
+            view.active.is_none() && !view.history.pages().is_empty()
         });
         assert!(view.observation.is_some());
         assert!(!render(&view, 180, 40).contains("Flow execution"));
@@ -4187,7 +4302,7 @@ mod tests {
             &controller,
         );
         pump(&mut view, &controller, |view| {
-            view.active.is_none() && view.page.is_some()
+            view.active.is_none() && !view.history.pages().is_empty()
         });
         assert!(matches!(view.actions()[view.selected].0, Action::Quit));
         view.key(
@@ -4204,7 +4319,9 @@ mod tests {
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &controller,
         );
-        pump(&mut view, &controller, |view| view.page.is_some());
+        pump(&mut view, &controller, |view| {
+            !view.history.pages().is_empty()
+        });
         assert_eq!(view.session.as_ref().unwrap().id, session);
         assert_eq!(view.editor.text, edited);
         assert!(controller.withdraw_last_next(&session).is_none());
@@ -4253,7 +4370,8 @@ mod tests {
                 ),
             )
             .unwrap();
-        view.page = Some(database.display_page(&session.id, 50, None).unwrap());
+        view.history
+            .insert(database.display_page(&session.id, 50, None).unwrap());
         view.session = Some(session);
         view.notice.clear();
         view.editor
@@ -4416,40 +4534,17 @@ mod tests {
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &controller,
         );
-        pump(&mut view, &controller, |v| v.page.is_some());
-        assert_eq!(
-            view.page
-                .as_ref()
-                .unwrap()
-                .messages
-                .last()
-                .unwrap()
-                .message
-                .content()
-                .load()
-                .unwrap(),
-            "reply-27"
-        );
+        pump(&mut view, &controller, |v| !v.history.pages().is_empty());
+        assert!(render(&view, 80, 24).contains("reply-27"));
         assert!(view.retry_turn().is_none());
-        choose(&mut view, &controller, Action::Earlier);
-        pump(&mut view, &controller, |v| {
-            v.page.as_ref().unwrap().messages[0].sequence == 0
-        });
-        assert!(view.earlier && view.retry_turn().is_none());
+        let before = page_up_to_gap(&mut view, &controller);
+        read_visible_history(&mut view, &controller);
+        let after = render(&view, 80, 24);
+        assert_saved_rows_stay(&before, &after, "reply-");
+        assert_eq!(view.history.pages()[0].messages[0].sequence, 0);
+        assert!(view.scroll.get() > 0 && view.retry_turn().is_none());
         choose(&mut view, &controller, Action::Latest);
-        pump(&mut view, &controller, |v| {
-            v.page
-                .as_ref()
-                .unwrap()
-                .messages
-                .last()
-                .unwrap()
-                .message
-                .content()
-                .load()
-                .unwrap()
-                == "reply-27"
-        });
+        assert!(render(&view, 80, 24).contains("reply-27"));
         view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
         for key in [
             KeyCode::Up,
@@ -4516,7 +4611,7 @@ mod tests {
         view.event(event, &controller);
         assert!(view.pending.is_some());
         pump(&mut view, &controller, |v| {
-            v.notice.contains("could not launch") && v.page.is_some()
+            v.notice.contains("could not launch") && !v.history.pages().is_empty()
         });
         assert!(view.outcome.contains("could not launch"));
         assert_eq!(view.editor.text, "keep this prompt");
@@ -5783,6 +5878,204 @@ mod tests {
             reloaded.contains("Loaded chat  ·  model-1m  ·  75.0%/1.0M"),
             "{reloaded}"
         );
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn continuous_scroll_loads_older_chunks_via_mouse_and_keys_and_stays_anchored_during_live_output()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let (launch, gate) = super::super::tests::live_launch(root.path(), "gated");
+        let mut view = ChatView::new(launch.runner.description()).unwrap();
+        view.show_execution = false;
+        let controller = ChatController::open(launch).unwrap();
+        let session = controller
+            ._database
+            .create_session("default", None, Some("Long chat".into()))
+            .unwrap();
+        for index in 0..60 {
+            let started = controller
+                ._database
+                .begin_turn(
+                    &session.id,
+                    &format!("prompt-{index}"),
+                    mf_chat::ModelIdentity {
+                        profile: "default".into(),
+                        model: None,
+                    },
+                    None,
+                )
+                .unwrap();
+            controller
+                ._database
+                .complete_turn(
+                    started.invocation,
+                    mf_chat::ConversationResult::assistant(format!("reply-{index}")),
+                )
+                .unwrap();
+        }
+        let session = controller._database.session(&session.id).unwrap();
+        view.switch(Some(session.clone()));
+        view.load_latest(&controller);
+        pump(&mut view, &controller, |v| !v.history.pages().is_empty());
+        assert_eq!(view.history.pages()[0].range, 70..120);
+        assert!(render(&view, 80, 24).contains("reply-59"));
+        assert!(
+            !view
+                .actions()
+                .iter()
+                .any(|(_, label)| label.contains("Earlier"))
+        );
+
+        // Mouse wheel inside the transcript viewport scrolls up; outside does not.
+        let viewport = view.transcript.borrow().viewport;
+        view.mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: viewport.x,
+            row: viewport.y + viewport.height,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(view.scroll.get(), 0);
+        view.mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: viewport.x,
+            row: viewport.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(view.scroll.get(), 3);
+        view.mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: viewport.x,
+            row: viewport.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(view.scroll.get(), 0);
+
+        // Scroll across the first chunk boundary while idle without shifting visible rows.
+        let before = page_up_to_gap(&mut view, &controller);
+        read_visible_history(&mut view, &controller);
+        let after = render(&view, 80, 24);
+        assert_saved_rows_stay(&before, &after, "reply-");
+        assert_eq!(view.history.pages()[0].range.start, 20);
+
+        // Start a real running turn, scroll up into history, and queue a follow-up turn.
+        view.editor.insert("hello");
+        view.submit(&controller);
+        assert_eq!(view.scroll.get(), 0);
+        pump(&mut view, &controller, |v| v.running && v.active.is_some());
+
+        // Scrolling past the top boundary still loads 0..20 while the turn worker is busy.
+        let before_busy = page_up_to_gap(&mut view, &controller);
+        read_visible_history(&mut view, &controller);
+        let anchored = render(&view, 80, 24);
+        assert_saved_rows_stay(&before_busy, &anchored, "reply-");
+        assert_eq!(view.history.pages()[0].range.start, 0);
+        assert!(view.scroll.get() > 0);
+        assert!(!anchored.contains("provisional"));
+        assert!(anchored.contains("reply-"), "{anchored}");
+
+        // Queueing a follow-up while browsing does not pull the viewport down.
+        view.editor.insert("hello");
+        view.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            &controller,
+        );
+        let pending = view.pending_inputs(&controller);
+        assert_eq!(pending.next.len(), 1);
+        let after_queue = render_with_pending(&view, 80, 24, &pending);
+        assert!(after_queue.contains("Follow-up: hello"), "{after_queue}");
+        assert_saved_rows_stay(
+            &anchored
+                .lines()
+                .take(anchored.lines().count() - 7)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            &after_queue,
+            "reply-",
+        );
+
+        // Incoming live preview leaves the reader anchored on the exact same rows.
+        pump(&mut view, &controller, |v| !v.preview.segments.is_empty());
+        let during_preview = render(&view, 80, 24);
+        assert!(view.scroll.get() > 0);
+        assert_saved_rows_stay(&anchored, &during_preview, "reply-");
+
+        // Release the gate so both the running turn and the queued turn commit and reload.
+        std::fs::write(&gate, "release").unwrap();
+        pump(&mut view, &controller, |v| {
+            !v.running
+                && v.pending.is_none()
+                && v.active.is_none()
+                && v.history.pages().last().is_some_and(|p| p.range.end >= 124)
+        });
+        let after_settled = render(&view, 80, 24);
+        assert!(view.scroll.get() > 0);
+        assert_saved_rows_stay(&anchored, &after_settled, "reply-");
+        assert!(!after_settled.contains("canonical"));
+
+        // End in browse mode jumps straight back to the latest committed messages.
+        view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
+        view.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE), &controller);
+        assert_eq!(view.scroll.get(), 0);
+        let latest = render(&view, 80, 24);
+        assert!(latest.contains("canonical"), "{latest}");
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn latest_failed_turn_stays_retryable_when_scrolled_up() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = super::super::tests::launch(root.path());
+        let mut view = ChatView::new(launch.runner.description()).unwrap();
+        view.show_execution = false;
+        let controller = ChatController::open(launch).unwrap();
+        let session = controller
+            ._database
+            .create_session("default", None, Some("Failed tail".into()))
+            .unwrap();
+        for index in 0..10 {
+            let started = controller
+                ._database
+                .begin_turn(
+                    &session.id,
+                    &format!("prompt-{index}"),
+                    mf_chat::ModelIdentity {
+                        profile: "default".into(),
+                        model: None,
+                    },
+                    None,
+                )
+                .unwrap();
+            if index == 9 {
+                controller
+                    ._database
+                    .fail_turn(started.invocation, "failed", "tail failure")
+                    .unwrap();
+            } else {
+                controller
+                    ._database
+                    .complete_turn(
+                        started.invocation,
+                        mf_chat::ConversationResult::assistant(format!("reply-{index}")),
+                    )
+                    .unwrap();
+            }
+        }
+        let session = controller._database.session(&session.id).unwrap();
+        view.switch(Some(session));
+        view.load_latest(&controller);
+        pump(&mut view, &controller, |v| !v.history.pages().is_empty());
+        let _ = render(&view, 80, 20);
+        view.key(
+            KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+            &controller,
+        );
+        let _ = render(&view, 80, 20);
+        assert!(view.scroll.get() > 0);
+        assert!(view.retry_turn().is_some());
+        choose(&mut view, &controller, Action::Retry);
+        assert_eq!(view.scroll.get(), 0);
+        controller.cancel();
         controller.close().unwrap();
     }
 }
