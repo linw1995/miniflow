@@ -493,16 +493,21 @@ fn display_range_validates_bounds_and_marks_only_actual_turn_ends() {
     let prefix = db.display_range(&session, 0..3).unwrap();
     assert_eq!(prefix.range, 0..3);
     assert!(prefix.messages.iter().all(|record| !record.ends_turn));
+    assert!(!prefix.turns().next().unwrap().ends_turn);
 
     // Tail slice covering the end of turn 1 (seq 3) and only the prompt of turn 2 (seq 4).
     let middle = db.display_range(&session, 3..5).unwrap();
+    let middle_slices: Vec<_> = middle.turns().collect();
     assert!(middle.messages[0].ends_turn);
+    assert!(middle_slices[0].ends_turn);
     assert!(!middle.messages[1].ends_turn);
+    assert!(!middle_slices[1].ends_turn);
     assert!(middle.messages[1].unfinished.is_empty());
 
     // Final record of turn 2 (seq 5) owns ends_turn and the unfinished draft.
     let tail = db.display_range(&session, 5..6).unwrap();
     assert!(tail.messages[0].ends_turn);
+    assert!(tail.turns().next().unwrap().ends_turn);
     assert_eq!(
         tail.messages[0].unfinished[0].text.load().unwrap(),
         "partial"
@@ -515,6 +520,7 @@ fn display_range_validates_bounds_and_marks_only_actual_turn_ends() {
         .invocation;
     let mut running = db.display_range(&session, 6..7).unwrap();
     assert_eq!(running.messages[0].turn_state, "running");
+    assert!(running.messages[0].ends_turn);
     assert!(running.messages[0].usages.is_none());
     assert!(running.messages[0].compaction.is_none());
     let mut settled = ConversationResult::assistant("done");
@@ -524,8 +530,12 @@ fn display_range_validates_bounds_and_marks_only_actual_turn_ends() {
             {"role":"assistant", "content":"done"}
         ]))
         .unwrap(),
-        display_messages: serde_json::from_value(json!([{"role":"assistant", "content":"done"}]))
-            .unwrap(),
+        display_messages: serde_json::from_value(json!([
+            {"role":"assistant", "content":"step", "tool_calls":[{"id":"t2", "name":"read", "arguments":{}}]},
+            {"role":"tool", "tool_call_id":"t2", "content":"ok"},
+            {"role":"assistant", "content":"done"}
+        ]))
+        .unwrap(),
     };
     settled.usages = serde_json::from_value(json!([
         {"call_id":"compact", "model":"fixture", "attribution":{"purpose":"compaction"}},
@@ -533,18 +543,119 @@ fn display_range_validates_bounds_and_marks_only_actual_turn_ends() {
     ]))
     .unwrap();
     db.complete_turn(third.clone(), settled).unwrap();
-    let end = db.display_range(&session, 7..8).unwrap();
+    let mid = db.display_range(&session, 7..8).unwrap();
+    running.range.end = mid.range.end;
+    running.messages.extend(mid.messages);
+    // The joined prefix still carries its stale ends_turn = true, so TurnSlice must follow the tail.
+    let partial = running.turns().next().unwrap();
+    assert!(!partial.ends_turn);
+    assert_eq!(partial.state, "succeeded");
+    assert_eq!(partial.usages.unwrap()[1].call_id, "third-call");
+    assert_eq!(
+        partial.compaction,
+        Some(CompactionStatus::Checkpoint {
+            tokens_before: Some(4200)
+        })
+    );
+    let end = db.display_range(&session, 8..10).unwrap();
     running.range.end = end.range.end;
     running.messages.extend(end.messages);
     let slice = running.turns().next().unwrap();
     assert_eq!(slice.id, third.turn_id);
     assert_eq!(slice.state, "succeeded");
-    assert_eq!(slice.usages.unwrap()[1].call_id, "third-call");
-    assert_eq!(
-        slice.compaction,
-        Some(CompactionStatus::Checkpoint {
-            tokens_before: Some(4200)
-        })
-    );
+    assert!(slice.ends_turn);
     assert!(slice.records.last().unwrap().ends_turn);
+}
+
+#[test]
+fn display_range_and_page_cover_sparse_holes_clamp_future_sequences_and_reuse_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ChatDatabase::open(dir.path().join("chat.sqlite")).unwrap();
+    let session = db.create_session("default", None, None).unwrap().id;
+    let first = db
+        .begin_turn(&session, "first", model(), None)
+        .unwrap()
+        .invocation;
+    db.complete_turn(first.clone(), ConversationResult::assistant("one"))
+        .unwrap();
+    let second = db
+        .begin_turn(&session, "second", model(), None)
+        .unwrap()
+        .invocation;
+    db.complete_turn(second.clone(), ConversationResult::assistant("two"))
+        .unwrap();
+
+    // Missing session fails even when the requested interval is empty.
+    assert!(matches!(
+        db.display_range("missing-session", 0..0),
+        Err(ChatError::SessionMissing { .. })
+    ));
+
+    // Requests extending past next_sequence are clamped so future sequences are not claimed as holes.
+    let clamped = db.display_range(&session, 0..50).unwrap();
+    assert_eq!(clamped.range, 0..4);
+    assert_eq!(clamped.messages.len(), 4);
+    let future = db.display_range(&session, 10..20).unwrap();
+    assert_eq!(future.range, 4..4);
+    assert!(future.messages.is_empty());
+
+    // Create an interior hole at seq 1..3 and a trailing hole at seq 4..7.
+    let mut conn = storage::connect(db.path()).unwrap();
+    conn.batch_execute(
+        "DELETE FROM messages WHERE sequence IN (1, 2);
+         UPDATE sessions SET next_sequence = 7;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let hole_only = db.display_range(&session, 1..3).unwrap();
+    assert_eq!(hole_only.range, 1..3);
+    assert!(hole_only.messages.is_empty());
+
+    let across_hole = db.display_range(&session, 0..6).unwrap();
+    assert_eq!(across_hole.range, 0..6);
+    assert_eq!(
+        across_hole
+            .messages
+            .iter()
+            .map(|r| r.sequence)
+            .collect::<Vec<_>>(),
+        vec![0, 3]
+    );
+
+    let trailing = db.display_range(&session, 4..50).unwrap();
+    assert_eq!(trailing.range, 4..7);
+    assert!(trailing.messages.is_empty());
+
+    // display_page stops at last.sequence + 1 when limit is reached, and covers trailing holes otherwise.
+    let limited = db.display_page(&session, 1, None).unwrap();
+    assert_eq!(limited.range, 0..1);
+    assert_eq!(limited.messages.len(), 1);
+
+    let tail_with_hole = db.display_page(&session, 10, Some(0)).unwrap();
+    assert_eq!(tail_with_hole.range, 1..7);
+    assert_eq!(
+        tail_with_hole
+            .messages
+            .iter()
+            .map(|r| r.sequence)
+            .collect::<Vec<_>>(),
+        vec![3]
+    );
+
+    let hole_page = db.display_page(&session, 10, Some(3)).unwrap();
+    assert_eq!(hole_page.range, 4..7);
+    assert!(hole_page.messages.is_empty());
+
+    let past_page = db.display_page(&session, 10, Some(20)).unwrap();
+    assert_eq!(past_page.range, 7..7);
+    assert!(past_page.messages.is_empty());
+
+    // display_range, display_page, and display_reply all reuse the same query-only SQLite reader.
+    let first_reader = db.display_reader.lock().unwrap().clone().unwrap();
+    let _ = db.display_page(&session, 10, None).unwrap();
+    let _ = db.display_reply(&second, 1).unwrap();
+    let _ = db.display_range(&session, 0..7).unwrap();
+    let later_reader = db.display_reader.lock().unwrap().clone().unwrap();
+    assert!(Arc::ptr_eq(&first_reader.0, &later_reader.0));
 }

@@ -174,6 +174,8 @@ pub struct Page {
 pub struct TurnSlice<'a> {
     pub id: &'a str,
     pub state: &'a str,
+    /// Whether the final record in this slice ended the turn when it was indexed.
+    pub ends_turn: bool,
     pub records: &'a [Record],
     pub usages: Option<&'a [CallUsage]>,
     pub compaction: Option<CompactionStatus>,
@@ -187,6 +189,7 @@ impl Page {
             TurnSlice {
                 id: &last.turn_id,
                 state: &last.turn_state,
+                ends_turn: last.ends_turn,
                 records,
                 // Joined pages can include a prefix indexed before this turn settled.
                 usages: records
@@ -240,6 +243,11 @@ enum Window<'a> {
     Page { limit: usize, after: i64 },
     Range(Range<i64>),
     Reply { turn: &'a str },
+}
+
+enum PageWindow {
+    Page { limit: usize, after: i64 },
+    Range(Range<i64>),
 }
 
 impl Header {
@@ -411,6 +419,8 @@ impl ChatDatabase {
     }
 
     /// Read only the headers within a bounded half-open interval, even across sequence holes.
+    /// The returned `Page::range` is clamped to `session.next_sequence` from the same snapshot
+    /// so unallocated future sequences are never reported as covered holes.
     pub fn display_range(&self, id: &str, range: Range<i64>) -> Result<Page, ChatError> {
         ensure!(
             range.start >= 0
@@ -421,8 +431,7 @@ impl ChatDatabase {
                 reason: "requires a bounded nonnegative sequence interval"
             }
         );
-        let messages = self.display_records(id, Window::Range(range.clone()))?;
-        Ok(Page { range, messages })
+        self.display_window(id, PageWindow::Range(range))
     }
 
     /// Like `messages`, but does not deserialize message bodies, metadata or tool arguments.
@@ -434,20 +443,45 @@ impl ChatDatabase {
     ) -> Result<Page, ChatError> {
         session::validate_page(limit)?;
         let after = after_sequence.unwrap_or(-1);
-        let messages = self.display_records(id, Window::Page { limit, after })?;
-        let start = after.saturating_add(1).max(0);
-        let end = messages.last().map_or(start, |last| last.sequence + 1);
-        Ok(Page {
-            range: start..end,
-            messages,
-        })
+        self.display_window(id, PageWindow::Page { limit, after })
     }
 
-    fn display_records(&self, id: &str, window: Window<'_>) -> Result<Vec<Record>, ChatError> {
+    fn display_window(&self, id: &str, window: PageWindow) -> Result<Page, ChatError> {
         let reader = self.history_reader()?;
         reader.0.lock().unwrap().transaction(|conn| {
-            session::load(conn, id)?;
-            let mut messages = Header::load(conn, id, window, &reader)?;
+            let session = session::load(conn, id)?;
+            let (query_window, covered, limit) = match window {
+                PageWindow::Range(range) => {
+                    let start = range.start.min(session.next_sequence);
+                    let end = range.end.min(session.next_sequence);
+                    (Window::Range(start..end), start..end, None)
+                }
+                PageWindow::Page { limit, after } => {
+                    let start = after.saturating_add(1).clamp(0, session.next_sequence);
+                    (
+                        Window::Page { limit, after },
+                        start..session.next_sequence,
+                        Some(limit),
+                    )
+                }
+            };
+            if covered.is_empty() {
+                return Ok(Page {
+                    range: covered,
+                    messages: Vec::new(),
+                });
+            }
+            let mut messages = Header::load(conn, id, query_window, &reader)?;
+            let end = match (limit, messages.last()) {
+                (Some(limit), Some(last)) if messages.len() == limit => {
+                    last.sequence.saturating_add(1).min(session.next_sequence)
+                }
+                _ => covered.end,
+            };
+            let range = covered.start..end;
+            if messages.is_empty() {
+                return Ok(Page { range, messages });
+            }
             let turn_ids: Vec<_> = messages
                 .chunk_by(Record::same_turn)
                 .map(|records| records[0].turn_id.as_str())
@@ -473,7 +507,7 @@ impl ChatDatabase {
                     tail.unfinished = drafts::unfinished(conn, &reader, &tail.turn_id)?;
                 }
             }
-            Ok(messages)
+            Ok(Page { range, messages })
         })
     }
 
@@ -484,14 +518,16 @@ impl ChatDatabase {
         expected_messages: usize,
     ) -> Result<Vec<Message>, ChatError> {
         let reader = self.history_reader()?;
-        let records = Header::load(
-            &mut reader.0.lock().unwrap(),
-            &invocation.session_id,
-            Window::Reply {
-                turn: &invocation.turn_id,
-            },
-            &reader,
-        )?;
+        let records = reader.0.lock().unwrap().transaction(|conn| {
+            Header::load(
+                conn,
+                &invocation.session_id,
+                Window::Reply {
+                    turn: &invocation.turn_id,
+                },
+                &reader,
+            )
+        })?;
         ensure!(
             records.len() == expected_messages,
             InvalidSnafu {
