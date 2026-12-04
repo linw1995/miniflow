@@ -619,7 +619,7 @@ fn event_backpressure_does_not_prevent_cancellation_or_shutdown_before_launch() 
 const FLOOD_RECORDS: usize = 128;
 const FLOOD_CHUNK_BYTES: usize = 2048;
 
-pub(super) fn live_launch(directory: &Path, mode: &str) -> (ChatLaunch, std::path::PathBuf) {
+pub fn live_launch(directory: &Path, mode: &str) -> (ChatLaunch, std::path::PathBuf) {
     let mut manifest = live_manifest();
     let gate = directory.join("release");
     let prefix = if mode == "gated_tool_call" {
