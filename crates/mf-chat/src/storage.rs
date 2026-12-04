@@ -118,6 +118,7 @@ const CONNECTION_PRAGMAS: &str = "PRAGMA busy_timeout = 5000; PRAGMA foreign_key
 /// Owns initialization and recovery rights for one database until dropped.
 pub struct ChatDatabase {
     pub(crate) deliveries: std::sync::Arc<crate::steering::Deliveries>,
+    pub(crate) display_reader: std::sync::Mutex<Option<crate::display::Reader>>,
     path: PathBuf,
     _ownership: File,
 }
@@ -175,6 +176,7 @@ impl ChatDatabase {
         initialize(&path)?;
         let database = Self {
             deliveries: Default::default(),
+            display_reader: Default::default(),
             path,
             _ownership: ownership,
         };

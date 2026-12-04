@@ -230,17 +230,23 @@ fn append_chunk(
     Ok(header)
 }
 
-pub fn at_page_tail(
+pub fn unfinished(
     conn: &mut SqliteConnection,
     reader: &Reader,
     turn: &str,
-    sequence: i64,
 ) -> Result<Vec<Arc<PreviewSegment>>, ChatError> {
-    diesel::sql_query("SELECT id, model_call_id, part, tool_id, name, bytes FROM preview_segments
-        WHERE turn_id = ? AND NOT EXISTS (SELECT 1 FROM messages WHERE turn_id = ? AND sequence > ?) ORDER BY id")
-        .bind::<SqlText,_>(turn).bind::<SqlText,_>(turn).bind::<BigInt,_>(sequence)
-        .load::<Header>(conn).context(DatabaseSnafu { operation: "read unfinished preview index" })?
-        .into_iter().map(|h| Ok(Arc::new(h.segment(reader)?))).collect()
+    diesel::sql_query(
+        "SELECT id, model_call_id, part, tool_id, name, bytes FROM preview_segments
+        WHERE turn_id = ? ORDER BY id",
+    )
+    .bind::<SqlText, _>(turn)
+    .load::<Header>(conn)
+    .context(DatabaseSnafu {
+        operation: "read unfinished preview index",
+    })?
+    .into_iter()
+    .map(|h| Ok(Arc::new(h.segment(reader)?)))
+    .collect()
 }
 
 /// The same replacement rule applies to a live frame, save-only recovery, and a reopened page.

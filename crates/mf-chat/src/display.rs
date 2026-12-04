@@ -20,6 +20,7 @@ use diesel::{connection::SimpleConnection, dsl::sql, prelude::*, sql_types};
 use snafu::{OptionExt, ResultExt, ensure};
 use std::{
     collections::BTreeMap,
+    ops::Range,
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -148,6 +149,8 @@ pub struct Record {
     pub sequence: i64,
     pub message: Message,
     pub turn_state: String,
+    /// The last stored record of this turn at the time this header was indexed.
+    pub ends_turn: bool,
     pub unfinished: Vec<Arc<PreviewSegment>>,
     pub usages: Option<Vec<CallUsage>>,
     /// Turn-level fact, attached to the first visible record of that turn on the page.
@@ -162,6 +165,8 @@ impl Record {
 
 #[derive(Debug)]
 pub struct Page {
+    /// Sequence interval covered by this query, including holes with no audit row.
+    pub range: Range<i64>,
     pub messages: Vec<Record>,
 }
 
@@ -169,6 +174,8 @@ pub struct Page {
 pub struct TurnSlice<'a> {
     pub id: &'a str,
     pub state: &'a str,
+    /// Whether the final record in this slice ended the turn when it was indexed.
+    pub ends_turn: bool,
     pub records: &'a [Record],
     pub usages: Option<&'a [CallUsage]>,
     pub compaction: Option<CompactionStatus>,
@@ -178,23 +185,28 @@ pub struct TurnSlice<'a> {
 impl Page {
     pub fn turns(&self) -> impl Iterator<Item = TurnSlice<'_>> {
         self.messages.chunk_by(Record::same_turn).map(|records| {
-            let first = &records[0];
+            let last = records.last().unwrap();
             TurnSlice {
-                id: &first.turn_id,
-                state: &first.turn_state,
+                id: &last.turn_id,
+                state: &last.turn_state,
+                ends_turn: last.ends_turn,
                 records,
-                usages: first.usages.as_deref(),
-                compaction: first.compaction,
-                unfinished: &records.last().unwrap().unfinished,
+                // Joined pages can include a prefix indexed before this turn settled.
+                usages: records
+                    .iter()
+                    .rev()
+                    .find_map(|record| record.usages.as_deref()),
+                compaction: records.iter().rev().find_map(|record| record.compaction),
+                unfinished: &last.unfinished,
             }
         })
     }
 }
 
-// Each index shares a query-only connection, not a database ownership lock. Keeping
-// it open avoids a connection per body and ties all handles to the indexed database.
+// Browsing more history must not keep another SQLite connection open for every page.
+// Text handles share a query-only connection, not the database ownership lock.
 #[derive(Clone)]
-struct Reader(Arc<Mutex<SqliteConnection>>);
+pub(crate) struct Reader(Arc<Mutex<SqliteConnection>>);
 
 impl std::fmt::Debug for Reader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -219,6 +231,7 @@ struct Header {
     turn_id: String,
     sequence: i64,
     state: String,
+    ends_turn: bool,
     role: String,
     bytes: i64,
     tool_id: Option<String>,
@@ -228,7 +241,13 @@ struct Header {
 
 enum Window<'a> {
     Page { limit: usize, after: i64 },
+    Range(Range<i64>),
     Reply { turn: &'a str },
+}
+
+enum PageWindow {
+    Page { limit: usize, after: i64 },
+    Range(Range<i64>),
 }
 
 impl Header {
@@ -241,6 +260,7 @@ impl Header {
         let query = messages::table.inner_join(turns::table)
             .filter(messages::session_id.eq(session))
             .select((messages::id, messages::turn_id, messages::sequence, turns::state,
+                sql::<sql_types::Bool>("NOT EXISTS (SELECT 1 FROM messages later WHERE later.turn_id = messages.turn_id AND later.sequence > messages.sequence)"),
                 sql::<sql_types::Text>("payload ->> '$.role'"),
                 sql::<sql_types::BigInt>("length(CAST(payload ->> '$.content' AS BLOB))"),
                 sql::<sql_types::Nullable<sql_types::Text>>("payload ->> '$.tool_call_id'"),
@@ -253,6 +273,9 @@ impl Header {
             Window::Page { limit, after } => query
                 .filter(messages::sequence.gt(after))
                 .limit(limit as i64),
+            Window::Range(range) => query
+                .filter(messages::sequence.ge(range.start))
+                .filter(messages::sequence.lt(range.end)),
             // Admission owns turns.sequence; only subsequent audit rows are the reply.
             Window::Reply { turn } => query
                 .filter(messages::turn_id.eq(turn))
@@ -352,6 +375,7 @@ impl Header {
             compaction: None,
             turn_id: self.turn_id,
             turn_state: self.state,
+            ends_turn: self.ends_turn,
             message,
         })
     }
@@ -384,6 +408,32 @@ fn page_checkpoints(
 }
 
 impl ChatDatabase {
+    fn history_reader(&self) -> Result<Reader, ChatError> {
+        let mut slot = self.display_reader.lock().unwrap();
+        if let Some(reader) = &*slot {
+            return Ok(reader.clone());
+        }
+        let reader = Reader::open(self.path())?;
+        *slot = Some(reader.clone());
+        Ok(reader)
+    }
+
+    /// Read only the headers within a bounded half-open interval, even across sequence holes.
+    /// The returned `Page::range` is clamped to `session.next_sequence` from the same snapshot
+    /// so unallocated future sequences are never reported as covered holes.
+    pub fn display_range(&self, id: &str, range: Range<i64>) -> Result<Page, ChatError> {
+        ensure!(
+            range.start >= 0
+                && range.end >= range.start
+                && range.end - range.start <= session::MAX_PAGE_SIZE as i64,
+            InvalidSnafu {
+                field: "history range",
+                reason: "requires a bounded nonnegative sequence interval"
+            }
+        );
+        self.display_window(id, PageWindow::Range(range))
+    }
+
     /// Like `messages`, but does not deserialize message bodies, metadata or tool arguments.
     pub fn display_page(
         &self,
@@ -392,18 +442,46 @@ impl ChatDatabase {
         after_sequence: Option<i64>,
     ) -> Result<Page, ChatError> {
         session::validate_page(limit)?;
-        let reader = Reader::open(self.path())?;
+        let after = after_sequence.unwrap_or(-1);
+        self.display_window(id, PageWindow::Page { limit, after })
+    }
+
+    fn display_window(&self, id: &str, window: PageWindow) -> Result<Page, ChatError> {
+        let reader = self.history_reader()?;
         reader.0.lock().unwrap().transaction(|conn| {
-            session::load(conn, id)?;
-            let mut messages = Header::load(
-                conn,
-                id,
-                Window::Page {
-                    limit,
-                    after: after_sequence.unwrap_or(-1),
-                },
-                &reader,
-            )?;
+            let session = session::load(conn, id)?;
+            let (query_window, covered, limit) = match window {
+                PageWindow::Range(range) => {
+                    let start = range.start.min(session.next_sequence);
+                    let end = range.end.min(session.next_sequence);
+                    (Window::Range(start..end), start..end, None)
+                }
+                PageWindow::Page { limit, after } => {
+                    let start = after.saturating_add(1).clamp(0, session.next_sequence);
+                    (
+                        Window::Page { limit, after },
+                        start..session.next_sequence,
+                        Some(limit),
+                    )
+                }
+            };
+            if covered.is_empty() {
+                return Ok(Page {
+                    range: covered,
+                    messages: Vec::new(),
+                });
+            }
+            let mut messages = Header::load(conn, id, query_window, &reader)?;
+            let end = match (limit, messages.last()) {
+                (Some(limit), Some(last)) if messages.len() == limit => {
+                    last.sequence.saturating_add(1).min(session.next_sequence)
+                }
+                _ => covered.end,
+            };
+            let range = covered.start..end;
+            if messages.is_empty() {
+                return Ok(Page { range, messages });
+            }
             let turn_ids: Vec<_> = messages
                 .chunk_by(Record::same_turn)
                 .map(|records| records[0].turn_id.as_str())
@@ -420,15 +498,16 @@ impl ChatDatabase {
                     checkpoint.flatten(),
                 );
                 let tail = records.last_mut().expect("nonempty turn group");
-                if matches!(
-                    tail.turn_state.as_str(),
-                    "interrupted" | "failed" | "cancelled"
-                ) {
-                    tail.unfinished =
-                        drafts::at_page_tail(conn, &reader, &tail.turn_id, tail.sequence)?;
+                if tail.ends_turn
+                    && matches!(
+                        tail.turn_state.as_str(),
+                        "interrupted" | "failed" | "cancelled"
+                    )
+                {
+                    tail.unfinished = drafts::unfinished(conn, &reader, &tail.turn_id)?;
                 }
             }
-            Ok(Page { messages })
+            Ok(Page { range, messages })
         })
     }
 
@@ -438,15 +517,17 @@ impl ChatDatabase {
         invocation: &Invocation,
         expected_messages: usize,
     ) -> Result<Vec<Message>, ChatError> {
-        let reader = Reader::open(self.path())?;
-        let records = Header::load(
-            &mut reader.0.lock().unwrap(),
-            &invocation.session_id,
-            Window::Reply {
-                turn: &invocation.turn_id,
-            },
-            &reader,
-        )?;
+        let reader = self.history_reader()?;
+        let records = reader.0.lock().unwrap().transaction(|conn| {
+            Header::load(
+                conn,
+                &invocation.session_id,
+                Window::Reply {
+                    turn: &invocation.turn_id,
+                },
+                &reader,
+            )
+        })?;
         ensure!(
             records.len() == expected_messages,
             InvalidSnafu {
