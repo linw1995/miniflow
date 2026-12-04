@@ -56,8 +56,9 @@ pub fn load(
     let records = db.display_range(&session.id, start..end)?;
     // The active submission and its best-effort preview have a separate presentation lane.
     for turn in records.turns().filter(|turn| Some(turn.id) != running) {
-        for record in turn.records {
-            let footer = if record.ends_turn {
+        let last = turn.records.len() - 1;
+        for (index, record) in turn.records.iter().enumerate() {
+            let footer = if turn.ends_turn && index == last {
                 turn.usages.and_then(turn_footer)
             } else {
                 None

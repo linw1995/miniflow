@@ -2205,7 +2205,7 @@ impl ChatView {
                         self.focused_tool.as_deref(),
                     );
                 }
-                if !records.last().unwrap().ends_turn {
+                if !slice.ends_turn {
                     continue;
                 }
                 let mut metadata = vec![];
