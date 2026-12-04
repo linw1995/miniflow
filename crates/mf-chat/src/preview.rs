@@ -38,7 +38,80 @@ impl From<ToolCallDelta> for PreviewDelta {
     }
 }
 
+/// A stream within one model call. Argument IDs and names are late wire hints, not keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewPart<S> {
+    Text,
+    Arguments(u64),
+    Output(S),
+}
+
+impl<S: AsRef<str>> PreviewPart<S> {
+    pub fn as_deref(&self) -> PreviewPart<&str> {
+        match self {
+            Self::Text => PreviewPart::Text,
+            Self::Arguments(index) => PreviewPart::Arguments(*index),
+            Self::Output(id) => PreviewPart::Output(id.as_ref()),
+        }
+    }
+
+    pub fn is_snapshot(&self) -> bool {
+        matches!(self, Self::Output(_))
+    }
+}
+
+impl PreviewPart<&str> {
+    pub fn into_owned(self) -> PreviewPart<String> {
+        match self {
+            Self::Text => PreviewPart::Text,
+            Self::Arguments(index) => PreviewPart::Arguments(index),
+            Self::Output(id) => PreviewPart::Output(id.to_owned()),
+        }
+    }
+}
+
+/// The common display projection, without copying a potentially large fragment.
+pub struct PreviewFragment<'a> {
+    pub model_call_id: &'a str,
+    pub part: PreviewPart<&'a str>,
+    pub tool_id: Option<&'a str>,
+    pub name: Option<&'a str>,
+    pub body: &'a str,
+}
+
+impl PreviewFragment<'_> {
+    pub fn matches_stream(&self, model_call_id: &str, part: PreviewPart<&str>) -> bool {
+        self.model_call_id == model_call_id && self.part == part
+    }
+}
+
 impl PreviewDelta {
+    pub fn fragment(&self) -> PreviewFragment<'_> {
+        match self {
+            Self::Text { delta } => PreviewFragment {
+                model_call_id: &delta.model_call_id,
+                part: PreviewPart::Text,
+                tool_id: None,
+                name: None,
+                body: &delta.text,
+            },
+            Self::ToolCall { delta } => PreviewFragment {
+                model_call_id: &delta.model_call_id,
+                part: PreviewPart::Arguments(delta.index),
+                tool_id: delta.id.as_deref(),
+                name: delta.name.as_deref(),
+                body: &delta.arguments,
+            },
+            Self::ToolOutput { delta } => PreviewFragment {
+                model_call_id: &delta.context.model_call_id,
+                part: PreviewPart::Output(&delta.context.tool_call_id),
+                tool_id: Some(&delta.context.tool_call_id),
+                name: Some(&delta.context.name),
+                body: &delta.value,
+            },
+        }
+    }
+
     pub fn validate(&self) -> Result<(), ChatError> {
         match self {
             Self::ToolOutput { delta } => ensure!(

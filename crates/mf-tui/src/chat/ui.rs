@@ -89,11 +89,6 @@ fn message_groups<'a>(
     })
 }
 
-fn page_turns(page: &display::Page) -> impl Iterator<Item = &[display::Record]> {
-    page.messages
-        .chunk_by(|left, right| left.turn_id == right.turn_id)
-}
-
 fn group_gap(transcript: &mut super::transcript::Transcript, key: &str) {
     transcript.plain(format!("{key}:gap"), vec![Line::default()]);
 }
@@ -1714,15 +1709,13 @@ impl ChatView {
 
     fn tool_keys(&self) -> Vec<String> {
         let mut keys = Vec::new();
-        for records in self.page.iter().flat_map(page_turns) {
-            let turn = &records[0].turn_id;
-            for group in message_groups(records.iter().map(|record| &record.message)) {
-                keys.extend(group.tool_ids().map(|id| tool_key(turn, id)));
+        for turn in self.page.iter().flat_map(display::Page::turns) {
+            for group in message_groups(turn.records.iter().map(|record| &record.message)) {
+                keys.extend(group.tool_ids().map(|id| tool_key(turn.id, id)));
             }
             let no_executions = BTreeMap::new();
-            let drafts = &records.last().unwrap().unfinished;
             keys.extend(
-                live_messages(turn, drafts, &no_executions)
+                live_messages(turn.id, turn.unfinished, &no_executions)
                     .messages
                     .into_iter()
                     .flat_map(|message| message.tools)
@@ -2160,9 +2153,9 @@ impl ChatView {
             .map_or("", |invocation| invocation.turn_id.as_str());
         let executions = self.tool_executions();
         let no_executions = BTreeMap::new();
-        for records in self.page.iter().flat_map(page_turns) {
-            let first = &records[0];
-            let turn = &first.turn_id;
+        for slice in self.page.iter().flat_map(display::Page::turns) {
+            let turn = slice.id;
+            let records = slice.records;
             let executions = if turn == current_turn {
                 &executions
             } else {
@@ -2181,9 +2174,8 @@ impl ChatView {
                 );
             }
             let mut metadata = vec![];
-            let drafts = &records.last().unwrap().unfinished;
-            if !drafts.is_empty() {
-                for message in live_messages(turn, drafts, &no_executions).messages {
+            if !slice.unfinished.is_empty() {
+                for message in live_messages(turn, slice.unfinished, &no_executions).messages {
                     let key = format!("turn:{turn}:unfinished:{}", message.model_call_id);
                     group_gap(&mut transcript, &key);
                     render_assistant(
@@ -2201,22 +2193,21 @@ impl ChatView {
                     Style::default().fg(Color::Yellow),
                 ));
             }
-            let turn_usages = records.iter().find_map(|record| record.usages.as_deref());
-            if let Some(usages) = turn_usages {
+            if let Some(usages) = slice.usages {
                 let calls = crate::performance::conversation_calls(usages);
                 metadata.push(Line::styled(
                     crate::performance::footer(&calls, body.width),
                     Style::default().fg(Color::DarkGray),
                 ));
             }
-            let state = &first.turn_state;
-            if matches!(state.as_str(), "failed" | "cancelled" | "interrupted") {
+            let state = slice.state;
+            if matches!(state, "failed" | "cancelled" | "interrupted") {
                 metadata.push(Line::styled(
                     format!("[{state}; model context unchanged]"),
                     Style::default().fg(Color::Yellow),
                 ));
             } else if state == "succeeded"
-                && let Some(status) = records.iter().find_map(|record| record.compaction)
+                && let Some(status) = slice.compaction
             {
                 metadata.push(Line::styled(
                     format!("[{}]", compaction_label(status)),

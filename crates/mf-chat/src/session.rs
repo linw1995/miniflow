@@ -346,6 +346,24 @@ impl ChatDatabase {
         self.create_session_record(profile, system, title, false)
     }
 
+    /// Create a provisional session from the first prompt line, clipped in characters, not bytes.
+    pub fn create_session_from_prompt(
+        &self,
+        profile: &str,
+        prompt: &str,
+        title_chars: usize,
+    ) -> Result<Session, ChatError> {
+        let title = prompt
+            .trim()
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(title_chars)
+            .collect();
+        self.create_provisional_session(profile, None, title)
+    }
+
     /// Creates a replaceable display title rather than a user-assigned name.
     pub fn create_provisional_session(
         &self,
@@ -573,6 +591,24 @@ mod tests {
         let tail = database.messages(&session.id, 2, page.next_after).unwrap();
         assert_eq!(tail.messages[0].turn_state, "failed");
         assert_eq!(tail.messages[0].message.content(), "failed question");
+    }
+
+    #[test]
+    fn prompt_titles_are_provisional_and_count_characters_on_the_first_line_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = ChatDatabase::open(directory.path().join("chat.sqlite")).unwrap();
+        for (prompt, limit, expected) in [
+            (" \n First line\r\nSecond line", 48, "First line"),
+            ("🦀🦀🦀", 2, "🦀🦀"),
+        ] {
+            let session = db
+                .create_session_from_prompt("work", prompt, limit)
+                .unwrap();
+            assert_eq!(session.title, expected);
+            assert_eq!(session.title_source, "provisional");
+            assert_eq!(session.profile, "work");
+        }
+        assert!(db.create_session_from_prompt("work", " \n", 72).is_err());
     }
 
     #[test]
