@@ -767,19 +767,15 @@ fn chat_host_composes_builtin_compact_into_replace_context_across_reopen() {
     let requests = server.requests();
     assert_eq!(requests.len(), 4);
     let third_request = request_messages(&requests[3]);
-    assert_eq!(third_request.len(), 5);
+    assert_eq!(third_request.len(), 4);
     assert_eq!(third_request[0]["role"], "system");
     assert_eq!(third_request[0]["content"], "System prompt");
     assert_eq!(third_request[1]["role"], "user");
-    assert!(
-        third_request[1]["content"]
-            .as_str()
-            .unwrap()
-            .contains("<summary>\n## Goal\nSummarized earlier turn\n</summary>")
-    );
-    assert_eq!(third_request[2]["content"], "Second prompt kept");
-    assert_eq!(third_request[3]["content"], "Second answer");
-    assert_eq!(third_request[4]["content"], "Third prompt");
+    let merged_user = third_request[1]["content"].as_str().unwrap();
+    assert!(merged_user.contains("<summary>\n## Goal\nSummarized earlier turn\n</summary>"));
+    assert!(merged_user.ends_with("Second prompt kept"));
+    assert_eq!(third_request[2]["content"], "Second answer");
+    assert_eq!(third_request[3]["content"], "Third prompt");
 
     // Full display transcript retains all 6 original messages untouched.
     let transcript = host

@@ -731,6 +731,7 @@ fn finish_reason(response: &CompletionResponse) -> Option<String> {
         FinishReason::ToolCalls => "tool_calls".into(),
         FinishReason::ContentFilter => "content_filter".into(),
         FinishReason::Other(value) => value,
+        other => format!("{other:?}"),
     })
 }
 
@@ -1027,17 +1028,16 @@ mod tests {
 
     #[test]
     fn terminal_conversion_preserves_text_order_and_sparse_metadata() {
+        let mut usage = rig_core::completion::Usage::new();
+        usage.output_tokens = Some(0);
         let response = CompletionResponse::new(
             vec![
                 AssistantContent::text("first"),
-                AssistantContent::reasoning("openai", "hidden"),
+                AssistantContent::reasoning("hidden"),
                 AssistantContent::text("second"),
             ],
-            rig_core::completion::Usage {
-                output_tokens: Some(0),
-                ..Default::default()
-            },
-            "openai",
+            usage,
+            rig_core::message::Origin::new("openai.chat", "openai", "example"),
             json!({}),
         )
         .with_finish_reason(FinishReason::Other("service_stop".into()));
@@ -1060,13 +1060,12 @@ mod tests {
 
     #[test]
     fn terminal_conversion_preserves_utf8_and_rejects_invalid_counts_or_empty_text() {
+        let mut usage = rig_core::completion::Usage::new();
+        usage.input_tokens = Some(i64::MAX as u64 + 1);
         let response = CompletionResponse::new(
             vec![AssistantContent::text("reply")],
-            rig_core::completion::Usage {
-                input_tokens: Some(i64::MAX as u64 + 1),
-                ..Default::default()
-            },
-            "openai",
+            usage,
+            rig_core::message::Origin::new("openai.chat", "openai", "example"),
             json!({}),
         );
         let error = terminal_outputs(response, false).unwrap_err();
@@ -1075,11 +1074,16 @@ mod tests {
         let response = CompletionResponse::new(
             vec![AssistantContent::text("é")],
             Default::default(),
-            "openai",
+            rig_core::message::Origin::new("openai.chat", "openai", "example"),
             json!({}),
         );
         assert_eq!(terminal_outputs(response, false).unwrap().text, "é");
-        let response = CompletionResponse::new(vec![], Default::default(), "openai", json!({}));
+        let response = CompletionResponse::new(
+            vec![],
+            Default::default(),
+            rig_core::message::Origin::new("openai.chat", "openai", "example"),
+            json!({}),
+        );
         assert!(matches!(
             terminal_outputs(response, false),
             Err(LlmExecutionError::EmptyText)

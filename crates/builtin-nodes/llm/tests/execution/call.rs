@@ -127,27 +127,27 @@ fn tool_results_preserve_content_without_readvertising_historical_tools() {
                 "{body}"
             );
             let sent = body["messages"].as_array().unwrap();
-            assert_eq!(sent.len(), messages.len());
+            assert_eq!(sent.len(), 3);
             assert_eq!(sent[0], messages[0]);
-            assert_eq!(
-                sent[1]["content"],
-                json!([{"type":"text","text":"Checking"}])
-            );
-            for (index, call) in sent[1]["tool_calls"].as_array().unwrap().iter().enumerate() {
-                assert_eq!(call["id"], format!("call_{index}"));
-                assert_eq!(call["type"], "function");
-                assert_eq!(call["function"]["name"], "lookup");
-                assert_eq!(
-                    serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap())
-                        .unwrap(),
-                    json!({"key":index.to_string()})
+            assert_eq!(sent[1]["role"], "assistant");
+            assert!(sent[1].get("tool_calls").is_none());
+            let assistant_text = sent[1]["content"].as_str().unwrap();
+            assert!(assistant_text.contains("Checking"), "{assistant_text}");
+            for index in 0..contents.len() {
+                assert!(
+                    assistant_text
+                        .contains(&format!(r#"[called tool lookup with {{"key":"{index}"}}]"#)),
+                    "{assistant_text}"
                 );
             }
-            for (sent, supplied) in sent[2..].iter().zip(&messages[2..]) {
-                assert_eq!(sent["role"], "tool");
-                assert_eq!(sent["tool_call_id"], supplied["tool_call_id"]);
-                assert_eq!(sent["content"], supplied["content"]);
-                assert!(sent.get("metadata").is_none());
+            assert_eq!(sent[2]["role"], "user");
+            assert!(sent[2].get("metadata").is_none());
+            let tool_parts = sent[2]["content"].as_array().unwrap();
+            assert_eq!(tool_parts.len(), contents.len());
+            for (part, supplied) in tool_parts.iter().zip(&messages[2..]) {
+                let text = part["text"].as_str().unwrap();
+                let expected = supplied["content"].as_str().unwrap();
+                assert!(text.contains(expected), "{text:?} missing {expected:?}");
             }
         }
     }

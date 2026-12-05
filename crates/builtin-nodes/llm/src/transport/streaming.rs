@@ -159,7 +159,11 @@ pub(super) fn normalize_stream(
                     }
                 }
             };
-            next.await.map_err(Error::instance)
+            next.await.map_err(|error| match error {
+                StreamingTransportError::Http { source } => *source,
+                StreamingTransportError::TruncatedEvent => Error::transient(error),
+                other => Error::permanent(other),
+            })
         },
     ))
 }
