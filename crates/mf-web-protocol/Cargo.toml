@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
+description = "Display-only contract between a miniflow chat owner and its browser window"
 
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
