@@ -3,7 +3,7 @@ use crate::run::{ObservationView, SignalGuard, TerminalGuard, terminal_area};
 use crossterm::{
     event::{
         self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers, MouseEvent, MouseEventKind,
+        KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     },
     execute,
 };
@@ -11,7 +11,7 @@ use mf_chat::display::{Message as DisplayMessage, PreviewSegment, Text, UserPlac
 use ratatui::{
     Terminal, TerminalOptions, Viewport,
     backend::CrosstermBackend,
-    layout::{Constraint, Layout, Rect},
+    layout::{Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListState, Paragraph, Wrap},
@@ -520,7 +520,7 @@ pub fn run_chat(path: &Path, options: ChatOptions) -> Result<u8, ChatRunError> {
                             operation: "resize terminal",
                         })?;
                 }
-                Event::Mouse(mouse) => view.mouse(mouse),
+                Event::Mouse(mouse) if view.mouse(mouse, &controller) => break,
                 Event::Paste(text) if view.mode == Mode::Input => view
                     .editor
                     .insert(&text.replace("\r\n", "\n").replace('\r', "\n")),
@@ -634,7 +634,7 @@ impl Editor {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Mode {
     #[default]
     Input,
@@ -835,6 +835,21 @@ fn pending_line(prefix: &str, text: &str, width: u16) -> String {
     line
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PopupLayout {
+    mode: Mode,
+    area: Rect,
+    list: Rect,
+    offset: usize,
+    rows: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MouseLayout {
+    editor: Rect,
+    popup: Option<PopupLayout>,
+}
+
 struct ActivePrompt {
     invocation: Invocation,
     text: String,
@@ -875,6 +890,7 @@ struct ChatView {
     show_execution: bool,
     inspector: ObservationView,
     scroll: Cell<usize>,
+    mouse_layout: Cell<MouseLayout>,
     transcript: RefCell<super::transcript::Transcript>,
     notice: String,
     outcome: String,
@@ -972,6 +988,7 @@ impl ChatView {
             show_execution: true,
             inspector: ObservationView::new(description)?,
             scroll: Cell::new(0),
+            mouse_layout: Cell::default(),
             transcript: RefCell::default(),
             notice: "Start a conversation, or Ctrl+S to resume one".into(),
             outcome: String::new(),
@@ -1016,6 +1033,7 @@ impl ChatView {
         self.session = session;
         self.context_tokens = self.session.is_none().then_some(0);
         self.transcript.get_mut().clear();
+        self.mouse_layout.set(MouseLayout::default());
         self.history.clear();
         self.active = None;
         self.running = false;
@@ -1443,6 +1461,7 @@ impl ChatView {
             }
             Action::Inspect => {
                 self.transcript.get_mut().evict_bodies();
+                self.mouse_layout.set(MouseLayout::default());
                 self.mode = Mode::Inspect;
             }
             Action::Latest => self.scroll_to_latest(),
@@ -1785,21 +1804,133 @@ impl ChatView {
         });
     }
 
-    fn mouse(&mut self, mouse: MouseEvent) {
-        if self.mode == Mode::Inspect {
-            self.inspector.handle_mouse(mouse);
-        } else if matches!(self.mode, Mode::Input | Mode::Browse)
-            && self
-                .transcript
-                .get_mut()
-                .viewport
-                .contains((mouse.column, mouse.row).into())
+    fn toggle_tool_at(&mut self, key: String, position: crate::markdown::Position, inset: usize) {
+        self.focused_tool = Some(key.clone());
+        let expanded = if self.expanded_tools.remove(&key) {
+            false
+        } else {
+            self.expanded_tools.insert(key.clone());
+            true
+        };
+        if self.scroll.get() == 0
+            && expanded
+            && self.transcript.get_mut().anchor_row(&key, position, inset)
         {
-            match mouse.kind {
+            self.scroll.set(1);
+        }
+    }
+
+    fn mouse(&mut self, mouse: MouseEvent, controller: &ChatController) -> bool {
+        let position = Position::new(mouse.column, mouse.row);
+        match self.mode {
+            Mode::Inspect => {
+                self.inspector.handle_mouse(mouse);
+                false
+            }
+            Mode::Commands | Mode::Sessions | Mode::Models => {
+                self.mouse_popup(mouse.kind, position, controller)
+            }
+            Mode::Input | Mode::Browse => {
+                self.mouse_chat(mouse.kind, position);
+                false
+            }
+        }
+    }
+
+    fn mouse_popup(
+        &mut self,
+        kind: MouseEventKind,
+        position: Position,
+        controller: &ChatController,
+    ) -> bool {
+        let Some(popup) = self
+            .mouse_layout
+            .get()
+            .popup
+            .filter(|popup| popup.mode == self.mode && !popup.area.is_empty())
+        else {
+            return false;
+        };
+        let count = match self.mode {
+            Mode::Commands => self.actions().len(),
+            Mode::Sessions => self.session_rows().len(),
+            Mode::Models => self.model_rows().len(),
+            _ => return false,
+        };
+        match kind {
+            MouseEventKind::ScrollUp if popup.area.contains(position) => {
+                self.selected = self.selected.saturating_sub(1);
+            }
+            MouseEventKind::ScrollDown if popup.area.contains(position) => {
+                self.selected = self.selected.saturating_add(1).min(count.saturating_sub(1));
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if !popup.area.contains(position) {
+                    if self.mode == Mode::Models {
+                        self.model_filter.clear();
+                    }
+                    self.mode = Mode::Input;
+                    return false;
+                }
+                if !popup.list.contains(position) {
+                    return false;
+                }
+                let index = popup
+                    .offset
+                    .saturating_add(usize::from(position.y - popup.list.y));
+                if index >= popup.rows || index >= count {
+                    return false;
+                }
+                match self.mode {
+                    Mode::Commands => {
+                        if let Some((action, _)) = self.actions().get(index) {
+                            self.selected = index;
+                            return self.act(*action, controller);
+                        }
+                    }
+                    Mode::Sessions => {
+                        self.selected = index;
+                        self.choose_session(controller);
+                    }
+                    Mode::Models if index < self.filtered_models().len() => {
+                        self.selected = index;
+                        self.choose_model(controller);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn mouse_chat(&mut self, kind: MouseEventKind, position: Position) {
+        let transcript_viewport = self.transcript.get_mut().viewport;
+        if transcript_viewport.contains(position) {
+            match kind {
                 MouseEventKind::ScrollUp => self.scroll_by(true, 3),
                 MouseEventKind::ScrollDown => self.scroll_by(false, 3),
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let hit = self
+                        .transcript
+                        .get_mut()
+                        .row_at(position.x, position.y)
+                        .map(|(key, pos, inset)| (key.to_owned(), pos, inset));
+                    if let Some((key, pos, inset)) = hit
+                        && self.tool_keys().iter().any(|candidate| candidate == &key)
+                    {
+                        self.toggle_tool_at(key, pos, inset);
+                    }
+                }
                 _ => {}
             }
+            return;
+        }
+        if kind == MouseEventKind::Down(MouseButton::Left)
+            && self.mode == Mode::Browse
+            && self.mouse_layout.get().editor.contains(position)
+        {
+            self.mode = Mode::Input;
         }
     }
 
@@ -2445,7 +2576,7 @@ impl ChatView {
                 .style(Style::default().fg(Color::DarkGray)),
             footer,
         );
-        if matches!(self.mode, Mode::Commands | Mode::Sessions | Mode::Models) {
+        let popup = if matches!(self.mode, Mode::Commands | Mode::Sessions | Mode::Models) {
             let (title, rows, bottom_hint) = match self.mode {
                 Mode::Commands => (
                     "Commands".to_string(),
@@ -2474,8 +2605,9 @@ impl ChatView {
                 ),
                 _ => unreachable!(),
             };
+            let row_count = rows.len();
             let width = area.width.saturating_sub(4).min(64);
-            let height = (rows.len() as u16)
+            let height = (row_count as u16)
                 .saturating_add(3)
                 .min(area.height.saturating_sub(2));
             let popup = Rect::new(
@@ -2484,26 +2616,44 @@ impl ChatView {
                 width,
                 height,
             );
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .title(title)
+                .title_bottom(bottom_hint);
+            let list_area = block.inner(popup);
             frame.render_widget(Clear, popup);
             let list = List::new(rows)
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(title)
-                        .title_bottom(bottom_hint),
-                )
+                .block(block)
                 .highlight_symbol("› ")
                 .highlight_style(
                     Style::default()
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD),
                 );
-            frame.render_stateful_widget(
-                list,
-                popup,
-                &mut ListState::default().with_selected(Some(self.selected)),
-            );
-        }
+            let previous_offset = self
+                .mouse_layout
+                .get()
+                .popup
+                .filter(|previous| previous.mode == self.mode)
+                .map_or(0, |previous| previous.offset);
+            let mut state = ListState::default()
+                .with_offset(previous_offset)
+                .with_selected(Some(self.selected));
+            frame.render_stateful_widget(list, popup, &mut state);
+            Some(PopupLayout {
+                mode: self.mode,
+                area: popup,
+                list: list_area,
+                offset: state.offset(),
+                rows: row_count,
+            })
+        } else {
+            None
+        };
+        self.mouse_layout.set(MouseLayout {
+            editor: input_area,
+            popup,
+        });
     }
 }
 
@@ -5929,26 +6079,35 @@ mod tests {
 
         // Mouse wheel inside the transcript viewport scrolls up; outside does not.
         let viewport = view.transcript.borrow().viewport;
-        view.mouse(MouseEvent {
-            kind: MouseEventKind::ScrollUp,
-            column: viewport.x,
-            row: viewport.y + viewport.height,
-            modifiers: KeyModifiers::NONE,
-        });
+        assert!(!view.mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: viewport.x,
+                row: viewport.y + viewport.height,
+                modifiers: KeyModifiers::NONE,
+            },
+            &controller,
+        ));
         assert_eq!(view.scroll.get(), 0);
-        view.mouse(MouseEvent {
-            kind: MouseEventKind::ScrollUp,
-            column: viewport.x,
-            row: viewport.y,
-            modifiers: KeyModifiers::NONE,
-        });
+        assert!(!view.mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: viewport.x,
+                row: viewport.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &controller,
+        ));
         assert_eq!(view.scroll.get(), 3);
-        view.mouse(MouseEvent {
-            kind: MouseEventKind::ScrollDown,
-            column: viewport.x,
-            row: viewport.y,
-            modifiers: KeyModifiers::NONE,
-        });
+        assert!(!view.mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: viewport.x,
+                row: viewport.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &controller,
+        ));
         assert_eq!(view.scroll.get(), 0);
 
         // Scroll across the first chunk boundary while idle without shifting visible rows.
@@ -6076,6 +6235,678 @@ mod tests {
         choose(&mut view, &controller, Action::Retry);
         assert_eq!(view.scroll.get(), 0);
         controller.cancel();
+        controller.close().unwrap();
+    }
+
+    fn mouse_event(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn render_in(view: &ChatView, area: Rect, pending: &PendingInputs) -> String {
+        let mut terminal = Terminal::with_options(
+            TestBackend::new(area.right(), area.bottom()),
+            TerminalOptions {
+                viewport: Viewport::Fixed(area),
+            },
+        )
+        .unwrap();
+        terminal.draw(|frame| view.render(frame, pending)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (area.y..area.bottom())
+            .map(|y| {
+                (area.x..area.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn mouse_chat_bounds_follow_rendered_layout_splits_and_resize() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = super::super::tests::launch(root.path());
+        let mut view = ChatView::new(launch.runner.description()).unwrap();
+        let controller = ChatController::open(launch).unwrap();
+        let invocation = Invocation::new("session-1");
+        view.active = Some(ActivePrompt {
+            invocation: invocation.clone(),
+            text: "running prompt".into(),
+            placement: UserPlacement::Prompt,
+        });
+        let mut next = mf_chat::NextTurnQueue::<Arc<str>>::new(invocation);
+        next.enqueue(Arc::from("follow up")).unwrap();
+        let pending = PendingInputs {
+            steering: Vec::new(),
+            next: next.pending().cloned().collect(),
+        };
+
+        // Nonzero origin with horizontal Flow split and a pending queue strip.
+        let area = Rect::new(7, 3, 130, 24);
+        let _ = render_in(&view, area, &pending);
+        let viewport = view.transcript.borrow().viewport;
+        let editor = view.mouse_layout.get().editor;
+        assert_eq!(viewport.x, area.x);
+        assert_eq!(viewport.y, area.y + 1);
+        assert!(viewport.right() < area.right());
+        assert!(editor.y > viewport.bottom());
+        assert_eq!(editor.bottom(), area.bottom() - 2);
+
+        // Header, Flow panel, pending queue, editor, footer, and outside edges do not scroll.
+        for (x, y) in [
+            (area.x.saturating_sub(1), viewport.y),
+            (area.x, area.y),
+            (viewport.right(), viewport.y),
+            (viewport.x, viewport.bottom()),
+            (editor.x, editor.y),
+            (area.x, area.bottom() - 1),
+        ] {
+            assert!(!view.mouse(mouse_event(MouseEventKind::ScrollUp, x, y), &controller));
+            assert_eq!(view.scroll.get(), 0);
+        }
+
+        // Wheel inside transcript scrolls up/down and saturates cleanly at both ends.
+        assert!(!view.mouse(
+            mouse_event(MouseEventKind::ScrollDown, viewport.x, viewport.y),
+            &controller,
+        ));
+        assert_eq!(view.scroll.get(), 0);
+        assert!(!view.mouse(
+            mouse_event(
+                MouseEventKind::ScrollUp,
+                viewport.right() - 1,
+                viewport.bottom() - 1
+            ),
+            &controller,
+        ));
+        assert_eq!(view.scroll.get(), 3);
+        view.scroll.set(usize::MAX);
+        assert!(!view.mouse(
+            mouse_event(MouseEventKind::ScrollUp, viewport.x, viewport.y),
+            &controller,
+        ));
+        assert_eq!(view.scroll.get(), usize::MAX);
+        view.scroll.set(3);
+
+        // Inert events never disturb scroll or mode.
+        for kind in [
+            MouseEventKind::Moved,
+            MouseEventKind::Drag(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+            MouseEventKind::Down(MouseButton::Right),
+            MouseEventKind::Down(MouseButton::Middle),
+            MouseEventKind::ScrollLeft,
+            MouseEventKind::ScrollRight,
+        ] {
+            assert!(!view.mouse(mouse_event(kind, viewport.x, viewport.y), &controller));
+        }
+        assert_eq!(view.scroll.get(), 3);
+        assert_eq!(view.mode, Mode::Input);
+
+        // Hiding execution and resizing updates the hitboxes immediately.
+        view.show_execution = false;
+        let resized = Rect::new(0, 0, 80, 20);
+        let _ = render_in(&view, resized, &PendingInputs::default());
+        let resized_viewport = view.transcript.borrow().viewport;
+        assert_eq!(resized_viewport, Rect::new(0, 1, 80, 14));
+        assert_eq!(view.mouse_layout.get().editor, Rect::new(0, 15, 80, 3));
+        let before = view.scroll.get();
+        assert!(!view.mouse(mouse_event(MouseEventKind::ScrollUp, 80, 1), &controller));
+        assert_eq!(view.scroll.get(), before);
+        assert!(!view.mouse(mouse_event(MouseEventKind::ScrollUp, 79, 1), &controller));
+        assert_eq!(view.scroll.get(), before + 3);
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn mouse_clicks_tool_headers_to_toggle_in_place_without_jumping_viewport() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = super::super::tests::launch(root.path());
+        let mut view = ChatView::new(launch.runner.description()).unwrap();
+        view.show_execution = false;
+        let controller = ChatController::open(launch).unwrap();
+        let session = controller
+            ._database
+            .create_session("default", None, Some("Tools".into()))
+            .unwrap();
+        let started = controller
+            ._database
+            .begin_turn(
+                &session.id,
+                "inspect files",
+                mf_chat::ModelIdentity {
+                    profile: "default".into(),
+                    model: None,
+                },
+                None,
+            )
+            .unwrap();
+        let long_result = (0..24)
+            .map(|i| format!("result-line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let messages = serde_json::from_value::<Vec<mf_chat::ChatMessage>>(serde_json::json!([
+            {"role":"assistant","content":"Checking","tool_calls":[
+                {"id":"call:arguments","name":"read","arguments":{"path":"src/lib.rs"}},
+                {"id":"second","name":"search","arguments":{"query":"mouse"}}
+            ]},
+            {"role":"tool","tool_call_id":"call:arguments","content":long_result},
+            {"role":"tool","tool_call_id":"second","content":"second-output"},
+            {"role":"assistant","content":"Done checking."}
+        ]))
+        .unwrap();
+        let turn_id = started.invocation.turn_id.clone();
+        controller
+            ._database
+            .complete_turn(
+                started.invocation,
+                mf_chat::ConversationResult::append(messages),
+            )
+            .unwrap();
+        let session = controller._database.session(&session.id).unwrap();
+        view.switch(Some(session));
+        view.load_latest(&controller);
+        pump(&mut view, &controller, |v| !v.history.pages().is_empty());
+
+        let area = Rect::new(4, 2, 90, 20);
+        let screen = render_in(&view, area, &PendingInputs::default());
+        let header_offset = row_of(&screen, "[+] Tool call read [call:arguments]");
+        let header_row = area.y + header_offset as u16;
+        let first_key = tool_key(&turn_id, "call:arguments");
+
+        // Clicking a normal message row does not toggle tools or leave Input mode.
+        let user_row = area.y + row_of(&screen, "inspect files") as u16;
+        assert!(!view.mouse(
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                area.x + 2,
+                user_row
+            ),
+            &controller,
+        ));
+        assert!(view.expanded_tools.is_empty());
+        assert_eq!(view.focused_tool, None);
+        assert_eq!(view.mode, Mode::Input);
+
+        // Left-clicking the tool header focuses and expands it in place without jumping.
+        assert!(!view.mouse(
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                area.x + 1,
+                header_row
+            ),
+            &controller,
+        ));
+        assert_eq!(view.mode, Mode::Input);
+        assert_eq!(view.focused_tool.as_deref(), Some(first_key.as_str()));
+        assert!(view.expanded_tools.contains(&first_key));
+
+        let expanded = render_in(&view, area, &PendingInputs::default());
+        assert_eq!(
+            row_of(&expanded, "[-] Tool call read [call:arguments]"),
+            header_offset,
+            "{expanded}"
+        );
+        assert!(expanded.contains("\"path\""), "{expanded}");
+        assert!(expanded.contains("result-line-0"), "{expanded}");
+        assert!(view.scroll.get() > 0);
+
+        // Clicking inside the expanded tool body does not collapse the tool.
+        let body_row = area.y + row_of(&expanded, "\"path\"") as u16;
+        assert!(!view.mouse(
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                area.x + 2,
+                body_row
+            ),
+            &controller,
+        ));
+        assert!(view.expanded_tools.contains(&first_key));
+
+        // Clicking the same header row again collapses the tool and resumes tail-following.
+        assert!(!view.mouse(
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                area.x + 1,
+                header_row
+            ),
+            &controller,
+        ));
+        assert!(!view.expanded_tools.contains(&first_key));
+        let collapsed = render_in(&view, area, &PendingInputs::default());
+        assert_eq!(
+            row_of(&collapsed, "[+] Tool call read [call:arguments]"),
+            header_offset,
+            "{collapsed}"
+        );
+        assert_eq!(view.scroll.get(), 0);
+
+        // A wrapped tool header also toggles when clicked on its second visual row.
+        let narrow = Rect::new(0, 0, 24, 20);
+        let wrapped = render_in(&view, narrow, &PendingInputs::default());
+        let first_line = row_of(&wrapped, "[+] Tool call read");
+        assert!(
+            wrapped
+                .lines()
+                .nth(first_line + 1)
+                .is_some_and(|line| line.contains("arguments]")),
+            "{wrapped}"
+        );
+        assert!(!view.mouse(
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                2,
+                (first_line + 1) as u16,
+            ),
+            &controller,
+        ));
+        assert!(view.expanded_tools.contains(&first_key));
+
+        // Toggling a tool header while already scrolled up keeps preceding rows stationary.
+        view.expanded_tools.clear();
+        let short = Rect::new(4, 2, 90, 14);
+        let _ = render_in(&view, short, &PendingInputs::default());
+        assert!(!view.mouse(
+            mouse_event(MouseEventKind::ScrollUp, short.x, short.y + 1),
+            &controller,
+        ));
+        let scrolled = render_in(&view, short, &PendingInputs::default());
+        assert!(view.scroll.get() > 0);
+        let top_before = scrolled.lines().nth(1).unwrap().to_owned();
+        let scrolled_offset = row_of(&scrolled, "[+] Tool call read [call:arguments]");
+        let scrolled_row = short.y + scrolled_offset as u16;
+        assert!(!view.mouse(
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                short.x + 1,
+                scrolled_row,
+            ),
+            &controller,
+        ));
+        assert!(view.expanded_tools.contains(&first_key));
+        let after_expand = render_in(&view, short, &PendingInputs::default());
+        assert_eq!(after_expand.lines().nth(1).unwrap(), top_before);
+        assert_eq!(
+            row_of(&after_expand, "[-] Tool call read [call:arguments]"),
+            scrolled_offset,
+            "{after_expand}"
+        );
+        assert!(after_expand.contains("\"path\""), "{after_expand}");
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn mouse_clicks_editor_to_return_from_browse_mode_only() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = super::super::tests::launch(root.path());
+        let mut view = ChatView::new(launch.runner.description()).unwrap();
+        let controller = ChatController::open(launch).unwrap();
+        view.mode = Mode::Browse;
+
+        let area = Rect::new(3, 2, 80, 20);
+        let _ = render_in(&view, area, &PendingInputs::default());
+        let editor = view.mouse_layout.get().editor;
+        let viewport = view.transcript.borrow().viewport;
+
+        // Clicking outside the editor or using non-left buttons keeps Browse mode.
+        for (kind, x, y) in [
+            (MouseEventKind::Down(MouseButton::Left), area.x, area.y),
+            (
+                MouseEventKind::Down(MouseButton::Left),
+                viewport.x,
+                viewport.y,
+            ),
+            (
+                MouseEventKind::Down(MouseButton::Left),
+                area.x,
+                area.bottom() - 1,
+            ),
+            (MouseEventKind::Down(MouseButton::Right), editor.x, editor.y),
+            (MouseEventKind::ScrollUp, editor.x, editor.y),
+        ] {
+            assert!(!view.mouse(mouse_event(kind, x, y), &controller));
+            assert_eq!(view.mode, Mode::Browse);
+        }
+
+        // Left-clicking inside the editor returns to Input mode.
+        assert!(!view.mouse(
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                editor.right() - 1,
+                editor.bottom() - 1,
+            ),
+            &controller,
+        ));
+        assert_eq!(view.mode, Mode::Input);
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn mouse_popups_block_background_scroll_select_and_dismiss() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = super::super::tests::launch(root.path());
+        let mut view = ChatView::new(launch.runner.description()).unwrap();
+        view.show_execution = false;
+        let controller = ChatController::open(launch).unwrap();
+        let first_session = controller
+            ._database
+            .create_session("default", None, Some("Alpha chat".into()))
+            .unwrap();
+        let second_session = controller
+            ._database
+            .create_session("default", None, Some("Beta chat".into()))
+            .unwrap();
+        let started = controller
+            ._database
+            .begin_turn(
+                &first_session.id,
+                "prompt",
+                mf_chat::ModelIdentity {
+                    profile: "default".into(),
+                    model: None,
+                },
+                None,
+            )
+            .unwrap();
+        let messages = serde_json::from_value::<Vec<mf_chat::ChatMessage>>(serde_json::json!([
+            {"role":"assistant","content":"","tool_calls":[
+                {"id":"tool-1","name":"read","arguments":{"path":"a.rs"}}
+            ]},
+            {"role":"tool","tool_call_id":"tool-1","content":"ok"},
+            {"role":"assistant","content":"Done"}
+        ]))
+        .unwrap();
+        controller
+            ._database
+            .complete_turn(
+                started.invocation,
+                mf_chat::ConversationResult::append(messages),
+            )
+            .unwrap();
+        let first_session = controller._database.session(&first_session.id).unwrap();
+        view.switch(Some(first_session));
+        view.load_latest(&controller);
+        pump(&mut view, &controller, |v| !v.history.pages().is_empty());
+
+        let area = Rect::new(5, 2, 90, 24);
+        let background = render_in(&view, area, &PendingInputs::default());
+        let tool_row = area.y + row_of(&background, "[+] Tool call read [tool-1]") as u16;
+
+        // Open Commands popup: wheel outside does not scroll background or move selection.
+        view.key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            &controller,
+        );
+        let _ = render_in(&view, area, &PendingInputs::default());
+        let popup = view.mouse_layout.get().popup.unwrap();
+        assert_eq!(popup.mode, Mode::Commands);
+        assert!(!view.mouse(
+            mouse_event(MouseEventKind::ScrollUp, area.x, area.y + 1),
+            &controller,
+        ));
+        assert_eq!(view.scroll.get(), 0);
+        assert_eq!(view.selected, 0);
+
+        // Wheel inside popup moves selection and saturates at both ends.
+        assert!(!view.mouse(
+            mouse_event(MouseEventKind::ScrollUp, popup.area.x, popup.area.y),
+            &controller,
+        ));
+        assert_eq!(view.selected, 0);
+        let action_count = view.actions().len();
+        for _ in 0..action_count + 3 {
+            assert!(!view.mouse(
+                mouse_event(MouseEventKind::ScrollDown, popup.area.x, popup.area.y),
+                &controller,
+            ));
+        }
+        assert_eq!(view.selected, action_count - 1);
+
+        // Clicking border or trailing blank list row keeps popup open without acting.
+        assert!(!view.mouse(
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                popup.area.x,
+                popup.area.y
+            ),
+            &controller,
+        ));
+        assert_eq!(view.mode, Mode::Commands);
+        assert!(!view.mouse(
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                popup.list.x,
+                popup.list.y + action_count as u16,
+            ),
+            &controller,
+        ));
+        assert_eq!(view.mode, Mode::Commands);
+
+        // Stale popup layout from a different mode is ignored before redraw.
+        view.mode = Mode::Models;
+        assert!(!view.mouse(
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                popup.list.x,
+                popup.list.y
+            ),
+            &controller,
+        ));
+        assert_eq!(view.mode, Mode::Models);
+        view.mode = Mode::Commands;
+
+        // Clicking outside over a visible tool header dismisses popup without toggling the tool.
+        assert!(!view.mouse(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), area.x, tool_row),
+            &controller,
+        ));
+        assert_eq!(view.mode, Mode::Input);
+        assert!(view.expanded_tools.is_empty());
+
+        // Clicking ToggleExecution activates it; clicking Quit requests exit.
+        view.key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            &controller,
+        );
+        let _ = render_in(&view, area, &PendingInputs::default());
+        let popup = view.mouse_layout.get().popup.unwrap();
+        let toggle_index = view
+            .actions()
+            .iter()
+            .position(|(action, _)| *action == Action::ToggleExecution)
+            .unwrap();
+        assert!(!view.mouse(
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                popup.list.x,
+                popup.list.y + toggle_index as u16,
+            ),
+            &controller,
+        ));
+        assert!(view.show_execution);
+        assert_eq!(view.mode, Mode::Input);
+
+        view.key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            &controller,
+        );
+        let _ = render_in(&view, area, &PendingInputs::default());
+        let popup = view.mouse_layout.get().popup.unwrap();
+        let quit_index = view
+            .actions()
+            .iter()
+            .position(|(action, _)| *action == Action::Quit)
+            .unwrap();
+        assert!(view.mouse(
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                popup.list.x,
+                popup.list.y + quit_index as u16,
+            ),
+            &controller,
+        ));
+
+        // Sessions popup: clicking a saved chat switches to it.
+        view.act(Action::Switch, &controller);
+        pump(&mut view, &controller, |v| v.sessions.is_some());
+        let _ = render_in(&view, area, &PendingInputs::default());
+        let popup = view.mouse_layout.get().popup.unwrap();
+        let beta_index = view
+            .sessions
+            .as_ref()
+            .unwrap()
+            .sessions
+            .iter()
+            .position(|s| s.id == second_session.id)
+            .unwrap();
+        assert!(!view.mouse(
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                popup.list.x,
+                popup.list.y + beta_index as u16,
+            ),
+            &controller,
+        ));
+        assert_eq!(view.mode, Mode::Input);
+        assert_eq!(
+            view.session.as_ref().map(|s| s.id.as_str()),
+            Some(second_session.id.as_str())
+        );
+
+        // Models popup: scrolled list maps clicks through ListState::offset accurately.
+        view.supports_model_selection = true;
+        view.mode = Mode::Models;
+        view.selected = 0;
+        view.model_filter.clear();
+        let models = (0..30)
+            .map(|i| mf_chat::ModelInfo {
+                id: format!("model-{i:02}"),
+                ..Default::default()
+            })
+            .collect();
+        view.event(ChatEvent::Models(Ok(models)), &controller);
+        let small = Rect::new(2, 1, 60, 10);
+        let _ = render_in(&view, small, &PendingInputs::default());
+        let popup = view.mouse_layout.get().popup.unwrap();
+        assert!(popup.list.height < 10);
+        for _ in 0..15 {
+            assert!(!view.mouse(
+                mouse_event(MouseEventKind::ScrollDown, popup.area.x, popup.area.y),
+                &controller,
+            ));
+        }
+        assert_eq!(view.selected, 15);
+        let scrolled_screen = render_in(&view, small, &PendingInputs::default());
+        let popup = view.mouse_layout.get().popup.unwrap();
+        assert!(popup.offset > 0);
+        let target_offset = 1u16;
+        let expected_index = popup.offset + usize::from(target_offset);
+        let expected_id = format!("model-{expected_index:02}");
+        let clicked_row = popup.list.y + target_offset;
+        assert!(
+            scrolled_screen
+                .lines()
+                .nth(usize::from(clicked_row - small.y))
+                .is_some_and(|line| line.contains(&expected_id)),
+            "{scrolled_screen}"
+        );
+        view.active_model = Some(expected_id.clone());
+        assert!(!view.mouse(
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                popup.list.x + 2,
+                clicked_row,
+            ),
+            &controller,
+        ));
+        assert_eq!(view.mode, Mode::Input);
+        assert_eq!(view.notice, format!("Model unchanged ({expected_id})"));
+
+        // Placeholder row in Models does not dismiss; clicking outside clears filter and closes.
+        view.mode = Mode::Models;
+        view.model_filter = "no-such-model".into();
+        view.selected = 0;
+        let _ = render_in(&view, small, &PendingInputs::default());
+        let popup = view.mouse_layout.get().popup.unwrap();
+        assert!(!view.mouse(
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                popup.list.x,
+                popup.list.y
+            ),
+            &controller,
+        ));
+        assert_eq!(view.mode, Mode::Models);
+        assert!(!view.mouse(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), small.x, small.y),
+            &controller,
+        ));
+        assert_eq!(view.mode, Mode::Input);
+        assert!(view.model_filter.is_empty());
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn mouse_in_inspect_mode_delegates_to_inspector() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = super::super::tests::launch(root.path());
+        let description = launch.runner.description().clone();
+        let mut view = ChatView::new(&description).unwrap();
+        let controller = ChatController::open(launch).unwrap();
+        let reader = crate::receiver::ObservationReader::detached(
+            description,
+            mf_telemetry::identity::RunId::new(),
+        )
+        .unwrap();
+        let area = Rect::new(0, 0, 40, 12);
+        let mut terminal = Terminal::with_options(
+            TestBackend::new(area.width, area.height),
+            TerminalOptions {
+                viewport: Viewport::Fixed(area),
+            },
+        )
+        .unwrap();
+        let capture = crate::run::CaptureView {
+            stdout_open: false,
+            stderr_open: false,
+            stderr_tail: String::new(),
+            stderr_dropped: 0,
+            error: None,
+        };
+        view.mode = Mode::Inspect;
+        let draw = |view: &mut ChatView, terminal: &mut Terminal<TestBackend>| {
+            view.inspector
+                .draw_observation(
+                    terminal,
+                    &reader,
+                    &capture,
+                    Duration::ZERO,
+                    None,
+                    crate::run::Presentation::Live,
+                )
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            (0..area.height)
+                .map(|y| {
+                    (0..area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let before = draw(&mut view, &mut terminal);
+        // Mouse wheel inside the inspector graph canvas routes to inspector, not chat transcript.
+        assert!(!view.mouse(mouse_event(MouseEventKind::ScrollDown, 5, 5), &controller));
+        let after = draw(&mut view, &mut terminal);
+        assert_ne!(before, after);
+        assert_eq!(view.scroll.get(), 0);
+        assert_eq!(view.mode, Mode::Inspect);
         controller.close().unwrap();
     }
 }

@@ -842,19 +842,29 @@ resources on session change, eviction, or exit.
 | Steer the active turn (when supported) | Alt+S |
 | Withdraw the newest pending next-turn / steering input | Alt+Up / Alt+Down |
 | Insert a newline | Enter while editing |
-| Browse messages / return to editing | Esc / i |
+| Browse messages / return to editing | Esc / i, or left-click the editor |
 | Scroll transcript (loads older records near the top) | PageUp / PageDown, mouse wheel, or Up / Down while browsing |
 | Jump to the latest messages | End while browsing, or Ctrl+P **Jump to the latest messages** |
 | Open commands | Ctrl+P |
 | Select model (when exposed by chatflow) | Ctrl+L |
 | Toggle execution panel | Ctrl+E |
 | Select next / previous tool group while browsing | j / k, or Tab / Shift+Tab |
-| Manually expand / collapse selected tool group | Space while browsing, or Ctrl+T |
+| Manually expand / collapse selected tool group | Space while browsing, Ctrl+T, or left-click a tool header |
 | New chat / switch saved chat | Ctrl+N / Ctrl+S |
 | Cancel current execution | Ctrl+C |
 | Quit after cleanup | Ctrl+Q |
 
-Pickers use arrows and Enter; Esc closes them. For chatflows exposing unambiguous provider startup
+Pickers use arrows and Enter; Esc closes them. Mouse wheel scrolls the transcript viewport,
+left-click on a visible tool header focuses and expands or collapses that tool group in place
+without jumping the viewport, and left-click inside the editor while browsing returns to input
+mode. In the Commands, Switch chat, and Select model popups, mouse wheel moves the selection,
+left-click on an item row activates it, and left-click outside the popup dismisses it without
+affecting the transcript or editor behind it; popup borders, blank rows, placeholder status rows,
+headers, footers, pending queue strips, the compact read-only Flow execution overview, and
+dragging or text selection are inert. In Inspect mode, mouse input routes to the workflow graph
+inspector.
+
+For chatflows exposing unambiguous provider startup
 parameters (`model`/`base_url` or `llm_model`/`llm_base_url`, plus optional `api_key`/`llm_api_key`),
 the header displays the active model, `Ctrl+L` opens an incremental-filter model selector backed by
 the `llm.list_models` node (`GET {base_url}/models`), and non-secret startup parameters plus the selected model are persisted per
