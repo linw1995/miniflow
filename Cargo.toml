@@ -32,7 +32,7 @@ mfn-llm = { path = "crates/builtin-nodes/llm", version = "0.1.0" }
 serde = "1.0.229"
 serde_derive_internals = "=0.30.0"
 serde_json = "1.0.151"
-toml = "0.9.12"
+toml = "1.1.4"
 snafu = "0.9.2"
 
 # Node registration, expressions, and persistent runtime state.
