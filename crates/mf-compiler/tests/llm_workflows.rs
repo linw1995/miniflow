@@ -593,15 +593,25 @@ fn tool_calls_and_results_round_trip_in_memory_and_standalone_runners() {
         assert_eq!(requests.len(), 4);
         for request in &requests[2..] {
             let sent = request.body["messages"].as_array().unwrap();
-            assert_eq!(sent.len(), 4);
+            assert_eq!(sent.len(), 3);
             assert_eq!(sent[0], inputs["params.messages"][0]);
             assert_eq!(sent[1]["role"], "assistant");
-            assert_eq!(sent[1]["tool_calls"], calls);
-            for (sent, result) in sent[2..].iter().zip(results.as_array().unwrap()) {
-                assert_eq!(
-                    *sent,
-                    json!({"role":"tool","tool_call_id":result["tool_call_id"],"content":result["content"]})
+            assert!(sent[1].get("tool_calls").is_none());
+            let assistant_text = sent[1]["content"].as_str().unwrap();
+            for call in calls.as_array().unwrap() {
+                assert!(
+                    assistant_text.contains(call["function"]["name"].as_str().unwrap()),
+                    "{assistant_text}"
                 );
+            }
+            assert_eq!(sent[2]["role"], "user");
+            let tool_parts = sent[2]["content"].as_array().unwrap();
+            let expected_results = results.as_array().unwrap();
+            assert_eq!(tool_parts.len(), expected_results.len());
+            for (part, result) in tool_parts.iter().zip(expected_results) {
+                let text = part["text"].as_str().unwrap();
+                let expected = result["content"].as_str().unwrap();
+                assert!(text.contains(expected), "{text:?} missing {expected:?}");
             }
         }
     }
