@@ -1233,6 +1233,7 @@ mf-compiler = { path = "../core" }
         ("scripts/nextest-cargo.sh", vec!["mf-cli", "mf-compiler"]),
         ("scripts/cargo_cache.py", vec!["mf-cli", "mf-compiler"]),
         ("scripts/check-release-support.sh", vec!["mf-cli"]),
+        ("scripts/publish-crates.sh", vec!["mf-cli"]),
         ("scripts/affected_tests.py", vec!["mfn-test-affected"]),
         (
             "tools/test-affected/run-tests.py",
