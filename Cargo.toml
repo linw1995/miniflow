@@ -101,7 +101,7 @@ web-sys = "0.3"
 # Process control, signals, and terminal I/O.
 libc = "0.2.189"
 nix = "0.31.3"
-process-wrap = { version = "10.0.1", default-features = false }
+process-wrap = { version = "11.0.0", default-features = false }
 rustix = "1.1.5"
 signal-hook = "0.4.4"
 
