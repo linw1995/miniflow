@@ -113,6 +113,7 @@ impl<'a> RunnerCommand<'a> {
                 message: "context transport requires --node"
             }
         );
+        let hosted_inputs = hosted.is_some();
         let options = if let Some(mut inputs) = hosted {
             ensure!(
                 matches.ids().all(|id| matches!(
@@ -123,7 +124,8 @@ impl<'a> RunnerCommand<'a> {
                     message: "RPC startup inputs cannot be combined with command-line inputs"
                 }
             );
-            inputs.check_encoded_size()?;
+            // The host already holds these values in memory on an authenticated connection, so
+            // hosted startup carries no argument transport budget.
             schema.mark_secrets(&mut inputs);
             RunnerArguments {
                 verbose: matches.get_count("verbose").min(3),
@@ -153,10 +155,14 @@ impl<'a> RunnerCommand<'a> {
         };
         if let Some(target) = target {
             target.validate_context(&context)?;
-            let encoded =
-                serde_json::to_vec(&serde_json::json!({"inputs": inputs, "context": context}))
-                    .context(crate::WorkflowInputJsonSnafu)?;
-            WorkflowArguments::check_size(encoded.len())?;
+            // Hosted startup values are bounded by the RPC frame envelope, not by the CLI
+            // transport budget that this combined canonical payload enforces.
+            if !hosted_inputs {
+                let encoded =
+                    serde_json::to_vec(&serde_json::json!({"inputs": inputs, "context": context}))
+                        .context(crate::WorkflowInputJsonSnafu)?;
+                WorkflowArguments::check_size(encoded.len())?;
+            }
         }
         Ok(RunnerInvocation {
             verbose: options.verbose,

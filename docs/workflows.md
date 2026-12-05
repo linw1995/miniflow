@@ -465,20 +465,23 @@ always uses hosted I/O, whether or not the executable declares a steering callba
 When a compiled graph or one of its children declares portals, its manifest version is `2026-12-02`.
 For that version the host can include a separate `portals` map in the startup reply, for example
 `{"inputs":{"values":{}},"portals":{"values":{"compaction":{"enabled":false}}}}`.
-It uses the same sensitivity encoding as `inputs` and shares the 1 MiB budget. The runner installs
+It uses the same sensitivity encoding as `inputs` and shares the same frame envelope. The runner installs
 it on the execution context; these keys are not workflow arguments or CLI flags. The host omits
 `portals` for `2026-11-28` runners and when the map is empty.
 
 An input grant is exclusive with every CLI business-input transport, even an empty `--inputs={}`.
-The same schema, environment/default resolution, 1 MiB input budget and stdin rejection apply;
-startup and callback arguments support the same `private` paths. Business output values have the
-same JSON representation as stdout, not native privacy labels. For example, a chat consumer sees
+The same schema, environment/default resolution and stdin rejection apply. The 1 MiB argument budget
+does not: hosted startup values are already in host memory on an authenticated connection, so only the
+32 MiB business frame envelope bounds them. Startup and callback arguments support the same `private`
+paths. Business output values have the same JSON representation as stdout, not native privacy labels.
+For example, a chat consumer sees
 `{"output":{"answer":{"text":"Hi","model_call_id":"m1"}}}` and later an `output` carrying `append`.
 Neither is a callback, a model-context commit, or an OTLP record.
 
 Consumers run in wire order. A slow consumer backpressures the writer; events do not consume callback
-IDs or require per-record responses. Control frames are limited to 2 MiB and business frames to 32 MiB,
-including LF. With output or diagnostics granted, the runner ends the exchange with `{"flush":{}}`;
+IDs or require per-record responses. Control frames are limited to 2 MiB and business frames — including
+the startup reply — to 32 MiB, including LF. With output or diagnostics granted, the runner ends the
+exchange with `{"flush":{}}`;
 the host replies `{"flushed":true}` only after all prior events have been accepted. This one drain
 receipt prevents child exit racing a delayed or failed sink. EOF alone is not a receipt. The host
 still checks process status and its application contract. Failed deliveries never retry or fall back

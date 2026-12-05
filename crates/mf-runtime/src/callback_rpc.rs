@@ -15,7 +15,7 @@ use std::{
 };
 
 pub const LAUNCH_ENV: &str = "MF_RUNNER_RPC_V1";
-/// Large business records need not fit the much smaller callback/control envelope.
+/// Large business records and hosted startup values need not fit the much smaller callback/control envelope.
 pub const MAX_OUTPUT_FRAME: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,23 +86,13 @@ struct Startup {
 }
 
 /// The authenticated host supplies portals separately from schema-validated workflow arguments.
+///
+/// Hosted values are already in memory on an authenticated connection, so they carry no
+/// argument transport budget; only the frame envelope bounds them.
 #[derive(Default)]
 pub struct HostedInputs {
     pub arguments: WorkflowArguments,
     pub portals: NodeValues,
-}
-
-impl HostedInputs {
-    fn validate_size(&self) -> Result<(), CallbackError> {
-        if self.portals.is_empty() {
-            self.arguments.check_encoded_size()?;
-        } else {
-            let bytes =
-                serde_json::to_vec(&(&self.arguments, &self.portals)).context(CodecSnafu)?;
-            WorkflowArguments::check_size(bytes.len())?;
-        }
-        Ok(())
-    }
 }
 
 impl From<WorkflowArguments> for HostedInputs {
@@ -133,13 +123,6 @@ pub struct HostSession {
 }
 
 impl HostSession {
-    fn validate_inputs(&self) -> Result<(), CallbackError> {
-        if let Some(inputs) = &self.inputs {
-            inputs.validate_size()?;
-        }
-        Ok(())
-    }
-
     fn grant(&self) -> IoGrant {
         IoGrant {
             inputs: self.inputs.is_some(),
@@ -155,7 +138,6 @@ pub fn serve_session(
     session: HostSession,
     cancel: &StreamCancellation,
 ) -> Result<(), CallbackError> {
-    session.validate_inputs()?;
     dispatch(socket, session, cancel, &mut false)
 }
 
@@ -198,8 +180,10 @@ fn dispatch(
                         portals: (!inputs.portals.is_empty())
                             .then(|| WireValues::encode(&inputs.portals)),
                     },
-                    MAX_CALLBACK_FRAME,
-                    false,
+                    MAX_OUTPUT_FRAME,
+                    // The runner pulls startup values before constructing providers and reads
+                    // nothing else meanwhile, so a large frame must not race a control deadline.
+                    true,
                     cancel,
                 )?;
                 *completed = !io.events();
@@ -354,17 +338,15 @@ impl Client {
         self.link.exchange(|channel| {
             let cancel = &self.link.execution;
             channel.send(&Event::GetInputs {}, MAX_CALLBACK_FRAME, false, cancel)?;
-            let reply: Startup = channel.reply(cancel)?;
-            let inputs = HostedInputs {
+            let reply: Startup = channel.reply_with(MAX_OUTPUT_FRAME, cancel)?;
+            Ok(Some(HostedInputs {
                 arguments: WorkflowArguments(reply.inputs.decode()?),
                 portals: reply
                     .portals
                     .map(WireValues::decode)
                     .transpose()?
                     .unwrap_or_default(),
-            };
-            inputs.validate_size()?;
-            Ok(Some(inputs))
+            }))
         })
     }
 
