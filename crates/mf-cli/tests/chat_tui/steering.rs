@@ -177,10 +177,13 @@ fn steering_during_a_running_tool_is_fifo_and_save_only_never_replays_it() {
     );
     assert_eq!(
         sent[3..],
-        [
-            json!({"role":"user","content":"Consider limitations"}),
-            json!({"role":"user","content":"Use a short answer"})
-        ]
+        [json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Consider limitations"},
+                {"type": "text", "text": "Use a short answer"}
+            ]
+        })]
     );
     assert!(inbox.withdraw(kept).is_none());
     assert!(inbox.submit("Too late".into()).is_err());
@@ -563,7 +566,7 @@ fn live_steering_and_next_turn_input_reach_different_requests_and_turns() {
     );
     let next = requests[2].body["messages"].as_array().unwrap();
     assert_eq!(&next[..5], exchanged);
-    assert_eq!(next[5]["content"][0]["text"], "Intermediate answer");
+    assert_eq!(next[5]["content"], "Intermediate answer");
     assert_eq!(
         next[6],
         json!({"role":"user","content":"Revise the conclusion"})
@@ -580,7 +583,7 @@ fn live_steering_and_next_turn_input_reach_different_requests_and_turns() {
     let separate = requests[4].body["messages"].as_array().unwrap();
     assert_eq!(separate.len(), 9);
     assert_eq!(&separate[..7], next);
-    assert_eq!(separate[7]["content"][0]["text"], "Steered final answer");
+    assert_eq!(separate[7]["content"], "Steered final answer");
     assert_eq!(
         separate[8],
         json!({"role":"user","content":"Separate question"})
