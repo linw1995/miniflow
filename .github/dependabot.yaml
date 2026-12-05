@@ -18,6 +18,10 @@ updates:
       interval: "monthly"
     commit-message:
       prefix: "build(deps)"
+    groups:
+      rig:
+        patterns:
+          - "rig-*"
 
   - package-ecosystem: "nix"
     directory: "/"
