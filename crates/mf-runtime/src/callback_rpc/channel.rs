@@ -124,11 +124,18 @@ impl Channel {
         &mut self,
         cancel: &StreamCancellation,
     ) -> Result<T, CallbackError> {
-        let bytes = self
-            .read_frame(MAX_CALLBACK_FRAME, cancel)?
-            .context(ProtocolSnafu {
-                reason: "host closed without a result",
-            })?;
+        self.reply_with(MAX_CALLBACK_FRAME, cancel)
+    }
+
+    /// Reads one reply under an explicit frame envelope, for replies carrying business values.
+    pub fn reply_with<T: DeserializeOwned>(
+        &mut self,
+        limit: usize,
+        cancel: &StreamCancellation,
+    ) -> Result<T, CallbackError> {
+        let bytes = self.read_frame(limit, cancel)?.context(ProtocolSnafu {
+            reason: "host closed without a result",
+        })?;
         crate::decode_unique_json(&bytes).context(CodecSnafu)
     }
 

@@ -729,6 +729,8 @@ Recompile older runners before using them for chat.
 Hosted I/O does not grant steering. Only an explicitly bound `callback:steering` can pull user
 input during execution, on the same connection. A missing or broken session fails the turn without
 relaunching the runner or trying stdout, even if it printed a valid-looking result and exited zero.
+Admitted history travels in that startup reply, so it is bounded by the 32 MiB business frame envelope
+rather than by the CLI argument transport budget.
 
 Optional `answer` and `tool_call_delta` records are previews; exactly one complete alternative result is required. Capture validates the whole invocation and
 retains the candidate until normal closure. A later conflicting result invalidates recovery rather

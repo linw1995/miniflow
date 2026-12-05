@@ -1028,17 +1028,25 @@ implicitly grant business I/O. Telemetry and unsolicited host input MUST NOT tra
 The runtime SHALL let the authenticated host independently supply startup inputs, consume ordered business records,
 and consume structured runner diagnostics. None SHALL require a callback site or grant authority to replace one.
 Raw stderr SHALL remain available. The supervisor MUST check transport failures and process exit before settlement.
+Hosted startup values SHALL be bounded by the business frame envelope only; the CLI argument transport budget
+SHALL NOT apply to them.
 
 #### Scenario: Pull startup values without an argument file
 
 - **WHEN** a host grants startup inputs, including an explicitly empty map
-- **THEN** the launched runner pulls them exactly once before provider construction, preserving sensitivity and enforcing the standard input budget and schema
+- **THEN** the launched runner pulls them exactly once before provider construction, preserving sensitivity and enforcing the declared schema
 - **AND** mixing the grant with CLI business inputs fails before reading an argument file or executing a node
+
+#### Scenario: Accept hosted startup values beyond the argument transport budget
+
+- **WHEN** a host supplies startup values larger than the CLI argument transport budget
+- **THEN** the runner accepts them within the business frame envelope instead of failing with an argument-size diagnostic
+- **AND** an oversized frame still fails the invocation without executing a node
 
 #### Scenario: Install hosted portals without adding startup arguments
 
 - **WHEN** a runner with manifest `2026-12-02` pulls startup inputs for a graph with a portal-reading descendant
-- **THEN** the authenticated host MAY supply a separate `portals` envelope in the same reply, preserving private paths and sharing the argument size budget
+- **THEN** the authenticated host MAY supply a separate `portals` envelope in the same reply, preserving private paths within the same frame envelope
 - **AND** the runner installs those values on the invocation context, not in the input schema, manifest, CLI arguments, or launch environment
 - **AND** a host launching a `2026-11-28` runner omits this envelope
 

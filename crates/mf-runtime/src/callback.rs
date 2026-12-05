@@ -59,8 +59,6 @@ pub enum CallbackError {
     #[snafu(display("host callback I/O failed: {source}"), visibility(pub))]
     Transport { source: std::io::Error },
     #[snafu(transparent)]
-    Inputs { source: crate::WorkflowInputError },
-    #[snafu(transparent)]
     Stream { source: crate::StreamError },
     #[snafu(display("invalid callback result port {port}: {source}"))]
     OutputType {

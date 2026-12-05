@@ -291,6 +291,60 @@ fn installed_finite_runner_delivers_hosted_portals_only_to_declaring_descendants
 }
 
 #[test]
+fn installed_runner_pulls_hosted_startup_values_beyond_the_argument_budget() {
+    use mf_tui::runner::{PreparedRunner, RunnerInvocation};
+    let root = tempfile::tempdir().unwrap();
+    let executable = compile(
+        root.path(),
+        json!({
+            "version":"2026-11-28", "dependencies":{"core":{"package":"mfn-core","path":crates_dir().join("builtin-nodes/core")}},
+            "nodes":[{"id":"echo", "kind":"builtin.parameters", "config":{"parameters":{
+                "payload":{"type":"string", "default":"local"}
+            }}}],
+            "outputs":[{"name":"payload", "node":"echo", "port":"payload"}]
+        }),
+    );
+    fs::remove_file(root.path().join("flow.json")).unwrap();
+    fs::remove_dir_all(root.path().join("build")).unwrap();
+    let runner = PreparedRunner::load(&executable, 1024).unwrap();
+    assert!(!runner.is_streaming());
+    // Hosted startup values live in host memory, so they are bounded by the frame envelope
+    // rather than by the CLI argument transport budget.
+    let payload = "x".repeat(3 * mf_runtime::MAX_WORKFLOW_INPUT_BYTES);
+    let arguments =
+        mf_runtime::WorkflowArguments([("echo.payload".into(), payload.clone().into())].into());
+    let mut records = Vec::new();
+    let completion = RunnerInvocation {
+        runner: &runner,
+        arguments: &arguments,
+        verbose: 0,
+        snapshots: false,
+        host_io: Some(&mf_runtime::NodeValues::new()),
+        callbacks: Default::default(),
+    }
+    .run(
+        Default::default(),
+        |_| {},
+        |record| {
+            records.push(record);
+            Ok::<_, std::convert::Infallible>(())
+        },
+        || false,
+    )
+    .unwrap();
+    assert!(
+        completion.outcome.status.success(),
+        "{}",
+        completion.outcome.stderr
+    );
+    assert!(completion.outcome.capture_failure.is_none());
+    assert_eq!(
+        records[0]["payload"].as_str().map(str::len),
+        Some(payload.len())
+    );
+}
+
+#[test]
 fn installed_runner_routes_startup_records_and_diagnostics_independently() {
     use mf_runtime::{
         DiagnosticLevel, StreamCancellation, WorkflowArguments,

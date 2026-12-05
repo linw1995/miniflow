@@ -171,15 +171,14 @@ fn hosted_portals_preserve_private_values_outside_the_argument_namespace() {
 }
 
 #[test]
-fn preauthenticated_sessions_also_reject_oversized_startup_inputs() {
-    let (server, peer) = UnixStream::pair().unwrap();
-    drop(peer);
+fn hosted_startup_values_exceed_the_argument_budget_within_the_frame_envelope() {
+    let (server, mut peer) = UnixStream::pair().unwrap();
     let session = HostSession {
         inputs: Some(
             WorkflowArguments(
                 [(
                     "key".into(),
-                    "x".repeat(mf_runtime::MAX_WORKFLOW_INPUT_BYTES).into(),
+                    "x".repeat(2 * mf_runtime::MAX_WORKFLOW_INPUT_BYTES).into(),
                 )]
                 .into(),
             )
@@ -187,10 +186,15 @@ fn preauthenticated_sessions_also_reject_oversized_startup_inputs() {
         ),
         ..Default::default()
     };
-    assert!(matches!(
-        serve_session(server, session, &Default::default()),
-        Err(CallbackError::Inputs { .. })
-    ));
+    let worker = thread::spawn(move || serve_session(server, session, &Default::default()));
+    writeln!(peer, "{}", json!({"get_inputs":{}})).unwrap();
+    let reply = read(&peer);
+    assert_eq!(
+        reply["inputs"]["values"]["key"].as_str().unwrap().len(),
+        2 * mf_runtime::MAX_WORKFLOW_INPUT_BYTES
+    );
+    peer.shutdown(Shutdown::Write).unwrap();
+    worker.join().unwrap().unwrap();
 }
 
 fn finish_rejected_request(peer: &UnixStream) {

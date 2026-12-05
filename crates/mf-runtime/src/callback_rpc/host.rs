@@ -36,7 +36,6 @@ impl Listener {
         if session.callbacks.is_empty() && io.is_empty() {
             return Ok(None);
         }
-        session.validate_inputs()?;
         ensure!(
             session
                 .callbacks

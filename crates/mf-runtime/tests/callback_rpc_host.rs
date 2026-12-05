@@ -44,7 +44,7 @@ fn empty_grants_clear_inherited_authority_and_unknown_sites_fail_before_spawn() 
 }
 
 #[test]
-fn hosted_inputs_are_bounded_before_spawn_and_absent_from_the_environment() {
+fn hosted_inputs_are_prepared_before_spawn_and_absent_from_the_environment() {
     use mf_runtime::WorkflowArguments;
     let mut command = Command::new("true");
     let prepare = |command: &mut Command, value: String| {
@@ -100,18 +100,17 @@ fn hosted_inputs_are_bounded_before_spawn_and_absent_from_the_environment() {
             .contains("without completing hosted I/O")
     );
     assert!(!config.socket.parent().unwrap().exists());
-    assert!(matches!(
-        prepare(
-            &mut command,
-            "x".repeat(mf_runtime::MAX_WORKFLOW_INPUT_BYTES / 2)
-        ),
-        Err(mf_runtime::callback::CallbackError::Inputs { .. })
-    ));
-    assert!(
-        command
-            .get_envs()
-            .any(|(name, value)| name == LAUNCH_ENV && value.is_none())
-    );
+    // Hosted values already live in host memory, so the argument transport budget does not
+    // apply; only the frame envelope bounds what the runner pulls.
+    let listener = prepare(
+        &mut command,
+        "x".repeat(2 * mf_runtime::MAX_WORKFLOW_INPUT_BYTES),
+    )
+    .unwrap()
+    .unwrap();
+    let oversized = grant(&command);
+    assert!(oversized.io.inputs && oversized.bindings.is_empty());
+    drop(listener);
 }
 
 #[test]
