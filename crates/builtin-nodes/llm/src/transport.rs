@@ -82,12 +82,10 @@ fn normalize(
         return Ok(bytes);
     };
     let counters: WireUsage = serde_json::from_value(counters).context(UsageMetadataSnafu)?;
-    let normalized = Usage {
-        input_tokens: counters.prompt_tokens,
-        output_tokens: counters.completion_tokens,
-        total_tokens: counters.total_tokens,
-        ..Default::default()
-    };
+    let mut normalized = Usage::new();
+    normalized.input_tokens = counters.prompt_tokens;
+    normalized.output_tokens = counters.completion_tokens;
+    normalized.total_tokens = counters.total_tokens;
     *usage.lock().unwrap() = Some(normalized);
     if counters.prompt_tokens.is_some()
         && counters.completion_tokens.is_some()
@@ -103,53 +101,42 @@ fn normalize(
 }
 
 impl HttpClientExt for TerminalTransport {
-    fn send<T, U>(
+    fn send(
         &self,
-        request: Request<T>,
-    ) -> impl Future<Output = Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        T: Into<Bytes> + WasmCompatSend,
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
-        let request = request.map(Into::<Bytes>::into);
+        request: Request<Bytes>,
+    ) -> impl Future<Output = Result<Response<LazyBody>>> + WasmCompatSend + 'static {
         let inner = self.inner.clone();
         let usage = self.usage.clone();
         async move {
-            let response = inner.send::<Bytes, Bytes>(request).await?;
+            let response = inner.send(request).await?;
             let successful = response.status().is_success();
             let (parts, body) = response.into_parts();
-            let body: LazyBody<U> = Box::pin(async move {
+            let body: LazyBody = Box::pin(async move {
                 let bytes = body.await?;
                 let bytes = if successful {
-                    normalize(bytes, &usage).map_err(Error::instance)?
+                    normalize(bytes, &usage).map_err(Error::permanent)?
                 } else {
                     // Keep the original error body while retaining any valid reported counters.
                     let _ = normalize(bytes.clone(), &usage);
                     bytes
                 };
-                Ok(U::from(bytes))
+                Ok(bytes)
             });
             Ok(Response::from_parts(parts, body))
         }
     }
 
-    fn send_multipart<U>(
+    fn send_multipart(
         &self,
         request: Request<MultipartForm>,
-    ) -> impl Future<Output = Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
+    ) -> impl Future<Output = Result<Response<LazyBody>>> + WasmCompatSend + 'static {
         self.inner.send_multipart(request)
     }
 
-    fn send_streaming<T>(
+    fn send_streaming(
         &self,
-        request: Request<T>,
-    ) -> impl Future<Output = Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
-    {
+        request: Request<Bytes>,
+    ) -> impl Future<Output = Result<StreamingResponse>> + WasmCompatSend {
         let response = self.inner.send_streaming(request);
         let usage = self.usage.clone();
         let tool_arguments = self.tool_arguments.clone();

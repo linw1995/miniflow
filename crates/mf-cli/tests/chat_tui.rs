@@ -494,17 +494,19 @@ fn compiled_context_replacement_keeps_tool_audit_and_save_only_retries_after_reo
             json!({"role":"user","content":"Question 2"})
         ]
     );
-    let summary = requests[4].body["messages"].as_array().unwrap();
-    assert!(
-        summary
-            .iter()
-            .any(|message| message["tool_call_id"] == "first" && message["content"] == "5.0")
-    );
-    assert!(
-        summary
-            .iter()
-            .any(|message| message["tool_call_id"] == "second" && message["content"] == "12.0")
-    );
+    let summary = messages(&requests[4]);
+    assert!(summary.iter().any(|message| {
+        message["role"] == "user"
+            && message["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("5.0"))
+    }));
+    assert!(summary.iter().any(|message| {
+        message["role"] == "user"
+            && message["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("12.0"))
+    }));
 }
 
 fn fail_save(path: &Path, enabled: bool) {

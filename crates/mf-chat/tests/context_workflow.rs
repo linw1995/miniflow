@@ -109,10 +109,7 @@ fn independent_branch_outputs_reach_real_provider_requests_after_reopening() {
     );
     assert_eq!(
         messages(&requests[2]),
-        vec![
-            json!({"role":"user","content":"Only the summary"}),
-            json!({"role":"user","content":"continue"})
-        ]
+        vec![json!({"role":"user","content":"Only the summarycontinue"})]
     );
     let page = host.database().messages(&id, 50, None).unwrap();
     assert_eq!(

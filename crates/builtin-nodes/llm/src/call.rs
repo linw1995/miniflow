@@ -66,10 +66,22 @@ impl ToolCall {
                 requirement: "nonblank tool call IDs and valid tool names"
             }
         );
+        let arguments = match call.function.invalid_arguments {
+            None => serde_json::Value::Object(call.function.arguments),
+            Some(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(value) => value,
+                Err(_) => {
+                    return crate::InvalidResponseSnafu {
+                        requirement: "valid JSON tool call arguments",
+                    }
+                    .fail();
+                }
+            },
+        };
         Ok(Self {
             id,
             name: call.function.name.into(),
-            arguments: call.function.arguments.into(),
+            arguments: arguments.into(),
         })
     }
 }
@@ -237,12 +249,11 @@ pub fn prepare_request(inputs: &LlmInputs) -> Result<CompletionRequest, LlmExecu
             &path,
             "an object JSON Schema with type `object`",
         )?;
-        tools.push(rig_core::completion::ToolDefinition {
-            name: tool.name.clone(),
-            description: tool.description.clone(),
-            parameters: serde_json::to_value(&tool.input_schema)
-                .context(crate::EncodeRequestSnafu)?,
-        });
+        tools.push(rig_core::completion::ToolDefinition::new(
+            rig::ToolName::new(tool.name.clone()).expect("validated tool name"),
+            tool.description.clone(),
+            serde_json::to_value(&tool.input_schema).context(crate::EncodeRequestSnafu)?,
+        ));
     }
 
     let mut validator = TranscriptValidator::default();
@@ -275,7 +286,7 @@ pub fn prepare_request(inputs: &LlmInputs) -> Result<CompletionRequest, LlmExecu
                         ),
                     )));
                 }
-                rig::Message::Assistant { id: None, content }
+                rig::Message::Assistant(rig::AssistantMessage::new(content))
             }
             ChatMessage::ToolResult {
                 tool_call_id,
@@ -322,6 +333,7 @@ fn encode_tool_result(id: &str, content: &str, name: &str) -> rig::ToolResult {
         call: rig::CallId::from_wire(id),
         name: rig::ToolName::new(name).expect("validated pending tool name"),
         content: vec![rig::ToolResultContent::Text(content.into())],
+        is_error: false,
     }
 }
 
@@ -355,6 +367,19 @@ pub fn terminal_result(
     // Validate counters even when callers only consume the structured response.
     reported_usage(&response.usage)?;
     let finish_reason = finish_reason(&response);
+    let truncated = finish_reason.as_deref() == Some("length");
+    let unfinished: BTreeSet<String> = response
+        .unfinished_calls()
+        .map(|call| call.id.wire().into_owned())
+        .collect();
+    if !truncated {
+        ensure!(
+            unfinished.is_empty(),
+            crate::InvalidResponseSnafu {
+                requirement: "complete tool calls with valid JSON object arguments"
+            }
+        );
+    }
     let mut text = String::new();
     let mut tool_calls = Vec::new();
     let mut seen = BTreeSet::new();
@@ -364,6 +389,12 @@ pub fn terminal_result(
                 text.push_str(&part.text);
             }
             rig::AssistantContent::ToolCall(call) => {
+                if truncated
+                    && (call.function.invalid_arguments.is_some()
+                        || unfinished.contains(call.id.wire().as_ref()))
+                {
+                    continue;
+                }
                 let call = ToolCall::from_provider(call)?;
                 ensure!(
                     seen.insert(call.id.clone()),
@@ -409,11 +440,15 @@ mod tests {
             rig::AssistantContent::Text("Checking".into()),
             rig::AssistantContent::ToolCall(call),
         ];
-        let mut response_content = vec![rig::AssistantContent::reasoning("openai", "hidden")];
+        let mut response_content = vec![rig::AssistantContent::reasoning("hidden")];
         response_content.extend(choice.clone());
-        let response =
-            CompletionResponse::new(response_content, Usage::default(), "openai", Value::Null)
-                .with_finish_reason(FinishReason::ToolCalls);
+        let response = CompletionResponse::new(
+            response_content,
+            Usage::default(),
+            rig::Origin::new("openai.chat", "openai", "example"),
+            Value::Null,
+        )
+        .with_finish_reason(FinishReason::ToolCalls);
         let result = terminal_result(response).unwrap();
         assert_eq!(result.outcome, CallOutcome::ToolCalls);
         assert_eq!(result.text, "Checking");
@@ -446,11 +481,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            request.chat_history[1],
-            rig::Message::Assistant {
-                id: None,
-                content: choice
-            }
+            *request.chat_history[1],
+            rig::Message::Assistant(rig::AssistantMessage::new(choice))
         );
         assert!(request.tool_choice.is_none());
     }
@@ -464,16 +496,31 @@ mod tests {
         let duplicate = CompletionResponse::new(
             vec![call.clone(), call.clone()],
             Usage::default(),
-            "openai",
+            rig::Origin::new("openai.chat", "openai", "example"),
             Value::Null,
         );
         assert!(matches!(
             terminal_result(duplicate),
             Err(LlmExecutionError::InvalidResponse { .. })
         ));
-        let truncated =
-            CompletionResponse::new(vec![call], Usage::default(), "openai", Value::Null)
-                .with_finish_reason(FinishReason::Length);
+        let unfinished = CompletionResponse::new(
+            vec![call.clone()],
+            Usage::default(),
+            rig::Origin::new("openai.chat", "openai", "example"),
+            Value::Null,
+        )
+        .with_unfinished_calls([rig::CallId::from_wire("one")]);
+        assert!(matches!(
+            terminal_result(unfinished),
+            Err(LlmExecutionError::InvalidResponse { .. })
+        ));
+        let truncated = CompletionResponse::new(
+            vec![call],
+            Usage::default(),
+            rig::Origin::new("openai.chat", "openai", "example"),
+            Value::Null,
+        )
+        .with_finish_reason(FinishReason::Length);
         assert_eq!(
             terminal_result(truncated).unwrap().outcome,
             CallOutcome::Truncated
@@ -508,11 +555,11 @@ mod tests {
         .unwrap();
         let request = prepare_request(&input).unwrap();
         assert_eq!(request.chat_history.len(), 2);
-        let rig::Message::Assistant { content, .. } = &request.chat_history[0] else {
+        let rig::Message::Assistant(assistant) = &*request.chat_history[0] else {
             panic!("expected one assistant call batch");
         };
-        assert_eq!(content.len(), 3);
-        let rig::Message::User { content } = &request.chat_history[1] else {
+        assert_eq!(assistant.content.len(), 3);
+        let rig::Message::User { content } = &*request.chat_history[1] else {
             panic!("expected one tool result batch");
         };
         assert_eq!(content.len(), 3);

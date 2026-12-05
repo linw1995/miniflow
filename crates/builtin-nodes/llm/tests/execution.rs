@@ -599,12 +599,17 @@ fn missing_metadata_is_omitted_and_invalid_counts_do_not_publish() {
     let outputs = &result["results"][0]["outputs"];
     assert!(outputs.get("usage").is_none());
     assert!(outputs.get("finish_reason").is_none());
+    let requests = server.requests();
+    let sent = requests[0].body["messages"].as_array().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["role"], "user");
     assert_eq!(
-        server.requests()[0].body["messages"]
-            .as_array()
-            .unwrap()
-            .len(),
-        3
+        sent[0]["content"],
+        json!([
+            {"type": "text", "text": "one"},
+            {"type": "text", "text": "two"},
+            {"type": "text", "text": "next"}
+        ])
     );
     assert_eq!(outputs["message"]["content"], "reply");
     assert!(outputs.get("history").is_none());

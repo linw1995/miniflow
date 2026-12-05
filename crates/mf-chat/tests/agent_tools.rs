@@ -904,7 +904,13 @@ fn unknown_and_invalid_tool_arguments_are_ordered_results_and_the_agent_can_reco
     assert_eq!(requests[1].body["tools"], requests[0].body["tools"]);
     let messages = requests[1].body["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 8);
-    assert_eq!(messages[1], json!({"role":"assistant", "tool_calls":calls}));
+    let mut replayed_calls = calls.clone();
+    // Rig 0.47 normalizes non-object tool arguments to `{}` when replaying to the wire.
+    replayed_calls[1]["function"]["arguments"] = json!("{}");
+    assert_eq!(
+        messages[1],
+        json!({"role":"assistant", "tool_calls":replayed_calls})
+    );
     for (message, id) in messages[2..].iter().zip([
         "unknown",
         "array",
@@ -1168,26 +1174,20 @@ fn tool_round_checkpoint_waits_for_the_batch_then_pulls_steering_and_survives_se
     assert!(prompt.contains(&evidence) && prompt.contains("[Tool result]: 5.0"));
     assert!(!prompt.contains(STEERING));
     let continued = messages(&requests[2]);
-    assert_eq!(continued.len(), 2);
-    assert!(
-        continued[0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("<summary>\nThe two tools")
-    );
-    assert_eq!(continued[1], display[3]);
+    assert_eq!(continued.len(), 1);
+    assert_eq!(continued[0]["role"], "user");
+    let continued_content = continued[0]["content"].as_str().unwrap();
+    assert!(continued_content.contains("<summary>\nThe two tools"));
+    assert!(continued_content.ends_with(display[3]["content"].as_str().unwrap()));
     for request in &requests[2..] {
         assert!(!request.body["messages"].to_string().contains(&evidence));
     }
-    assert_eq!(requests[3].body["messages"][3]["tool_call_id"], "verify");
+    assert_eq!(requests[3].body["messages"][2]["tool_call_id"], "verify");
     let next_turn = requests[4].body["messages"].as_array().unwrap();
-    assert_eq!(next_turn[4]["role"], "assistant");
+    assert_eq!(next_turn[3]["role"], "assistant");
+    assert_eq!(next_turn[3]["content"], "Verified");
     assert_eq!(
-        next_turn[4]["content"],
-        json!([{"type":"text","text":"Verified"}])
-    );
-    assert_eq!(
-        next_turn[5],
+        next_turn[4],
         json!({"role":"user","content":"Next question"})
     );
     host.close().unwrap();

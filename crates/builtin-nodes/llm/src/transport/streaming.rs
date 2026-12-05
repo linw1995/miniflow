@@ -159,7 +159,11 @@ pub(super) fn normalize_stream(
                     }
                 }
             };
-            next.await.map_err(Error::instance)
+            next.await.map_err(|error| match error {
+                StreamingTransportError::Http { source } => *source,
+                StreamingTransportError::TruncatedEvent => Error::transient(error),
+                other => Error::permanent(other),
+            })
         },
     ))
 }
@@ -278,5 +282,15 @@ mod tests {
             result,
             Err(FutureExecutionError::DeadlineExceeded)
         ));
+    }
+
+    #[test]
+    fn http_stream_errors_preserve_their_original_variant() {
+        let body = Box::pin(futures::stream::iter([Err(Error::StreamEnded)]));
+        let mut frames = normalize_stream(body, Arc::new(Mutex::new(None)), None);
+        let next = ExecutionContext::default()
+            .execute_future(async { frames.next().await }, None)
+            .unwrap();
+        assert!(matches!(next, Some(Err(Error::StreamEnded))));
     }
 }

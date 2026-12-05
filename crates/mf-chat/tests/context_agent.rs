@@ -94,17 +94,19 @@ fn agent_compaction_keeps_old_and_current_tool_records_but_reopens_with_summary_
     third.submit(&id, "Third question").unwrap().join().unwrap();
     let requests = server.requests();
     assert_eq!(requests.len(), 6);
-    let summary = requests[4].body["messages"].as_array().unwrap();
-    assert!(
-        summary
-            .iter()
-            .any(|message| message["tool_call_id"] == "first" && message["content"] == "5.0")
-    );
-    assert!(
-        summary
-            .iter()
-            .any(|message| message["tool_call_id"] == "second" && message["content"] == "12.0")
-    );
+    let summary = messages(&requests[4]);
+    assert!(summary.iter().any(|message| {
+        message["role"] == "user"
+            && message["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("5.0"))
+    }));
+    assert!(summary.iter().any(|message| {
+        message["role"] == "user"
+            && message["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("12.0"))
+    }));
     assert_eq!(
         messages(&requests[5]),
         vec![

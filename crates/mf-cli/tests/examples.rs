@@ -758,7 +758,7 @@ fn documented_examples_compile_and_produce_expected_outputs() {
             let initial_messages = json!([
                 {"role":"system","content":[{"type":"text","text":"Use the calculator."}]},
                 {"role":"user","content":"Earlier question"},
-                {"role":"assistant","content":[{"type":"text","text":"Earlier answer"}]},
+                {"role":"assistant","content":"Earlier answer"},
                 {"role":"user","content":CALCULATOR_PROMPT}
             ]);
             assert_eq!(requests[0].body["messages"], initial_messages);
@@ -879,19 +879,23 @@ fn documented_examples_compile_and_produce_expected_outputs() {
             assert_eq!(requests.len(), 3);
             assert_ne!(requests[2].body["stream"], true);
             let summary = requests[2].body["messages"].as_array().unwrap();
-            assert!(summary.iter().any(
-                |message| message["tool_call_id"] == "call_add" && message["content"] == "5.0"
-            ));
-            assert!(
-                summary
-                    .iter()
-                    .any(|message| message["tool_call_id"] == "call_multiply"
-                        && message["content"] == "12.0")
-            );
-            assert!(
-                summary.iter().any(|message| message["content"]
-                    == json!([{"type":"text","text":CALCULATOR_ANSWER}]))
-            );
+            let has_text = |needle: &str| {
+                summary.iter().any(|message| {
+                    message["content"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(needle))
+                        || message["content"].as_array().is_some_and(|parts| {
+                            parts.iter().any(|part| {
+                                part["text"]
+                                    .as_str()
+                                    .is_some_and(|text| text.contains(needle))
+                            })
+                        })
+                })
+            };
+            assert!(has_text("5.0"), "{summary:?}");
+            assert!(has_text("12.0"), "{summary:?}");
+            assert!(has_text(CALCULATOR_ANSWER), "{summary:?}");
         }
         if name == "exclusive-inputs.json" {
             for ci in [false, true] {

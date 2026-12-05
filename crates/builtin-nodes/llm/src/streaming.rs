@@ -93,14 +93,22 @@ pub fn complete(
             Item::Event(StreamEvent::End {
                 content: AssistantContent::ToolCall(call),
                 ..
-            }) if allow_tools => LlmEmission {
-                delta: None,
-                tool_call: Some(ToolCallEvent {
-                    model_call_id: call_id.into(),
-                    call: ToolCall::from_provider(call)?,
-                }),
-                tool_call_delta: None,
-            },
+            }) if allow_tools
+                && call
+                    .function
+                    .invalid_arguments
+                    .as_deref()
+                    .is_none_or(|raw| serde_json::from_str::<serde_json::Value>(raw).is_ok()) =>
+            {
+                LlmEmission {
+                    delta: None,
+                    tool_call: Some(ToolCallEvent {
+                        model_call_id: call_id.into(),
+                        call: ToolCall::from_provider(call)?,
+                    }),
+                    tool_call_delta: None,
+                }
+            }
             _ => continue,
         };
         publish(emitter, emission)?;
