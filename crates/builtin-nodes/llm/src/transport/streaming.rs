@@ -283,4 +283,14 @@ mod tests {
             Err(FutureExecutionError::DeadlineExceeded)
         ));
     }
+
+    #[test]
+    fn http_stream_errors_preserve_their_original_variant() {
+        let body = Box::pin(futures::stream::iter([Err(Error::StreamEnded)]));
+        let mut frames = normalize_stream(body, Arc::new(Mutex::new(None)), None);
+        let next = ExecutionContext::default()
+            .execute_future(async { frames.next().await }, None)
+            .unwrap();
+        assert!(matches!(next, Some(Err(Error::StreamEnded))));
+    }
 }

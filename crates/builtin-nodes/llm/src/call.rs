@@ -503,6 +503,17 @@ mod tests {
             terminal_result(duplicate),
             Err(LlmExecutionError::InvalidResponse { .. })
         ));
+        let unfinished = CompletionResponse::new(
+            vec![call.clone()],
+            Usage::default(),
+            rig::Origin::new("openai.chat", "openai", "example"),
+            Value::Null,
+        )
+        .with_unfinished_calls([rig::CallId::from_wire("one")]);
+        assert!(matches!(
+            terminal_result(unfinished),
+            Err(LlmExecutionError::InvalidResponse { .. })
+        ));
         let truncated = CompletionResponse::new(
             vec![call],
             Usage::default(),
