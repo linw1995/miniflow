@@ -48,6 +48,7 @@ pub struct Transcript {
     gaps: Vec<(usize, Range<i64>)>,
     pub history_demand: Option<Range<i64>>,
     pub viewport: Rect,
+    rendered_top: usize,
     requested_scroll: usize,
     images: Images,
     #[cfg(test)]
@@ -70,6 +71,7 @@ impl Transcript {
         self.anchor = None;
         self.requested_scroll = 0;
         self.viewport = Rect::default();
+        self.rendered_top = 0;
     }
 
     fn clear_row_index(&mut self) {
@@ -224,6 +226,28 @@ impl Transcript {
         true
     }
 
+    pub fn row_at(&self, column: u16, row: u16) -> Option<(&str, Position, usize)> {
+        if !self
+            .viewport
+            .contains(ratatui::layout::Position::new(column, row))
+        {
+            return None;
+        }
+        let inset = usize::from(row - self.viewport.y);
+        let visual_row = self.rendered_top.saturating_add(inset);
+        let (key, position, _) = self.row(visual_row)?;
+        Some((key, position, inset))
+    }
+
+    pub fn anchor_row(&mut self, key: &str, position: Position, inset: usize) -> bool {
+        if !self.entries.contains_key(key) {
+            return false;
+        }
+        self.anchor = Some((key.to_owned(), position, inset));
+        self.requested_scroll = 1;
+        true
+    }
+
     pub fn remap_anchor(&mut self, key_for: impl FnOnce(&str) -> Option<String>) {
         if let Some((key, _, _)) = &mut self.anchor
             && let Some(mapped) = key_for(key)
@@ -357,11 +381,13 @@ impl Transcript {
     ) -> usize {
         self.viewport = area;
         if area.is_empty() {
+            self.rendered_top = 0;
             self.entries.retain(|_, entry| entry.seen);
             self.evict_bodies();
             return scroll;
         }
         let top = self.top(area.height, scroll);
+        self.rendered_top = top;
         let mut offset = 0;
         while offset < area.height {
             let image = self
@@ -801,5 +827,57 @@ mod tests {
         }
         let top = t.top(4, scroll);
         assert_eq!(screen(&t, top, 4), ["row-0", "row-1", "row-2", "row-3"]);
+    }
+
+    #[test]
+    fn row_at_and_anchor_row_follow_viewport_origin_scroll_and_clear() {
+        let mut t = Transcript::default();
+        let area = Rect::new(5, 3, 20, 4);
+        let mut terminal = Terminal::with_options(
+            TestBackend::new(30, 12),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(area),
+            },
+        )
+        .unwrap();
+        let draw_rows = |t: &mut Transcript, terminal: &mut Terminal<_>, extra: bool, scroll| {
+            t.begin(area.width);
+            for i in 0..6 {
+                t.literal(format!("row:{i}"), &format!("row-{i}"), Style::default());
+                if extra && i == 3 {
+                    t.literal("body".into(), "b0\nb1\nb2\nb3\nb4", Style::default());
+                }
+            }
+            let mut next = 0;
+            terminal
+                .draw(|frame| {
+                    next = t.render_images(frame, area, scroll, false);
+                })
+                .unwrap();
+            next
+        };
+
+        assert_eq!(draw_rows(&mut t, &mut terminal, false, 0), 0);
+        // Outside viewport bounds returns None.
+        for (x, y) in [(4, 3), (5, 2), (25, 3), (5, 7)] {
+            assert_eq!(t.row_at(x, y), None);
+        }
+        // Tail shows row:2..=row:5 at viewport rows 3..=6.
+        let (key, pos, inset) = t.row_at(5, 4).unwrap();
+        assert_eq!(key, "row:3");
+        assert_eq!(inset, 1);
+        assert!(!t.anchor_row("missing", pos, inset));
+        assert!(t.anchor_row("row:3", pos, inset));
+
+        // Expanding below row:3 keeps row:3 at inset 1 (screen row 4).
+        let scroll = draw_rows(&mut t, &mut terminal, true, 1);
+        assert!(scroll > 0);
+        assert_eq!(t.row_at(5, 3).map(|(k, _, _)| k), Some("row:2"));
+        assert_eq!(t.row_at(5, 4).map(|(k, _, _)| k), Some("row:3"));
+        assert_eq!(t.row_at(5, 5).map(|(k, _, _)| k), Some("body"));
+
+        // Clearing resets viewport and rendered top so stale coordinates cannot match.
+        t.clear();
+        assert_eq!(t.row_at(5, 4), None);
     }
 }
