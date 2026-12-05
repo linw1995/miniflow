@@ -26,7 +26,12 @@ mf-telemetry.workspace = true
 clap = { workspace = true, features = ["derive"] }
 snafu.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+mf-web.workspace = true
+
 [dev-dependencies]
+# Drive the installed CLI's loopback workbench.
+reqwest = { workspace = true, features = ["blocking", "json"] }
 # Exercise the runtime host API against an installed runner.
 mf-runtime = { workspace = true, features = ["callback-host"] }
 # Chat persistence assertions and model fixtures.
@@ -42,7 +47,7 @@ tar.workspace = true
 tempfile.workspace = true
 
 # Pseudo-terminal integration tests and embedded manifest fixtures.
-nix = { workspace = true, features = ["fs", "term"] }
+nix = { workspace = true, features = ["fs", "signal", "term"] }
 
 # OTLP export assertions.
 mf-telemetry = { workspace = true, features = ["otlp"] }

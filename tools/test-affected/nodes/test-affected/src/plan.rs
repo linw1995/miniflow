@@ -59,7 +59,8 @@ fn workspace_packages(root: &Path) -> Result<BTreeMap<String, Package>, Error> {
     Ok(metadata
         .packages
         .into_iter()
-        .filter(|p| members.contains(&p.id))
+        // Chat Web tests the WASM member in a browser, not in the native nextest suite.
+        .filter(|p| members.contains(&p.id) && p.name != "miniflow-chat-ui")
         .map(|p| (p.name.clone(), p))
         .collect())
 }
@@ -536,6 +537,7 @@ fn deferred_input(path: &str) -> bool {
     // Full main/nightly runs cover repository-wide configuration changes.
     path.starts_with("docs/")
         || path.starts_with("openspec/")
+        || path.starts_with("web/")
         || path.starts_with(".github/")
         || matches!(
             path,
@@ -545,6 +547,7 @@ fn deferred_input(path: &str) -> bool {
                 | "flake.lock"
                 | "rust-toolchain"
                 | "rust-toolchain.toml"
+                | "scripts/build-chat-web.sh"
                 | ".cargo/config"
                 | ".cargo/config.toml"
                 | ".config/nextest.toml"

@@ -114,6 +114,44 @@ impl ChatLaunch {
             parameters,
         })
     }
+
+    fn open_database(&self) -> Result<(ChatDatabase, ModelSelection), ChatRunError> {
+        let database = ChatDatabase::open(&self.options.database_path)?;
+        let mut selection = ModelSelection::prepare(
+            database.path(),
+            &self.options.profile,
+            &self.contract,
+            &self.parameters,
+        )?;
+        selection.commit_startup_preferences()?;
+        Ok((database, selection))
+    }
+
+    /// Open a session host over the same prepared executable without a terminal controller.
+    pub fn open_host(self) -> Result<mf_chat::ChatHost, ChatRunError> {
+        let (database, mut selection) = self.open_database()?;
+        // The browser has no model picker, so fill an unset default the way the terminal does.
+        if selection.needs_default_model() {
+            selection.discover_default_model();
+        }
+        let parameters = mf_runtime::resolve_workflow_inputs(
+            &self.contract.parameters,
+            selection.effective_parameters(),
+            |name| std::env::var_os(name),
+        )?;
+        let profile = mf_chat::WorkflowProfile::with_backend(
+            self.options.profile.clone(),
+            Arc::new(ExternalBackend {
+                launch: Arc::new(self),
+                parameters,
+                terminal: None,
+            }),
+        )?;
+        Ok(mf_chat::ChatHost::from_database(
+            database,
+            mf_chat::HostConfig::new(profile),
+        )?)
+    }
 }
 
 pub enum ChatCommand {
@@ -225,14 +263,8 @@ pub struct ChatController {
 }
 impl ChatController {
     pub fn open(launch: ChatLaunch) -> Result<Self, ChatRunError> {
-        let database = Arc::new(ChatDatabase::open(&launch.options.database_path)?);
-        let mut model_selection = ModelSelection::prepare(
-            database.path(),
-            &launch.options.profile,
-            &launch.contract,
-            &launch.parameters,
-        )?;
-        model_selection.commit_startup_preferences()?;
+        let (database, model_selection) = launch.open_database()?;
+        let database = Arc::new(database);
         let supports_model_selection = model_selection.supports_model_selection();
         let loading_default_model = model_selection.needs_default_model();
         let initial_model = if loading_default_model {
@@ -808,14 +840,16 @@ impl Controller {
         let captured = Arc::new(Mutex::new(None));
         let cancellation = mf_runtime::StreamCancellation::default();
         let backend = ExternalBackend {
-            cancellation: cancellation.clone(),
             launch: Arc::clone(&self.launch),
             parameters,
-            output: self.output.clone(),
-            closed: Arc::clone(&self.closed),
-            cancel: Arc::clone(&self.cancel),
-            preview: Arc::clone(&self.preview),
-            captured: Arc::clone(&captured),
+            terminal: Some(TerminalTurn {
+                cancellation: cancellation.clone(),
+                output: self.output.clone(),
+                closed: Arc::clone(&self.closed),
+                cancel: Arc::clone(&self.cancel),
+                preview: Arc::clone(&self.preview),
+                captured: Arc::clone(&captured),
+            }),
         };
         let request = mf_chat::nodes::BeginTurnInputs {
             database_path: self
@@ -999,9 +1033,13 @@ impl Controller {
 }
 
 struct ExternalBackend {
-    cancellation: mf_runtime::StreamCancellation,
     launch: Arc<ChatLaunch>,
     parameters: mf_runtime::WorkflowArguments,
+    terminal: Option<TerminalTurn>,
+}
+
+struct TerminalTurn {
+    cancellation: mf_runtime::StreamCancellation,
     output: SyncSender<ChatEvent>,
     closed: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
@@ -1082,8 +1120,8 @@ impl mf_chat::ConversationBackend for ExternalBackend {
         });
         let invalid_records = response.is_err() && outcome.capture_failure.is_none();
         let reason = if (protocol_failure.is_some() || invalid_records)
-            && !self.cancel.load(Ordering::Acquire)
-            && !self.closed.load(Ordering::Acquire)
+            && context.cancellation().failure().is_none()
+            && !self.terminal.as_ref().is_some_and(TerminalTurn::cancelled)
         {
             TurnExit::Failed
         } else if outcome.interrupted {
@@ -1110,16 +1148,18 @@ impl mf_chat::ConversationBackend for ExternalBackend {
                 None
             };
         // Once the pipes and session have drained, recovery only needs a validated reply.
-        *self
-            .captured
-            .lock()
-            .expect("capture state was not poisoned") = Some(CapturedTurn {
-            status: outcome.status,
-            reason,
-            stderr: outcome.stderr,
-            capture_error: outcome.capture_error,
-            reply: response.as_ref().ok().cloned(),
-        });
+        if let Some(terminal) = &self.terminal {
+            *terminal
+                .captured
+                .lock()
+                .expect("capture state was not poisoned") = Some(CapturedTurn {
+                status: outcome.status,
+                reason,
+                stderr: outcome.stderr,
+                capture_error: outcome.capture_error,
+                reply: response.as_ref().ok().cloned(),
+            });
+        }
         let (result, reply) = match failure {
             Some(error) => (Err(error), response.ok().map(Box::new)),
             None => (response.boxed(), None),
@@ -1128,6 +1168,12 @@ impl mf_chat::ConversationBackend for ExternalBackend {
             outcome: reason,
             reply,
         })
+    }
+}
+
+impl TerminalTurn {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire)
     }
 }
 
@@ -1145,18 +1191,20 @@ impl ExternalBackend {
             runner: &self.launch.runner,
             arguments: context.workflow_arguments(),
             verbose: self.launch.options.run.verbose,
-            snapshots: true,
+            snapshots: self.terminal.is_some(),
             host_io: Some(context.portals()),
             callbacks,
         }
         .run_batches(
             context.cancellation(),
             |observation| {
-                emit(
-                    &self.output,
-                    &self.closed,
-                    ChatEvent::Observing(observation),
-                )
+                if let Some(terminal) = &self.terminal {
+                    emit(
+                        &terminal.output,
+                        &terminal.closed,
+                        ChatEvent::Observing(observation),
+                    );
+                }
             },
             |records| {
                 // Stage only validated output; the view publishes a handle only on its
@@ -1168,7 +1216,9 @@ impl ExternalBackend {
                             return Ok(());
                         }
                         if let Some(consume) = preview.as_mut() {
-                            self.preview.lock().unwrap().stage(batch);
+                            if let Some(terminal) = &self.terminal {
+                                terminal.preview.lock().unwrap().stage(batch);
+                            }
                             for delta in batch.drain(..) {
                                 consume(delta)?;
                             }
@@ -1193,17 +1243,18 @@ impl ExternalBackend {
                 forward(&mut batch)
             },
             || {
-                let cancelled =
-                    self.cancel.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire);
-                if cancelled {
-                    self.cancellation.cancel(
+                if let Some(terminal) = &self.terminal
+                    && terminal.cancelled()
+                {
+                    terminal.cancellation.cancel(
                         mf_runtime::StreamExecutionSnafu {
                             message: "chat request cancelled",
                         }
                         .build(),
                     );
+                    return true;
                 }
-                cancelled
+                false
             },
         )
     }

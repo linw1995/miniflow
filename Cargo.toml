@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/mf-*", "crates/builtin-nodes/*", "tools/test-affected/nodes/*"]
+members = ["crates/mf-*", "crates/builtin-nodes/*", "tools/test-affected/nodes/*", "web"]
 exclude = ["examples/embedded-workflows"]
 default-members = ["crates/mf-cli"]
 resolver = "3"
@@ -20,6 +20,8 @@ mf-runtime = { path = "crates/mf-runtime", version = "0.1.0" }
 mf-runtime-derive = { path = "crates/mf-runtime-derive", version = "0.1.0" }
 mf-telemetry = { path = "crates/mf-telemetry", version = "0.1.0", default-features = false }
 mf-tui = { path = "crates/mf-tui", version = "0.1.0" }
+mf-web = { path = "crates/mf-web", version = "0.1.0" }
+mf-web-protocol = { path = "crates/mf-web-protocol", version = "0.1.0" }
 mfn-code = { path = "crates/builtin-nodes/code", version = "0.1.0" }
 mfn-coding = { path = "crates/builtin-nodes/coding", version = "0.1.0" }
 mfn-core = { path = "crates/builtin-nodes/core", version = "0.1.0" }
@@ -60,6 +62,7 @@ opentelemetry_sdk = { version = "0.33.0", default-features = false }
 prost = "0.14.4"
 
 # Async execution and HTTP transport.
+axum = { version = "0.8.9", default-features = false }
 bytes = "1.12.1"
 futures = { version = "0.3.34", default-features = false }
 futures-timer = "3.0.4"
@@ -84,6 +87,17 @@ syntect = { version = "5.3.0", default-features = false }
 image = { version = "0.25.8", default-features = false }
 ratatui-image = { version = "11.1.0", default-features = false }
 
+# Browser presentation (wasm32-unknown-unknown only).
+ely-gpui-component = { git = "https://github.com/ZacharyZhang-NY/Ely-GPUI-Components", rev = "5d6efd46ec0c93b381ec7578561a1273c366025b", default-features = false }
+gpui = { package = "gpui-pre", version = "=0.3.8", default-features = false }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.8", default-features = false }
+gpui_web = { package = "gpui-pre-web", version = "=0.3.8" }
+gloo-net = { version = "0.7", default-features = false }
+gloo-timers = "0.4"
+wasm-bindgen = "=0.2.129"
+js-sys = "0.3"
+web-sys = "0.3"
+
 # Process control, signals, and terminal I/O.
 libc = "0.2.189"
 nix = "0.31.3"
@@ -103,3 +117,16 @@ zip = { version = "9.0.5", default-features = false }
 
 # Executable metadata inspection.
 object = { version = "0.40.0", default-features = false, features = ["read_core", "elf", "macho", "std"] }
+
+# GPUI must see IME composition keys and Chrome bounds for its hidden input.
+[patch.crates-io]
+gpui-pre-web = { git = "https://github.com/linw1995/gpui-pre-web", rev = "25af65ba7dd2b7746c2a5e04798dbaf9a7948c95" }
+
+[profile.web-dev]
+inherits = "dev"
+debug = 0
+
+[profile.web-release]
+inherits = "release"
+opt-level = "s"
+strip = "debuginfo"

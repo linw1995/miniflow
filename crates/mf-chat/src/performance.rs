@@ -1,4 +1,4 @@
-//! Presentation of model-call performance in chat.
+//! How the terminal and browser chat surfaces describe model-call performance.
 
 use crate::{CallUsage, UsageSummary};
 

@@ -1170,6 +1170,26 @@ fn task_boundaries_preserve_error_sources_and_reject_cancelled_work() {
 fn shared_input_policy_scopes_known_consumers() {
     let (directory, _) = fixture();
     let root = directory.path();
+    write(
+        root,
+        "Cargo.toml",
+        r#"[workspace]
+members = ["core", "app", "other", "web"]
+resolver = "3"
+"#,
+    );
+    write(
+        root,
+        "web/Cargo.toml",
+        r#"[package]
+name = "miniflow-chat-ui"
+version = "0.1.0"
+edition = "2024"
+[target.wasm32-unknown-unknown.dependencies]
+mf-compiler = { path = "../core" }
+"#,
+    );
+    write(root, "web/src/lib.rs", "");
     for package in ["core", "app", "other"] {
         let path = format!("{package}/Cargo.toml");
         let manifest = fs::read_to_string(root.join(&path))
@@ -1193,6 +1213,10 @@ fn shared_input_policy_scopes_known_consumers() {
         ("docs/guide.md", vec![]),
         ("openspec/specs/example/spec.md", vec![]),
         ("scripts/run-cov.sh", vec![]),
+        ("scripts/build-chat-web.sh", vec![]),
+        ("web/src/view.rs", vec![]),
+        ("web/tests/smoke.cjs", vec![]),
+        ("web/Cargo.toml", vec![]),
         ("scripts/pr_validation.py", vec![]),
         ("tools/test-affected/README.md", vec![]),
         ("core/Cargo.toml", vec!["mf-cli", "mf-compiler"]),

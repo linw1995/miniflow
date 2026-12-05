@@ -57,9 +57,12 @@ enum Command {
         /// Inspect the workflow graph without executing it (implies --tui).
         #[arg(long, conflicts_with = "chat")]
         preview: bool,
-        /// Keep an interactive conversation using this executable (implies --tui).
+        /// Keep an interactive conversation using this executable (terminal by default).
         #[arg(long)]
         chat: bool,
+        /// Serve chat in a local browser instead of the terminal.
+        #[arg(long, requires = "chat", conflicts_with_all = ["tui", "preview"])]
+        web: bool,
         #[arg(long, value_name = "PATH", requires = "chat", help = chat_database_help())]
         chat_db: Option<PathBuf>,
         /// Session profile label; model configuration stays in the executable.
@@ -100,6 +103,9 @@ enum CliError {
     #[cfg(unix)]
     #[snafu(transparent)]
     Chat { source: mf_tui::chat::ChatRunError },
+    #[cfg(unix)]
+    #[snafu(transparent)]
+    Web { source: mf_web::Error },
     #[cfg(unix)]
     #[snafu(display("could not determine the user data directory; specify --chat-db <PATH>"))]
     ChatDataDirectory,
@@ -271,6 +277,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             tui,
             preview,
             chat,
+            web,
             chat_db,
             chat_profile,
             inputs,
@@ -306,14 +313,25 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                             std::env::var_os("XDG_DATA_HOME"),
                         )?,
                     };
-                    Ok(mf_tui::chat::run_chat(
-                        &executable,
-                        mf_tui::chat::ChatOptions {
-                            database_path,
-                            profile: chat_profile.unwrap_or_else(|| "default".into()),
-                            run: options,
-                        },
-                    )?)
+                    let options = mf_tui::chat::ChatOptions {
+                        database_path,
+                        profile: chat_profile.unwrap_or_else(|| "default".into()),
+                        run: options,
+                    };
+                    if web {
+                        let launch = mf_tui::chat::ChatLaunch::prepare(&executable, options)?;
+                        let server = mf_web::WebChat::installed()?;
+                        let profile = launch.options.profile.clone();
+                        let name = executable
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        server.run(launch.open_host()?, name, profile)?;
+                        Ok(0)
+                    } else {
+                        Ok(mf_tui::chat::run_chat(&executable, options)?)
+                    }
                 } else {
                     Ok(mf_tui::run::run_executable_with_options(
                         &executable,
@@ -330,6 +348,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                     arguments,
                     preview,
                     chat,
+                    web,
                     chat_db,
                     chat_profile,
                 );
@@ -804,10 +823,13 @@ mod chat_tests {
         for args in [
             vec!["mf", "run", "flow", "--tui", "--chat-db", "chat.sqlite"],
             vec!["mf", "run", "flow", "--chat-profile", "default"],
+            vec!["mf", "run", "flow", "--web"],
+            vec!["mf", "run", "flow", "--chat", "--web", "--tui"],
+            vec!["mf", "run", "flow", "--web", "--chat", "--preview"],
         ] {
             assert!(Cli::try_parse_from(args).is_err());
         }
-        for tui in [vec![], vec!["--tui"]] {
+        for surface in [vec![], vec!["--tui"], vec!["--web"]] {
             let mut args = vec![
                 "mf",
                 "run",
@@ -818,11 +840,12 @@ mod chat_tests {
                 "--chat-profile",
                 "work",
             ];
-            args.extend(tui);
+            args.extend_from_slice(&surface);
             args.extend(["--task.path", "input"]);
             let cli = Cli::try_parse_from(args).unwrap();
             let Command::Run {
                 chat,
+                web,
                 chat_db,
                 chat_profile,
                 arguments,
@@ -832,6 +855,7 @@ mod chat_tests {
                 panic!("expected run")
             };
             assert!(chat);
+            assert_eq!(web, surface.contains(&"--web"));
             assert_eq!(chat_db, Some(PathBuf::from("chat.sqlite")));
             assert_eq!(chat_profile.as_deref(), Some("work"));
             assert_eq!(arguments.len(), 2);

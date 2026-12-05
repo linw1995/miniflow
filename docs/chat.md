@@ -2,7 +2,8 @@
 
 `mf-chat` owns SQLite storage and application-level conversation orchestration. Direct database APIs
 and application-owned `mf_chat.*` nodes use the same storage handlers. The library does not initialize
-a terminal or launch workflow runner processes.
+a terminal or launch workflow runner processes. With `mf run <runner> --chat --web`, the CLI
+supplies the executable backend and serves the [Ely web workbench](chat-web.md).
 
 A conversation has two independent views:
 
@@ -420,10 +421,10 @@ The [nested title example](../examples/chat-nested-title-flow.json) calls the re
 combines usages. See [reusable Flows](workflows.md#reusable-flows) for that helper's separate interface.
 Neither example needs a root title output.
 
-The terminal uses `create_session_from_prompt` to take the first 48 characters of the first line
-of the trimmed prompt as the provisional name. `create_provisional_session` accepts an explicit
-replaceable name; a title passed to `create_session` is manual and takes precedence.
-Title candidates are trimmed, nonempty, free of control characters, and at
+The terminal and browser use `create_session_from_prompt`: the first line of the trimmed prompt
+becomes the provisional name (up to 48 characters in the terminal or 72 in the browser).
+`create_provisional_session` accepts an explicit replaceable name. An explicit title passed to
+`create_session` is manual and takes precedence. Title candidates are trimmed, nonempty, free of control characters, and at
 most 120 characters. Invalid or stale candidates do not prevent saving the main result. The original
 candidate remains in the canonical result for replay; read the saved session for the applied title.
 
@@ -655,8 +656,10 @@ facts. `UsageSummary::from_calls` shares persisted aggregation rules.
 
 ## Optional live answer subscriptions
 
-`ChatHost::submit` and `retry` allocate no preview receiver. Use `submit_stream` or `retry_stream`
-to subscribe before launch and read concurrently for live display:
+`ChatHost::submit`, `retry`, and `queue_next` allocate no preview receiver. Use `submit_stream` or
+`retry_stream` to subscribe before launch. For an active session, `queue_next_stream` returns a
+`(QueuedTurn, PreviewReceiver)` pair: the receiver follows only that queued turn, starting at
+handoff, and closes without events if the prompt is withdrawn or never starts.
 
 ```rust
 let (job, events) = host.submit_stream(&session.id, "Hello")?;
@@ -772,11 +775,15 @@ mf compile examples/chat-calculator-flow.json --output target/chat-calculator
 mf run ./target/chat-calculator --chat --chat-profile default --params.model your-model
 ```
 
+Add `--web` to serve the same conversation in a local browser instead of the terminal; see the
+[local web chat](chat-web.md).
+
 Storage defaults to `~/Library/Application Support/miniflow/chat.sqlite` on macOS and
 `$XDG_DATA_HOME/miniflow/chat.sqlite` on Linux, falling back to `~/.local/share/miniflow/chat.sqlite`
 when the variable is unset, empty, or relative. Use `--chat-db <PATH>` to override it. Help displays
 the resolved path without creating storage; unavailable user directories require an explicit path.
-`--chat` implies `--tui`, and both flags can be passed together.
+`--chat` keeps the conversation in the terminal by default; `--tui` may be passed with it, and
+`--web` replaces the terminal surface for that launch.
 
 A new conversation is persisted only after its first submission. Resumed conversations keep their
 published context; original records remain visible after compaction. Each tool result is shown under

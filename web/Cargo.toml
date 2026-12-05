@@ -1,0 +1,23 @@
+[package]
+name = "miniflow-chat-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+
+[target.wasm32-unknown-unknown.dependencies]
+mf-web-protocol.workspace = true
+ely-gpui-component.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+gpui_web.workspace = true
+gloo-net = { workspace = true, features = ["http", "json"] }
+gloo-timers = { workspace = true, features = ["futures"] }
+wasm-bindgen.workspace = true
+js-sys.workspace = true
+web-sys = { workspace = true, features = ["Url", "Window"] }

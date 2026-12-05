@@ -1,0 +1,26 @@
+[package]
+name = "mf-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+mf-chat.workspace = true
+mf-web-protocol.workspace = true
+snafu.workspace = true
+axum = { workspace = true, features = ["json"] }
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["service", "tokio"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "fs", "signal", "time"] }
+
+[dev-dependencies]
+mf-runtime.workspace = true
+diesel = { workspace = true, features = ["sqlite"] }
+mf-telemetry.workspace = true
+mfn-coding.workspace = true
+mfn-llm = { workspace = true, features = ["test-support"] }
+reqwest = { workspace = true, features = ["json"] }
+serde_json.workspace = true
+tempfile.workspace = true

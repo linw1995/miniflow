@@ -42,6 +42,34 @@ impl HostConfig {
             automatic_compaction: crate::CompactionConfig::default(),
         }
     }
+
+    fn validate(&self) -> Result<(), ChatError> {
+        ensure!(
+            self.max_active > 0,
+            InvalidSnafu {
+                field: "max_active",
+                reason: "must be positive",
+            }
+        );
+        ensure!(
+            !self.profiles.is_empty(),
+            InvalidSnafu {
+                field: "profiles",
+                reason: "must contain a workflow profile"
+            }
+        );
+        self.automatic_compaction.validate()?;
+        for (key, profile) in &self.profiles {
+            ensure!(
+                key == &profile.name,
+                InvalidSnafu {
+                    field: "profiles",
+                    reason: "keys must match profile names"
+                }
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -73,6 +101,7 @@ type JobParts = (JobControl, Receiver<JobResult>);
 struct QueuedRequest {
     prompt: String,
     started: Sender<JobParts>,
+    preview: Option<crate::PreviewConsumer>,
 }
 
 impl AsRef<str> for QueuedRequest {
@@ -118,7 +147,11 @@ struct Active {
 }
 
 impl Active {
-    fn enqueue(&mut self, prompt: String) -> Result<QueuedTurn, ChatError> {
+    fn enqueue(
+        &mut self,
+        prompt: String,
+        preview: Option<crate::PreviewConsumer>,
+    ) -> Result<QueuedTurn, ChatError> {
         ensure!(
             self.control.cancellation.failure().is_none(),
             NextTurnClosedSnafu
@@ -127,6 +160,7 @@ impl Active {
         let id = self.next.enqueue(QueuedRequest {
             prompt: prompt.clone(),
             started: sender,
+            preview,
         })?;
         Ok(QueuedTurn {
             id,
@@ -244,39 +278,25 @@ impl Drop for ChatJob {
 
 impl ChatHost {
     pub fn open(path: impl AsRef<Path>, config: HostConfig) -> Result<Self, ChatError> {
-        ensure!(
-            config.max_active > 0,
-            InvalidSnafu {
-                field: "max_active",
-                reason: "must be positive",
-            }
-        );
-        ensure!(
-            !config.profiles.is_empty(),
-            InvalidSnafu {
-                field: "profiles",
-                reason: "must contain a workflow profile"
-            }
-        );
-        config.automatic_compaction.validate()?;
-        for (key, profile) in &config.profiles {
-            ensure!(
-                key == &profile.name,
-                InvalidSnafu {
-                    field: "profiles",
-                    reason: "keys must match profile names"
-                }
-            );
-        }
-        let host = Self {
+        config.validate()?;
+        Ok(Self::new(ChatDatabase::open(path)?, config))
+    }
+
+    /// Transfer an already-owned database into a host without releasing its lock.
+    pub fn from_database(database: ChatDatabase, config: HostConfig) -> Result<Self, ChatError> {
+        config.validate()?;
+        Ok(Self::new(database, config))
+    }
+
+    fn new(database: ChatDatabase, config: HostConfig) -> Self {
+        Self {
             inner: Arc::new(Inner {
-                database: ChatDatabase::open(path)?,
+                database,
                 config,
                 workers: Mutex::new(Workers::default()),
                 context_windows: crate::ModelContextWindowCache::default(),
             }),
-        };
-        Ok(host)
+        }
     }
 
     pub fn database(&self) -> &ChatDatabase {
@@ -294,7 +314,9 @@ impl ChatHost {
         prompt: &str,
     ) -> Result<PromptSubmission, ChatError> {
         self.admit(session_id, prompt, None, None, |active| {
-            active.enqueue(prompt.into()).map(PromptSubmission::Queued)
+            active
+                .enqueue(prompt.into(), None)
+                .map(PromptSubmission::Queued)
         })
     }
 
@@ -304,13 +326,43 @@ impl ChatHost {
         session_id: &str,
         prompt: impl Into<String>,
     ) -> Result<QueuedTurn, ChatError> {
+        self.enqueue_next(session_id, prompt.into(), None)
+    }
+
+    /// Queue a separate turn with a nonblocking preview consumer installed before handoff.
+    pub fn queue_next_with_preview(
+        &self,
+        session_id: &str,
+        prompt: impl Into<String>,
+        preview: crate::PreviewConsumer,
+    ) -> Result<QueuedTurn, ChatError> {
+        self.enqueue_next(session_id, prompt.into(), Some(preview))
+    }
+
+    /// Subscribe before handoff so even the first preview belongs to this queued turn.
+    pub fn queue_next_stream(
+        &self,
+        session_id: &str,
+        prompt: impl Into<String>,
+    ) -> Result<(QueuedTurn, crate::PreviewReceiver), ChatError> {
+        let (consumer, receiver) = crate::PreviewConsumer::channel();
+        let receipt = self.queue_next_with_preview(session_id, prompt, consumer)?;
+        Ok((receipt, receiver))
+    }
+
+    fn enqueue_next(
+        &self,
+        session_id: &str,
+        prompt: String,
+        preview: Option<crate::PreviewConsumer>,
+    ) -> Result<QueuedTurn, ChatError> {
         let mut workers = self.inner.workers.lock().unwrap();
         ensure!(!workers.closed, ClosedSnafu);
         let active = workers
             .active
             .get_mut(session_id)
             .context(NextTurnClosedSnafu)?;
-        active.enqueue(prompt.into())
+        active.enqueue(prompt, preview)
     }
 
     pub fn withdraw_next(&self, session_id: &str, id: PendingMessageId) -> Option<String> {
@@ -325,6 +377,16 @@ impl ChatHost {
             .map(|request| request.prompt)
     }
 
+    /// Starts a turn with a nonblocking preview consumer fed directly by the Flow worker.
+    pub fn submit_with_preview(
+        &self,
+        session_id: &str,
+        prompt: &str,
+        preview: crate::PreviewConsumer,
+    ) -> Result<ChatJob, ChatError> {
+        self.start(session_id, prompt, None, Some(preview))
+    }
+
     /// Starts a turn with a bounded, best-effort preview subscription.
     /// Unread or discarded previews do not prevent settlement.
     pub fn submit_stream(
@@ -333,8 +395,23 @@ impl ChatHost {
         prompt: &str,
     ) -> Result<(ChatJob, crate::PreviewReceiver), ChatError> {
         let (consumer, receiver) = crate::PreviewConsumer::channel();
-        let job = self.start(session_id, prompt, None, Some(consumer))?;
+        let job = self.submit_with_preview(session_id, prompt, consumer)?;
         Ok((job, receiver))
+    }
+
+    /// Retries a turn with a nonblocking preview consumer fed directly by the Flow worker.
+    pub fn retry_with_preview(
+        &self,
+        turn_id: &str,
+        preview: crate::PreviewConsumer,
+    ) -> Result<ChatJob, ChatError> {
+        let (original, prompt) = self.database().retry_prompt(turn_id)?;
+        self.start(
+            &original.session_id,
+            &prompt,
+            Some(turn_id.into()),
+            Some(preview),
+        )
     }
 
     /// Retries a turn with the same preview policy as [`Self::submit_stream`].
@@ -342,14 +419,8 @@ impl ChatHost {
         &self,
         turn_id: &str,
     ) -> Result<(ChatJob, crate::PreviewReceiver), ChatError> {
-        let (original, prompt) = self.database().retry_prompt(turn_id)?;
         let (consumer, receiver) = crate::PreviewConsumer::channel();
-        let job = self.start(
-            &original.session_id,
-            &prompt,
-            Some(turn_id.into()),
-            Some(consumer),
-        )?;
+        let job = self.retry_with_preview(turn_id, consumer)?;
         Ok((job, receiver))
     }
 
@@ -596,6 +667,7 @@ impl Inner {
             request.call_id.clone_from(&invocation.call_id);
             request.prompt = entry.prompt;
             request.retry_of = None;
+            preview = entry.preview;
             control = JobControl::new(invocation, control.steering.is_some());
             active.control = control.clone();
             let receiver;

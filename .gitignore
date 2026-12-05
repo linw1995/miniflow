@@ -1,5 +1,7 @@
 /result
 /target
+/web/target
+/web/tests/node_modules
 __pycache__/
 /examples/*.lock
 /examples/*.guard

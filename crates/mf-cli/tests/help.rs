@@ -58,6 +58,7 @@ fn combines_help_from_a_nonexecutable_binary_without_running_or_reading_inputs()
         vec!["--tui", "--help"],
         vec!["--preview", "--help"],
         vec!["--chat", "--help"],
+        vec!["--chat", "--web", "--help"],
         vec!["--chat-db", "missing/chat.sqlite", "--help"],
         vec!["--inputs-file", "missing/inputs.json", "--help"],
         vec!["--inputs", "invalid-json", "--help"],
@@ -73,6 +74,7 @@ fn combines_help_from_a_nonexecutable_binary_without_running_or_reading_inputs()
         assert!(help.starts_with("CLI help:\n"), "{help}");
         assert!(help.contains("Usage: mf run"), "{help}");
         assert!(help.contains("--tui"), "{help}");
+        assert!(help.contains("--web"), "{help}");
         let (_, runner_help) = help.split_once("Runner help:\n").unwrap();
         assert!(runner_help.contains("--source.path <VALUE>"), "{help}");
         assert!(runner_help.contains("env: FLOW_PATH"), "{help}");
