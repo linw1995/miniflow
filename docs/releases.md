@@ -76,6 +76,14 @@ available. Versions already on the registry are skipped, and each upload must be
 before the next package starts, so an interrupted release is resumed by rerunning the same
 command. A failed upload stops the run before its dependents.
 
+crates.io limits how many new crates may be published in a short window, so a rejected upload
+is retried instead of aborting the release. The script waits for the window the registry
+advertises in its 429 response, or backs off exponentially when no window is given, and it
+never uploads a version that became available while waiting. Only rate limits are retried;
+every other failure still stops the run. `MF_PUBLISH_MAX_ATTEMPTS` (default 5) bounds the
+retries and `MF_PUBLISH_MAX_WAIT_SECONDS` (default 3600) bounds a single wait, so an
+unusually long window fails with a rerun hint rather than hanging.
+
 The dry run performs the same packaging and resolution
 without uploading; it patches registry dependencies to their local paths so that an order whose
 packages are not yet published can still be validated, and it leaves the checkout unchanged.
