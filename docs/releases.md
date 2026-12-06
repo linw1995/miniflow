@@ -22,6 +22,10 @@ to audit the entire development workspace. The tool package versions do not gove
 
 ## Verify packages through nextest
 
+The full test suite, formatting, Clippy, and workflow linting run on the pull request that
+produces a release commit. The CD workflow only rebuilds the artifacts it ships, so a release
+never repeats the test suite.
+
 ```sh
 nix develop --command cargo nextest run -p mf-cli --test packaged_cli --test release_support
 ```
@@ -43,12 +47,13 @@ with the other script tests in the CI lint job and never contact a registry.
 ## Publish to crates.io
 
 The CD workflow publishes the workspace between building the release archives and creating the
-GitHub release. Its `publish` job runs after the archive jobs have tested and built the workspace,
-because an uploaded version cannot be replaced. It invokes `scripts/publish-crates.sh` with the
-`CRATES_IO_TOKEN` Actions secret exposed as `CARGO_REGISTRY_TOKEN`, then runs the support-package
-gate below, so the release job only observes versions that are available and owned by the expected
-account. A maintainer must reserve the package names and grant that token publish and ownership
-rights beforehand.
+GitHub release. Its `package` jobs lint workflows and build the archives without rerunning tests,
+and the `publish` job then invokes `scripts/publish-crates.sh` with the `CRATES_IO_TOKEN` Actions
+secret exposed as `CARGO_REGISTRY_TOKEN`, followed by the support-package gate below. The release
+job therefore only observes versions that are available and owned by the expected account. Because
+an uploaded version cannot be replaced, only merge a release pull request after its checks pass. A
+maintainer must reserve the package names and grant that token publish and ownership rights
+beforehand.
 
 ```sh
 # Validate packaging and dependency order without uploading anything.
@@ -72,9 +77,9 @@ command. A failed upload stops the run before its dependents.
 The dry run performs the same packaging and resolution
 without uploading; it patches registry dependencies to their local paths so that an order whose
 packages are not yet published can still be validated, and it leaves the checkout unchanged.
-Uploads skip Cargo's verification rebuild of each package: the release workflow has already tested
-and built the workspace, and the `packaged_cli` acceptance fixture compiles packaged support
-sources. The test fixture and the release check never publish packages themselves.
+Uploads skip Cargo's verification rebuild of each package: the release workflow has already built
+the workspace, and the `packaged_cli` acceptance fixture compiles packaged support sources in the
+pull request suite. The test fixture and the release check never publish packages themselves.
 
 After publication, check public availability and ownership:
 
