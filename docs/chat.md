@@ -550,9 +550,14 @@ compaction to `mf-chat.chat-compact-run` (`workflows/compact-run.json`), which c
 - **Inputs:** `params.messages` (required), `params.append_messages` (`[]`), `params.usages` (`[]`),
   `params.compaction` (a flat object with optional fields: `enabled` `true`,
   `context_window` `128000`, `reserve_tokens` `16384`, `keep_recent_tokens` `20000`, and
-  `custom_instructions` `""`), `params.force` (`false`), `params.model`, `params.base_url`, and
-  `params.api_key`. Omitting `params.compaction` or passing `{}` uses the defaults above, regardless of any portals
+  `custom_instructions` `""`), `params.force` (`false`), `params.model`, `params.base_url`,
+  `params.api_key`, and `params.timeout_ms` (`300000`). Omitting `params.compaction` or passing `{}` uses the defaults above, regardless of any portals
   installed by the caller. `params.force` explicitly requests a compaction attempt.
+  `params.timeout_ms` bounds each summarization request (both the history summary and any split
+  turn-prefix summary) and defaults to 300 seconds, since summarizing a long history takes longer
+  than an ordinary model turn; the underlying `builtin.llm` default of 60 seconds is too short for
+  large compaction inputs. `mf-chat.agent` exposes the same `timeout_ms` parameter and forwards it
+  to its between-round compaction calls.
 - **Outputs:** `status` (`"skipped"`, `"succeeded"`, or `"failed"`), `compacted` (`bool`),
   `messages`, `summary`, `usages` (attributed with `purpose: "compaction"`), `tokens_before`,
   `read_files`, `modified_files`, `error`, and `blocking_error`. A nonempty `blocking_error` means

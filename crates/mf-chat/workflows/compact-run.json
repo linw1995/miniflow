@@ -63,6 +63,11 @@
             "type": "int",
             "default": -1,
             "secret": false
+          },
+          "timeout_ms": {
+            "type": "uint",
+            "default": 300000,
+            "secret": false
           }
         }
       }
@@ -187,6 +192,9 @@
         },
         "params.api_key": {
           "$ref": "params.api_key"
+        },
+        "params.timeout_ms": {
+          "$ref": "params.timeout_ms"
         }
       }
     },
@@ -236,6 +244,9 @@
         },
         "params.api_key": {
           "$ref": "params.api_key"
+        },
+        "params.timeout_ms": {
+          "$ref": "params.timeout_ms"
         }
       }
     },
