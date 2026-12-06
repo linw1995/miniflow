@@ -50,6 +50,11 @@
             "type": "string",
             "env": "OPENAI_API_KEY"
           },
+          "timeout_ms": {
+            "type": "uint",
+            "default": 300000,
+            "secret": false
+          },
           "tool_properties": {
             "type": {
               "map": "object"
@@ -79,6 +84,7 @@
           "api_key": "string",
           "base_url": "string",
           "model": "string",
+          "timeout_ms": "uint",
           "tool_definitions": {
             "list": "object"
           },
@@ -342,6 +348,9 @@
                 },
                 "params.api_key": {
                   "$ref": "%loop.api_key"
+                },
+                "params.timeout_ms": {
+                  "$ref": "%loop.timeout_ms"
                 }
               }
             },
@@ -942,6 +951,9 @@
         },
         "api_key": {
           "$ref": "params.api_key"
+        },
+        "timeout_ms": {
+          "$ref": "params.timeout_ms"
         },
         "tool_properties": {
           "$ref": "params.tool_properties"

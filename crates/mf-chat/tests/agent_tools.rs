@@ -315,7 +315,8 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
             .unwrap()
     };
     let parameters = node("params")["config"]["parameters"].as_object().unwrap();
-    assert_eq!(parameters.len(), 6);
+    assert_eq!(parameters.len(), 7);
+    assert_eq!(parameters["timeout_ms"]["default"], json!(300000));
     assert!(!parameters.contains_key("context"));
     assert_eq!(parameters["tools"]["type"], json!({"map":"flow"}));
     assert_eq!(
@@ -333,7 +334,8 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
     );
     let repeat = node("repeat");
     let shared_inputs = repeat["config"]["inputs"].as_object().unwrap();
-    assert_eq!(shared_inputs.len(), 6);
+    assert_eq!(shared_inputs.len(), 7);
+    assert_eq!(shared_inputs["timeout_ms"], json!("uint"));
     assert!(!shared_inputs.contains_key("context"));
     assert_eq!(
         repeat["inputs"]["working_messages"],
