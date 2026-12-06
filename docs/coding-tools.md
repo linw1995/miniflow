@@ -75,7 +75,10 @@ Neither setting is a model argument. For example:
 With a root template, wire or order this node after the referenced producer. The optional call
 `timeout` is a positive duration in **seconds**; a Flow can impose a ceiling with `timeout_ms` in
 **milliseconds**. The shorter limit wins. With neither limit, the command runs until exit or
-cancellation. Stdin is closed; the runner forwards its `PATH`, not the rest of its environment.
+cancellation. Stdin is closed; the runner forwards only `PATH` and `HOME`, not the rest of its
+environment. `HOME` lets user-level tools such as Git and Cargo resolve their configured identity
+and settings; without it `git commit` falls back to a hostname-derived author. Provider
+credentials and other ambient variables remain hidden.
 
 `stdout` and `stderr` are separate **diagnostic tails**. Each retains at most 2,000 lines and
 `max_output_bytes` raw bytes (default 51,200; configurable from 1 to 1,048,576). Prefer complete

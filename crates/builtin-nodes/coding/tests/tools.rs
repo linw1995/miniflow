@@ -269,8 +269,9 @@ fn bash_executes_supplied_shell_text_in_the_workspace_and_preserves_exit_status(
     let bash = prepare(BASH_KIND, json!({"workspace_root":dir.path()}));
     let result = call(&bash, json!({"command": "pwd -P; printf '%s' 'two words' | tr ' ' ':' > result && printf '%s %s' \"$(cat result)\" \"${HOME-unset}\"; printf 'test failed' >&2; exit 7"})).unwrap();
     let expected = format!(
-        "{}\ntwo:words unset",
-        dir.path().canonicalize().unwrap().display()
+        "{}\ntwo:words {}",
+        dir.path().canonicalize().unwrap().display(),
+        std::env::var("HOME").unwrap_or_else(|_| "unset".into())
     );
     assert_eq!(result["stdout"].as_str(), Some(expected.as_str()));
     assert_eq!(result["stderr"].as_str(), Some("test failed"));
@@ -296,6 +297,46 @@ fn bash_executes_supplied_shell_text_in_the_workspace_and_preserves_exit_status(
         ]
         .into()
     );
+}
+
+#[test]
+fn bash_forwards_home_but_no_other_credentials_or_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let bash = prepare(BASH_KIND, json!({"workspace_root":dir.path()}));
+    // HOME resolves user-level identity (git author) and tool configuration, while
+    // provider credentials and other ambient variables must not leak to the shell.
+    let result = call(
+        &bash,
+        json!({"command": "printf '%s|%s|%s|%s' \"${HOME-unset}\" \"${PATH-unset}\" \"${MINISPEC_API_KEY-unset}\" \"${MF_BASH_TEST_SECRET-unset}\""}),
+    )
+    .unwrap();
+    let stdout = result["stdout"].as_str().unwrap();
+    let parts: Vec<&str> = stdout.split('|').collect();
+    assert_eq!(parts.len(), 4, "stdout: {stdout}");
+    assert_eq!(parts[0], std::env::var("HOME").unwrap(), "HOME forwarded");
+    assert_ne!(parts[1], "unset", "PATH forwarded");
+    assert_eq!(parts[2], "unset", "provider credentials not forwarded");
+    assert_eq!(parts[3], "unset", "arbitrary environment not forwarded");
+
+    // Git must resolve the configured identity instead of a hostname-derived fallback.
+    if std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        let identity = call(&bash, json!({"command": "git var GIT_AUTHOR_IDENT"})).unwrap();
+        let text = identity["stdout"].as_str().unwrap();
+        let expected = std::process::Command::new("git")
+            .args(["var", "GIT_AUTHOR_IDENT"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            text.trim(),
+            String::from_utf8_lossy(&expected.stdout).trim(),
+            "git identity must match the parent environment's configured identity"
+        );
+    }
 }
 
 #[test]
