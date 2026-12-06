@@ -36,7 +36,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, macos-14]
+        # macOS runners are unavailable, so the complete macOS verification is disabled.
+        # Restoring it means re-adding the macos-14 entry here, the `nix flake check -L`
+        # step below, and the matching job name in scripts/nightly_tests.py.
+        runner: [ubuntu-latest]
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
@@ -44,20 +47,16 @@ jobs:
           ref: ${{ github.sha }}
       - uses: ./.github/actions/setup-nix
         with:
-          cache-key-name: ${{ matrix.runner == 'ubuntu-latest' && 'check' || 'test' }}
+          cache-key-name: check
       - name: Check developer-tool scripts
         run: nix develop --command python3 -m unittest discover -s tools/test-affected -p test_runner.py
       - name: Run Linux checks without duplicating coverage tests
-        if: matrix.runner == 'ubuntu-latest'
         run: |
           nix build --no-link -L \
             '.#checks.x86_64-linux.miniflow' \
             '.#checks.x86_64-linux.fmt' \
             '.#checks.x86_64-linux.clippy' \
             '.#checks.x86_64-linux.workflows'
-      - name: Run full macOS flake checks
-        if: matrix.runner == 'macos-14'
-        run: nix flake check -L
 
   coverage:
     name: Full coverage

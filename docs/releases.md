@@ -1,6 +1,8 @@
 # Release prerequisites
 
-Release archives target x86_64 and aarch64 Linux, and Apple Silicon macOS.
+Release archives target x86_64 and aarch64 Linux. Apple Silicon macOS archives are
+disabled while macOS runners are unavailable; restore the `macos-14` entry in the CD
+`package` matrix to build `aarch64-apple-darwin` archives again.
 
 A distributed CLI resolves exact-version `mf-runtime` and `mf-compiler` packages from crates.io.
 The runtime also requires `mf-telemetry` and `mf-runtime-derive`; publish them before packages
