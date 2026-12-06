@@ -5,7 +5,7 @@ default-members = ["crates/mf-cli"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/linw1995/miniflow"
@@ -14,19 +14,19 @@ repository = "https://github.com/linw1995/miniflow"
 # Keep versions and default-feature policy here; crates select features and optionality.
 
 # Workspace crates.
-mf-chat = { path = "crates/mf-chat", version = "0.1.0" }
-mf-compiler = { path = "crates/mf-compiler", version = "0.1.0", default-features = false }
-mf-runtime = { path = "crates/mf-runtime", version = "0.1.0" }
-mf-runtime-derive = { path = "crates/mf-runtime-derive", version = "0.1.0" }
-mf-telemetry = { path = "crates/mf-telemetry", version = "0.1.0", default-features = false }
-mf-tui = { path = "crates/mf-tui", version = "0.1.0" }
-mf-web = { path = "crates/mf-web", version = "0.1.0" }
-mf-web-protocol = { path = "crates/mf-web-protocol", version = "0.1.0" }
-mfn-code = { path = "crates/builtin-nodes/code", version = "0.1.0" }
-mfn-coding = { path = "crates/builtin-nodes/coding", version = "0.1.0" }
-mfn-core = { path = "crates/builtin-nodes/core", version = "0.1.0" }
-mfn-deepseek = { path = "crates/builtin-nodes/deepseek", version = "0.1.0" }
-mfn-llm = { path = "crates/builtin-nodes/llm", version = "0.1.0" }
+mf-chat = { path = "crates/mf-chat", version = "0.1.1" }
+mf-compiler = { path = "crates/mf-compiler", version = "0.1.1", default-features = false }
+mf-runtime = { path = "crates/mf-runtime", version = "0.1.1" }
+mf-runtime-derive = { path = "crates/mf-runtime-derive", version = "0.1.1" }
+mf-telemetry = { path = "crates/mf-telemetry", version = "0.1.1", default-features = false }
+mf-tui = { path = "crates/mf-tui", version = "0.1.1" }
+mf-web = { path = "crates/mf-web", version = "0.1.1" }
+mf-web-protocol = { path = "crates/mf-web-protocol", version = "0.1.1" }
+mfn-code = { path = "crates/builtin-nodes/code", version = "0.1.1" }
+mfn-coding = { path = "crates/builtin-nodes/coding", version = "0.1.1" }
+mfn-core = { path = "crates/builtin-nodes/core", version = "0.1.1" }
+mfn-deepseek = { path = "crates/builtin-nodes/deepseek", version = "0.1.1" }
+mfn-llm = { path = "crates/builtin-nodes/llm", version = "0.1.1" }
 
 # Serialization and error reporting.
 serde = "1.0.229"
