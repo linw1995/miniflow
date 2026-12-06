@@ -376,6 +376,8 @@ class ReleasePackageCoverage(unittest.TestCase):
         # Publishing is irreversible, so it runs after the archives are built.
         self.assertIn("needs: package", publish)
         self.assertLess(publish.index("publish-crates.sh"), publish.index("check-release-support.sh"))
+        # The ownership probe runs `cargo owner --list`, which needs registry credentials too.
+        self.assertEqual(publish.count("CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}"), 2)
         self.assertIn("needs: publish", release)
         for name in TOOLS:
             self.assertNotIn(name, publish)
