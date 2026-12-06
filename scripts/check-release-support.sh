@@ -22,7 +22,10 @@ case "$cargo_bin" in
   /*) ;;
   */*) cargo_bin="$PWD/$cargo_bin" ;;
 esac
-packages=(mf-telemetry mf-runtime-derive mf-runtime mf-compiler mfn-core mfn-code mfn-deepseek mfn-llm)
+# Library packages a distributed CLI and the bundled examples resolve from the registry.
+# `mf-cli` itself is a binary-only package: it cannot appear as a probe dependency, and the
+# publish step verifies its own upload instead.
+packages=(mf-runtime-derive mf-telemetry mf-runtime mf-compiler mfn-core mfn-code mfn-deepseek mfn-llm mfn-coding mf-chat mf-tui mf-web-protocol mf-web)
 
 workspace_metadata="$("$cargo_bin" metadata --no-deps --format-version 1 --manifest-path "$workspace_root/Cargo.toml")"
 version="$(jq -er '.packages[] | select(.name == "mf-cli") | .version' <<< "$workspace_metadata")"

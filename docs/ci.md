@@ -22,7 +22,7 @@ check, and publishes an attempt-bound success record. Failed, cancelled, incompl
 or unpublishable validation cannot advance the reusable baseline.
 
 Pushes to `main` and manual dispatch without PR inputs run complete Linux coverage.
-Nightly retains complete Linux/macOS verification. Test or report failures fail CI.
+Nightly retains complete Linux verification. Test or report failures fail CI.
 
 A successful default-branch push coverage run also collects per-test line coverage
 (a nextest run-wrapper gives each test its own LLVM profile) and indexes it into an
@@ -50,17 +50,18 @@ are reported separately. Aggregate coverage reports retain their existing covera
 
 Formatting, package builds, Clippy, repository hooks, and CI script tests
 also run in CI. Main validation is Linux-only so a temporarily unavailable macOS
-runner cannot block default-branch success records or coverage-graph publication;
-nightly runs the complete macOS flake checks, including package builds, Clippy,
-formatting, workflows, and test execution.
+runner cannot block default-branch success records or coverage-graph publication.
+macOS runners are currently unavailable, so the nightly macOS flake checks are
+disabled and nightly verification is Linux-only; restore the `macos-14` matrix
+entry in `Nightly.yaml` to bring back package builds, Clippy, formatting,
+workflows, and test execution on macOS.
 Nix prepares separate dependency artifacts for the release CLI build, workspace
 Clippy checks, and full nextest suite. Each preparation runs only the Cargo phase
 its consumer needs, with matching package, target, feature, and profile settings.
 Lint and coverage share a Nix development-environment cache keyed by the toolchain,
 flake, and setup action, independent of repository sources. Build checks retain
 source-keyed stores. Nightly Linux reuses the check store directly because its
-Rust tests run in the coverage job. Nightly macOS first restores its test store,
-then falls back to the check store to reuse package and Clippy artifacts on a cold run.
+Rust tests run in the coverage job.
 
 Coverage dependencies and generated-project builds use persistent caches.
 Coverage preparation defaults dev/test debug information to zero while retaining
@@ -211,9 +212,8 @@ when report generation succeeded, but never publish a successful validation reco
 ## Scheduled full tests
 
 `Nightly full tests` checks the default branch daily at 18:23 UTC (02:23 in
-Asia/Shanghai). It runs all macOS flake checks plus Linux build, formatting,
-Clippy, and workflow checks. The macOS job is the complete macOS verification,
-including package builds, Clippy, formatting, workflows, and test execution.
+Asia/Shanghai). It runs Linux build, formatting, Clippy, and workflow checks.
+The complete macOS verification is disabled while macOS runners are unavailable.
 The complete Linux nextest suite runs once with
 coverage instead of being repeated by the flake `test` check, and generates a
 complete coverage report for Codecov.
@@ -349,7 +349,7 @@ Input classification has one owner in the shared Flow planner:
 | `docs/`, `openspec/`, `.github/`, known root documentation, lint/release metadata, and CI-only scripts | No additional packages; run relevant non-Rust checks separately |
 | `examples/`, `scripts/nextest-build-cache.py`, `scripts/nextest-cargo.sh`, `scripts/cargo_cache.py` | `mf-cli`, `mf-compiler`, and reverse dependencies |
 | The browser-only `web/` workspace member and `scripts/build-chat-web.sh` | No additional native packages; the Chat Web workflow builds WASM, compiles `chat-coding-flow.json` through `mf compile`, and drives Chromium |
-| `scripts/check-release-support.sh` | `mf-cli` and reverse dependencies |
+| `scripts/check-release-support.sh`, `scripts/publish-crates.sh` | `mf-cli` and reverse dependencies |
 | `tools/test-affected/flows/`, `tools/test-affected/run-tests.py`, and removal of the legacy selector | `mfn-test-affected` and reverse dependencies |
 | Other unclassified inputs, or known shared inputs missing all expected consumers | Full workspace |
 

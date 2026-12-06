@@ -17,13 +17,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # macOS runners are unavailable, so the Apple Silicon archive is not built. Restore
+        # this entry to publish aarch64-apple-darwin archives again.
         include:
           - runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
           - runner: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
-          - runner: macos-14
-            target: aarch64-apple-darwin
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
@@ -38,14 +38,15 @@ jobs:
           version=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "mf-cli") | .version')
           test "$RELEASE_BRANCH" = "release/$version"
           echo "RELEASE_TAG=v$version" >> "$GITHUB_ENV"
-      - name: Check support package availability and ownership
-        env:
-          RELEASE_CRATE_OWNER: ${{ github.repository_owner }}
-        run: bash scripts/check-release-support.sh --owner "$RELEASE_CRATE_OWNER"
-      - name: Test and build
+      # Tests, formatting, Clippy, and workflow linting all run on the pull request that
+      # produced this commit. The release only rebuilds the artifacts it ships.
+      - name: Lint workflows
+        run: |
+          bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash) 1.7.12
+          ./actionlint -color .github/workflows/*.yaml
+      - name: Build
         run: |
           cargo fetch --locked
-          cargo test --locked --workspace --exclude mfn-test-affected --all-targets --all-features
           cargo build --locked --release
       - name: Generate third-party notices
         run: |
@@ -66,8 +67,36 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
-  release:
+  publish:
     needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup show active-toolchain
+      - name: Validate release version
+        shell: bash
+        env:
+          RELEASE_BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "mf-cli") | .version')
+          test "$RELEASE_BRANCH" = "release/$version"
+      - name: Publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+        # Rate-limit retries can wait for the window the registry advertises.
+        timeout-minutes: 90
+        run: bash scripts/publish-crates.sh
+      - name: Check support package availability and ownership
+        env:
+          RELEASE_CRATE_OWNER: ${{ github.repository_owner }}
+          # `cargo owner --list` requires an authenticated registry session.
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+        run: bash scripts/check-release-support.sh --owner "$RELEASE_CRATE_OWNER"
+
+  release:
+    needs: publish
     runs-on: ubuntu-latest
     permissions:
       contents: write

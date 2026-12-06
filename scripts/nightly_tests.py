@@ -7,7 +7,9 @@ from urllib.parse import urlencode
 from ci_monitor import GitHub, timestamp
 
 
-FULL_TEST_JOBS = {"Full tests (ubuntu-latest)", "Full tests (macos-14)", "Full coverage"}
+# macOS runners are unavailable, so the macOS job is not part of the required set. Restore
+# "Full tests (macos-14)" here when the macOS matrix entry returns to Nightly.yaml.
+FULL_TEST_JOBS = {"Full tests (ubuntu-latest)", "Full coverage"}
 
 
 def should_run(api, branch, head_sha, now):

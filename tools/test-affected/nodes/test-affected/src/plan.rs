@@ -583,6 +583,7 @@ fn deferred_input(path: &str) -> bool {
                 | "scripts/generate-third-party-notices.sh"
                 | "scripts/check-third-party-notices.sh"
                 | "scripts/test_tool_boundaries.py"
+                | "scripts/test_publish_crates.py"
                 | "scripts/test_affected_tests.py"
                 | "scripts/test_cargo_cache.py"
                 | "scripts/test_nextest_build_cache.py"
@@ -601,6 +602,7 @@ fn shared_consumers(path: &str) -> &'static [&'static str] {
         "scripts/nextest-cargo.sh" => &["mf-cli", "mf-compiler"],
         "scripts/cargo_cache.py" => &["mf-cli", "mf-compiler"],
         "scripts/check-release-support.sh" => &["mf-cli"],
+        "scripts/publish-crates.sh" => &["mf-cli"],
         "scripts/affected_tests.py" => &["mfn-test-affected"],
         "tools/test-affected/run-tests.py" => &["mfn-test-affected"],
         _ => &[],
