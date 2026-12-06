@@ -32,10 +32,17 @@ class ToolBoundaries(unittest.TestCase):
 
     def test_release_entries_exclude_tools_without_narrowing_development_audit(self):
         workflow = (ROOT / ".github/workflows/CD.yaml").read_text()
+        ci = (ROOT / ".github/workflows/CI.yaml").read_text()
+        # Release tests live in the pull request suite; CD only builds the shipped artifacts.
+        self.assertNotIn("cargo test", workflow)
+        self.assertIn("cargo build --locked --release", workflow)
+        self.assertIn("cargo nextest", (ROOT / "scripts/run-cov.sh").read_text())
+        self.assertIn("scripts/run-cov.sh --test-selected", ci)
+        # The tool stays out of the support-package probe and out of the published set.
+        # The published set itself is parsed from the script by test_publish_crates.py.
         for name in TOOLS:
-            self.assertIn(f"--exclude {name}", workflow)
-            support = (ROOT / "scripts/check-release-support.sh").read_text()
-            self.assertNotIn(name, support)
+            self.assertNotIn(name, workflow)
+            self.assertNotIn(name, (ROOT / "scripts/check-release-support.sh").read_text())
         self.assertIn("generate-third-party-notices.sh --release", workflow)
         self.assertIn("generate-third-party-notices.sh --release", (ROOT / "flake.nix").read_text())
         with tempfile.TemporaryDirectory() as directory:

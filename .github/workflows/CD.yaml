@@ -38,10 +38,13 @@ jobs:
           version=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "mf-cli") | .version')
           test "$RELEASE_BRANCH" = "release/$version"
           echo "RELEASE_TAG=v$version" >> "$GITHUB_ENV"
-      - name: Test and build
+      # Tests, formatting, Clippy, and workflow linting all run on the pull request that
+      # produced this commit. The release only rebuilds the artifacts it ships.
+      - name: Lint workflows
+        uses: rhysd/actionlint@v2
+      - name: Build
         run: |
           cargo fetch --locked
-          cargo test --locked --workspace --exclude mfn-test-affected --all-targets --all-features
           cargo build --locked --release
       - name: Generate third-party notices
         run: |

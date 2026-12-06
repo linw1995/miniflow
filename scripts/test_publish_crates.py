@@ -287,15 +287,19 @@ class ReleasePackageCoverage(unittest.TestCase):
                 self.assertTrue(package["license"], name)
                 self.assertEqual(package["version"], self.packages["mf-cli"]["version"])
 
-    def test_cd_publishes_only_after_the_release_build_and_before_the_release(self):
+    def test_cd_builds_and_lints_only_and_publishes_before_the_release(self):
         workflow = WORKFLOW.read_text()
         self.assertIn("bash scripts/publish-crates.sh", workflow)
         self.assertIn("CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}", workflow)
         package = workflow.split("  package:\n", 1)[1].split("\n  publish:", 1)[0]
         publish = workflow.split("  publish:\n", 1)[1].split("\n  release:", 1)[0]
         release = workflow.split("  release:\n", 1)[1]
-        # Publishing is irreversible, so the tested archives are built first.
-        self.assertIn("cargo test --locked --workspace", package)
+        # Tests and Clippy belong to the pull request suite, so the release only builds.
+        self.assertNotIn("cargo test", package)
+        self.assertNotIn("cargo clippy", package)
+        self.assertIn("cargo build --locked --release", package)
+        self.assertIn("actionlint", package)
+        # Publishing is irreversible, so it runs after the archives are built.
         self.assertIn("needs: package", publish)
         self.assertLess(publish.index("publish-crates.sh"), publish.index("check-release-support.sh"))
         self.assertIn("needs: publish", release)
