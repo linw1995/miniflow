@@ -20,8 +20,12 @@ class CoverageTests(unittest.TestCase):
         self.assertIn("name: check (ubuntu-latest)", ci)
         self.assertIn("needs: [lint, check, coverage]", ci)
         nightly = (root / ".github/workflows/Nightly.yaml").read_text()
-        self.assertIn("macos-14", nightly)
-        self.assertIn("nix flake check -L", nightly)
+        # macOS runners are unavailable; the nightly suite is Linux-only while they stay down.
+        # Assert on the matrix and step conditions, not on raw text, so comments stay allowed.
+        self.assertIn("runner: [ubuntu-latest]", nightly)
+        self.assertNotIn("runs-on: macos", nightly)
+        self.assertNotIn("if: matrix.runner == 'macos-14'", nightly)
+        self.assertIn("nix build --no-link -L", nightly)
 
     def test_codecov_reporting_cannot_block_validation(self):
         root = Path(__file__).resolve().parent.parent
