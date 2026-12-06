@@ -38,10 +38,6 @@ jobs:
           version=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "mf-cli") | .version')
           test "$RELEASE_BRANCH" = "release/$version"
           echo "RELEASE_TAG=v$version" >> "$GITHUB_ENV"
-      - name: Check support package availability and ownership
-        env:
-          RELEASE_CRATE_OWNER: ${{ github.repository_owner }}
-        run: bash scripts/check-release-support.sh --owner "$RELEASE_CRATE_OWNER"
       - name: Test and build
         run: |
           cargo fetch --locked
@@ -66,8 +62,32 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
-  release:
+  publish:
     needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup show active-toolchain
+      - name: Validate release version
+        shell: bash
+        env:
+          RELEASE_BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "mf-cli") | .version')
+          test "$RELEASE_BRANCH" = "release/$version"
+      - name: Publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+        run: bash scripts/publish-crates.sh
+      - name: Check support package availability and ownership
+        env:
+          RELEASE_CRATE_OWNER: ${{ github.repository_owner }}
+        run: bash scripts/check-release-support.sh --owner "$RELEASE_CRATE_OWNER"
+
+  release:
+    needs: publish
     runs-on: ubuntu-latest
     permissions:
       contents: write

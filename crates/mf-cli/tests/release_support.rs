@@ -67,14 +67,19 @@ fn checks_owners_and_resolves_exact_workspace_versions() {
     let manifest = fs::read_to_string(directory.path().join("probe.toml")).unwrap();
     let owners = fs::read_to_string(directory.path().join("owners-checked")).unwrap();
     for name in [
-        "mf-telemetry",
         "mf-runtime-derive",
+        "mf-telemetry",
         "mf-runtime",
         "mf-compiler",
         "mfn-core",
         "mfn-code",
         "mfn-deepseek",
         "mfn-llm",
+        "mfn-coding",
+        "mf-chat",
+        "mf-tui",
+        "mf-web-protocol",
+        "mf-web",
     ] {
         assert!(owners.lines().any(|line| line == name), "{name}");
         let expected = if name == "mf-telemetry" {

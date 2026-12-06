@@ -2,7 +2,13 @@
 
 Release archives target x86_64 and aarch64 Linux, and Apple Silicon macOS.
 
-A distributed CLI resolves exact-version `mf-runtime` and `mf-compiler` packages from crates.io. The runtime also requires `mf-telemetry` and `mf-runtime-derive`; publish them before packages depending on them. The bundled examples require available `mfn-core`, `mfn-code`, `mfn-deepseek`, and `mfn-llm` packages. Prepare and publish these support packages before publishing the matching CLI release. `mf-tui` is a CLI dependency and is excluded from runner support packages.
+A distributed CLI resolves exact-version `mf-runtime` and `mf-compiler` packages from crates.io.
+The runtime also requires `mf-telemetry` and `mf-runtime-derive`; publish them before packages
+depending on them. The bundled examples also require `mfn-core`, `mfn-code`, `mfn-deepseek`,
+`mfn-llm`, `mfn-coding`, and `mf-chat`. Prepare and publish these support packages before
+publishing the matching CLI release. `mf-tui`, `mf-web`, and `mf-web-protocol` are CLI
+dependencies: runners do not resolve them, but `cargo install mf-cli` does, so they are published
+too.
 
 The refined port-type API changes `ValueType` from `Copy` to `Clone` and enforces declared output types during execution. Publish matching runtime and compiler versions before rebuilding node packages; review plugin port declarations before distributing runners built with the new runtime.
 
@@ -29,9 +35,46 @@ artifacts are owned by the fixture and cleaned up after the test.
 
 Release prerequisite tests invoke the Bash gate with a stub Cargo executable. They check the requested owners and exact-version manifest, and verify that Cargo resolution failures block release without contacting a registry or publishing packages. Both test targets are included in the standard nextest suite, coverage runs, and Nix checks.
 
-## Publish support packages before the CLI
+The publish script has its own stub-Cargo unit tests in `scripts/test_publish_crates.py`. They cover
+dependency ordering, resumability, failure handling, dry-run isolation, and agreement between the
+release package set and the actual `mf-cli` dependency closure, plus the CD job ordering. They run
+with the other script tests in the CI lint job and never contact a registry.
 
-A maintainer must verify ownership of the package names, configure authorized registry credentials, and publish the matching versions in dependency order: telemetry and runtime derives first, then runtime, then compiler and built-in nodes. Package publication is a separate release action; the test fixture and release check never perform it.
+## Publish to crates.io
+
+The CD workflow publishes the workspace between building the release archives and creating the
+GitHub release. Its `publish` job runs after the archive jobs have tested and built the workspace,
+because an uploaded version cannot be replaced. It invokes `scripts/publish-crates.sh` with the
+`CRATES_IO_TOKEN` Actions secret exposed as `CARGO_REGISTRY_TOKEN`, then runs the support-package
+gate below, so the release job only observes versions that are available and owned by the expected
+account. A maintainer must reserve the package names and grant that token publish and ownership
+rights beforehand.
+
+```sh
+# Validate packaging and dependency order without uploading anything.
+bash scripts/publish-crates.sh --dry-run
+
+# Publish every release package, or only one package and its workspace dependencies.
+bash scripts/publish-crates.sh
+bash scripts/publish-crates.sh --package mf-cli
+```
+
+Cargo resolves every dependency of a package against the registry while packaging, including
+dev-dependencies, so each dependency must be published and indexed before its dependents. The
+script derives that order from workspace metadata instead of a hard-coded list, rejects packages
+that are unpublished by policy or whose version differs from `mf-cli`, and then uploads in
+dependency order. It probes `cargo info <name>@<version>` from outside the checkout, because a
+probe run inside the workspace would resolve local members and make an unpublished version look
+available. Versions already on the registry are skipped, and each upload must become resolvable
+before the next package starts, so an interrupted release is resumed by rerunning the same
+command. A failed upload stops the run before its dependents.
+
+The dry run performs the same packaging and resolution
+without uploading; it patches registry dependencies to their local paths so that an order whose
+packages are not yet published can still be validated, and it leaves the checkout unchanged.
+Uploads skip Cargo's verification rebuild of each package: the release workflow has already tested
+and built the workspace, and the `packaged_cli` acceptance fixture compiles packaged support
+sources. The test fixture and the release check never publish packages themselves.
 
 After publication, check public availability and ownership:
 
@@ -39,7 +82,7 @@ After publication, check public availability and ownership:
 bash scripts/check-release-support.sh --owner linw1995
 ```
 
-This check lists registry owners and resolves the exact workspace version of every required package. Missing names, wrong ownership, unavailable versions, or resolution failures block the CLI release. The CD workflow runs it with the repository owner's login before building release archives. If ownership is intentionally transferred to a team, update that configured expectation explicitly.
+This check lists registry owners and resolves the exact workspace version of every required package. Missing names, wrong ownership, unavailable versions, or resolution failures block the CLI release. The CD workflow runs it with the repository owner's login after publishing and before creating the GitHub release. If ownership is intentionally transferred to a team, update that configured expectation explicitly.
 
 The registry probe requests the `otlp` feature on `mf-telemetry`, matching generated runner manifests. The published telemetry package must contain the current exporter implementation before the CLI is distributed. Runner compilation needs CMake and a C compiler for the TLS-capable HTTP client; `nix develop` supplies them.
 
