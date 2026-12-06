@@ -91,6 +91,8 @@ jobs:
       - name: Check support package availability and ownership
         env:
           RELEASE_CRATE_OWNER: ${{ github.repository_owner }}
+          # `cargo owner --list` requires an authenticated registry session.
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
         run: bash scripts/check-release-support.sh --owner "$RELEASE_CRATE_OWNER"
 
   release:
