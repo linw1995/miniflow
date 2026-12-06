@@ -175,6 +175,74 @@ write_local_patch() {
 
 printf 'Publishing %d package(s) at version %s to %s\n' "${#ordered[@]}" "$version" "$registry"
 
+# crates.io rate-limits how many new crates may be published in a short window. A rejected
+# upload leaves the version unpublished, so wait for the advertised window and retry instead
+# of aborting a release that is otherwise fine.
+max_attempts="${MF_PUBLISH_MAX_ATTEMPTS:-5}"
+max_wait_seconds="${MF_PUBLISH_MAX_WAIT_SECONDS:-3600}"
+attempt_log="$probe_dir/publish-attempt.log"
+
+# Seconds until the retry time the registry advertised, or empty when it cannot be parsed.
+# GNU date and BSD date spell the same RFC 1123 timestamp differently.
+retry_after_delay() {
+  local advertised epoch now delay
+  advertised="$(sed -n 's/.*[Pp]lease try again after \(.*\) and see.*/\1/p' <<< "$1" | head -n 1)"
+  [[ -n "$advertised" ]] || return 0
+  epoch="$(date -d "$advertised" +%s 2>/dev/null)" ||
+    epoch="$(date -j -f '%a, %d %b %Y %H:%M:%S %Z' "$advertised" +%s 2>/dev/null)" ||
+    return 0
+  [[ -n "$epoch" ]] || return 0
+  now="$(date +%s)"
+  delay=$((epoch - now))
+  ((delay > 0)) || delay=0
+  printf '%s\n' "$delay"
+}
+
+publish_with_retry() {
+  local name="$1" attempt=1 delay
+  while true; do
+    : > "$attempt_log"
+    # tee keeps the upload progress in the workflow log while leaving it inspectable.
+    if "$cargo_bin" publish --package "$name" --registry "$registry" \
+      --no-verify --locked --manifest-path "$workspace_root/Cargo.toml" \
+      2>&1 | tee "$attempt_log"; then
+      return 0
+    fi
+
+    # Only a rate limit is worth retrying; every other failure needs a human.
+    if ! grep -qiE 'status 429|Too Many Requests' "$attempt_log"; then
+      return 1
+    fi
+    if ((attempt >= max_attempts)); then
+      printf '%s hit the %s rate limit %d times; rerun to continue\n' \
+        "$name" "$registry" "$max_attempts" >&2
+      return 1
+    fi
+
+    delay="$(retry_after_delay "$(cat "$attempt_log")")"
+    if [[ -z "$delay" ]]; then
+      # No advertised window, so back off exponentially from one minute.
+      delay=$((60 * 2 ** (attempt - 1)))
+    fi
+    if ((delay > max_wait_seconds)); then
+      printf '%s must wait %ds for the %s rate limit, above the %ds cap; rerun later\n' \
+        "$name" "$delay" "$registry" "$max_wait_seconds" >&2
+      return 1
+    fi
+
+    printf '==> %s was rate limited; retrying in %ds (attempt %d/%d)\n' \
+      "$name" "$delay" "$((attempt + 1))" "$max_attempts" >&2
+    sleep "$delay"
+    attempt=$((attempt + 1))
+
+    # A rejected upload normally leaves nothing behind, but never upload a version twice.
+    if published_on_registry "$name"; then
+      printf '==> %s %s became available while waiting; skipping the retry\n' "$name" "$version"
+      return 0
+    fi
+  done
+}
+
 for name in "${ordered[@]}"; do
   if [[ "$dry_run" == true ]]; then
     printf '==> %s (dry run)\n' "$name"
@@ -193,8 +261,7 @@ for name in "${ordered[@]}"; do
   printf '==> %s\n' "$name"
   # Cargo polls the index until the upload is resolvable, which is exactly the wait the
   # next package needs before it can resolve this dependency.
-  "$cargo_bin" publish --package "$name" --registry "$registry" \
-    --no-verify --locked --manifest-path "$workspace_root/Cargo.toml"
+  publish_with_retry "$name"
 
   if ! published_on_registry "$name"; then
     printf '%s %s was uploaded but is not yet resolvable from %s; rerun to continue\n' \

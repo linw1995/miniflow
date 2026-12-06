@@ -66,6 +66,26 @@ elif command == "publish":
     if name == os.environ.get("STUB_FAIL_ON"):
         print(f"stub: refusing to publish {name}", file=sys.stderr)
         sys.exit(1)
+    # A rate limit rejects the upload, so the version stays unpublished.
+    attempts = os.environ.get("STUB_RATE_LIMIT_FILE")
+    seen = 0
+    if attempts and Path(attempts).exists():
+        seen = int(Path(attempts).read_text() or 0)
+    if name == os.environ.get("STUB_RATE_LIMIT_ON") and seen < int(os.environ.get("STUB_RATE_LIMIT_TIMES", "1")):
+        if attempts:
+            Path(attempts).write_text(str(seen + 1))
+        # The stub lives in a triple-quoted string, so build newlines explicitly.
+        newline = chr(10)
+        print(
+            "error: failed to publish " + name + " v0.1.0 to registry at https://crates.io"
+            + newline + "Caused by:"
+            + newline + "  the remote server responded with an error (status 429 Too Many Requests): "
+            "You have published too many new crates in a short period of time. "
+            "Please try again after " + os.environ.get("STUB_RETRY_AFTER", "Sun, 06 Dec 2026 04:49:48 GMT")
+            + " and see https://crates.io/docs/rate-limits for more details.",
+            file=sys.stderr,
+        )
+        sys.exit(101)
     published.add(name)
     state.write_text("\\n".join(sorted(published)) + "\\n")
 else:
@@ -126,10 +146,11 @@ class PublishHarness(unittest.TestCase):
         rows = [json.loads(line) for line in self.log.read_text().splitlines()]
         return [row for row in rows if op is None or row["op"] == op]
 
-    def run_script(self, *args, fail_on=None):
+    def run_script(self, *args, fail_on=None, **extra):
         env = dict(self.env)
         if fail_on:
             env["STUB_FAIL_ON"] = fail_on
+        env.update({key: str(value) for key, value in extra.items()})
         return subprocess.run(
             ["bash", str(SCRIPT), *args], cwd=ROOT, env=env,
             capture_output=True, text=True,
@@ -206,6 +227,59 @@ class PublishOrdering(PublishHarness):
             self.published_order(),
             ["mf-runtime-derive", "mf-telemetry", "mf-runtime", "mf-web-protocol", "mf-web"],
         )
+
+
+class PublishRateLimit(PublishHarness):
+    def test_a_rate_limited_upload_is_retried_until_it_succeeds(self):
+        result = self.run_script(
+            "--package", "mf-web",
+            STUB_RATE_LIMIT_ON="mf-web-protocol",
+            STUB_RATE_LIMIT_TIMES=2,
+            STUB_RATE_LIMIT_FILE=Path(self.temp.name) / "rate-limit.txt",
+            STUB_RETRY_AFTER="Thu, 01 Jan 1970 00:00:00 GMT",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # The rejected attempts must not mark the version as published.
+        self.assertEqual(self.published_order().count("mf-web-protocol"), 3)
+        self.assertIn("was rate limited; retrying", result.stderr)
+        self.assertEqual(
+            self.state.read_text().split(),
+            ["mf-runtime", "mf-runtime-derive", "mf-telemetry", "mf-web", "mf-web-protocol"],
+        )
+
+    def test_a_rate_limit_that_never_clears_stops_without_uploading_twice(self):
+        result = self.run_script(
+            "--package", "mf-web-protocol",
+            STUB_RATE_LIMIT_ON="mf-web-protocol",
+            STUB_RATE_LIMIT_TIMES=99,
+            STUB_RATE_LIMIT_FILE=Path(self.temp.name) / "rate-limit.txt",
+            STUB_RETRY_AFTER="Thu, 01 Jan 1970 00:00:00 GMT",
+            MF_PUBLISH_MAX_ATTEMPTS=3,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("rate limit 3 times", result.stderr)
+        # One initial attempt plus two retries, and nothing was recorded as published.
+        self.assertEqual(len(self.entries("publish")), 3)
+        self.assertEqual(self.state.read_text(), "")
+
+    def test_an_advertised_window_beyond_the_cap_fails_instead_of_waiting(self):
+        result = self.run_script(
+            "--package", "mf-web-protocol",
+            STUB_RATE_LIMIT_ON="mf-web-protocol",
+            STUB_RATE_LIMIT_TIMES=1,
+            STUB_RATE_LIMIT_FILE=Path(self.temp.name) / "rate-limit.txt",
+            STUB_RETRY_AFTER="Fri, 01 Jan 2100 00:00:00 GMT",
+            MF_PUBLISH_MAX_WAIT_SECONDS=60,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("above the 60s cap", result.stderr)
+        self.assertEqual(len(self.entries("publish")), 1)
+
+    def test_a_non_rate_limit_failure_is_not_retried(self):
+        result = self.run_script("--package", "mf-web-protocol", fail_on="mf-web-protocol")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(self.entries("publish")), 1)
+        self.assertNotIn("rate limited", result.stderr)
 
 
 class PublishValidation(PublishHarness):
