@@ -106,6 +106,12 @@ impl Shell {
         if let Some(path) = search_path {
             command.env("PATH", path);
         }
+        // Git, Cargo, and other user-level tools read identity and configuration from $HOME.
+        // Without it, `git commit` falls back to a hostname-derived author instead of the
+        // user's configured identity. $HOME is a directory path, not a credential.
+        if let Some(home) = env::var_os("HOME").filter(|home| !home.is_empty()) {
+            command.env("HOME", home);
+        }
         Ok(command)
     }
 }
