@@ -129,9 +129,17 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum ./*.tar.gz > SHA256SUMS
-          flags=()
+          flags=(--generate-notes)
+          # GitHub cannot infer a baseline when the previous release tag is not an ancestor of
+          # this release commit, and then falls back to the whole repository history. Always
+          # name the preceding tag explicitly. `git describe` is unusable here because an
+          # unreachable previous tag makes it fail.
+          previous_tag=$(git tag --sort=-v:refname | grep -vxF "$RELEASE_TAG" | head -n 1 || true)
+          if [[ -n "$previous_tag" ]]; then
+            flags+=(--notes-start-tag "$previous_tag")
+          fi
           if [[ "$RELEASE_TAG" == *-* ]]; then
             flags+=(--prerelease)
           fi
           gh release create "$RELEASE_TAG" ./*.tar.gz SHA256SUMS \
-            --target "$GITHUB_SHA" --generate-notes --title "$RELEASE_TAG" "${flags[@]}"
+            --target "$GITHUB_SHA" --title "$RELEASE_TAG" "${flags[@]}"
