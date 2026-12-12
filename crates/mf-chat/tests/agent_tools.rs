@@ -370,6 +370,37 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
             .iter()
             .all(|node| { node["kind"] != mf_runtime::ASSIGN_KIND })
     );
+    let turn = body["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["id"] == "turn")
+        .unwrap();
+    assert_eq!(
+        turn["inputs"]["params.timeout_ms"],
+        json!({"$ref":"%loop.timeout_ms"})
+    );
+    let agent_turn = serde_json::to_value(agent_turn_definition().unwrap()).unwrap();
+    let turn_params = agent_turn["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["id"] == "params")
+        .unwrap();
+    assert_eq!(
+        turn_params["config"]["parameters"]["timeout_ms"]["default"],
+        json!(300000)
+    );
+    let turn_model = agent_turn["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["id"] == "model")
+        .unwrap();
+    assert_eq!(
+        turn_model["config"]["timeout_ms"],
+        json!({"$ref":"params.timeout_ms"})
+    );
     let dispatch = body["nodes"]
         .as_array()
         .unwrap()
@@ -1383,4 +1414,29 @@ fn malformed_provider_calls_fail_without_tool_dispatch_or_retry() {
                 .all(|entry| entry.node.as_ref() != "calculate")
         );
     }
+}
+
+#[test]
+fn agent_timeout_ms_bounds_model_turns() {
+    let mut delayed = Reply::text("Delayed answer");
+    delayed.header_delay = std::time::Duration::from_millis(250);
+    let server = Server::start(vec![delayed.clone(), delayed]);
+
+    let mut short = inputs(&server);
+    short["params.timeout_ms"] = json!(50);
+    let (failed, _) = memory(configured_agent(calculator_tools()), short);
+    assert_eq!(failed["status"], "failed", "{failed}");
+    assert!(
+        failed["error"]
+            .as_str()
+            .is_some_and(|message| message.to_lowercase().contains("deadline")
+                || message.to_lowercase().contains("timeout")),
+        "{failed}"
+    );
+    assert_eq!(failed["usages"].as_array().unwrap().len(), 1);
+
+    let mut generous = inputs(&server);
+    generous["params.timeout_ms"] = json!(5_000);
+    let (succeeded, _) = memory(configured_agent(calculator_tools()), generous);
+    assert_success(&succeeded, "Delayed answer", 1);
 }

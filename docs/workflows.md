@@ -1212,11 +1212,11 @@ Static configuration has this shape:
   "api_key_env": "OPENAI_API_KEY",
   "temperature": 0.2,
   "max_tokens": 256,
-  "timeout_ms": 60000
+  "timeout_ms": 300000
 }
 ```
 
-`model` is required and nonblank. Defaults are the OpenAI API prefix, `OPENAI_API_KEY`, and a 60000 millisecond deadline.
+`model` is required and nonblank. Defaults are the OpenAI API prefix, `OPENAI_API_KEY`, and a 300000 millisecond deadline.
 Generated text has no client-side byte limit. Optional `temperature` must be finite and between 0 and 2; optional `max_tokens`
 must be positive. Supplied numeric fields cannot be null. Deadlines must be positive integers.
 `base_url` is an HTTP or HTTPS API prefix without embedded credentials, query, or fragment. Configuration rejects

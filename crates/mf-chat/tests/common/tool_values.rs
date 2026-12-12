@@ -175,10 +175,11 @@ pub fn configured_agent(tools: BTreeMap<String, FlowTool>) -> WorkflowDefinition
         "messages":{"type":{"list":"object"}},
         "model":{"type":"string","default":"your-model","secret":false},
         "base_url":{"type":"string","default":"https://api.openai.com/v1","secret":false},
-        "api_key":{"type":"string","env":"OPENAI_API_KEY"}
+        "api_key":{"type":"string","env":"OPENAI_API_KEY"},
+        "timeout_ms":{"type":"uint","default":300000,"secret":false}
     });
     let mut inputs = serde_json::Map::new();
-    for name in ["messages", "model", "base_url", "api_key"] {
+    for name in ["messages", "model", "base_url", "api_key", "timeout_ms"] {
         inputs.insert(format!("params.{name}"), edge("params", name));
     }
     inputs.insert("params.tools".into(), edge("tools", "value"));

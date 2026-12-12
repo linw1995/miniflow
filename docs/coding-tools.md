@@ -161,7 +161,8 @@ The Agent can call `bash` with `{"command":"/bin/sh ./test.sh"}`, use the failin
 stderr to guide the edit, then run `git diff --check && git diff -- greet.sh`. For your own trusted
 project, supply its absolute root and keep a separate chat database outside it. No command list
 needs to be added to the Flow.
-Use `--params.base_url` for another OpenAI-compatible endpoint supporting streamed tool calls.
+Use `--params.base_url` for another OpenAI-compatible endpoint supporting streamed tool calls, and
+`--params.timeout_ms` (default `300000`, in milliseconds) to adjust the per-request LLM timeout.
 
 The Flow inserts a system message naming the bound workspace before its first user turn. Reopen
 that session with another `workspace_root` and the next request explicitly marks the change from

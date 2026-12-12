@@ -181,6 +181,9 @@
                 },
                 "params.api_key": {
                   "$ref": "%loop.api_key"
+                },
+                "params.timeout_ms": {
+                  "$ref": "%loop.timeout_ms"
                 }
               }
             },
