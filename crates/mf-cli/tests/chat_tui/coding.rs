@@ -620,3 +620,53 @@ fn coding_agent_repairs_a_failing_workspace_and_reopens_its_tool_transcript() {
     assert_eq!(&saved[1..], completion.result.display_messages());
     assert_eq!(database.model_context(&id).unwrap().messages, saved);
 }
+
+#[test]
+fn coding_agent_forwards_params_timeout_ms_to_model_turns() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let mut delayed = Reply::stream_text("Completed within timeout.");
+    delayed.header_delay = std::time::Duration::from_millis(250);
+    let server = Server::start(vec![delayed.clone(), delayed]);
+    let binary = compiled(root.path(), &server, CODING_AGENT);
+    let path = root.path().join("chat.sqlite");
+    let id = ChatDatabase::open(&path)
+        .unwrap()
+        .create_session("coding", None, Some("Timeout check".into()))
+        .unwrap()
+        .id;
+
+    let failed = submit(
+        &binary,
+        &path,
+        &id,
+        json!({
+            "params.workspace_root": workspace,
+            "params.timeout_ms": 50
+        }),
+        "Say hello slowly.",
+    );
+    assert_eq!(failed.status, "failed", "{failed:?}");
+    assert!(
+        failed
+            .error
+            .as_deref()
+            .is_some_and(|message| message.to_lowercase().contains("deadline")
+                || message.to_lowercase().contains("timeout")),
+        "{failed:?}"
+    );
+
+    let succeeded = submit(
+        &binary,
+        &path,
+        &id,
+        json!({
+            "params.workspace_root": workspace,
+            "params.timeout_ms": 5_000
+        }),
+        "Say hello slowly.",
+    );
+    assert_eq!(succeeded.status, "succeeded", "{succeeded:?}");
+    assert_eq!(succeeded.final_text(), Some("Completed within timeout."));
+}

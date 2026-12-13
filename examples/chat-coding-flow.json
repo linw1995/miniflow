@@ -76,6 +76,11 @@
           "api_key": {
             "type": "string",
             "env": "OPENAI_API_KEY"
+          },
+          "timeout_ms": {
+            "type": "uint",
+            "default": 300000,
+            "secret": false
           }
         }
       }
@@ -155,6 +160,9 @@
         },
         "params.api_key": {
           "$ref": "params.api_key"
+        },
+        "params.timeout_ms": {
+          "$ref": "params.timeout_ms"
         }
       }
     },

@@ -35,6 +35,7 @@ class NextestConfigTests(unittest.TestCase):
 
     def test_build_oriented_targets_cache_new_and_renamed_cases(self):
         for binary in [
+            "mf-cli::compile",
             "mf-compiler::custom_flow_runner",
             "mf-compiler::flow_argument_stream_codegen",
             "mf-compiler::flow_parameter_discovery",
@@ -51,14 +52,9 @@ class NextestConfigTests(unittest.TestCase):
     def test_provider_probes_and_cli_validation_failures_use_the_cache(self):
         self.assertIn("(binary_id(=mf-compiler) & test(pipeline::tests::))",
                       self.setup["filter"])
-        cli = self.setup["filter"].split("(binary_id(=mf-cli::compile) & (", 1)[1]
-        cli = cli.split("))", 1)[0]
-        for name in [
-            "cyclic_workflow_reports_the_cycle_path",
-            "rejects_redirected_cache_directories_without_mutating_inputs",
-        ]:
-            with self.subTest(test=name):
-                self.assertIn(f"test(={name})", cli)
+        self.assertRegex(
+            self.setup["filter"], r"(?m)^binary_id\(=mf-cli::compile\)\s*\|"
+        )
 
     def test_exact_cache_selectors_have_matching_source_functions(self):
         workspace = tomllib.loads((self.root / "Cargo.toml").read_text())["workspace"]

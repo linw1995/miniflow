@@ -243,7 +243,7 @@ impl PreparedConfig {
         for (name, value) in [
             ("base_url", Value::from("https://api.openai.com/v1")),
             ("api_key_env", Value::from("OPENAI_API_KEY")),
-            ("timeout_ms", Value::from(60_000_u64)),
+            ("timeout_ms", Value::from(300_000_u64)),
             ("capture_errors", Value::from(false)),
         ] {
             fields.entry(name.into()).or_insert(value);
@@ -792,7 +792,7 @@ mod tests {
         let defaults = parse_config(json!({"model": "example"})).unwrap();
         assert_eq!(defaults.base_url, "https://api.openai.com/v1");
         assert_eq!(defaults.api_key_env, "OPENAI_API_KEY");
-        assert_eq!(defaults.timeout_ms, 60_000);
+        assert_eq!(defaults.timeout_ms, 300_000);
         assert!(defaults.temperature.is_none());
         assert!(defaults.max_tokens.is_none());
         let config = parse_config(json!({"model": "custom", "base_url": "http://localhost:1234/prefix/", "api_key_env": "CUSTOM_KEY", "temperature": 0.0, "max_tokens": 5, "timeout_ms": 7})).unwrap();
