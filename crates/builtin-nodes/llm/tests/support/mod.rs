@@ -71,6 +71,18 @@ pub struct Request {
     pub body: Value,
 }
 
+impl Request {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.lines().skip(1).find_map(|line| {
+            let (header_name, value) = line.split_once(':')?;
+            header_name
+                .trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| value.trim())
+        })
+    }
+}
+
 pub struct Server {
     pub base_url: String,
     requests: Arc<Mutex<Vec<Request>>>,

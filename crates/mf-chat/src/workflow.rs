@@ -145,6 +145,11 @@ fn execute_model_info_node(
                     mf_runtime::PortSpec::new("model", mf_runtime::ValueType::String, true),
                     mf_runtime::PortSpec::new("base_url", mf_runtime::ValueType::String, true),
                     mf_runtime::PortSpec::new("api_key", mf_runtime::ValueType::String, true),
+                    mf_runtime::PortSpec::new(
+                        "user_agent",
+                        mf_runtime::ValueType::Nullable(Box::new(mf_runtime::ValueType::String)),
+                        true,
+                    ),
                 ],
             },
             ..Default::default()
@@ -163,6 +168,15 @@ fn execute_model_info_node(
                 (
                     "api_key".into(),
                     mf_runtime::ValueRef::from(probe.api_key.unwrap_or_default()).into_secret(),
+                ),
+                (
+                    "user_agent".into(),
+                    parent
+                        .portals()
+                        .get("user_agent")
+                        .filter(|value| value.as_str().is_some())
+                        .cloned()
+                        .unwrap_or_else(mf_runtime::ValueRef::null),
                 ),
             ]
             .into(),
@@ -194,6 +208,7 @@ fn prepare_model_info_node() -> Option<PreparedNode> {
             "model": {"$ref": "params.model"},
             "base_url": {"$ref": "params.base_url"},
             "api_key": {"$ref": "params.api_key"},
+            "user_agent": {"$ref": "params.user_agent"},
             "timeout_ms": CONTEXT_WINDOW_PROBE_TIMEOUT_MS,
         }))
         .ok()

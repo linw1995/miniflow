@@ -1039,3 +1039,106 @@ fn large_utf8_reply_is_preserved_without_a_client_output_byte_limit() {
     );
     assert_eq!(server.requests().len(), 1);
 }
+
+#[test]
+fn user_agent_uses_default_and_respects_static_override_for_unary_and_streaming() {
+    let default_ua = mfn_llm::default_user_agent();
+    for stream in [false, true] {
+        let reply = if stream {
+            Reply::stream_text("ok")
+        } else {
+            Reply::text("ok")
+        };
+        let server = Server::start(vec![reply.clone(), reply]);
+        let default_result = probe(
+            &server,
+            json!({"stream": stream, "inputs": [{"messages": [user("default")]}]}),
+            json!({}),
+        );
+        assert_eq!(default_result["results"][0]["ok"], true, "{default_result}");
+
+        let custom_result = probe(
+            &server,
+            json!({"stream": stream, "inputs": [{"messages": [user("custom")]}]}),
+            json!({"user_agent": "custom-coding-agent/1.2 (darwin; arm64)"}),
+        );
+        assert_eq!(custom_result["results"][0]["ok"], true, "{custom_result}");
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].header("user-agent"), Some(default_ua.as_str()));
+        assert_eq!(
+            requests[1].header("user-agent"),
+            Some("custom-coding-agent/1.2 (darwin; arm64)")
+        );
+    }
+}
+
+#[test]
+fn dynamic_user_agent_templates_do_not_leak_across_invocations() {
+    let server = Server::start(vec![
+        Reply::text("first"),
+        Reply::text("second"),
+        Reply::text("third"),
+    ]);
+    let prepared = prepare_llm(json!({
+        "model": "example-model",
+        "base_url": server.base_url,
+        "api_key": {"$ref": "params.api_key"},
+        "user_agent": {"$ref": "params.user_agent"}
+    }))
+    .unwrap();
+    let task = prepared.execution.as_task_node().unwrap();
+    let source: mf_runtime::FlowNode<()> = mf_runtime::FlowNode {
+        definition_id: "params".into(),
+        node: (),
+        metadata: mf_runtime::NodeMetadata {
+            ports: mf_runtime::NodePorts {
+                inputs: vec![],
+                outputs: vec![
+                    mf_runtime::PortSpec::new("api_key", mf_runtime::ValueType::String, true),
+                    mf_runtime::PortSpec::new(
+                        "user_agent",
+                        mf_runtime::ValueType::Nullable(Box::new(mf_runtime::ValueType::String)),
+                        true,
+                    ),
+                ],
+            },
+            ..Default::default()
+        },
+        output_keys: std::sync::OnceLock::new(),
+    };
+    let expected = [
+        ("agent-alpha/1.0", Some("agent-alpha/1.0")),
+        ("null-fallback", None),
+        ("agent-beta/2.0", Some("agent-beta/2.0")),
+    ];
+    for (prompt, ua) in expected {
+        let mut context = ExecutionContext::for_message(
+            &source,
+            mf_runtime::NodeResult {
+                outputs: [
+                    ("api_key".into(), "".into()),
+                    (
+                        "user_agent".into(),
+                        ua.map(mf_runtime::ValueRef::from)
+                            .unwrap_or_else(mf_runtime::ValueRef::null),
+                    ),
+                ]
+                .into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let output = task
+            .execute(values(&json!({"messages": [user(prompt)]})), &mut context)
+            .unwrap();
+        assert_eq!(output.outputs["status"], json!("succeeded"));
+    }
+    let default_ua = mfn_llm::default_user_agent();
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].header("user-agent"), Some("agent-alpha/1.0"));
+    assert_eq!(requests[1].header("user-agent"), Some(default_ua.as_str()));
+    assert_eq!(requests[2].header("user-agent"), Some("agent-beta/2.0"));
+}

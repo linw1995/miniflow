@@ -1,6 +1,9 @@
 use mf_chat as _;
-use mf_compiler::{NodeRegistry, WorkflowDefinition, compile_definition, instantiate_compiled};
-use mf_runtime::WorkflowArguments;
+use mf_compiler::{
+    NodeRegistry, WorkflowDefinition, compile_definition, compile_resolved_definition,
+    instantiate_compiled,
+};
+use mf_runtime::{ExecutionContext, ValueRef, WorkflowArguments};
 use serde_json::json;
 
 #[test]
@@ -121,7 +124,7 @@ fn builtin_title_policy_preserves_captured_failure_usage_without_a_title() {
             }
         }
         let registry = NodeRegistry::from_inventory().unwrap();
-        let plan = compile_definition(&definition, &registry).unwrap();
+        let plan = compile_resolved_definition(&definition, &registry).unwrap();
         let outputs = instantiate_compiled(&plan, &registry)
             .unwrap()
             .execute_with_inputs(
@@ -241,4 +244,62 @@ fn profiles_load_local_child_flows_with_host_owned_provider_paths() {
     )
     .unwrap();
     assert_eq!(profile.name, "host");
+}
+
+#[test]
+fn builtin_title_reads_user_agent_portal_with_default_fallback() {
+    use mfn_llm::test_support::{Reply, Server};
+    let server = Server::start(vec![
+        Reply::text("Portal title"),
+        Reply::text("Default title"),
+    ]);
+    let definition: WorkflowDefinition = serde_json::from_value(json!({
+        "version": "2026-10-25",
+        "dependencies": {},
+        "flows": {"title": {"builtin": "mf-chat.chat-title"}},
+        "nodes": [{"id": "title", "kind": "workflow.call", "config": {"flow": "title"}}],
+        "outputs": [
+            {"name": "title", "node": "title", "port": "title", "optional": true},
+            {"name": "usages", "node": "title", "port": "usages"}
+        ]
+    }))
+    .unwrap();
+    let registry = NodeRegistry::from_inventory().unwrap();
+    let plan = compile_definition(&definition, &registry).unwrap();
+    let flow = instantiate_compiled(&plan, &registry).unwrap();
+    let args = WorkflowArguments::try_from(json!({
+        "title.params.prompt": "Hello",
+        "title.params.text": "Answer",
+        "title.params.status": "succeeded",
+        "title.params.model": "fixture-model",
+        "title.params.base_url": server.base_url,
+        "title.params.api_key": "synthetic-key",
+        "title.params.context": {"title": {"enabled": true, "source": "provisional", "attempted": false}}
+    }))
+    .unwrap();
+
+    for (portals, expected_title) in [
+        (
+            [("user_agent".into(), ValueRef::from("chat-title-portal/1.0"))].into(),
+            "Portal title",
+        ),
+        (Default::default(), "Default title"),
+    ] {
+        let mut context = ExecutionContext::default();
+        context.set_workflow_arguments(args.clone());
+        context.set_portals(portals);
+        let outputs = flow.execute_in_context(&mut context).unwrap();
+        assert_eq!(outputs["title"].as_str(), Some(expected_title));
+    }
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0].header("user-agent"),
+        Some("chat-title-portal/1.0")
+    );
+    assert_eq!(
+        requests[1].header("user-agent"),
+        Some(mfn_llm::default_user_agent().as_str())
+    );
 }

@@ -3,15 +3,15 @@
 use crate::{
     ClientInitializationSnafu, ConfigTypeSnafu, DeadlineRangeSnafu, DecodeSnafu,
     InvalidConfigSnafu, InvalidResponseSnafu, LlmConfigError, LlmExecutionError,
-    ModelInfoResponseSnafu, ProviderSnafu, TemplateSnafu, build_http_client, resolve_api_key,
-    validate_base_url, validate_field,
+    ModelInfoResponseSnafu, ProviderSnafu, TemplateSnafu, build_http_client, default_user_agent,
+    resolve_api_key, validate_base_url, validate_field, validate_user_agent,
 };
 use bytes::Bytes;
 use futures::StreamExt;
 use mf_runtime::{
     ConfigTemplate, ContextReference, ExecutionContext, Inputs, NodeBuildError, NodeExecutionError,
-    NodeFactory, NodeMetadata, NodeRegistration, NodeValue, PreparedNode, Shared, TypedNodeResult,
-    TypedTaskNode, deserialize_config,
+    NodeFactory, NodeMetadata, NodeRegistration, NodeValue, Nullable, PreparedNode, Shared,
+    TypedNodeResult, TypedTaskNode, deserialize_config,
 };
 use rig_core::{
     error::ProviderError,
@@ -54,6 +54,8 @@ pub struct ModelListQuery {
     pub base_url: String,
     /// When `None` or empty, the request omits the `Authorization` header.
     pub api_key: Option<String>,
+    /// When `None`, the request sends [`crate::default_user_agent`].
+    pub user_agent: Option<String>,
     pub timeout_ms: u64,
 }
 
@@ -62,6 +64,7 @@ impl ModelListQuery {
         Self {
             base_url: base_url.into(),
             api_key: None,
+            user_agent: None,
             timeout_ms: DEFAULT_TIMEOUT_MS,
         }
     }
@@ -74,6 +77,8 @@ pub struct ModelInfoQuery {
     pub base_url: String,
     /// When `None` or empty, the request omits the `Authorization` header.
     pub api_key: Option<String>,
+    /// When `None`, the request sends [`crate::default_user_agent`].
+    pub user_agent: Option<String>,
     pub timeout_ms: u64,
 }
 
@@ -83,6 +88,7 @@ impl ModelInfoQuery {
             model: model.into(),
             base_url: base_url.into(),
             api_key: None,
+            user_agent: None,
             timeout_ms: DEFAULT_TIMEOUT_MS,
         }
     }
@@ -117,6 +123,7 @@ struct ModelInfoConfig {
     base_url: String,
     api_key_env: String,
     api_key: Option<Shared<String>>,
+    user_agent: Option<Nullable<String>>,
     timeout_ms: u64,
     capture_errors: bool,
 }
@@ -126,6 +133,7 @@ struct ModelListConfig {
     base_url: String,
     api_key_env: String,
     api_key: Option<Shared<String>>,
+    user_agent: Option<Nullable<String>>,
     timeout_ms: u64,
     capture_errors: bool,
 }
@@ -309,6 +317,10 @@ fn list_models_with_client(
         }
     );
     let base_url = validate_base_url("base_url", &query.base_url)?;
+    let user_agent = match query.user_agent.as_deref() {
+        Some(value) => validate_user_agent("user_agent", value)?,
+        None => default_user_agent(),
+    };
     let deadline = Instant::now()
         .checked_add(Duration::from_millis(query.timeout_ms))
         .context(DeadlineRangeSnafu)?;
@@ -320,8 +332,10 @@ fn list_models_with_client(
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
     let client = client.clone();
-    let result =
-        context.execute_future(fetch_models_list(client, endpoint, api_key), Some(deadline))??;
+    let result = context.execute_future(
+        fetch_models_list(client, endpoint, api_key, user_agent),
+        Some(deadline),
+    )??;
     context.check_future_limits(Some(deadline))?;
     Ok(result)
 }
@@ -354,6 +368,7 @@ fn query_model_info_with_client(
     let list_query = ModelListQuery {
         base_url: query.base_url.clone(),
         api_key: query.api_key.clone(),
+        user_agent: query.user_agent.clone(),
         timeout_ms: query.timeout_ms,
     };
     Ok(list_models_with_client(client, &list_query, context)?
@@ -374,8 +389,11 @@ async fn fetch_models_list(
     client: ReqwestClient,
     endpoint: String,
     api_key: Option<String>,
+    user_agent: String,
 ) -> Result<Vec<ModelInfo>, LlmExecutionError> {
-    let mut builder = Request::get(&endpoint).header("accept", "application/json");
+    let mut builder = Request::get(&endpoint)
+        .header("accept", "application/json")
+        .header("user-agent", user_agent);
     if let Some(key) = api_key {
         builder = builder.header("authorization", format!("Bearer {key}"));
     }
@@ -528,6 +546,10 @@ impl ModelInfoNode {
             model: config.model.clone(),
             base_url: config.base_url,
             api_key: (!key.is_empty()).then_some(key),
+            user_agent: match config.user_agent {
+                Some(Nullable::Value(agent)) => Some(agent),
+                Some(Nullable::Null) | None => None,
+            },
             timeout_ms: config.timeout_ms,
         };
         let client = node_http_client(&self.client)?;
@@ -612,6 +634,10 @@ impl ListModelsNode {
         let query = ModelListQuery {
             base_url: config.base_url,
             api_key: (!key.is_empty()).then_some(key),
+            user_agent: match config.user_agent {
+                Some(Nullable::Value(agent)) => Some(agent),
+                Some(Nullable::Null) | None => None,
+            },
             timeout_ms: config.timeout_ms,
         };
         let client = node_http_client(&self.client)?;
@@ -720,8 +746,29 @@ mod tests {
         assert_eq!(config.model, "example-model");
         assert_eq!(config.base_url, "https://api.openai.com/v1");
         assert_eq!(config.api_key_env, "OPENAI_API_KEY");
+        assert!(config.user_agent.is_none());
         assert_eq!(config.timeout_ms, DEFAULT_TIMEOUT_MS);
         assert!(!config.capture_errors);
+
+        let custom: ModelInfoConfig = PreparedDiscoveryConfig::parse_model_info(json!({
+            "model": "example-model",
+            "user_agent": "custom-discovery/1.0"
+        }))
+        .unwrap()
+        .resolve(&ExecutionContext::default())
+        .unwrap();
+        assert_eq!(
+            custom.user_agent,
+            Some(Nullable::Value("custom-discovery/1.0".into()))
+        );
+        let null_ua: ModelInfoConfig = PreparedDiscoveryConfig::parse_model_info(json!({
+            "model": "example-model",
+            "user_agent": null
+        }))
+        .unwrap()
+        .resolve(&ExecutionContext::default())
+        .unwrap();
+        assert_eq!(null_ua.user_agent, Some(Nullable::Null));
 
         for invalid in [
             json!({}),
@@ -730,6 +777,8 @@ mod tests {
             json!({"model": "example", "api_key": {"$ref": "params.k"}, "api_key_env": "KEY"}),
             json!({"model": "example", "base_url": "file:///tmp/models"}),
             json!({"model": "example", "base_url": "https://user:pass@host/v1"}),
+            json!({"model": "example", "user_agent": ""}),
+            json!({"model": "example", "user_agent": "bad\r\nheader"}),
             json!({"model": "example", "timeout_ms": 0}),
             json!({"model": "example", "temperature": 0.5}),
         ] {
@@ -748,8 +797,20 @@ mod tests {
             .unwrap();
         assert_eq!(config.base_url, "https://api.openai.com/v1");
         assert_eq!(config.api_key_env, "OPENAI_API_KEY");
+        assert!(config.user_agent.is_none());
         assert_eq!(config.timeout_ms, DEFAULT_TIMEOUT_MS);
         assert!(!config.capture_errors);
+
+        let custom: ModelListConfig = PreparedDiscoveryConfig::parse_list_models(json!({
+            "user_agent": "custom-list/1.0"
+        }))
+        .unwrap()
+        .resolve(&ExecutionContext::default())
+        .unwrap();
+        assert_eq!(
+            custom.user_agent,
+            Some(Nullable::Value("custom-list/1.0".into()))
+        );
 
         for invalid in [
             json!({"model": "example"}),
@@ -757,6 +818,8 @@ mod tests {
             json!({"api_key": {"$ref": "params.k"}, "api_key_env": "KEY"}),
             json!({"base_url": "file:///tmp/models"}),
             json!({"base_url": "https://user:pass@host/v1"}),
+            json!({"user_agent": "   "}),
+            json!({"user_agent": "bad\nvalue"}),
             json!({"timeout_ms": 0}),
             json!({"temperature": 0.5}),
         ] {

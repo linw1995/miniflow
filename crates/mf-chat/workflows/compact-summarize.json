@@ -1,5 +1,14 @@
 {
-  "version": "2026-11-28",
+  "version": "2026-12-02",
+  "portals": [
+    {
+      "name": "user_agent",
+      "type": {
+        "nullable": "string"
+      },
+      "default": null
+    }
+  ],
   "dependencies": {
     "core": {
       "package": "mfn-core"
@@ -86,6 +95,9 @@
         },
         "api_key": {
           "$ref": "params.api_key"
+        },
+        "user_agent": {
+          "$ref": "%portal.user_agent"
         },
         "capture_errors": true,
         "timeout_ms": {
@@ -232,6 +244,11 @@
     {
       "from_node": "route",
       "from_output": "yes",
+      "to_node": "model"
+    },
+    {
+      "from_node": "%portal",
+      "from_output": "user_agent",
       "to_node": "model"
     },
     {

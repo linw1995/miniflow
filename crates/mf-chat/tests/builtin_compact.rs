@@ -2179,3 +2179,50 @@ fn cancelled_context_window_probe_is_not_negatively_cached() {
     assert_eq!(server.model_requests().len(), 2);
     host.close().unwrap();
 }
+
+#[test]
+fn builtin_compact_passes_user_agent_portal_to_summarizer() {
+    let server = Server::start(vec![
+        Reply::text("## Goal\nPortal summary"),
+        Reply::text("## Goal\nDefault summary"),
+    ]);
+    let definition = compact_wrapper_definition();
+    let registry = NodeRegistry::from_inventory().unwrap();
+    let plan = compile_definition(&definition, &registry).unwrap();
+    let flow = instantiate_compiled(&plan, &registry).unwrap();
+    let args = WorkflowArguments::try_from(json!({
+        "compact.params.messages": [
+            { "role": "user", "content": "Earlier context to summarize in full detail." },
+            { "role": "assistant", "content": "Earlier detailed answer to compact." }
+        ],
+        "compact.params.append_messages": [
+            { "role": "user", "content": "Latest question." },
+            { "role": "assistant", "content": "Latest answer." }
+        ],
+        "compact.params.force": true,
+        "compact.params.compaction": { "keep_recent_tokens": 10 },
+        "compact.params.model": "fixture-model",
+        "compact.params.base_url": server.base_url,
+        "compact.params.api_key": "synthetic-key"
+    }))
+    .unwrap();
+
+    for portals in [
+        [("user_agent".into(), ValueRef::from("compact-portal/1.0"))].into(),
+        Default::default(),
+    ] {
+        let mut context = ExecutionContext::default();
+        context.set_workflow_arguments(args.clone());
+        context.set_portals(portals);
+        let outputs = flow.execute_in_context(&mut context).unwrap();
+        assert_eq!(outputs["status"].as_str(), Some("succeeded"));
+    }
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].header("user-agent"), Some("compact-portal/1.0"));
+    assert_eq!(
+        requests[1].header("user-agent"),
+        Some(mfn_llm::default_user_agent().as_str())
+    );
+}

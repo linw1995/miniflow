@@ -18,8 +18,9 @@ mod transport;
 
 use mf_runtime::{
     ConfigTemplate, ContextReference, ExecutionContext, Inputs, NodeBuildError, NodeEnum,
-    NodeExecutionError, NodeFactory, NodeMetadata, NodeRegistration, NodeValue, PreparedNode,
-    Shared, TypedEmitter, TypedNodeResult, TypedTaskStreamNode, ValueRef, deserialize_config,
+    NodeExecutionError, NodeFactory, NodeMetadata, NodeRegistration, NodeValue, Nullable,
+    PreparedNode, Shared, TypedEmitter, TypedNodeResult, TypedTaskStreamNode, ValueRef,
+    deserialize_config,
 };
 use rig_core::{
     completion::{CompletionRequest, CompletionResponse, FinishReason},
@@ -38,6 +39,16 @@ use std::{
 };
 
 pub const KIND: &str = "builtin.llm";
+
+/// Returns the default HTTP `User-Agent` header value sent by `mfn-llm` requests.
+pub fn default_user_agent() -> String {
+    format!(
+        "miniflow/{} ({}; {})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+}
 
 pub type MessageMetadata = BTreeMap<String, ValueRef>;
 
@@ -179,6 +190,7 @@ struct Config {
     base_url: String,
     api_key_env: String,
     api_key: Option<Shared<String>>,
+    user_agent: Option<Nullable<String>>,
     temperature: Option<f64>,
     max_tokens: Option<u64>,
     timeout_ms: u64,
@@ -344,6 +356,27 @@ fn validate_base_url(field: &str, value: &str) -> Result<String, LlmConfigError>
     Ok(base.as_str().trim_end_matches('/').to_owned())
 }
 
+fn validate_user_agent(field: &str, value: &str) -> Result<String, LlmConfigError> {
+    ensure!(
+        !value.trim().is_empty()
+            && value.trim() == value
+            && value.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+            && reqwest::header::HeaderValue::from_str(value).is_ok(),
+        InvalidConfigSnafu {
+            field,
+            requirement: "a nonblank valid HTTP User-Agent header value",
+        }
+    );
+    Ok(value.to_owned())
+}
+
+fn resolve_user_agent(value: Option<&Nullable<String>>) -> String {
+    match value {
+        Some(Nullable::Value(agent)) => agent.clone(),
+        Some(Nullable::Null) | None => default_user_agent(),
+    }
+}
+
 fn validate_field(field: &str, value: &ValueRef) -> Result<(), LlmConfigError> {
     let requirement = match field {
         "attribution" if value.contains_secret() => Some("public accounting labels"),
@@ -358,6 +391,12 @@ fn validate_field(field: &str, value: &ValueRef) -> Result<(), LlmConfigError> {
         }
         "model" if value.contains_secret() => Some("a public model identifier"),
         "model" if value.as_str().unwrap().trim().is_empty() => Some("a nonblank identifier"),
+        "user_agent" if value.is_null() => None,
+        "user_agent" if value.contains_secret() => Some("a public HTTP User-Agent header value"),
+        "user_agent" => {
+            validate_user_agent(field, value.as_str().unwrap())?;
+            None
+        }
         "api_key_env"
             if value.as_str().unwrap().trim().is_empty()
                 || value.as_str().unwrap().contains(['=', '\0']) =>
@@ -653,8 +692,12 @@ impl LlmNode {
         };
         let allow_tools = !request.tools.is_empty();
         let streaming = emitter.is_connected();
+        let user_agent =
+            reqwest::header::HeaderValue::from_str(&resolve_user_agent(config.user_agent.as_ref()))
+                .expect("validated HTTP User-Agent header value");
         let transport = transport::TerminalTransport::new(
             self.client()?,
+            user_agent,
             (allow_tools && streaming).then_some(usage.call_id.as_str()),
         );
         let model = openai.connect(transport.clone()).chat(&config.model);
@@ -789,15 +832,47 @@ mod tests {
 
     #[test]
     fn configuration_defaults_are_static_and_explicit_values_are_preserved() {
+        let default_ua = default_user_agent();
+        assert_eq!(
+            default_ua,
+            format!(
+                "miniflow/{} ({}; {})",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+            )
+        );
+        assert!(reqwest::header::HeaderValue::from_str(&default_ua).is_ok());
+
         let defaults = parse_config(json!({"model": "example"})).unwrap();
         assert_eq!(defaults.base_url, "https://api.openai.com/v1");
         assert_eq!(defaults.api_key_env, "OPENAI_API_KEY");
         assert_eq!(defaults.timeout_ms, 300_000);
+        assert!(defaults.user_agent.is_none());
+        assert_eq!(resolve_user_agent(defaults.user_agent.as_ref()), default_ua);
         assert!(defaults.temperature.is_none());
         assert!(defaults.max_tokens.is_none());
-        let config = parse_config(json!({"model": "custom", "base_url": "http://localhost:1234/prefix/", "api_key_env": "CUSTOM_KEY", "temperature": 0.0, "max_tokens": 5, "timeout_ms": 7})).unwrap();
+
+        let null_ua = parse_config(json!({"model": "example", "user_agent": null})).unwrap();
+        assert_eq!(null_ua.user_agent, Some(Nullable::Null));
+        assert_eq!(resolve_user_agent(null_ua.user_agent.as_ref()), default_ua);
+
+        let config = parse_config(json!({
+            "model": "custom",
+            "base_url": "http://localhost:1234/prefix/",
+            "api_key_env": "CUSTOM_KEY",
+            "user_agent": "custom-agent/2.0 (linux; x86_64)",
+            "temperature": 0.0,
+            "max_tokens": 5,
+            "timeout_ms": 7
+        }))
+        .unwrap();
         assert_eq!(config.base_url, "http://localhost:1234/prefix");
         assert_eq!(config.api_key_env, "CUSTOM_KEY");
+        assert_eq!(
+            resolve_user_agent(config.user_agent.as_ref()),
+            "custom-agent/2.0 (linux; x86_64)"
+        );
         assert_eq!(config.temperature, Some(0.0));
         assert_eq!(config.max_tokens, Some(5));
         assert_eq!(config.timeout_ms, 7);
@@ -820,6 +895,15 @@ mod tests {
             json!({"base_url": "https://host/v1#fragment"}),
             json!({"api_key_env": ""}),
             json!({"api_key_env": "bad=name"}),
+            json!({"user_agent": ""}),
+            json!({"user_agent": "   "}),
+            json!({"user_agent": " leading/1.0"}),
+            json!({"user_agent": "trailing/1.0 "}),
+            json!({"user_agent": "bad\r\nX-Injected: yes"}),
+            json!({"user_agent": "bad\nline"}),
+            json!({"user_agent": "bad\ttab"}),
+            json!({"user_agent": "non-ascii-代理/1.0"}),
+            json!({"user_agent": 42}),
             json!({"temperature": -0.1}),
             json!({"temperature": 2.1}),
             json!({"temperature": null}),
@@ -858,6 +942,7 @@ mod tests {
             "model",
             "base_url",
             "api_key",
+            "user_agent",
             "temperature",
             "max_tokens",
             "timeout_ms",
@@ -866,7 +951,10 @@ mod tests {
         }
         validate_config(config.clone()).unwrap();
         let prepared = prepare_llm(config.clone()).unwrap();
-        assert_eq!(prepared.metadata.context_references.len(), 6);
+        assert_eq!(prepared.metadata.context_references.len(), 7);
+        assert!(
+            validate_field("user_agent", &ValueRef::from("secret-ua/1.0").into_secret()).is_err()
+        );
         assert_eq!(prepared.metadata.ports.inputs, LlmInputs::ports());
         assert_eq!(prepared.metadata.ports.outputs, LlmOutputs::ports());
         config["api_key_env"] = "OTHER_KEY".into();

@@ -2,6 +2,7 @@ mod streaming;
 
 use crate::{LlmExecutionError, NormalizeResponseSnafu, ToolCallDelta, UsageMetadataSnafu};
 use bytes::Bytes;
+use reqwest::header::{HeaderValue, USER_AGENT};
 use rig_core::{
     completion::Usage,
     http_client::{
@@ -21,6 +22,7 @@ use std::{
 #[derive(Clone)]
 pub struct TerminalTransport {
     inner: ReqwestClient,
+    user_agent: HeaderValue,
     usage: Arc<Mutex<Option<Usage>>>,
     tool_arguments: Option<Arc<ToolArgumentDeltas>>,
 }
@@ -31,9 +33,14 @@ struct ToolArgumentDeltas {
 }
 
 impl TerminalTransport {
-    pub fn new(inner: ReqwestClient, streaming_tool_call: Option<&str>) -> Self {
+    pub fn new(
+        inner: ReqwestClient,
+        user_agent: HeaderValue,
+        streaming_tool_call: Option<&str>,
+    ) -> Self {
         Self {
             inner,
+            user_agent,
             usage: Arc::new(Mutex::new(None)),
             tool_arguments: streaming_tool_call.map(|call| {
                 Arc::new(ToolArgumentDeltas {
@@ -42,6 +49,13 @@ impl TerminalTransport {
                 })
             }),
         }
+    }
+
+    fn apply_user_agent<B>(&self, mut request: Request<B>) -> Request<B> {
+        request
+            .headers_mut()
+            .insert(USER_AGENT, self.user_agent.clone());
+        request
     }
 
     pub fn take_tool_arguments(&self) -> Vec<ToolCallDelta> {
@@ -106,6 +120,7 @@ impl HttpClientExt for TerminalTransport {
         request: Request<Bytes>,
     ) -> impl Future<Output = Result<Response<LazyBody>>> + WasmCompatSend + 'static {
         let inner = self.inner.clone();
+        let request = self.apply_user_agent(request);
         let usage = self.usage.clone();
         async move {
             let response = inner.send(request).await?;
@@ -130,6 +145,7 @@ impl HttpClientExt for TerminalTransport {
         &self,
         request: Request<MultipartForm>,
     ) -> impl Future<Output = Result<Response<LazyBody>>> + WasmCompatSend + 'static {
+        let request = self.apply_user_agent(request);
         self.inner.send_multipart(request)
     }
 
@@ -137,6 +153,7 @@ impl HttpClientExt for TerminalTransport {
         &self,
         request: Request<Bytes>,
     ) -> impl Future<Output = Result<StreamingResponse>> + WasmCompatSend {
+        let request = self.apply_user_agent(request);
         let response = self.inner.send_streaming(request);
         let usage = self.usage.clone();
         let tool_arguments = self.tool_arguments.clone();

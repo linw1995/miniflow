@@ -1440,3 +1440,37 @@ fn agent_timeout_ms_bounds_model_turns() {
     let (succeeded, _) = memory(configured_agent(calculator_tools()), generous);
     assert_success(&succeeded, "Delayed answer", 1);
 }
+
+#[test]
+fn agent_passes_user_agent_portal_to_turns_and_falls_back_to_default() {
+    let server = Server::start(vec![
+        Reply::text("Portal agent answer"),
+        Reply::text("Default agent answer"),
+    ]);
+    let definition = configured_agent(calculator_tools());
+
+    let (portal_out, _) = memory_with_portals(
+        definition.clone(),
+        inputs(&server),
+        [(
+            "user_agent".into(),
+            mf_runtime::ValueRef::from("agent-portal/2.5 (macos; aarch64)"),
+        )]
+        .into(),
+    );
+    assert_success(&portal_out, "Portal agent answer", 1);
+
+    let (default_out, _) = memory_with_portals(definition, inputs(&server), Default::default());
+    assert_success(&default_out, "Default agent answer", 1);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0].header("user-agent"),
+        Some("agent-portal/2.5 (macos; aarch64)")
+    );
+    assert_eq!(
+        requests[1].header("user-agent"),
+        Some(mfn_llm::default_user_agent().as_str())
+    );
+}
