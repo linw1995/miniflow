@@ -152,7 +152,7 @@ fn packaged_cli_acceptance() {
     assert!(!manifest.contains("\nlibc = "));
     for name in ["mf-runtime", "mf-telemetry"] {
         assert!(manifest.contains(&format!(
-            "{name} = {{ version = \"={}\", default-features = false }}",
+            "{name} = {{ version = \"^{}\", default-features = false }}",
             env!("CARGO_PKG_VERSION")
         )));
     }
@@ -167,7 +167,7 @@ fn packaged_cli_acceptance() {
     };
     assert!(!section("[dependencies]\n").contains("mf-compiler = "));
     assert!(section("[build-dependencies]\n").contains(&format!(
-        "mf-compiler = {{ version = \"={}\", default-features = false, features = [\"codegen\"] }}",
+        "mf-compiler = {{ version = \"^{}\", default-features = false, features = [\"codegen\"] }}",
         env!("CARGO_PKG_VERSION")
     )));
     assert!(manifest.contains("default = [\"telemetry\"]"));

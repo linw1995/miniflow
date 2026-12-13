@@ -495,7 +495,7 @@ fn project_manifest(
         let source = match support {
             SupportPackages::Registry => format!(
                 "version = {}",
-                quoted(&format!("={}", env!("CARGO_PKG_VERSION")))
+                quoted(&format!("^{}", env!("CARGO_PKG_VERSION")))
             ),
             SupportPackages::Local { crates_dir } => format!(
                 "path = {}",
@@ -664,5 +664,187 @@ mod tests {
         assert!(!main.contains("parameter_types"));
         assert!(!main.contains("contracts"));
         assert!(!main.contains(".bundle"));
+    }
+
+    fn write_stub_crate(vendor: &Path, name: &str, version: &str, extra_manifest: &str) {
+        let dir = vendor.join(format!("{name}-{version}"));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/lib.rs"), "").unwrap();
+        fs::write(dir.join(".cargo-checksum.json"), r#"{"files":{}}"#).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"2024\"\n{extra_manifest}"
+            ),
+        )
+        .unwrap();
+    }
+
+    fn next_compatible_and_breaking_versions(version: &str) -> (String, String) {
+        let core = version
+            .split(['-', '+'])
+            .next()
+            .expect("semantic version core");
+        let mut parts = core
+            .split('.')
+            .map(|part| part.parse::<u64>().expect("numeric version component"));
+        let major = parts.next().expect("major version");
+        let minor = parts.next().expect("minor version");
+        let patch = parts.next().expect("patch version");
+        let next_compatible = if major == 0 && minor == 0 {
+            version.to_owned()
+        } else {
+            format!("{major}.{minor}.{}", patch + 1)
+        };
+        let next_breaking = if major == 0 {
+            format!("0.{}.0", minor + 1)
+        } else {
+            format!("{}.0.0", major + 1)
+        };
+        (next_compatible, next_breaking)
+    }
+
+    #[test]
+    fn registry_support_packages_allow_semver_compatible_upgrades_without_crossing_breaking_bounds()
+    {
+        let current = env!("CARGO_PKG_VERSION");
+        let (compatible, breaking) = next_compatible_and_breaking_versions(current);
+        let root = tempfile::tempdir().unwrap();
+        let vendor = root.path().join("vendor");
+        write_stub_crate(&vendor, "serde_json", "1.0.151", "");
+        write_stub_crate(&vendor, "snafu", "0.9.2", "");
+        for version in [current, compatible.as_str(), breaking.as_str()] {
+            write_stub_crate(&vendor, "mf-telemetry", version, "[features]\notlp = []\n");
+            write_stub_crate(
+                &vendor,
+                "mf-runtime",
+                version,
+                &format!("[dependencies]\nmf-telemetry = \"^{version}\"\n"),
+            );
+            write_stub_crate(
+                &vendor,
+                "mf-compiler",
+                version,
+                &format!(
+                    "[features]\ncodegen = []\n[dependencies]\nmf-runtime = \"^{version}\"\nmf-telemetry = \"^{version}\"\n"
+                ),
+            );
+        }
+        write_stub_crate(
+            &vendor,
+            "stub-node",
+            &compatible,
+            &format!(
+                "[dependencies]\nmf-compiler = \"^{compatible}\"\nmf-runtime = \"^{compatible}\"\n"
+            ),
+        );
+        write_stub_crate(
+            &vendor,
+            "stub-node-breaking",
+            &breaking,
+            &format!(
+                "[dependencies]\nmf-compiler = \"^{breaking}\"\nmf-runtime = \"^{breaking}\"\n"
+            ),
+        );
+        let config = root.path().join("source.toml");
+        fs::write(
+            &config,
+            format!(
+                "[source.crates-io]\nreplace-with = \"stub\"\n[source.stub]\ndirectory = {}\n",
+                quoted(vendor.to_str().unwrap())
+            ),
+        )
+        .unwrap();
+
+        let compatible_definition = crate::WorkflowDefinition::from_json(&format!(
+            r#"{{"version":"2026-10-28","dependencies":{{"node":{{"package":"stub-node","version":"^{compatible}"}}}},"nodes":[]}}"#
+        ))
+        .unwrap();
+        let compatible_plan = crate::plan_definition(&compatible_definition).unwrap();
+
+        for (name, use_probe) in [("runner", false), ("probe", true)] {
+            let project = root.path().join(name);
+            if use_probe {
+                write_resolution_project(
+                    &project,
+                    &compatible_definition,
+                    &SupportPackages::Registry,
+                    &RunnerOptions::default(),
+                )
+                .unwrap();
+            } else {
+                write_dependency_project(&project, &compatible_plan, &SupportPackages::Registry)
+                    .unwrap();
+            }
+            let manifest: toml::Value =
+                toml::from_str(&fs::read_to_string(project.join("Cargo.toml")).unwrap()).unwrap();
+            let expected_req = format!("^{current}");
+            assert_eq!(
+                manifest["dependencies"]["mf-runtime"]["version"].as_str(),
+                Some(expected_req.as_str())
+            );
+            assert_eq!(
+                manifest["dependencies"]["mf-telemetry"]["version"].as_str(),
+                Some(expected_req.as_str())
+            );
+            assert_eq!(
+                manifest["build-dependencies"]["mf-compiler"]["version"].as_str(),
+                Some(expected_req.as_str())
+            );
+            assert_eq!(
+                manifest["dependencies"]
+                    .get("mf-compiler")
+                    .and_then(|dep| dep["version"].as_str()),
+                use_probe.then_some(expected_req.as_str())
+            );
+
+            let output = crate::cargo_command(&project)
+                .args(["metadata", "--offline", "--format-version", "1", "--config"])
+                .arg(&config)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{name} metadata failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            crate::validate_runtime_identity(&metadata).unwrap();
+            for package in ["mf-compiler", "mf-runtime", "mf-telemetry"] {
+                let versions: Vec<_> = metadata["packages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|entry| entry["name"] == package)
+                    .map(|entry| entry["version"].as_str().unwrap())
+                    .collect();
+                assert_eq!(versions, vec![compatible.as_str()], "{name} {package}");
+            }
+        }
+
+        let breaking_definition = crate::WorkflowDefinition::from_json(&format!(
+            r#"{{"version":"2026-10-28","dependencies":{{"node":{{"package":"stub-node-breaking","version":"^{breaking}"}}}},"nodes":[]}}"#
+        ))
+        .unwrap();
+        let breaking_project = root.path().join("breaking");
+        write_resolution_project(
+            &breaking_project,
+            &breaking_definition,
+            &SupportPackages::Registry,
+            &RunnerOptions::default(),
+        )
+        .unwrap();
+        let output = crate::cargo_command(&breaking_project)
+            .args(["metadata", "--offline", "--format-version", "1", "--config"])
+            .arg(&config)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "breaking metadata failed unexpectedly: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(crate::validate_runtime_identity(&metadata).is_err());
     }
 }
