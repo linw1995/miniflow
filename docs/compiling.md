@@ -9,7 +9,7 @@ To include validated workflows in an existing Rust application or library, see
 nix build .#miniflow
 ```
 
-The executable is available at `./result/bin/mf`. Distributed CLI builds resolve exact-version `mf-runtime`, `mf-compiler`, and `mf-telemetry` packages from crates.io. These packages must be available before distributing the corresponding CLI release. No source-checkout discovery is performed.
+The executable is available at `./result/bin/mf`. Distributed CLI builds resolve SemVer-compatible (`^<cli-version>`) `mf-runtime`, `mf-compiler`, and `mf-telemetry` packages from crates.io. Matching support packages must be available before distributing the corresponding CLI release. No source-checkout discovery is performed.
 
 ## Compile and run
 
