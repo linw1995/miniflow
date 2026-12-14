@@ -516,7 +516,7 @@ fn generated_loop_matches_in_memory_without_build_inputs() {
         json!({})
     );
 
-    let mut value = budget_definition();
+    let mut value = large_nested_definition();
     value["dependencies"] = json!({
         "core": {"package": "mfn-core", "path": common::crates_dir().join("builtin-nodes/core")},
         "code": {"package": "mfn-code", "path": common::crates_dir().join("builtin-nodes/code")}
@@ -533,8 +533,15 @@ fn generated_loop_matches_in_memory_without_build_inputs() {
     })
     .unwrap();
     let result = Command::new(&executable).output().unwrap();
-    assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("budget"));
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result.stdout).unwrap(),
+        json!({"count": 0})
+    );
 }
 
 fn assert_invalid_loop_edits_preserve_installed_binary_and_lock(
@@ -1023,7 +1030,7 @@ fn invalid_body_update_retains_typed_sources_and_marks_the_pass_failed() {
 }
 
 #[test]
-fn condition_only_loop_has_no_implicit_maximum_but_still_shares_the_step_budget() {
+fn condition_only_loop_has_no_implicit_maximum_or_step_limit() {
     let mut value = definition();
     let config = &mut value["nodes"][1]["config"];
     config.as_object_mut().unwrap().remove("max_iterations");
@@ -1034,9 +1041,14 @@ fn condition_only_loop_has_no_implicit_maximum_but_still_shares_the_step_budget(
         json!({"count": target})
     );
 
-    value["nodes"][1]["config"]["until"]["value"] = json!(mf_runtime::MAX_SCHEDULED_STEPS);
-    let error = run_in_memory(value).unwrap_err();
-    assert!(error.contains("scheduled-step budget"), "{error}");
+    // Each pass executes 2 body nodes (`increment` and `assign`), so 5,005 passes
+    // exceed the former 10,000 scheduled-step limit.
+    let large_target = 5_005;
+    value["nodes"][1]["config"]["until"]["value"] = json!(large_target);
+    assert_eq!(
+        run_in_memory(value).unwrap(),
+        json!({"count": large_target})
+    );
 }
 
 #[test]
@@ -1222,7 +1234,7 @@ fn nested_definition() -> Value {
 }
 
 #[test]
-fn nested_loops_restore_parent_state_and_share_step_budget() {
+fn nested_loops_restore_parent_state_and_exceed_former_step_limit() {
     assert_eq!(
         run_in_memory(nested_definition()).unwrap(),
         json!({"count": 2})
@@ -1232,21 +1244,20 @@ fn nested_loops_restore_parent_state_and_share_step_budget() {
     assert_eq!(description.loop_bodies.len(), 2);
     assert_eq!(description.loop_bodies[0].path, ["repeat"]);
     assert_eq!(description.loop_bodies[1].path, ["repeat", "inner"]);
-    let error = run_in_memory(budget_definition()).unwrap_err();
-    assert!(
-        error.contains("budget") && error.contains("inner"),
-        "{error}"
+    assert_eq!(
+        run_in_memory(large_nested_definition()).unwrap(),
+        json!({"count": 0})
     );
 }
 
-fn budget_definition() -> Value {
+fn large_nested_definition() -> Value {
     let mut value = nested_definition();
     let inner = &mut value["nodes"][1]["config"]["body"]["nodes"][0]["config"];
-    inner["max_iterations"] = json!(1000);
+    inner["max_iterations"] = json!(100);
     inner["body"] = json!({"version":"2026-09-29", "dependencies":{},
         "nodes": [{"id": "tick", "kind": "builtin.constant", "config": {"value": true}}]
     });
-    value["nodes"][1]["config"]["max_iterations"] = json!(1000);
+    value["nodes"][1]["config"]["max_iterations"] = json!(110);
     value
 }
 

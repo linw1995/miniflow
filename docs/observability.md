@@ -241,8 +241,8 @@ unknown timing rather than fallback receiver-time measurements. Diagnostic log r
 Reserve sequences before serialization/enqueueing through `mf-telemetry::transport::EventSequence`.
 A dropped record consumes its sequence. The final reservation closes the sequence permanently, and
 retransmitting a record preserves its identity. The signed 64-bit sequence space is independent of
-node counts, scheduled-step budgets, and Loop sizes. Exhaustion never wraps or fabricates a terminal
-boundary. Execution budgets remain runtime policy.
+node counts and Loop sizes. Exhaustion never wraps or fabricates a terminal
+boundary.
 
 `mf-telemetry::transport::DeliveryTracker` owns delivery evidence for both finite and streaming
 lifecycle transports. It uses the reserved sequence, a payload witness, and the terminal marker to
@@ -850,7 +850,7 @@ selects the protocol and reducer from the description and rejects incompatible l
 require recompilation for TUI use.
 
 A streaming instance has one workflow/run identity and a checked, monotonically increasing lifecycle
-sequence independent of runtime execution budgets. The producer retains counters and shared graph
+sequence independent of workflow structure. The producer retains counters and shared graph
 metadata, while export buffering remains bounded; it does not retain prior message histories. A sequence
 is reserved before encoding or export, so failed delivery leaves a gap. A terminal event records its own
 final sequence. Counter exhaustion stops trustworthy lifecycle emission without wrapping identifiers or

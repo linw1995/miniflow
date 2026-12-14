@@ -177,9 +177,9 @@ final sequence equals its own sequence, with workflow outcome, available duratio
 context. The existing protocol version SHALL retain its visited execution prefix. The Loop-capable
 version SHALL report actual visited-step count and the active-frame prefix on failure. Each Loop
 pass SHALL have started and finished boundaries, with the finished boundary recording that pass's
-visited prefix. No lifecycle record SHALL follow the workflow terminal record. The Loop-capable
-event bound SHALL derive from the finite per-run step budget rather than the number of static node
-definitions. Consumers MUST NOT require a complete per-node snapshot or retransmission to observe a
+visited prefix. No lifecycle record SHALL follow the workflow terminal record. Lifecycle sequence
+counters SHALL use checked signed 64-bit arithmetic rather than deriving a bound from static node
+definitions or a fixed scheduled-step budget. Consumers MUST NOT require a complete per-node snapshot or retransmission to observe a
 run. Telemetry loss MUST NOT trigger node re-execution or change workflow results.
 
 A consumer SHALL expose visible sequence gaps, known local lifecycle drops, and missing terminal
@@ -191,7 +191,7 @@ suffix without later evidence is not required. Future Loop passes that never sta
 classified as skipped invocations. Missing outcomes inside a visited pass SHALL remain unknown even
 when a later pass or the workflow succeeds.
 
-Streaming protocol validation SHALL use checked sequence counters and bounded retained detail instead of deriving a total event bound from static node count or the single-run step budget. The terminal record SHALL report final sequence and aggregate execution counts without an unbounded invocation list. Detail eviction MUST be distinguishable from lifecycle transport loss, and no streaming lifecycle event may follow the terminal record.
+Streaming protocol validation SHALL use checked sequence counters and bounded retained detail instead of deriving a total event bound from static node count. The terminal record SHALL report final sequence and aggregate execution counts without an unbounded invocation list. Detail eviction MUST be distinguishable from lifecycle transport loss, and no streaming lifecycle event may follow the terminal record.
 
 #### Scenario: Detect an interior loss
 

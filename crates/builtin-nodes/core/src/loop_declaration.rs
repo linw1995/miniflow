@@ -1025,7 +1025,12 @@ impl SubgraphNode for LoopNode {
                     index,
                 })?;
             variables = updated;
-            pass_count += 1;
+            pass_count = pass_count
+                .checked_add(1)
+                .filter(|&count| i64::try_from(count).is_ok())
+                .ok_or_else(|| {
+                    structural_error("Loop pass count exceeds the signed 64-bit range")
+                })?;
             if exited {
                 break LoopStopReason::Exit;
             }
@@ -1049,7 +1054,10 @@ impl SubgraphNode for LoopNode {
         Ok(NodeResult {
             outputs,
             loop_summary: Some(LoopSummary {
-                pass_count: Count::try_from(pass_count as i64).expect("Loop pass count is bounded"),
+                pass_count: Count::try_from(
+                    i64::try_from(pass_count).expect("Loop pass count fits in signed 64-bit range"),
+                )
+                .expect("Loop pass count is nonnegative"),
                 reason,
             }),
             ..NodeResult::default()

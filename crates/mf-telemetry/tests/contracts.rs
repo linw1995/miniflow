@@ -144,15 +144,14 @@ fn loop_pass_wire_records_use_the_current_schema_and_reject_retired_formats() {
 }
 
 #[test]
-fn condition_only_loop_observations_are_bounded_by_scheduled_work() {
+fn condition_and_exit_loop_observations_allow_unbounded_pass_counts() {
     use mf_telemetry::event::{LoopStopReason, LoopSummary, validate_path};
-    let budget = mf_telemetry::MAX_SCHEDULED_STEPS as i64;
-    for (passes, accepted) in [(budget, true), (budget + 1, false)] {
+    for passes in [10_000, 10_001, i64::MAX] {
         let path = [LoopPathEntry::Loop {
             loop_id: "repeat".into(),
             index: Count::try_from(passes - 1).unwrap(),
         }];
-        assert_eq!(validate_path(&path).is_ok(), accepted);
+        assert!(validate_path(&path).is_ok());
         for reason in [LoopStopReason::Condition, LoopStopReason::Exit] {
             let mut event = record("success").decode().unwrap().event;
             let Event::NodeFinished { loop_summary, .. } = &mut event else {
@@ -162,7 +161,7 @@ fn condition_only_loop_observations_are_bounded_by_scheduled_work() {
                 pass_count: Count::try_from(passes).unwrap(),
                 reason,
             });
-            assert_eq!(event.validate().is_ok(), accepted);
+            assert!(event.validate().is_ok());
         }
     }
 }

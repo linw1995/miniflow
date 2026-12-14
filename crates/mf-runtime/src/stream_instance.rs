@@ -438,7 +438,6 @@ struct Shared {
     snapshots: Option<crate::SnapshotRecorder>,
     cancellation: crate::StreamCancellation,
     invocation: Mutex<ExecutionContext>,
-    inherit_budget: bool,
     workers: crate::RuntimeWorkerHandle,
     max_parallel_domains: usize,
 }
@@ -806,7 +805,7 @@ impl PreparedStream {
         context.set_portals(std::mem::take(&mut options.portals));
         context.set_cancellation(options.cancellation.clone());
         context.configure_worker_limit(runtime_options.max_parallel_domains);
-        let result = self.start_inner(options, runtime_options, context, false);
+        let result = self.start_inner(options, runtime_options, context);
         if let (Err(error), Some(observation)) = (&result, observation) {
             observation.finish(
                 StreamCounts::default(),
@@ -821,7 +820,7 @@ impl PreparedStream {
     }
 
     /// Starts a nested stream with the caller-owned invocation environment.
-    /// Scope, step budget, snapshots and future resources are retained. Cancellation
+    /// Scope, snapshots and future resources are retained. Cancellation
     /// uses an invocation-local child token: the caller can cancel this stream, but
     /// ordinary stream failures and explicit child cancellation do not cancel callers.
     pub fn start_in_context(
@@ -837,7 +836,7 @@ impl PreparedStream {
         let runtime_options = crate::RuntimeOptions {
             max_parallel_domains: context.worker_limit(),
         };
-        self.start_inner(options, runtime_options, context, true)
+        self.start_inner(options, runtime_options, context)
     }
 
     fn start_inner(
@@ -845,7 +844,6 @@ impl PreparedStream {
         options: StreamOptions,
         runtime_options: crate::RuntimeOptions,
         mut context: ExecutionContext,
-        inherit_budget: bool,
     ) -> Result<StreamInstance, StreamError> {
         let (prepared, operator_states) = self.into_parts();
         let domain_limit = prepared
@@ -956,7 +954,6 @@ impl PreparedStream {
             snapshots: options.snapshots,
             cancellation,
             invocation: Mutex::new(invocation),
-            inherit_budget,
             workers: workers.clone(),
             max_parallel_domains: worker_limit.get(),
         });
@@ -1376,7 +1373,7 @@ fn tick<'a>(
         .context(WorkflowSnafu {
             message: queued.message,
         })?;
-        context.inherit_invocation(&shared.invocation.lock().unwrap(), shared.inherit_budget);
+        context.inherit_invocation(&shared.invocation.lock().unwrap());
         if let Some(observation) = &shared.observation {
             context.set_frame_observation(observation.frame(stream_message(queued.message)));
         }

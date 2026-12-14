@@ -714,46 +714,38 @@ fn step_observations_enter_captured_contexts_and_restore_the_receiver_context() 
 }
 
 #[test]
-fn top_level_messages_keep_fresh_budgets_while_nested_messages_share_the_caller_budget() {
-    let exhaust_startup: Check = Arc::new(|context| {
+fn top_level_and_nested_messages_are_not_limited_by_scheduled_step_count() {
+    let run_many_steps: Check = Arc::new(|context| {
         if context.current_node().is_none() {
             let node = FlowNode {
-                definition_id: "budget-probe".into(),
+                definition_id: "step-probe".into(),
                 node: (),
                 metadata: Default::default(),
                 output_keys: Default::default(),
             };
-            let mut budget = context.fork_domain_with_observation(None);
-            // The startup Event already consumed one step. Charge the rest
-            // without running thousands of unnecessary business task frames.
-            for _ in 1..mf_runtime::MAX_SCHEDULED_STEPS {
-                budget
+            let mut probe = context.fork_domain_with_observation(None);
+            for _ in 0..10_005 {
+                probe
                     .resolve_event_inputs(&node, |_, _| Ok(Default::default()))
                     .unwrap();
             }
         }
     });
-    let top_level = prepare_event(exhaust_startup.clone()).start().unwrap();
-    let mut values = Vec::new();
-    while let Some(output) = top_level.recv().unwrap() {
-        if output.message.domain == 1 {
-            values.push(output.outputs["value"].as_i64().unwrap());
+    for instance in [
+        prepare_event(run_many_steps.clone()).start().unwrap(),
+        prepare_event(run_many_steps)
+            .start_in_context(ExecutionContext::default())
+            .unwrap(),
+    ] {
+        let mut values = Vec::new();
+        while let Some(output) = instance.recv().unwrap() {
+            if output.message.domain == 1 {
+                values.push(output.outputs["value"].as_i64().unwrap());
+            }
         }
+        assert_eq!(values, [1, 2]);
+        instance.join().unwrap();
     }
-    assert_eq!(values, [1, 2]);
-    top_level.join().unwrap();
-
-    let nested = prepare_event(exhaust_startup)
-        .start_in_context(ExecutionContext::default())
-        .unwrap();
-    while matches!(nested.recv(), Ok(Some(_))) {}
-    assert!(
-        nested
-            .join()
-            .unwrap_err()
-            .to_string()
-            .contains("scheduled-step budget")
-    );
 }
 
 #[test]
