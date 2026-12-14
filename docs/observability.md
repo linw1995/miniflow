@@ -55,7 +55,12 @@ See `crates/mf-compiler/examples/observe.rs` for provider ownership and cleanup.
 
 ### Spans, events, and failure boundaries
 
-A workflow span covers its run scope. Each reached top-level node gets a child span under that workflow, including dependency failures and conditional skips. Each Loop pass has an `mf.loop.pass` span under its Loop-node span; body-node spans are children of the pass. Nested Loop passes repeat this hierarchy. `mf.node.started` is emitted immediately before invoking the implementation;
+A workflow span covers its run scope. Each reached node gets a unified `mf.node` span under its active
+parent span (`mf.workflow`, `mf.loop.pass`, `mf.iteration.item`, or `mf.call`), including dependency
+failures and conditional skips. Each Loop pass has an `mf.loop.pass` span under its Loop-node span; each
+Iteration item has an `mf.iteration.item` span under its Iteration-node span; each Flow or Router call has
+an `mf.call` span under its caller-node span. Nested containers repeat this parent-span chain.
+`mf.node.started` is emitted immediately before invoking the implementation;
 node success is emitted only after output validation/publication. Construction failure can emit a failed node record
 without a start. Skips have an explicit skipped outcome and do not set error status. Root output-selection failure
 leaves successful node outcomes intact.
@@ -282,12 +287,14 @@ Pass and workflow boundaries preserve their declared outcomes. A known missing b
 unknown after later passes complete; its delayed record can close a transport gap. Loop summaries
 retain the actual pass count and stop reason for display, independently of delivery verification.
 
-Each entered pass creates an `mf.loop.pass` span under the corresponding `mf.node` Loop invocation. Its
-`mf.loop.id`, `mf.loop.index`, and JSON `mf.loop.path` attributes identify the pass; `mf.loop.outcome` records
-`completed`, `exit`, or `failed` at the end. A failed pass sets an error span status. The start and finish
-LogRecords carry the pass span's native context, while body-node spans and their captured input/output snapshots
-inherit its context. Nested Loops and Calls therefore preserve their parentage without placing variable values or
-node configuration in span attributes. Sampling or export can omit spans without suppressing lifecycle LogRecords.
+Each entered pass creates an `mf.loop.pass` span under the corresponding `mf.node` Loop invocation (both
+at top level and inside Iteration items). Its local `mf.loop.id` and `mf.loop.index` attributes identify
+the pass without duplicating ancestor call paths; `mf.loop.outcome` records `completed`, `exit`, or
+`failed` at the end. A failed pass sets an error span status. The start and finish LogRecords carry the
+pass span's native context, while body-node spans and their captured input/output snapshots inherit its
+context. Nested Loops, Iterations, and Calls (`mf.call`) therefore preserve their ancestry strictly through
+the parent span chain without placing variable values or node configuration in span attributes. Sampling or
+export can omit spans without suppressing lifecycle LogRecords.
 
 ## Iteration observation
 
@@ -299,8 +306,8 @@ sequence or appear as duplicate node outcomes in the terminal UI.
 
 Each started item emits `mf.iteration.item.started` and `mf.iteration.item.finished` logs and an `mf.iteration.item`
 span. Each reached user-defined body node emits `mf.iteration.node.started` and
-`mf.iteration.node.finished` logs, or `mf.iteration.node.skipped` when a dependency is skipped, with an
-`mf.iteration.node` span. Dependency failures can finish a node without a start record. All detail logs carry
+`mf.iteration.node.finished` logs, or `mf.iteration.node.skipped` when a dependency is skipped, with a unified
+`mf.node` span parented to the active `mf.iteration.item`, `mf.loop.pass`, or `mf.call` span. Dependency failures can finish a node without a start record. All detail logs carry
 `mf.workflow.id`, `mf.run.id`, `mf.iteration.id`, and zero-based `mf.iteration.index`; body-node records also carry
 `mf.node.id` and `mf.node.kind`. Terminal records include an outcome, duration when available, and failure context.
 They exclude item and result values. Plugin-provided failure messages can contain data supplied by that plugin.

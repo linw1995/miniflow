@@ -472,7 +472,7 @@ fn parallel_iteration_reports_correlated_item_and_body_node_activity() {
                     == node_record.trace_context.as_ref().unwrap().span_id
             })
             .unwrap();
-        assert_eq!(node_span.name, "mf.iteration.node");
+        assert_eq!(node_span.name, "mf.node");
         assert_eq!(node_span.parent_span_id, item_span.span_context.span_id());
     }
 
@@ -659,7 +659,7 @@ fn main() {
     let spans = harness.spans.get_finished_spans().unwrap();
     let outer = spans.iter().find(|span| span.name == "mf.node" && span.attributes.iter().any(|attribute| attribute.key.as_str() == "mf.node.id" && attribute.value.as_str() == "iteration")).unwrap();
     let items: Vec<_> = spans.iter().filter(|span| span.name == "mf.iteration.item").collect();
-    let nodes: Vec<_> = spans.iter().filter(|span| span.name == "mf.iteration.node").collect();
+    let nodes: Vec<_> = spans.iter().filter(|span| span.name == "mf.node" && items.iter().any(|item| span.parent_span_id == item.span_context.span_id())).collect();
     let correlated = items.iter().all(|span| span.parent_span_id == outer.span_context.span_id())
         && nodes.iter().all(|span| items.iter().any(|item| span.parent_span_id == item.span_context.span_id()))
         && nodes.iter().all(|span| span.span_context.trace_id() == outer.span_context.trace_id());
@@ -908,10 +908,9 @@ fn loop_and_iteration_share_a_workflow_in_memory_and_generated_runners() {
             })
             .collect();
         assert_eq!(items.len(), 3);
-        assert!(items.iter().all(
-            |item| spans.iter().any(|span| span.name == "mf.iteration.node"
-                && span.parent_span_id == item.span_context.span_id())
-        ));
+        assert!(items.iter().all(|item| spans.iter().any(
+            |span| span.name == "mf.node" && span.parent_span_id == item.span_context.span_id()
+        )));
     }
 
     let records = harness.records();

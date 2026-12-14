@@ -98,9 +98,13 @@ impl<'a> SubgraphStream<'a> {
                 sender,
                 cancellation: self.cancellation.clone(),
             };
+            let parent_context = opentelemetry::Context::current();
             let worker = std::thread::Builder::new()
                 .name(format!("subgraph-stream-{}", self.id))
-                .spawn_scoped(scope, || run(sender))
+                .spawn_scoped(scope, move || {
+                    let _guard = parent_context.attach();
+                    run(sender)
+                })
                 .context(CoordinatorSnafu)
                 .boxed()?;
             for emission in receiver {

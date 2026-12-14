@@ -290,9 +290,12 @@ impl WorkerHandle<WorkerJob> {
             return Vec::new();
         }
         let (sender, receiver) = mpsc::channel();
+        let parent_context = opentelemetry::Context::current();
         for (index, task) in tasks.into_iter().enumerate() {
             let sender = sender.clone();
+            let parent_context = parent_context.clone();
             let job = WorkerJob::new(move || {
+                let _guard = parent_context.attach();
                 let result = catch_unwind(AssertUnwindSafe(task));
                 let _ = sender.send((index, result));
             });
@@ -344,11 +347,13 @@ impl WorkerHandle<WorkerJob> {
             return;
         }
         let (sender, receiver) = mpsc::channel();
+        let parent_context = opentelemetry::Context::current();
         let mut slots = Vec::with_capacity(worker_count.saturating_sub(1));
         for _ in 1..worker_count {
             let slot = Arc::new(Mutex::new(Some(make_worker())));
             let worker_slot = Arc::clone(&slot);
             let sender = sender.clone();
+            let parent_context = parent_context.clone();
             let job = WorkerJob::new(move || {
                 let Some(task) = worker_slot
                     .lock()
@@ -357,6 +362,7 @@ impl WorkerHandle<WorkerJob> {
                 else {
                     return;
                 };
+                let _guard = parent_context.attach();
                 let result = catch_unwind(AssertUnwindSafe(task));
                 let _ = sender.send(result);
             });

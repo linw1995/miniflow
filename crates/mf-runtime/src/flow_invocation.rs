@@ -149,12 +149,21 @@ impl FlowInvocation {
                 &shared,
             )))));
         let worker_shared = shared.clone();
+        let parent_context = opentelemetry::Context::current();
         let worker = std::thread::Builder::new()
             .name("flow-invocation".into())
             .spawn(move || {
+                use opentelemetry::trace::TraceContextExt;
                 let _workers = context.worker_scope();
                 let observation = context.observation().cloned();
-                let _span = observation.as_ref().map(crate::RunObservation::enter);
+                let _parent = parent_context
+                    .span()
+                    .span_context()
+                    .is_valid()
+                    .then(|| parent_context.clone().attach());
+                let _span = (_parent.is_none())
+                    .then(|| observation.as_ref().map(crate::RunObservation::enter))
+                    .flatten();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     workflow_result(context.cancellation().failure().map_or(Ok(()), Err))?;
                     let outputs = body(&mut context, &mut InvocationSink(worker_shared.clone()))?;
