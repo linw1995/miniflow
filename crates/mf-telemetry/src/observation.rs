@@ -1281,8 +1281,8 @@ impl BodyObservation {
             call_id: id.to_owned(),
             definition: origin.clone(),
         };
-        let path =
-            description.scope_definition_path_from(&self.path, std::slice::from_ref(&entry))?;
+        let path = description
+            .iteration_scope_definition_path_from(&self.path, std::slice::from_ref(&entry))?;
         let mut body_scope = self.body_scope.clone();
         body_scope.push(entry);
         crate::event::validate_path(&body_scope)?;
@@ -1341,12 +1341,11 @@ impl BodyObservation {
             return None;
         }
         let description = self.scope.description.as_ref()?;
-        let owners = if self.path.is_empty() {
-            &description.nodes
-        } else {
-            &description.body(&self.path)?.nodes
-        };
-        owners.iter().find(|node| node.id == id)?;
+        description
+            .body(&self.path)?
+            .nodes
+            .iter()
+            .find(|node| node.id == id)?;
         let mut body_path = self.path.clone();
         body_path.push(scope_key.to_owned());
         IterationObservation::new(

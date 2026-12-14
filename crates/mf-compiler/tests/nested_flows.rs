@@ -194,11 +194,101 @@ fn iteration_calls_can_contain_loop_containers_in_either_preparation_path() {
         let definition = iteration_call_graph(&body, mode);
         mf_compiler::plan_definition(&definition).unwrap();
         let compiled = compile_definition(&definition, &registry).unwrap();
-        let outputs = mf_compiler::instantiate_compiled(&compiled, &registry)
-            .unwrap()
-            .execute()
+        let harness = capture::Harness::new(true);
+        let observation = compiled
+            .start_observation(&harness.observer(), Default::default())
             .unwrap();
+        let outputs =
+            mf_compiler::execute_compiled(&compiled, &registry, Some(observation)).unwrap();
         assert_eq!(outputs["results"], json!(["first", "second"]));
+        let records = harness.records();
+        let noop_records: Vec<_> = records
+            .iter()
+            .filter(|record| {
+                record.event_name == "mf.iteration.node.started"
+                    && record.attributes.get("mf.node.id") == Some(&json!("noop"))
+            })
+            .collect();
+        assert_eq!(noop_records.len(), 2);
+        for record in noop_records {
+            let detail = mf_telemetry::iteration::IterationDetailContext::from_json(
+                record.attributes[mf_telemetry::iteration::DETAIL_CONTEXT_ATTRIBUTE]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(
+                detail
+                    .body_scope
+                    .iter()
+                    .any(|entry| matches!(entry, mf_telemetry::event::LoopPathEntry::Loop { loop_id, .. } if loop_id == "repeat"))
+            );
+        }
+    }
+}
+
+#[test]
+fn observed_nested_iteration_emits_child_iteration_context_with_parent_path() {
+    let definition: WorkflowDefinition = serde_json::from_value(json!({
+        "version":"2026-10-28", "dependencies":{},
+        "nodes":[
+            {"id":"rows","kind":"builtin.constant","config":{"value":[["a","b"],["c"]]}},
+            {"id":"outer","kind":"builtin.iteration","config":{
+                "mode":"parallel",
+                "body":{
+                    "version":"2026-10-28", "dependencies":{},
+                    "nodes":[
+                        {"id":"inner","kind":"builtin.iteration","config":{
+                            "mode":"parallel",
+                            "body":{
+                                "version":"2026-10-28", "dependencies":{},
+                                "nodes":[
+                                    {"id":"echo","kind":"builtin.identity","config":{},"inputs":{"input":{"$ref":"%iteration.item"}}}
+                                ],
+                                "outputs":[{"name":"result","node":"echo","port":"value"}]
+                            }
+                        },"inputs":{"items":{"$ref":"%iteration.item"}}}
+                    ],
+                    "outputs":[{"name":"result","node":"inner","port":"results"}]
+                }
+            },"inputs":{"items":{"$ref":"rows.value"}}}
+        ],
+        "outputs":[{"name":"results","node":"outer","port":"results"}]
+    }))
+    .unwrap();
+    let registry = NodeRegistry::from_inventory().unwrap();
+    let compiled = compile_definition(&definition, &registry).unwrap();
+    let description = mf_compiler::describe_compiled(&compiled).unwrap();
+    let harness = capture::Harness::new(true);
+    let observation = compiled
+        .start_observation(&harness.observer(), Default::default())
+        .unwrap();
+    let outputs = mf_compiler::execute_compiled(&compiled, &registry, Some(observation)).unwrap();
+    assert_eq!(outputs["results"], json!([["a", "b"], ["c"]]));
+    let echo_records: Vec<_> = harness
+        .records()
+        .into_iter()
+        .filter(|record| {
+            record.event_name == "mf.iteration.node.started"
+                && record.attributes.get("mf.node.id") == Some(&json!("echo"))
+        })
+        .collect();
+    assert_eq!(echo_records.len(), 3);
+    for record in echo_records {
+        let context = mf_telemetry::iteration::IterationContext::from_json(
+            record.attributes[mf_telemetry::iteration::CONTEXT_ATTRIBUTE]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(context.iteration_path, ["outer", "inner"]);
+        assert_eq!(context.parent_path.len(), 1);
+        assert_eq!(
+            description
+                .iteration_scope_definition_path(&context.parent_path)
+                .unwrap(),
+            ["outer"]
+        );
     }
 }
 

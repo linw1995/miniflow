@@ -146,7 +146,7 @@ impl IterationState {
             }
         );
         let parent_definition = description
-            .scope_definition_path(&context.parent_path)
+            .iteration_scope_definition_path(&context.parent_path)
             .context(IterationSnafu)?;
         let (owner, parent) = context
             .iteration_path
@@ -202,7 +202,7 @@ impl IterationState {
                         message: "iteration body is outside its owner",
                     })?;
             let definition = description
-                .scope_definition_path_from(&context.iteration_path, &relative_scope)
+                .iteration_scope_definition_path_from(&context.iteration_path, &relative_scope)
                 .context(IterationSnafu)?;
             ensure!(
                 definition == context.body_path,

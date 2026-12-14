@@ -258,6 +258,34 @@ impl WorkflowDescription {
         definition: &[String],
         path: &[crate::event::ScopePathEntry],
     ) -> Result<Vec<String>, ContractError> {
+        self.resolve_scope_definition_path(definition, path, false)
+    }
+
+    /// Resolves runtime ancestry for iteration detail records, where enclosing frames may
+    /// include immutable iteration scopes in addition to stateful loops and callable flows.
+    pub fn iteration_scope_definition_path(
+        &self,
+        path: &[crate::event::ScopePathEntry],
+    ) -> Result<Vec<String>, ContractError> {
+        self.iteration_scope_definition_path_from(&[], path)
+    }
+
+    /// Resolves nested scopes relative to an iteration body definition, allowing both
+    /// stateful loops and immutable iteration frames along the path.
+    pub fn iteration_scope_definition_path_from(
+        &self,
+        definition: &[String],
+        path: &[crate::event::ScopePathEntry],
+    ) -> Result<Vec<String>, ContractError> {
+        self.resolve_scope_definition_path(definition, path, true)
+    }
+
+    fn resolve_scope_definition_path(
+        &self,
+        definition: &[String],
+        path: &[crate::event::ScopePathEntry],
+        allow_immutable_frames: bool,
+    ) -> Result<Vec<String>, ContractError> {
         use crate::event::ScopePathEntry;
         crate::event::validate_path(path)?;
         require(
@@ -297,8 +325,10 @@ impl WorkflowDescription {
             require(
                 if entry.is_call() {
                     body.source.is_none() && body.state_outputs.is_empty()
-                } else {
+                } else if allow_immutable_frames {
                     body.source.is_some()
+                } else {
+                    body.source.is_some() && !body.state_outputs.is_empty()
                 },
                 "scope path kind disagrees with its container",
             )?;

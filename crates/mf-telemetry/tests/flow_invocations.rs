@@ -457,6 +457,11 @@ fn observed_flow_and_iteration_bodies_use_the_shared_resolver() {
     let nested_flow = body.for_flow_node("invoke", &target, &[]).unwrap();
     let nested_pass = nested_flow.for_loop_pass("each", 0, std::slice::from_ref(&leaf));
     assert!(nested_pass.begin_node("same").is_some());
+    assert!(
+        body.for_call(&[])
+            .iteration_observation("each", "each", &path, vec![leaf.clone()])
+            .is_none()
+    );
     let nested_iter = nested_flow
         .iteration_observation("each", "each", &path, vec![leaf])
         .unwrap();
