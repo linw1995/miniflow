@@ -99,6 +99,9 @@ model-context revision, and compaction policy:
 The host installs the resolved settings in the read-only `compaction` portal for every admitted
 chatflow. A nested Agent can use the budget even when the top level exports only `append`.
 No caller needs to declare a `context` input or forward provider settings for this binding.
+Built-in chat LLM Flows (`mf-chat.agent-turn`, `mf-chat.chat-title`, `mf-chat.chat-compact-summarize`)
+and host `/models` context-window probes also read an optional nullable string `user_agent` portal,
+falling back to `mfn_llm::default_user_agent()` when absent or `null`.
 
 A Flow need not declare context, model, endpoint, or credential ports to be a valid chatflow.
 Remaining startup ports are ordinary workflow configuration. Resolve their defaults and environment

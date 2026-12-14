@@ -1210,20 +1210,23 @@ Static configuration has this shape:
   "model": "example-model",
   "base_url": "https://api.openai.com/v1",
   "api_key_env": "OPENAI_API_KEY",
+  "user_agent": "my-agent/1.0",
   "temperature": 0.2,
   "max_tokens": 256,
   "timeout_ms": 300000
 }
 ```
 
-`model` is required and nonblank. Defaults are the OpenAI API prefix, `OPENAI_API_KEY`, and a 300000 millisecond deadline.
-Generated text has no client-side byte limit. Optional `temperature` must be finite and between 0 and 2; optional `max_tokens`
+`model` is required and nonblank. Defaults are the OpenAI API prefix, `OPENAI_API_KEY`, a 300000 millisecond deadline,
+and `User-Agent: miniflow/<version> (<os>; <arch>)` (`mfn_llm::default_user_agent()`).
+Generated text has no client-side byte limit. Optional `user_agent` must be a public, nonblank, trimmed visible-ASCII
+HTTP header value; omitting it or resolving it to `null` uses the default `User-Agent`. Optional `temperature` must be finite and between 0 and 2; optional `max_tokens`
 must be positive. Supplied numeric fields cannot be null. Deadlines must be positive integers.
 `base_url` is an HTTP or HTTPS API prefix without embedded credentials, query, or fragment. Configuration rejects
 unknown fields, including `stream` and provider-specific request overrides. Literal credentials are rejected.
 
-`model`, `base_url`, `temperature`, `max_tokens`, and `timeout_ms` also accept configuration
-templates. Use `api_key` with a runtime reference to supply credentials from a parameter; it cannot be combined
+`model`, `base_url`, `user_agent`, `temperature`, `max_tokens`, and `timeout_ms` also accept configuration
+templates (including `{"$ref": "%portal.user_agent"}` with an explicit `%portal.user_agent` prerequisite edge). Use `api_key` with a runtime reference to supply credentials from a parameter; it cannot be combined
 with `api_key_env`. The latter remains a literal environment-variable name for existing workflows. A resolved
 empty `api_key` omits the `Authorization` header, so OpenAI-compatible endpoints without authentication can be
 used; `api_key_env` still requires a nonempty environment value.
@@ -1265,7 +1268,8 @@ feature disabled.
 
 Configuration uses the same connection and credential contract as `builtin.llm`: optional `base_url`
 (default `https://api.openai.com/v1`), one of `api_key_env` (default `OPENAI_API_KEY`) or a runtime `api_key`
-template, `timeout_ms` (default `60000`), and `capture_errors` (default `false`). `llm.model_info` additionally
+template, optional `user_agent` (default `miniflow/<version> (<os>; <arch>)`; `null` also uses the default),
+`timeout_ms` (default `60000`), and `capture_errors` (default `false`). `llm.model_info` additionally
 requires `model`; `llm.list_models` rejects `model`. Preparation performs no network I/O or credential lookup, and
 execution sends at most one request with redirects and retries disabled.
 

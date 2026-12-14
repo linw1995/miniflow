@@ -525,3 +525,93 @@ fn list_models_node_publishes_models_and_handles_failures() {
     assert!(err.to_string().contains("cancelled"), "{err}");
     assert_eq!(server.model_requests().len(), 3);
 }
+
+#[test]
+fn discovery_queries_and_nodes_send_default_and_configured_user_agent() {
+    let default_ua = mfn_llm::default_user_agent();
+    let models = json!([{"id": "example-model", "context_window": 65536}]);
+    let server = Server::start_models(vec![
+        Reply::models(models.clone()),
+        Reply::models(models.clone()),
+        Reply::models(models.clone()),
+        Reply::models(models.clone()),
+        Reply::models(models),
+    ]);
+    let context = ExecutionContext::default();
+
+    // Direct queries: default and custom User-Agent.
+    let default_query = ModelListQuery::new(&server.base_url);
+    assert_eq!(list_models(&default_query, &context).unwrap().len(), 1);
+
+    let mut custom_query = ModelInfoQuery::new("example-model", &server.base_url);
+    custom_query.user_agent = Some("custom-query/1.0".into());
+    assert!(query_model_info(&custom_query, &context).unwrap().is_some());
+
+    // Invalid direct query User-Agent fails before network I/O.
+    let mut invalid_query = ModelListQuery::new(&server.base_url);
+    invalid_query.user_agent = Some("bad\r\nheader".into());
+    assert!(matches!(
+        list_models(&invalid_query, &context),
+        Err(LlmExecutionError::Configuration { .. })
+    ));
+
+    // Nodes: llm.model_info custom, llm.model_info null fallback, llm.list_models custom.
+    let registry = NodeRegistry::from_inventory().unwrap();
+    let info_factory = registry.get(MODEL_INFO_KIND).unwrap();
+    let list_factory = registry.get(LIST_MODELS_KIND).unwrap();
+
+    let info_custom = info_factory
+        .instantiate(json!({
+            "model": "example-model",
+            "base_url": server.base_url,
+            "api_key": {"$ref": "params.api_key"},
+            "user_agent": "info-node/3.0"
+        }))
+        .unwrap();
+    let mut ctx = context_with_key("");
+    info_custom
+        .execution
+        .as_task_node()
+        .unwrap()
+        .execute(Inputs::new(), &mut ctx)
+        .unwrap();
+
+    let info_null = info_factory
+        .instantiate(json!({
+            "model": "example-model",
+            "base_url": server.base_url,
+            "api_key": {"$ref": "params.api_key"},
+            "user_agent": null
+        }))
+        .unwrap();
+    let mut ctx = context_with_key("");
+    info_null
+        .execution
+        .as_task_node()
+        .unwrap()
+        .execute(Inputs::new(), &mut ctx)
+        .unwrap();
+
+    let list_custom = list_factory
+        .instantiate(json!({
+            "base_url": server.base_url,
+            "api_key": {"$ref": "params.api_key"},
+            "user_agent": "list-node/4.0"
+        }))
+        .unwrap();
+    let mut ctx = context_with_key("");
+    list_custom
+        .execution
+        .as_task_node()
+        .unwrap()
+        .execute(Inputs::new(), &mut ctx)
+        .unwrap();
+
+    let requests = server.model_requests();
+    assert_eq!(requests.len(), 5);
+    assert_eq!(requests[0].header("user-agent"), Some(default_ua.as_str()));
+    assert_eq!(requests[1].header("user-agent"), Some("custom-query/1.0"));
+    assert_eq!(requests[2].header("user-agent"), Some("info-node/3.0"));
+    assert_eq!(requests[3].header("user-agent"), Some(default_ua.as_str()));
+    assert_eq!(requests[4].header("user-agent"), Some("list-node/4.0"));
+}

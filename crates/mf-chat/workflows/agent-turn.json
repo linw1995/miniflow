@@ -50,6 +50,33 @@
       }
     },
     {
+      "id": "user_agent_portal",
+      "kind": "workflow.call",
+      "config": {
+        "flow": "user-agent-portal",
+        "body": {
+          "version": "2026-12-02",
+          "portals": [
+            {
+              "name": "user_agent",
+              "type": {
+                "nullable": "string"
+              },
+              "default": null
+            }
+          ],
+          "nodes": [],
+          "outputs": [
+            {
+              "name": "value",
+              "node": "%portal",
+              "port": "user_agent"
+            }
+          ]
+        }
+      }
+    },
+    {
       "id": "model",
       "kind": "builtin.llm",
       "config": {
@@ -66,6 +93,9 @@
         "api_key": {
           "$ref": "params.api_key"
         },
+        "user_agent": {
+          "$ref": "user_agent_portal.value"
+        },
         "timeout_ms": {
           "$ref": "params.timeout_ms"
         }
@@ -78,6 +108,13 @@
           "$ref": "params.tools"
         }
       }
+    }
+  ],
+  "edges": [
+    {
+      "from_node": "user_agent_portal",
+      "from_output": "value",
+      "to_node": "model"
     }
   ],
   "outputs": [

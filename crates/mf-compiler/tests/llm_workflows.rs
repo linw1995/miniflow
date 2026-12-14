@@ -690,3 +690,161 @@ fn composed_conversation_compiles_without_application_nodes() {
     );
     instantiate_stream(&plan, &registry).unwrap();
 }
+
+#[test]
+fn portal_user_agent_passes_through_nested_calls_and_discovery_nodes() {
+    let default_ua = mfn_llm::default_user_agent();
+    let models = json!([{"id": "example-model", "context_window": 32768}]);
+    let server = Server::start_with_models(
+        vec![Reply::text("one"), Reply::text("two"), Reply::text("three")],
+        vec![Reply::models(models); 6],
+    );
+    let child = json!({
+        "version": "2026-12-02",
+        "portals": [
+            {"name": "user_agent", "type": {"nullable": "string"}, "default": null}
+        ],
+        "nodes": [
+            {
+                "id": "params",
+                "kind": "builtin.parameters",
+                "config": {
+                    "parameters": {
+                        "messages": {"type": {"list": "object"}, "secret": false},
+                        "api_key": {"type": "string", "default": ""}
+                    }
+                }
+            },
+            {
+                "id": "chat",
+                "kind": "builtin.llm",
+                "config": {
+                    "model": "example-model",
+                    "base_url": server.base_url,
+                    "api_key": {"$ref": "params.api_key"},
+                    "user_agent": {"$ref": "%portal.user_agent"}
+                },
+                "inputs": {"messages": {"$ref": "params.messages"}}
+            },
+            {
+                "id": "info",
+                "kind": "llm.model_info",
+                "config": {
+                    "model": "example-model",
+                    "base_url": server.base_url,
+                    "api_key": {"$ref": "params.api_key"},
+                    "user_agent": {"$ref": "%portal.user_agent"}
+                }
+            },
+            {
+                "id": "list",
+                "kind": "llm.list_models",
+                "config": {
+                    "base_url": server.base_url,
+                    "api_key": {"$ref": "params.api_key"},
+                    "user_agent": {"$ref": "%portal.user_agent"}
+                }
+            }
+        ],
+        "edges": [
+            {"from_node": "params", "to_node": "info"},
+            {"from_node": "params", "to_node": "list"},
+            {"from_node": "%portal", "from_output": "user_agent", "to_node": "chat"},
+            {"from_node": "%portal", "from_output": "user_agent", "to_node": "info"},
+            {"from_node": "%portal", "from_output": "user_agent", "to_node": "list"}
+        ],
+        "outputs": [
+            {"name": "text", "node": "chat", "port": "text"},
+            {"name": "info_status", "node": "info", "port": "status"},
+            {"name": "list_status", "node": "list", "port": "status"}
+        ]
+    });
+    let parent: WorkflowDefinition = serde_json::from_value(json!({
+        "version": "2026-11-28",
+        "dependencies": dependencies(),
+        "nodes": [
+            {
+                "id": "params",
+                "kind": "builtin.parameters",
+                "config": {
+                    "parameters": {
+                        "messages": {"type": {"list": "object"}, "secret": false}
+                    }
+                }
+            },
+            {
+                "id": "call",
+                "kind": "workflow.call",
+                "config": {"flow": "leaf", "body": child},
+                "inputs": {"params.messages": {"$ref": "params.messages"}}
+            }
+        ],
+        "outputs": [
+            {"name": "text", "node": "call", "port": "text"},
+            {"name": "info_status", "node": "call", "port": "info_status"},
+            {"name": "list_status", "node": "call", "port": "list_status"}
+        ]
+    }))
+    .unwrap();
+    let registry = NodeRegistry::from_inventory().unwrap();
+    let plan = compile_definition(&parent, &registry).unwrap();
+    assert_eq!(
+        plan.manifest(&registry).unwrap().version,
+        mf_runtime::WorkflowManifestVersion::V2026_12_02
+    );
+    let flow = instantiate_compiled(&plan, &registry).unwrap();
+
+    for (portals, expected_text) in [
+        (
+            std::collections::BTreeMap::from([(
+                "user_agent".into(),
+                mf_runtime::ValueRef::from("portal-agent/3.0 (linux; x86_64)"),
+            )]),
+            "one",
+        ),
+        (std::collections::BTreeMap::new(), "two"),
+        (
+            std::collections::BTreeMap::from([("user_agent".into(), mf_runtime::ValueRef::null())]),
+            "three",
+        ),
+    ] {
+        let mut context = ExecutionContext::default();
+        context.set_workflow_arguments(arguments(&json!({
+            "params.messages": [{"role": "user", "content": "Hello"}]
+        })));
+        context.set_portals(portals);
+        let outputs = flow.execute_in_context(&mut context).unwrap();
+        assert_eq!(outputs["text"], json!(expected_text));
+        assert_eq!(outputs["info_status"], json!("succeeded"));
+        assert_eq!(outputs["list_status"], json!("succeeded"));
+    }
+
+    let chat_requests = server.requests();
+    assert_eq!(chat_requests.len(), 3);
+    assert_eq!(
+        chat_requests[0].header("user-agent"),
+        Some("portal-agent/3.0 (linux; x86_64)")
+    );
+    assert_eq!(
+        chat_requests[1].header("user-agent"),
+        Some(default_ua.as_str())
+    );
+    assert_eq!(
+        chat_requests[2].header("user-agent"),
+        Some(default_ua.as_str())
+    );
+
+    let model_requests = server.model_requests();
+    assert_eq!(model_requests.len(), 6);
+    assert_eq!(
+        model_requests[0].header("user-agent"),
+        Some("portal-agent/3.0 (linux; x86_64)")
+    );
+    assert_eq!(
+        model_requests[1].header("user-agent"),
+        Some("portal-agent/3.0 (linux; x86_64)")
+    );
+    for request in &model_requests[2..] {
+        assert_eq!(request.header("user-agent"), Some(default_ua.as_str()));
+    }
+}
