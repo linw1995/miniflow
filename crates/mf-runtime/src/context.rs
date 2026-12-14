@@ -53,33 +53,6 @@ impl ExecutionScope {
     }
 }
 
-#[derive(Clone, Debug)]
-struct StepBudget(Arc<AtomicUsize>);
-
-impl StepBudget {
-    fn new(remaining: usize) -> Self {
-        Self(Arc::new(AtomicUsize::new(remaining)))
-    }
-
-    fn reserve(&self, id: &str) -> Result<(), WorkflowRunError> {
-        match self
-            .0
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
-                remaining.checked_sub(1)
-            }) {
-            Ok(_) => Ok(()),
-            Err(_) => ContextSnafu {
-                definition_id: crate::DefinitionId::from(id),
-                message: format!(
-                    "scheduled-step budget of {} exhausted",
-                    crate::MAX_SCHEDULED_STEPS
-                ),
-            }
-            .fail(),
-        }
-    }
-}
-
 struct ScopeGuard<'a> {
     context: &'a mut ExecutionContext,
     parent_outputs: ExecutionOutputs,
@@ -235,7 +208,6 @@ pub struct ExecutionContext {
     current_position: Option<usize>,
     current_node: Option<crate::DefinitionId>,
     scope_exit_cutoff: Arc<AtomicUsize>,
-    remaining_steps: StepBudget,
     snapshots: Option<crate::SnapshotRecorder>,
     scope_prefix: Vec<LoopPathEntry>,
     inputs: crate::ExecutionInputs,
@@ -264,7 +236,6 @@ impl Default for ExecutionContext {
             current_position: None,
             current_node: None,
             scope_exit_cutoff: Arc::new(AtomicUsize::new(usize::MAX)),
-            remaining_steps: StepBudget::new(crate::MAX_SCHEDULED_STEPS),
             snapshots: None,
             scope_prefix: Vec::new(),
             inputs: crate::ExecutionInputs::default(),
@@ -351,7 +322,6 @@ impl ExecutionContext {
     pub fn fork_stream(&self, observation: Option<RunObservation>) -> Self {
         Self {
             outputs: self.outputs.clone(),
-            remaining_steps: self.remaining_steps.clone(),
             stdin: self.stdin.clone(),
             cancellation: self.cancellation.clone(),
             observation,
@@ -378,12 +348,8 @@ impl ExecutionContext {
     }
 
     /// Attaches invocation services to a freshly initialized message frame without
-    /// replacing its published values or message-specific input bindings. Nested
-    /// invocations share the caller budget; top-level messages retain fresh budgets.
-    pub fn inherit_invocation(&mut self, source: &Self, inherit_budget: bool) {
-        if inherit_budget {
-            self.remaining_steps = source.remaining_steps.clone();
-        }
+    /// replacing its published values or message-specific input bindings.
+    pub fn inherit_invocation(&mut self, source: &Self) {
         self.observation = source.observation.clone();
         self.body_observation = source.body_observation.clone();
         self.scopes = source.scopes.clone();
@@ -446,7 +412,6 @@ impl ExecutionContext {
             self.stdin = None;
         }
         self.outputs = ExecutionOutputs::from_values(context.0);
-        self.remaining_steps = StepBudget::new(crate::MAX_SCHEDULED_STEPS);
         self.current_position = None;
         self.pending_loop_write = None;
         self.root_state = None;
@@ -626,7 +591,6 @@ impl ExecutionContext {
             current_position: None,
             current_node: None,
             scope_exit_cutoff: self.scope_exit_cutoff.clone(),
-            remaining_steps: self.remaining_steps.clone(),
             snapshots: self.snapshots.clone(),
             scope_prefix: self.scope_prefix.clone(),
             inputs: self.inputs.clone(),
@@ -704,7 +668,6 @@ impl ExecutionContext {
         node: &FlowNode<N>,
         dependencies: &[crate::FlowDependency],
     ) -> Result<(Inputs, crate::InputResolution), WorkflowRunError> {
-        self.reserve_step(node.definition_id.as_str())?;
         let mut inputs = Inputs::new();
         let resolution = self.inputs.resolve_node_inputs(
             node,
@@ -718,10 +681,9 @@ impl ExecutionContext {
 
     pub fn resolve_event_inputs<N>(
         &mut self,
-        node: &FlowNode<N>,
+        _node: &FlowNode<N>,
         resolve: impl FnOnce(&Self, &mut Inputs) -> Result<crate::InputResolution, WorkflowRunError>,
     ) -> Result<(Inputs, crate::InputResolution), WorkflowRunError> {
-        self.reserve_step(node.definition_id.as_str())?;
         let mut inputs = Inputs::new();
         let resolution = resolve(self, &mut inputs)?;
         Ok((inputs, resolution))
@@ -825,7 +787,6 @@ impl ExecutionContext {
             .as_ref()
             .map(|observation| observation.for_call_node(id, nodes));
         let mut child = self.fork_body(body_observation);
-        child.remaining_steps = self.remaining_steps.clone();
         child.observation = self.observation.clone();
         child
             .scope_prefix
@@ -898,7 +859,6 @@ impl ExecutionContext {
             .context(crate::NodePluginFailedSnafu)
             .context(NodeExecutionSnafu { definition_id: id })?;
         let mut child = self.fork_body(body_observation);
-        child.remaining_steps = self.remaining_steps.clone();
         child.observation = self.observation.clone();
         child.scope_prefix.push(match origin {
             Some(origin) => LoopPathEntry::Flow {
@@ -948,7 +908,6 @@ impl ExecutionContext {
     ) -> Result<T, WorkflowRunError> {
         let mut child = self.fork_body(None);
         child.snapshots = None;
-        child.remaining_steps = self.remaining_steps.clone();
         child.run_flow(id, arguments, None, &[], run)
     }
 
@@ -1376,10 +1335,6 @@ impl ExecutionContext {
         result.map(|output| (output, frame.variables, frame.exit_requested))
     }
 
-    fn reserve_step(&mut self, id: &str) -> Result<(), WorkflowRunError> {
-        self.remaining_steps.reserve(id)
-    }
-
     fn commit_pending_writes(&mut self) {
         if let Some((source, field, value)) = self.pending_node_write.take() {
             let state = self
@@ -1598,7 +1553,6 @@ pub fn execute_resolved_node_in_context<N>(
     ) -> Result<GeneratedNodeResult, NodeExecutionError>,
 ) -> Result<(), WorkflowRunError> {
     let id = node.definition_id.as_str();
-    ctx.reserve_step(id)?;
     ctx.pending_loop_write = None;
     ctx.pending_root_write = None;
     ctx.pending_node_write = None;
@@ -1846,7 +1800,6 @@ mod tests {
                         assert!(child.output("parent.value").is_err());
                         assert_eq!(child.current_node(), None);
                         assert!(Arc::ptr_eq(&workers, &child.worker_scope()));
-                        child.reserve_step("work")?;
                         child
                             .outputs
                             .set_value("parent.value".into(), json!(2).into());
@@ -1878,18 +1831,11 @@ mod tests {
             assert_eq!(context.current_node(), Some("caller"));
             assert!(context.invocation_path().is_empty());
         }
-        assert_eq!(
-            context.remaining_steps.0.load(Ordering::Acquire),
-            crate::MAX_SCHEDULED_STEPS - 2
-        );
     }
 
     #[test]
-    fn concurrent_flow_invocations_share_budget_workers_and_limits_without_values() {
-        let mut context = ExecutionContext {
-            remaining_steps: StepBudget::new(1),
-            ..ExecutionContext::default()
-        };
+    fn concurrent_flow_invocations_share_workers_and_limits_without_values() {
+        let mut context = ExecutionContext::default();
         context.configure_worker_limit(NonZeroUsize::new(2).unwrap());
         context.outputs.set_value("ambient.value".into(), 99.into());
         context.set_workflow_arguments(crate::WorkflowArguments(Inputs::from([(
@@ -1911,7 +1857,6 @@ mod tests {
                 assert_eq!(child.worker_limit().get(), 2);
                 assert!(Arc::ptr_eq(&expected_workers, &child.worker_scope()));
                 concurrent.wait();
-                child.reserve_step("body")?;
                 executions.fetch_add(1, Ordering::SeqCst);
                 Ok(Default::default())
             },
@@ -1930,10 +1875,8 @@ mod tests {
                     .collect()
             })
             .unwrap();
-        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
-        assert_eq!(results.iter().filter(|result| result.is_err()).count(), 1);
-        assert_eq!(effects.load(Ordering::SeqCst), 1);
-        assert_eq!(context.remaining_steps.0.load(Ordering::Acquire), 0);
+        assert!(results.iter().all(Result::is_ok));
+        assert_eq!(effects.load(Ordering::SeqCst), 2);
         assert_eq!(
             context.output("ambient.value").unwrap(),
             ContextValue::Value(&99.into())
@@ -2142,7 +2085,6 @@ mod tests {
                             assert!(child.output("parent.value").is_err());
                             assert!(child.current_node().is_none());
                             assert!(child.stdin.is_none());
-                            child.reserve_step("body")?;
                             panic!("unwound Flow body");
                         },
                     )
@@ -2157,10 +2099,6 @@ mod tests {
         assert_eq!(
             context.output("parent.value").unwrap(),
             ContextValue::Value(&1.into())
-        );
-        assert_eq!(
-            context.remaining_steps.0.load(Ordering::Acquire),
-            crate::MAX_SCHEDULED_STEPS - 1
         );
         assert!(context.invocation_path().is_empty());
     }
@@ -2291,7 +2229,7 @@ mod tests {
             output_keys: Default::default(),
         };
         let executor = Arc::default();
-        let mut contexts = [1, 2].map(|value| {
+        let contexts = [1, 2].map(|value| {
             let mut context = ExecutionContext::for_message(
                 &source,
                 Outputs::from([("value".into(), json!(value).into())]).into(),
@@ -2300,9 +2238,6 @@ mod tests {
             context.future_executor = Arc::clone(&executor);
             context
         });
-        contexts[0].remaining_steps.0.store(0, Ordering::Release);
-        assert!(contexts[0].reserve_step("task").is_err());
-        assert!(contexts[1].reserve_step("task").is_ok());
         contexts[0].cancellation().cancel(
             crate::StreamExecutionSnafu {
                 message: "first message cancelled",
@@ -2320,7 +2255,7 @@ mod tests {
     }
 
     #[test]
-    fn top_level_message_services_preserve_fresh_independent_frame_budgets() {
+    fn inherited_message_services_share_invocation_state_without_overwriting_message_values() {
         let source = FlowNode {
             definition_id: "source".into(),
             node: (),
@@ -2331,61 +2266,26 @@ mod tests {
             .into(),
             output_keys: Default::default(),
         };
-        let startup = ExecutionContext {
-            remaining_steps: StepBudget::new(0),
-            ..ExecutionContext::default()
-        };
-        let mut frames = [1, 2].map(|value| {
+        let mut parent = ExecutionContext::default();
+        parent.set_portals(BTreeMap::from([("tenant".into(), json!("acme").into())]));
+        let frames = [1, 2].map(|value| {
             let mut context = ExecutionContext::for_message(
                 &source,
                 Outputs::from([("value".into(), json!(value).into())]).into(),
             )
             .unwrap();
-            context.inherit_invocation(&startup, false);
+            context.inherit_invocation(&parent);
             context
         });
-        for (index, frame) in frames.iter_mut().enumerate() {
-            // Even an exhausted startup or previous message must not charge this
-            // frame. Each emitted message retains its complete original budget.
-            for _ in 0..crate::MAX_SCHEDULED_STEPS {
-                frame.reserve_step("task").unwrap();
+        parent.cancellation().cancel(
+            crate::StreamExecutionSnafu {
+                message: "parent cancelled",
             }
-            assert!(frame.reserve_step("exhausted").is_err());
-            assert_eq!(
-                frame.output("source.value").unwrap(),
-                ContextValue::Value(&json!(index + 1).into())
-            );
-        }
-    }
-
-    #[test]
-    fn inherited_message_services_share_budget_without_overwriting_message_values() {
-        let source = FlowNode {
-            definition_id: "source".into(),
-            node: (),
-            metadata: NodePorts {
-                inputs: vec![],
-                outputs: vec![port("value", ValueType::Int64, true)],
-            }
-            .into(),
-            output_keys: Default::default(),
-        };
-        let parent = ExecutionContext {
-            remaining_steps: StepBudget::new(1),
-            ..ExecutionContext::default()
-        };
-        let mut frames = [1, 2].map(|value| {
-            let mut context = ExecutionContext::for_message(
-                &source,
-                Outputs::from([("value".into(), json!(value).into())]).into(),
-            )
-            .unwrap();
-            context.inherit_invocation(&parent, true);
-            context
-        });
-        frames[0].reserve_step("first").unwrap();
-        assert!(frames[1].reserve_step("second").is_err());
+            .build(),
+        );
         for (index, frame) in frames.iter().enumerate() {
+            assert!(frame.cancellation().failure().is_some());
+            assert_eq!(frame.portals().get("tenant"), Some(&json!("acme").into()));
             assert_eq!(
                 frame.output("source.value").unwrap(),
                 ContextValue::Value(&json!(index + 1).into())
@@ -2741,10 +2641,6 @@ mod tests {
             assert!(state.output("input.count").is_err());
             assert!(state.output_available("typed", "value").unwrap());
             assert!(state.scopes.is_empty());
-            assert_eq!(
-                state.remaining_steps.0.load(Ordering::Acquire),
-                crate::MAX_SCHEDULED_STEPS - 1
-            );
         }
     }
 

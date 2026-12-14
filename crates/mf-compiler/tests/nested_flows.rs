@@ -1049,7 +1049,7 @@ fn call_loop_call_execution_preserves_complete_observation_paths() {
 }
 
 #[test]
-fn calls_inside_loops_share_the_callers_step_budget_and_cancellation() {
+fn calls_inside_loops_exceed_former_step_limit_and_respect_cancellation() {
     let registry = NodeRegistry::from_inventory().unwrap();
     let mut body = child();
     for index in 0..12 {
@@ -1069,10 +1069,10 @@ fn calls_inside_loops_share_the_callers_step_budget_and_cancellation() {
         &registry,
     )
     .unwrap();
-    let error = flow
+    let outputs = flow
         .execute_with_inputs(WorkflowArguments::try_from(json!({"repeat.value":"seed"})).unwrap())
-        .unwrap_err();
-    assert!(error.to_string().contains("budget"), "{error}");
+        .unwrap();
+    assert_eq!(outputs["value"], json!("seed"));
     let mut context = ExecutionContext::default();
     context.cancellation().cancel(
         mf_runtime::StreamExecutionSnafu {

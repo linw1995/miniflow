@@ -347,7 +347,6 @@ pub const ROOT_SOURCE_ID: &str = "%root";
 pub const PORTAL_SOURCE_ID: &str = "%portal";
 pub const MAX_LOOP_ITERATIONS: u16 = mf_telemetry::MAX_LOOP_ITERATIONS;
 pub const MAX_LOOP_DEPTH: usize = mf_telemetry::MAX_LOOP_DEPTH;
-pub const MAX_SCHEDULED_STEPS: usize = mf_telemetry::MAX_SCHEDULED_STEPS;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

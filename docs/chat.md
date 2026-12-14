@@ -456,7 +456,7 @@ See the [runnable demo and trust boundary](coding-tools.md#run-the-coding-agent)
 
 The Agent accumulates assistant call batches, ordered parallel tool results, and the terminal
 assistant without echoing the admitted request. As long as the model requests tools, the Agent
-continues without a fixed round limit. Cancellation and the workflow step budget still apply.
+continues without a fixed round limit. Cancellation still applies.
 Captured model failures retain completed rounds and usages. `answer` remains an optional stream of
 assistant text, including tool preambles; it does not carry a live tool lifecycle protocol. Catalog
 projection runs once before the first model call. See [configured Flow tools](workflows.md#configured-flow-tools).

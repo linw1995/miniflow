@@ -307,7 +307,7 @@ fn worker_concurrency_is_bounded_across_independent_domains() {
 }
 
 #[test]
-fn per_message_budgets_allow_a_long_lived_instance_and_preserve_fifo() {
+fn long_lived_instance_processes_many_messages_and_preserves_fifo() {
     let mut value = graph(
         json!([
             {"id":"left", "inputs":{"input":{"$ref":"feed.item"}}, "kind":"builtin.identity"},
@@ -320,8 +320,8 @@ fn per_message_budgets_allow_a_long_lived_instance_and_preserve_fifo() {
         {"from_node":"right", "from_output":"value", "to_node":"copy"}
     ]);
     let instance = start(value, Arc::new(ManualClock::default()));
-    // Each message schedules left, right, and copy; exceed the legacy run-wide budget.
-    let count = mf_runtime::MAX_SCHEDULED_STEPS / 3 + 1;
+    // Each message schedules left, right, and copy; exceed the former 10,000-step limit.
+    let count = 10_000 / 3 + 1;
     thread::scope(|scope| {
         let sender = instance.source.clone();
         let producer = scope.spawn(move || {
@@ -375,7 +375,7 @@ impl mf_runtime::TaskNode for Exhaust {
         )
         .into_task()
         .unwrap();
-        for _ in 0..mf_runtime::MAX_SCHEDULED_STEPS {
+        for _ in 0..10_001 {
             mf_runtime::execute_node_in_context(&inner, &[], context)
                 .boxed()
                 .context(mf_runtime::NodePluginFailedSnafu)?;
@@ -385,7 +385,7 @@ impl mf_runtime::TaskNode for Exhaust {
 }
 inventory::submit! {
     NodeRegistration {
-        kind: "test.exhaust",
+        kind: "test.many_steps",
         factory: mf_runtime::NodeFactory::Plain(|_| {
             Ok(mf_runtime::PreparedNode::from_parts(mf_runtime::NodeExecution::Task(Box::new(Exhaust)),
                 mf_runtime::NodePorts {
@@ -398,20 +398,16 @@ inventory::submit! {
 }
 
 #[test]
-fn one_over_budget_frame_fails() {
+fn frame_exceeding_former_step_limit_succeeds() {
     let value = graph(
-        json!([{"id":"exhaust", "inputs":{"input":{"$ref":"feed.item"}}, "kind":"test.exhaust"}]),
+        json!([{"id":"many", "inputs":{"input":{"$ref":"feed.item"}}, "kind":"test.many_steps"}]),
         json!([]),
     );
     let instance = start(value, Arc::new(ManualClock::default()));
     instance.source.clone().send(json!(1)).unwrap();
     instance.source.close();
-    let error = instance.recv().unwrap_err().to_string();
-    assert!(
-        error.contains("budget") && error.contains("message 0"),
-        "{error}"
-    );
-    assert!(instance.join().is_err());
+    assert!(instance.recv().unwrap().is_none());
+    assert_eq!(instance.join().unwrap().completed_frames, 2);
 }
 
 #[test]

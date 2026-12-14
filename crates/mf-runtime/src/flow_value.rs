@@ -412,7 +412,7 @@ impl FlowValue {
     }
 
     /// Executes with fresh arguments, values, and loop control, sharing only the
-    /// invoking context's execution services, limits, cancellation, and step budget.
+    /// invoking context's execution services, limits, and cancellation.
     /// Emissions are drained and discarded; use [`Self::invoke_with_sink`] to consume them.
     pub fn invoke(
         &self,

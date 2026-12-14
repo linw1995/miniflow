@@ -116,7 +116,7 @@ has a default. Child optional outputs retain normal skipped-port semantics. Shar
 markers cross the boundary without JSON conversion. Configuration references stay local to each graph.
 
 Calls have isolated input bindings, outputs, and Loop state. They share cancellation, bounded workers,
-future driving, and the caller's remaining step budget. Provider failures retain their typed error
+and future driving. Provider failures retain their typed error
 chains with call context. Children cannot consume stdin. Calls inside an Iteration body may expose
 finite TaskStream ports, but cannot hide another Loop or Iteration.
 
@@ -383,7 +383,7 @@ Declared
 ordinary input-call arguments are conservatively secret at the invocation boundary, so snapshots
 cannot expose a selected callee's private input before its handle is decoded. Secret callable selection
 also propagates to terminal and incremental values.
-Invocation creates isolated input/value state while sharing the caller's step budget, cancellation, and
+Invocation creates isolated input/value state while sharing the caller's cancellation and
 worker limits. Native dynamic Call observation distinguishes the invocation node from the producer's
 actual definition origin. Observed dynamic calls require a target origin in the running workflow's
 frozen description; an unmapped native callback or a handle from a different artifact fails explicitly
@@ -525,8 +525,8 @@ Use `policy.stream_output_ports()` to inspect that derived contract. Records are
 the shared process supervisor, without accumulating the stream into a terminal result.
 Arguments and results cross a JSON boundary, so nested callable arguments cannot cross
 into the subprocess. Output values are conservatively secret because runner JSON does
-not preserve native privacy labels. The subprocess uses its own internal execution
-budgets and workers rather than sharing in-process scheduling state.
+not preserve native privacy labels. The subprocess uses its own internal
+workers rather than sharing in-process scheduling state.
 
 The caller observes the invoking node's input, output, and completion. The runner has
 its own description, run identity, and telemetry; `load_with_observer` exposes a live
@@ -667,7 +667,7 @@ chatflows can use working summaries between tool rounds. Forward the Agent's opt
 Completion also returns `status`, final `text`, `usages`, and `error`, while `answer` streams assistant
 text, including tool-call preambles. Captured provider failures retain completed rounds and their
 usages with failed status; an unresolved batch is permitted only at the end of a failed prefix.
-Cancellation and the [workflow step budget](#structured-loop) still apply.
+Cancellation still applies.
 The same Agent handles empty, single-tool, and multi-tool collections. For no tools, supply empty
 `tools` and `tool_properties` objects with `builtin.object` and `fields: {}`; there is no separate
 empty-Agent definition.
@@ -1834,14 +1834,12 @@ with its literal using `eq`, `ne`, `gt`, `gte`, `lt`, or `lte`. Numeric comparis
 existing exact JSON number behavior. A true condition stops the Loop; reaching `max_iterations` also
 stops it successfully. If both happen on the same pass, the stop reason is `condition`. Without
 `until`, the Loop runs to its maximum unless an exit step runs. A skipped incoming dependency skips
-the entire Loop, including all its output ports, without running a pass. Body failure or budget
-exhaustion fails the workflow without publishing partial Loop outputs; completed plugin side effects
+the entire Loop, including all its output ports, without running a pass. Body failure
+fails the workflow without publishing partial Loop outputs; completed plugin side effects
 are not rolled back.
 
 Without `max_iterations`, the Loop has no pass limit of its own. An explicit `max_iterations` must
-be between 1 and 1000. Loops can nest four levels deep. A workflow run is
-limited to 10,000 scheduled steps across all scopes, including skipped and structural steps.
-Exceeding that budget fails before the over-budget step runs. Loop errors identify the scope and
+be between 1 and 1000. Loops can nest four levels deep. Loop errors identify the scope and
 pass index when execution has begun. This feature follows Dify's
 [Loop](https://docs.dify.ai/en/cloud/use-dify/nodes/loop) pattern of sequential refinement; Dify's
 array [Iteration](https://docs.dify.ai/en/cloud/use-dify/nodes/iteration), export format,

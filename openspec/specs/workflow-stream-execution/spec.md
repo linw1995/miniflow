@@ -265,19 +265,19 @@ Failure SHALL stop admission and new runtime scheduling, clear deadlines, discar
 - **WHEN** a downstream task fails while an upstream producer waits for queue capacity
 - **THEN** the producer send fails and cleanup waits for that invocation to settle
 
-### Requirement: Bound execution per message without limiting instance age
+### Requirement: Execute messages without limiting instance age or scheduled steps
 
-Each message frame SHALL receive a fresh execution-step budget, with existing synchronous body budget rules retained. The budget MUST NOT accumulate across all messages in a long-lived instance. Identity and sequence counters MUST use checked arithmetic and fail before reuse or wraparound.
+Streaming execution SHALL NOT impose a per-run or per-frame scheduled-step budget. Identity and sequence counters MUST use checked arithmetic and fail before reuse or wraparound.
 
 #### Scenario: Process more steps than a single-run limit over time
 
-- **WHEN** an instance processes many individually valid messages whose combined work exceeds the legacy per-run step limit
-- **THEN** it continues normally while each frame remains within its own budget
+- **WHEN** an instance processes many individually valid messages whose combined work exceeds 10,000 scheduled steps
+- **THEN** it continues normally
 
-#### Scenario: Exhaust one message budget
+#### Scenario: Execute a large frame
 
-- **WHEN** one frame exceeds its scheduled-step budget
-- **THEN** the instance fails with that frame and node context
+- **WHEN** one frame schedules more than 10,000 steps
+- **THEN** the frame completes normally without failing on a scheduled-step limit
 
 ### Requirement: Activate the workflow once at startup
 

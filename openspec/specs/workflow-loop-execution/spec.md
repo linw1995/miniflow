@@ -103,8 +103,8 @@ the workflow without publishing partial Loop outputs.
 
 #### Scenario: Stop on a condition without a maximum
 
-- **WHEN** a Loop declares only `until` and the condition first becomes true after 1001 complete passes within the workflow step budget
-- **THEN** it completes after 1001 passes and reports `condition`, without applying an implicit maximum
+- **WHEN** a Loop declares only `until` and the condition first becomes true after 1001 complete passes
+- **THEN** it completes after 1001 passes and reports `condition`, without applying an implicit maximum or scheduled-step limit
 
 #### Scenario: Stop at the maximum
 
@@ -126,19 +126,17 @@ the workflow without publishing partial Loop outputs.
 - **WHEN** an incoming data or control dependency is explicitly skipped
 - **THEN** the Loop runs zero passes, all of its outputs are skipped, and ordinary downstream skip rules apply
 
-### Requirement: Bound total loop work and report its location
+### Requirement: Report loop execution locations without a scheduled-step limit
 
-The runtime SHALL enforce a per-run limit of 10,000 scheduled steps across all scopes, including
-skipped steps and engine control steps. Budget exhaustion SHALL fail the workflow before invoking an
-over-budget step. Execution failures inside a Loop SHALL identify the nested Loop path, zero-based
-pass index, body node, and failure phase. Preparation failures SHALL identify the nested Loop path
-and body node without a pass index. Already completed external plugin effects SHALL not be claimed
-to have been rolled back.
+The runtime SHALL NOT enforce a fixed per-run scheduled-step limit across scopes. Execution failures
+inside a Loop SHALL identify the nested Loop path, zero-based pass index, body node, and failure
+phase. Preparation failures SHALL identify the nested Loop path and body node without a pass index.
+Already completed external plugin effects SHALL not be claimed to have been rolled back.
 
-#### Scenario: Exhaust a nested execution budget
+#### Scenario: Run nested Loops beyond 10,000 scheduled steps
 
-- **WHEN** nested Loops would schedule more than 10,000 steps in one run
-- **THEN** execution fails at the first over-budget step with its Loop path and does not invoke that step
+- **WHEN** nested Loops schedule more than 10,000 steps in one run
+- **THEN** execution completes normally without failing on a scheduled-step limit
 
 #### Scenario: Fail on an invalid assignment value
 

@@ -380,7 +380,7 @@ and receive terminal results. Prepared internal engines retain their normal node
 wrapper does not add a second output-validation layer. Native callbacks are responsible for honoring
 their declared contracts. Externally transported values are checked at the process boundary.
 `invoke` drains and discards emissions. Both entry points retain ordinary invocation
-budgets, cancellation, and context isolation. Prepared Event bodies use the existing owned invocation
+limits, cancellation, and context isolation. Prepared Event bodies use the existing owned invocation
 lifecycle and return no terminal outputs. Resource requirements (implicit scope frames or unresolved
 stdin ownership) are checked when invoked, rather than preventing construction or transport.
 `FlowValue::from_flow(flow)` wraps an already prepared native `Flow` without serializing it.
@@ -1084,8 +1084,7 @@ cancellation between reads and while waiting for stdin readiness. Nonblocking op
 waits; they do not make regular-file disk I/O interruptible. Application-specific sources use ordinary
 `StreamNode` implementations and propagate emitter errors; arbitrary plugin I/O requires cooperation.
 
-Every emitted message has fresh bindings. Top-level messages have independent step budgets; nested
-invocation messages share their caller's budget. Frames execute in FIFO order in each domain,
+Every emitted message has fresh bindings and no per-run or per-frame scheduled-step cap. Frames execute in FIFO order in each domain,
 while domains progress independently. `receive` returns a delivery that its sink must acknowledge or fail.
 Success waits for all sources and output acknowledgements. Failure stops admission and dispatch, wakes source
 waits, suppresses later publication, and waits for started calls before releasing nodes. Dropping an unfinished

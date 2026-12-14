@@ -63,7 +63,7 @@ pub use definition::{
     DefinitionParseError, EXIT_LOOP_KIND, EdgeDefinition, ExclusiveInputError, FlowParameterError,
     FlowSource, LOOP_KIND, LOOP_SOURCE_ID, LoopComparisonOperator, LoopConditionDefinition,
     LoopDefinition, LoopVariableDefinition, MAX_CALL_DEPTH, MAX_LOOP_DEPTH, MAX_LOOP_ITERATIONS,
-    MAX_SCHEDULED_STEPS, NodeDefinition, NodeDependency, NodeDependencyError, OrderEdgeDefinition,
+    NodeDefinition, NodeDependency, NodeDependencyError, OrderEdgeDefinition,
     OutputReferenceDefinition, PORTAL_SOURCE_ID, ROOT_SOURCE_ID, WorkflowDefinition,
     WorkflowDefinitionVersion, WorkflowOutputDefinition, WorkflowPortalDefinition,
     WorkflowVariableDefinition, validate_exclusive_inputs,
