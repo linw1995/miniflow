@@ -44,10 +44,6 @@ pub enum ContractError {
         owning_workflow: identity::WorkflowId,
         origin_workflow: identity::WorkflowId,
     },
-    #[snafu(display(
-        "observed Flow invocation inside an iteration item does not support target {definition:?} declaring nested state/item scopes"
-    ))]
-    UnsupportedFlowIterationScope { definition: FlowOrigin },
     #[snafu(display("invalid run ID: {source}"))]
     RunId { source: uuid::Error },
     #[snafu(display("invalid trace ID: {source}"))]

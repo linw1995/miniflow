@@ -622,21 +622,33 @@ fn iteration_checks_all_self_contained_flow_fields_for_transitive_containers() {
         json!({"results":["one", "one"]})
     );
 
-    // The inner constant selects left, but right is also present and cannot hide a Loop.
+    // Nested branches inside an item scope can also contain stateful Loop containers.
     value["nodes"][1]["config"]["body"]["nodes"][0]["config"]["left"]["definition"]["nodes"][1]["config"]
         ["right"]["definition"] = json!({
         "version":"2026-10-28", "dependencies":{},
-        "nodes":[{"id":"repeat", "kind":"loop.run", "config":{
-            "max_iterations":1, "variables":[{"name":"content", "type":"string"}], "body":{"version":"2026-10-28", "dependencies":{}, "nodes":[]}
-        }}],
+        "nodes":[
+            {"id":"seed", "kind":"builtin.constant", "config":{"value":"looped"}},
+            {"id":"repeat", "kind":"loop.run", "config":{
+                "max_iterations":1,
+                "variables":[{"name":"content", "type":"string"}],
+                "body":{
+                    "version":"2026-10-28", "dependencies":{},
+                    "nodes":[{"id":"noop", "kind":"builtin.constant", "config":{"value":"looped"}}]
+                }
+            }, "inputs":{"content":{"$ref":"seed.value"}}}
+        ],
         "outputs":[{"name":"content", "node":"repeat", "port":"content"}]
     });
-    let error = compile_definition(&definition(value), &registry).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("child scopes inside an item scope cannot contain container scopes"),
-        "{error}"
+    let plan = compile_definition(&definition(value), &registry).unwrap();
+    assert_eq!(
+        serde_json::to_value(
+            instantiate_compiled(&plan, &registry)
+                .unwrap()
+                .execute()
+                .unwrap()
+        )
+        .unwrap(),
+        json!({"results":["one", "one"]})
     );
 }
 

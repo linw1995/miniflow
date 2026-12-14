@@ -168,40 +168,37 @@ fn iteration_calls_isolate_item_bindings_and_observe_nested_skips() {
 }
 
 #[test]
-fn iteration_calls_cannot_hide_loop_containers_from_either_preparation_path() {
+fn iteration_calls_can_contain_loop_containers_in_either_preparation_path() {
     let loop_body: WorkflowDefinition = serde_json::from_value(json!({
-        "version":"2026-10-25","dependencies":{},
-        "nodes":[{"id":"repeat","kind":"loop.run","config":{"max_iterations":1,"variables":[{"name":"value","type":"string"}],"body":{"version":"2026-10-25", "dependencies":{}, "nodes":[]}}}],
+        "version":"2026-11-11","dependencies":{},
+        "nodes":[
+            {"id":"input","kind":"builtin.parameters","config":{"parameters":{"value":{"type":"string","secret":false}}}},
+            {"id":"repeat","kind":"loop.run","config":{
+                "max_iterations":1,
+                "variables":[{"name":"value","type":"string"}],
+                "body":{
+                    "version":"2026-11-11", "dependencies":{},
+                    "nodes":[{"id":"noop","kind":"builtin.constant","config":{"value":"looped"}}]
+                }
+            },"inputs":{"value":{"$ref":"input.value"}}}
+        ],
         "outputs":[{"name":"value","node":"repeat","port":"value"}]
-    })).unwrap();
+    }))
+    .unwrap();
     let body = graph(
         json!([call("inner", &loop_body)]),
         json!([{"name":"value","node":"inner","port":"value"}]),
     );
-    let definition = iteration_call_graph(&body, "sequential");
     let registry = NodeRegistry::from_inventory().unwrap();
-    for error in [
-        compile_definition(&definition, &registry).unwrap_err(),
-        mf_compiler::plan_definition(&definition).unwrap_err(),
-    ] {
-        let mut leaf = &error;
-        for owner in ["each", "invoke", "inner", "repeat"] {
-            let mf_compiler::WorkflowCompileError::ChildGraph {
-                definition_id,
-                source,
-            } = leaf
-            else {
-                panic!("expected owner {owner}, got {leaf:?}; full error: {error:?}");
-            };
-            assert_eq!(definition_id.as_str(), owner);
-            leaf = source.as_ref();
-        }
-        assert!(
-            matches!(leaf, mf_compiler::WorkflowCompileError::InvalidScope { path, message }
-            if path == "[\"each\",\"invoke\",\"inner\",\"repeat\"]"
-                && message == "child scopes inside an item scope cannot contain container scopes"),
-            "{error:?}"
-        );
+    for mode in ["sequential", "parallel"] {
+        let definition = iteration_call_graph(&body, mode);
+        mf_compiler::plan_definition(&definition).unwrap();
+        let compiled = compile_definition(&definition, &registry).unwrap();
+        let outputs = mf_compiler::instantiate_compiled(&compiled, &registry)
+            .unwrap()
+            .execute()
+            .unwrap();
+        assert_eq!(outputs["results"], json!(["first", "second"]));
     }
 }
 

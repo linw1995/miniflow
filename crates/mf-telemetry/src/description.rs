@@ -298,7 +298,7 @@ impl WorkflowDescription {
                 if entry.is_call() {
                     body.source.is_none() && body.state_outputs.is_empty()
                 } else {
-                    body.source.is_some() && !body.state_outputs.is_empty()
+                    body.source.is_some()
                 },
                 "scope path kind disagrees with its container",
             )?;

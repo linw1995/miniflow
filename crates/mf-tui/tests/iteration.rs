@@ -586,3 +586,156 @@ fn invalid_detail_correlations_and_oversized_payloads_are_rejected_before_admiss
     assert!(state.snapshot().iterations.items.is_empty());
     assert_eq!(state.snapshot().lifecycle.known_missing_count, 0);
 }
+
+#[test]
+fn nested_loops_and_iterations_inside_iteration_items_are_admitted_cleanly() {
+    use mf_telemetry::event::ScopePathEntry;
+
+    let description: WorkflowDescription = serde_json::from_value(serde_json::json!({
+        "version":"2026-11-11", "workflow_id":graph().workflow_id,
+        "execution":{"mode":"single"},
+        "nodes":[{"id":"outer", "kind":"builtin.iteration"}],
+        "execution_order":["outer"], "data_edges":[], "control_edges":[],
+        "loop_bodies":[
+            {
+                "path":["outer"], "source":"%iteration", "state_outputs":{},
+                "nodes":[
+                    {"id":"%iteration", "kind":"builtin.iteration_input"},
+                    {"id":"repeat", "kind":"loop.run"},
+                    {"id":"inner", "kind":"builtin.iteration"}
+                ],
+                "execution_order":["%iteration", "repeat", "inner"],
+                "data_edges":[], "control_edges":[]
+            },
+            {
+                "path":["outer", "repeat"], "source":"%loop", "state_outputs":{"count":"count"},
+                "nodes":[
+                    {"id":"%loop", "kind":"workflow.loop_source"},
+                    {"id":"step", "kind":"fixture.work"}
+                ],
+                "execution_order":["%loop", "step"],
+                "data_edges":[], "control_edges":[]
+            },
+            {
+                "path":["outer", "inner"], "source":"%iteration", "state_outputs":{},
+                "nodes":[
+                    {"id":"%iteration", "kind":"builtin.iteration_input"},
+                    {"id":"leaf", "kind":"fixture.work"}
+                ],
+                "execution_order":["%iteration", "leaf"],
+                "data_edges":[], "control_edges":[]
+            }
+        ]
+    }))
+    .unwrap();
+
+    let mut state = SessionState::new(description, RunId::new()).unwrap();
+    let outer_start = IterationRecord {
+        context: IterationContext {
+            invocation: count(1),
+            iteration_path: vec!["outer".into()],
+            body_path: vec!["outer".into()],
+            parent_path: Vec::new(),
+            parent_stream_invocation: None,
+            index: Count::ZERO,
+            sequence: count(1),
+            elapsed_ns: count(10),
+        },
+        event: IterationEvent::ItemStarted,
+        correlation: None,
+    };
+    assert_eq!(
+        state.apply_iteration(outer_start).unwrap(),
+        Admission::Applied
+    );
+
+    // Two loop passes inside outer item 0 carry distinct Loop entries in node.path.
+    for pass in 0..2 {
+        let loop_node = IterationRecord {
+            context: IterationContext {
+                invocation: count(1),
+                iteration_path: vec!["outer".into()],
+                body_path: vec!["outer".into(), "repeat".into()],
+                parent_path: Vec::new(),
+                parent_stream_invocation: None,
+                index: Count::ZERO,
+                sequence: count(2 + pass),
+                elapsed_ns: count(20 + pass),
+            },
+            event: IterationEvent::NodeStarted {
+                node: NodeIdentity {
+                    id: "step".into(),
+                    kind: "fixture.work".into(),
+                    path: vec![ScopePathEntry::Loop {
+                        loop_id: "repeat".into(),
+                        index: count(pass),
+                    }],
+                },
+                selected_inputs: Vec::new(),
+            },
+            correlation: None,
+        };
+        assert_eq!(
+            state.apply_iteration(loop_node).unwrap(),
+            Admission::Applied
+        );
+    }
+
+    // Nested iteration inside outer item 0 starts its own invocation with parent_path = [Loop(outer, 0)].
+    let inner_start = IterationRecord {
+        context: IterationContext {
+            invocation: count(2),
+            iteration_path: vec!["outer".into(), "inner".into()],
+            body_path: vec!["outer".into(), "inner".into()],
+            parent_path: vec![ScopePathEntry::Loop {
+                loop_id: "outer".into(),
+                index: Count::ZERO,
+            }],
+            parent_stream_invocation: None,
+            index: Count::ZERO,
+            sequence: count(1),
+            elapsed_ns: count(30),
+        },
+        event: IterationEvent::ItemStarted,
+        correlation: None,
+    };
+    assert_eq!(
+        state.apply_iteration(inner_start).unwrap(),
+        Admission::Applied
+    );
+
+    let inner_leaf = IterationRecord {
+        context: IterationContext {
+            invocation: count(2),
+            iteration_path: vec!["outer".into(), "inner".into()],
+            body_path: vec!["outer".into(), "inner".into()],
+            parent_path: vec![ScopePathEntry::Loop {
+                loop_id: "outer".into(),
+                index: Count::ZERO,
+            }],
+            parent_stream_invocation: None,
+            index: Count::ZERO,
+            sequence: count(2),
+            elapsed_ns: count(31),
+        },
+        event: IterationEvent::NodeStarted {
+            node: NodeIdentity {
+                id: "leaf".into(),
+                kind: "fixture.work".into(),
+                path: Vec::new(),
+            },
+            selected_inputs: Vec::new(),
+        },
+        correlation: None,
+    };
+    assert_eq!(
+        state.apply_iteration(inner_leaf).unwrap(),
+        Admission::Applied
+    );
+
+    let snapshot = state.snapshot();
+    assert_eq!(snapshot.iterations.protocol_conflicts, 0);
+    assert_eq!(snapshot.iterations.items.len(), 2);
+    assert_eq!(snapshot.iterations.items[0].nodes.len(), 2);
+    assert_eq!(snapshot.iterations.items[1].nodes.len(), 1);
+}

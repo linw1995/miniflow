@@ -24,7 +24,7 @@ pub use identity::{
 pub use if_else::KIND as IF_ELSE_KIND;
 pub use iteration::{
     IterationInputs, IterationNode, IterationOutputs, IterationValidationError,
-    KIND as ITERATION_KIND, MAX_PARALLEL_ITEMS,
+    KIND as ITERATION_KIND,
 };
 pub use loop_declaration::{KIND as LOOP_KIND, LoopBuildError};
 pub use object::{KIND as OBJECT_KIND, ObjectBuildError, ObjectExecutionError};

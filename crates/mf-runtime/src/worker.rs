@@ -328,6 +328,82 @@ impl WorkerHandle<WorkerJob> {
             )
             .collect()
     }
+
+    /// Runs cooperative pull-loop workers across the calling thread and any immediately
+    /// available pool workers without blocking on a saturated pool.
+    ///
+    /// At most `worker_count` concurrent executions run (1 on the caller plus up to
+    /// `worker_count - 1` accepted pool workers). Because every submitted closure drains the
+    /// same shared queue, rejecting excess helpers when the pool is full preserves progress
+    /// and prevents nested-pool starvation deadlocks.
+    pub fn run_cooperative<F>(&self, worker_count: usize, make_worker: impl Fn() -> F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        if worker_count == 0 {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let mut slots = Vec::with_capacity(worker_count.saturating_sub(1));
+        for _ in 1..worker_count {
+            let slot = Arc::new(Mutex::new(Some(make_worker())));
+            let worker_slot = Arc::clone(&slot);
+            let sender = sender.clone();
+            let job = WorkerJob::new(move || {
+                let Some(task) = worker_slot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take()
+                else {
+                    return;
+                };
+                let result = catch_unwind(AssertUnwindSafe(task));
+                let _ = sender.send(result);
+            });
+            if self.try_submit(job).is_ok() {
+                slots.push(slot);
+            } else {
+                break;
+            }
+        }
+        drop(sender);
+
+        let caller_task = make_worker();
+        let mut first_panic = catch_unwind(AssertUnwindSafe(caller_task)).err();
+
+        let mut running = 0usize;
+        for slot in slots {
+            let unclaimed = slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if unclaimed.is_some() {
+                drop(unclaimed);
+            } else {
+                running += 1;
+            }
+        }
+
+        let mut completed = 0usize;
+        while completed < running {
+            if self.help_one() {
+                continue;
+            }
+            let result = receiver
+                .recv()
+                .expect("every running cooperative worker reports completion");
+            if first_panic.is_none()
+                && let Err(payload) = result
+            {
+                first_panic = Some(payload);
+            }
+            completed += 1;
+        }
+
+        if let Some(payload) = first_panic {
+            resume_unwind(payload);
+        }
+    }
 }
 
 pub type RuntimeWorkerHandle = WorkerHandle<WorkerJob>;

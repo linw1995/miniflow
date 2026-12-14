@@ -1474,3 +1474,142 @@ fn agent_passes_user_agent_portal_to_turns_and_falls_back_to_default() {
         Some(mfn_llm::default_user_agent().as_str())
     );
 }
+
+#[test]
+fn nested_agent_tool_calls_run_in_parallel_for_sync_and_streaming_runs() {
+    fn subagent_tool(server: &Server) -> FlowTool {
+        let mut definition = configured_agent(calculator_tools());
+        let mut value = serde_json::to_value(&definition).unwrap();
+        let nodes = value["nodes"].as_array_mut().unwrap();
+        // Keep `params` as the single startup node with public `task` and private api_key.
+        nodes.retain(|node| node["id"] != "params");
+        nodes.extend([
+            json!({
+                "id": "params",
+                "kind": "builtin.parameters",
+                "config": {
+                    "parameters": {
+                        "task": {"type": "string", "secret": false},
+                        "api_key": {"type": "string", "default": "synthetic-subagent-key"}
+                    }
+                }
+            }),
+            json!({
+                "id": "sub_messages",
+                "kind": "builtin.code",
+                "config": {
+                    "language": "cel",
+                    "inputs": {"task": "string"},
+                    "code": {"content": "[{'role': 'user', 'content': task}]"}
+                },
+                "inputs": {"task": {"$ref": "params.task"}}
+            }),
+            json!({
+                "id": "sub_model",
+                "kind": "builtin.constant",
+                "config": {"value": "sub-model"}
+            }),
+            json!({
+                "id": "sub_base_url",
+                "kind": "builtin.constant",
+                "config": {"value": server.base_url}
+            }),
+            json!({
+                "id": "sub_timeout",
+                "kind": "builtin.constant",
+                "config": {"value": 300000}
+            }),
+        ]);
+        let agent = nodes.iter_mut().find(|node| node["id"] == "agent").unwrap();
+        agent["inputs"]["params.messages"] = json!({"$ref": "sub_messages.content"});
+        agent["inputs"]["params.model"] = json!({"$ref": "sub_model.value"});
+        agent["inputs"]["params.base_url"] = json!({"$ref": "sub_base_url.value"});
+        agent["inputs"]["params.api_key"] = json!({"$ref": "params.api_key"});
+        agent["inputs"]["params.timeout_ms"] = json!({"$ref": "sub_timeout.value"});
+        // Order constant setup after `params` so `params` is the sole startup node.
+        value["edges"] = json!([
+            {"from_node": "params", "from_output": "task", "to_node": "tool_calculator"},
+            {"from_node": "params", "from_output": "task", "to_node": "tool_calculator_description"},
+            {"from_node": "params", "from_output": "task", "to_node": "tool_calculator_parameters"},
+            {"from_node": "params", "from_output": "task", "to_node": "sub_model"},
+            {"from_node": "params", "from_output": "task", "to_node": "sub_base_url"},
+            {"from_node": "params", "from_output": "task", "to_node": "sub_timeout"}
+        ]);
+        value["outputs"] = json!([{"name": "result", "node": "agent", "port": "text"}]);
+        definition = serde_json::from_value(value).unwrap();
+        FlowTool {
+            description: "Delegate a calculation task to a nested mf-chat.agent.".into(),
+            parameters: serde_json::from_value(json!({
+                "task": {"description": "Task description for the sub-agent."}
+            }))
+            .unwrap(),
+            body: definition,
+        }
+    }
+
+    for streaming in [false, true] {
+        let root_server = Server::start(vec![
+            tool_reply(
+                json!([
+                    call("sub-a", "sub_a", json!({"task": "add 2 and 3"})),
+                    call("sub-b", "sub_b", json!({"task": "multiply 3 and 4"}))
+                ]),
+                streaming,
+            ),
+            if streaming {
+                Reply::stream_text("Combined 5 and 12")
+            } else {
+                Reply::text("Combined 5 and 12")
+            },
+        ]);
+        let sub_a_server = Server::start(vec![
+            tool_reply(
+                json!([call(
+                    "calc-a",
+                    "calculator",
+                    json!({"operation": "add", "left": 2.0, "right": 3.0})
+                )]),
+                false,
+            ),
+            Reply::text("Sub A got 5"),
+        ]);
+        let sub_b_server = Server::start(vec![
+            tool_reply(
+                json!([call(
+                    "calc-b",
+                    "calculator",
+                    json!({"operation": "multiply", "left": 3.0, "right": 4.0})
+                )]),
+                false,
+            ),
+            Reply::text("Sub B got 12"),
+        ]);
+
+        let root = configured_agent(BTreeMap::from([
+            ("sub_a".into(), subagent_tool(&sub_a_server)),
+            ("sub_b".into(), subagent_tool(&sub_b_server)),
+        ]));
+        let output = if streaming {
+            let outputs = finite_stream(root, inputs(&root_server));
+            terminal(&outputs).clone()
+        } else {
+            memory(root, inputs(&root_server)).0
+        };
+        assert_success(&output, "Combined 5 and 12", 2);
+        assert_eq!(sub_a_server.requests().len(), 2);
+        assert_eq!(sub_b_server.requests().len(), 2);
+        let root_requests = root_server.requests();
+        assert_eq!(root_requests.len(), 2);
+        let second_turn_messages = root_requests[1].body["messages"].as_array().unwrap();
+        assert!(second_turn_messages.iter().any(|message| {
+            message["role"] == "tool"
+                && message["tool_call_id"] == "sub-a"
+                && message["content"] == "{\"result\":\"Sub A got 5\"}"
+        }));
+        assert!(second_turn_messages.iter().any(|message| {
+            message["role"] == "tool"
+                && message["tool_call_id"] == "sub-b"
+                && message["content"] == "{\"result\":\"Sub B got 12\"}"
+        }));
+    }
+}

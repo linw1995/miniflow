@@ -1,7 +1,5 @@
 use crate::{NodeDefinition, WorkflowCompileError, WorkflowDefinition};
-use mf_runtime::{
-    EXIT_LOOP_KIND, ITERATION_INPUT_ID, ITERATION_INPUT_KIND, LOOP_SOURCE_ID, SubgraphScope,
-};
+use mf_runtime::{EXIT_LOOP_KIND, ITERATION_INPUT_ID, ITERATION_INPUT_KIND, LOOP_SOURCE_ID};
 use serde::Deserialize;
 use snafu::{ResultExt, Snafu, ensure};
 use std::collections::BTreeMap;
@@ -19,8 +17,6 @@ pub struct LoweringConfig {
 pub enum ScopeStructureError {
     #[snafu(display("body node ID `{node}` is reserved for a canonical scope source"))]
     ReservedNode { node: crate::DefinitionId },
-    #[snafu(display("body node `{node}` uses an unsupported nested or internal scope kind"))]
-    NestedScope { node: crate::DefinitionId },
     #[snafu(display("body node `{node}` uses an unsupported state-scope construct"))]
     StateScope { node: crate::DefinitionId },
 }
@@ -33,10 +29,7 @@ pub fn parse_config(node: &NodeDefinition) -> Result<LoweringConfig, WorkflowCom
 
 /// The supported item-scope grammar is a compiler contract. Result shape,
 /// ordinary configuration and stream-name business rules belong to the receiver.
-pub fn validate_body_structure(
-    body: &WorkflowDefinition,
-    subgraphs: &BTreeMap<String, SubgraphScope>,
-) -> Result<(), ScopeStructureError> {
+pub fn validate_body_structure(body: &WorkflowDefinition) -> Result<(), ScopeStructureError> {
     for node in &body.nodes {
         if node.id.as_str() == ITERATION_INPUT_ID || node.kind == ITERATION_INPUT_KIND {
             ensure!(
@@ -50,14 +43,7 @@ pub fn validate_body_structure(
             continue;
         }
         ensure!(
-            subgraphs.get(node.kind.as_str()) != Some(&SubgraphScope::Iteration),
-            NestedScopeSnafu {
-                node: node.id.clone()
-            }
-        );
-        ensure!(
-            subgraphs.get(node.kind.as_str()) != Some(&SubgraphScope::Loop)
-                && !matches!(node.kind.as_str(), EXIT_LOOP_KIND | LOOP_SOURCE_ID),
+            !matches!(node.kind.as_str(), EXIT_LOOP_KIND | LOOP_SOURCE_ID),
             StateScopeSnafu {
                 node: node.id.clone()
             }

@@ -446,14 +446,21 @@ fn observed_flow_and_iteration_bodies_use_the_shared_resolver() {
         path: vec![],
     };
     let flow = body
-        .for_flow_node("invoke", &origin(&graph, &["producer", "nested"]), &[leaf])
+        .for_flow_node(
+            "invoke",
+            &origin(&graph, &["producer", "nested"]),
+            std::slice::from_ref(&leaf),
+        )
         .unwrap();
     assert!(flow.begin_node("same").is_some());
     assert!(body.for_flow_node("missing", &target, &[]).is_err());
-    assert!(matches!(
-        body.for_flow_node("invoke", &target, &[]),
-        Err(mf_telemetry::ContractError::UnsupportedFlowIterationScope { .. })
-    ));
+    let nested_flow = body.for_flow_node("invoke", &target, &[]).unwrap();
+    let nested_pass = nested_flow.for_loop_pass("each", 0, std::slice::from_ref(&leaf));
+    assert!(nested_pass.begin_node("same").is_some());
+    let nested_iter = nested_flow
+        .iteration_observation("each", "each", &path, vec![leaf])
+        .unwrap();
+    drop(nested_iter);
     item.finish(None);
     drop(iteration);
     run.finish(None);

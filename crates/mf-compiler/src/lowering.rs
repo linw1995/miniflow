@@ -17,7 +17,6 @@ pub struct ScopeContext {
     pub path: Vec<DefinitionId>,
     /// The original authored root, unchanged by explicit child version overrides.
     pub root_version: Option<WorkflowDefinitionVersion>,
-    inside_items: bool,
     /// Resolved-definition adapters may receive sources inserted by an earlier lowering pass.
     lowered_sources: bool,
     /// Provider-declared child-frame semantics; empty when no provider metadata is loaded.
@@ -44,23 +43,6 @@ impl ScopeContext {
         owner: &NodeDefinition,
         binding: &str,
     ) -> Result<Self, WorkflowCompileError> {
-        // Reject a new frame before decoding its configuration. Callable scopes
-        // reset state ownership, but do not erase an immutable-item ancestor.
-        if self.inside_items
-            && binding == "body"
-            && matches!(
-                self.subgraphs.get(owner.kind.as_str()),
-                Some(SubgraphScope::Loop | SubgraphScope::Iteration)
-            )
-        {
-            let mut path = self.path.clone();
-            path.push(owner.id.clone());
-            return crate::compiler::InvalidScopeSnafu {
-                path: crate::loops::path_label(&path),
-                message: "child scopes inside an item scope cannot contain container scopes",
-            }
-            .fail();
-        }
         let relations = child_relations_at(version, owner, binding, &self.path, &self.subgraphs)?;
         let mut path = self.path.clone();
         path.push(
@@ -72,16 +54,10 @@ impl ScopeContext {
                 })
                 .into(),
         );
-        let inside_items = self.inside_items
-            || relations
-                .scope
-                .as_ref()
-                .is_some_and(|scope| !scope.is_stateful());
         Ok(Self {
             relations,
             path,
             root_version: self.root_version,
-            inside_items,
             lowered_sources: self.lowered_sources,
             subgraphs: self.subgraphs.clone(),
         })
@@ -375,7 +351,7 @@ pub fn lower_scope_at(
             }
         );
         if !scope.is_stateful() {
-            crate::iteration::validate_body_structure(definition, subgraphs).context(
+            crate::iteration::validate_body_structure(definition).context(
                 crate::compiler::ScopeStructureSnafu {
                     definition_id: DefinitionId::from("workflow"),
                 },
@@ -531,36 +507,32 @@ mod tests {
     }
 
     #[test]
-    fn item_scope_rejects_declared_container_scopes_by_metadata() {
+    fn item_scope_allows_declared_container_scopes_by_metadata() {
         let item_owner = NodeDefinition {
             id: "each".into(),
             kind: "test.custom-item".into(),
             config: json!({"inputs":{}}),
         };
-        let context = ScopeContext::default().with_subgraphs(BTreeMap::from([(
-            "test.custom-item".to_owned(),
-            SubgraphScope::Iteration,
-        )]));
+        let context = ScopeContext::default().with_subgraphs(BTreeMap::from([
+            ("test.custom-item".to_owned(), SubgraphScope::Iteration),
+            ("test.custom-loop".to_owned(), SubgraphScope::Loop),
+        ]));
         let item = context
             .child(WorkflowDefinitionVersion::CURRENT, &item_owner, "body")
             .unwrap();
         let loop_owner = NodeDefinition {
             id: "repeat".into(),
             kind: "test.custom-loop".into(),
-            config: json!({"variables":[]}),
+            config: json!({"variables":[{"name":"count","type":"int"}]}),
         };
-        let item = item.with_subgraphs(BTreeMap::from([(
-            "test.custom-loop".to_owned(),
-            SubgraphScope::Loop,
-        )]));
-        let error = item
+        let nested_loop = item
             .child(WorkflowDefinitionVersion::CURRENT, &loop_owner, "body")
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("cannot contain container scopes")
-        );
+            .unwrap();
+        assert!(nested_loop.relations.scope.unwrap().is_stateful());
+        let nested_item = item
+            .child(WorkflowDefinitionVersion::CURRENT, &item_owner, "body")
+            .unwrap();
+        assert!(!nested_item.relations.scope.unwrap().is_stateful());
     }
 
     #[test]

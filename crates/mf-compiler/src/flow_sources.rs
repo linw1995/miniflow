@@ -2793,8 +2793,8 @@ mod tests {
             "id":"outer", "kind":"builtin.iteration", "config":{
                 "body":{
                     "version":"2026-10-28", "dependencies":{},
-                    "nodes":[{"id":"nested", "kind":"builtin.iteration"}],
-                    "outputs":[{"name":"result", "node":"nested", "port":"results"}]
+                    "nodes":[{"id":"exit", "kind":mf_runtime::EXIT_LOOP_KIND}],
+                    "outputs":[{"name":"result", "node":"exit", "port":"value"}]
                 }
             }
         }]));
@@ -2807,10 +2807,10 @@ mod tests {
             source_cause(&error),
             FlowResolutionError::Lowering { source }
                 if matches!(source.as_ref(), crate::WorkflowCompileError::ScopeStructure {
-                    source: crate::ScopeStructureError::NestedScope { .. }, ..
+                    source: crate::ScopeStructureError::StateScope { .. }, ..
                 })
         ));
-        assert!(error.to_string().contains("nested"));
+        assert!(error.to_string().contains("exit"));
         resolver
             .extractors
             .insert(mf_runtime::ITERATION_KIND.into(), no_parameters);
@@ -2850,20 +2850,13 @@ mod tests {
             let error = resolver
                 .resolve(&mut parent, Some(root.path()))
                 .unwrap_err();
-            let expected_path = crate::loops::path_label(&[
-                "outer".into(),
-                mf_runtime::ScopePathEntry::binding_key("owner", "body").into(),
-                "invoke".into(),
-                "repeat".into(),
-            ]);
             assert!(
                 matches!(
                     source_cause(&error),
                     FlowResolutionError::Lowering { source }
-                        if matches!(source.as_ref(), crate::WorkflowCompileError::InvalidScope {
-                            path, message
-                        } if path == &expected_path
-                            && message == "child scopes inside an item scope cannot contain container scopes")
+                        if matches!(source.as_ref(), crate::WorkflowCompileError::NodeConfiguration {
+                            definition_id, ..
+                        } if definition_id.as_str() == "repeat")
                 ),
                 "{error}"
             );
