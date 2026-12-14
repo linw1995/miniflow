@@ -854,6 +854,15 @@ mod tests {
             assert_eq!(prepared.is_ok(), valid);
         }
     }
+
+    #[test]
+    fn next_pass_count_checks_signed_64_bit_bounds() {
+        assert_eq!(next_pass_count(0).unwrap(), 1);
+        let max_signed = usize::try_from(i64::MAX).unwrap_or(usize::MAX);
+        assert_eq!(next_pass_count(max_signed - 1).unwrap(), max_signed);
+        let error = next_pass_count(max_signed).unwrap_err().to_string();
+        assert!(error.contains("signed 64-bit range"), "{error}");
+    }
 }
 
 fn structural_error(message: impl Into<String>) -> NodeExecutionError {
@@ -861,6 +870,13 @@ fn structural_error(message: impl Into<String>) -> NodeExecutionError {
         message: message.into(),
     }
     .build()
+}
+
+fn next_pass_count(pass_count: usize) -> Result<usize, NodeExecutionError> {
+    pass_count
+        .checked_add(1)
+        .filter(|&count| i64::try_from(count).is_ok())
+        .ok_or_else(|| structural_error("Loop pass count exceeds the signed 64-bit range"))
 }
 
 struct LoopNode {
@@ -1025,12 +1041,7 @@ impl SubgraphNode for LoopNode {
                     index,
                 })?;
             variables = updated;
-            pass_count = pass_count
-                .checked_add(1)
-                .filter(|&count| i64::try_from(count).is_ok())
-                .ok_or_else(|| {
-                    structural_error("Loop pass count exceeds the signed 64-bit range")
-                })?;
+            pass_count = next_pass_count(pass_count)?;
             if exited {
                 break LoopStopReason::Exit;
             }
