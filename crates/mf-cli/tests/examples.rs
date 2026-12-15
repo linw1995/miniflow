@@ -296,7 +296,7 @@ fn every_example_has_an_expected_result() {
 }
 
 #[cfg(unix)]
-fn assert_agent_layouts(executable: &Path, routes: &[&str]) {
+fn assert_agent_layouts(executable: &Path, routes: &[&str], nested_subagents: bool) {
     use mf_telemetry::event::ScopePathEntry;
     use mf_tui::graph::{BodyDisplay, ConnectionView, GraphLayout};
     use std::collections::{BTreeMap, BTreeSet};
@@ -382,7 +382,11 @@ fn assert_agent_layouts(executable: &Path, routes: &[&str]) {
         }
         count += body.nodes.len();
     }
-    assert_eq!(summary.nodes().len(), count);
+    if nested_subagents {
+        assert!(summary.nodes().len() > count);
+    } else {
+        assert_eq!(summary.nodes().len(), count);
+    }
     mf_tui::run::ObservationView::new(&description).unwrap();
 }
 
@@ -604,13 +608,13 @@ fn documented_examples_compile_and_produce_expected_outputs() {
                 );
                 mf_tui::run::ObservationView::new(&description).unwrap();
             } else if name == "chat-deepseek-flow.json" {
-                assert_agent_layouts(&executable, &["search", "fetch"]);
+                assert_agent_layouts(&executable, &["search", "fetch"], false);
             } else if name == "chat-subagent-flow.json" {
-                assert_agent_layouts(&executable, &["researcher"]);
+                assert_agent_layouts(&executable, &["researcher"], true);
             } else if name == CODING_AGENT {
-                assert_agent_layouts(&executable, &["bash", "edit", "read", "write"]);
+                assert_agent_layouts(&executable, &["bash", "edit", "read", "write"], false);
             } else {
-                assert_agent_layouts(&executable, &["calculator"]);
+                assert_agent_layouts(&executable, &["calculator"], false);
             }
         }
         let mut command = Command::new(&executable);

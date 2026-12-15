@@ -1217,3 +1217,357 @@ fn parallel_nested_subagents_and_final_tool_call_termination() {
         SubAgentEvent::RunFinished { data } if data.status == "succeeded" && data.error.is_none()
     )));
 }
+
+#[test]
+fn subagent_observer_handles_streaming_progress_failures_redaction_and_open_runs() {
+    let envelopes = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&envelopes);
+    let observer = Arc::new(mf_chat::SubAgentObserver::new(move |env| {
+        sink.lock().unwrap().push(env);
+    }));
+
+    // Verify OpenTelemetry context propagation of SubAgentObserver::enter / current.
+    assert!(mf_chat::SubAgentObserver::current().is_none());
+    {
+        let _guard = mf_chat::SubAgentObserver::enter(Arc::clone(&observer));
+        assert!(mf_chat::SubAgentObserver::current().is_some());
+    }
+    assert!(mf_chat::SubAgentObserver::current().is_none());
+
+    let parent_scope = vec![LoopPathEntry::Loop {
+        loop_id: LoopPathEntry::binding_key("dispatch", "body"),
+        index: 0.try_into().unwrap(),
+    }];
+    let parent_llm_scope = vec![
+        parent_scope[0].clone(),
+        LoopPathEntry::Call {
+            call_id: LoopPathEntry::binding_key("execute", "worker"),
+        },
+    ];
+    let leaf_scope = vec![
+        parent_scope[0].clone(),
+        LoopPathEntry::Call {
+            call_id: LoopPathEntry::binding_key("execute", "worker"),
+        },
+        LoopPathEntry::Loop {
+            loop_id: LoopPathEntry::binding_key("dispatch", "body"),
+            index: 0.try_into().unwrap(),
+        },
+    ];
+    let leaf_inner_scope = vec![
+        leaf_scope[0].clone(),
+        leaf_scope[1].clone(),
+        leaf_scope[2].clone(),
+        LoopPathEntry::Call {
+            call_id: LoopPathEntry::binding_key("execute", "bash"),
+        },
+    ];
+
+    // Bind parent without explicit model_call_id first, then refine with explicit model_call_id.
+    observer.observe_snapshot(
+        &parent_scope,
+        &mf_runtime::NodeSnapshot {
+            inputs: ValueRef::from(json!({
+                "call": {"id": "tc-worker", "name": "worker", "arguments": {"task": "work"}}
+            })),
+            outputs: ValueRef::object([]),
+            skipped: Arc::from([]),
+            outcome: mf_runtime::SnapshotOutcome::Started,
+            error: None,
+        },
+    );
+    observer.observe_snapshot(
+        &parent_scope,
+        &mf_runtime::NodeSnapshot {
+            inputs: ValueRef::from(json!({
+                "model_call_id": "root-m9",
+                "call": {"id": "tc-worker", "name": "worker", "arguments": {"task": "work"}}
+            })),
+            outputs: ValueRef::object([]),
+            skipped: Arc::from([]),
+            outcome: mf_runtime::SnapshotOutcome::Started,
+            error: None,
+        },
+    );
+
+    // Emit streaming text delta + tool_call_delta + FIRST_OUTPUT_EVENT.
+    let started_usage = CallUsage {
+        attribution: None,
+        started_at: Some(5_000),
+        timing: None,
+        call_id: "worker-m1".into(),
+        node: Some(UsageNode {
+            id: "model".into(),
+            kind: "builtin.llm".into(),
+            path: vec![
+                UsageScope {
+                    node: LoopPathEntry::binding_key("dispatch", "body"),
+                    index: 0,
+                },
+                UsageScope {
+                    node: LoopPathEntry::binding_key("execute", "worker"),
+                    index: 0,
+                },
+            ],
+        }),
+        model: "worker-model".into(),
+        usage: None,
+        error: None,
+    };
+    assert!(observer.observe_call_event(&EventRecord {
+        name: mfn_llm::REQUEST_STARTED_EVENT.into(),
+        time_unix_nano: 5_000_000_000,
+        body: serde_json::to_value(&started_usage).unwrap(),
+        trace_context: None,
+    }));
+    assert!(observer.observe_call_event(&EventRecord {
+        name: mfn_llm::FIRST_OUTPUT_EVENT.into(),
+        time_unix_nano: 5_100_000_000,
+        body: json!({"call_id": "worker-m1"}),
+        trace_context: None,
+    }));
+    observer.observe_snapshot(
+        &parent_llm_scope,
+        &mf_runtime::NodeSnapshot {
+            inputs: ValueRef::object([]),
+            outputs: ValueRef::from(json!({
+                "delta": {"model_call_id": "worker-m1", "text": "thinking..."}
+            })),
+            skipped: Arc::from([]),
+            outcome: mf_runtime::SnapshotOutcome::Emitted,
+            error: None,
+        },
+    );
+    observer.observe_snapshot(
+        &parent_llm_scope,
+        &mf_runtime::NodeSnapshot {
+            inputs: ValueRef::object([]),
+            outputs: ValueRef::from(json!({
+                "tool_call_delta": {
+                    "model_call_id": "worker-m1",
+                    "index": 0,
+                    "id": "tc-bash",
+                    "name": "bash",
+                    "arguments": "{\"cmd\":\"ls\"}"
+                }
+            })),
+            skipped: Arc::from([]),
+            outcome: mf_runtime::SnapshotOutcome::Emitted,
+            error: None,
+        },
+    );
+    assert!(observer.observe_call_event(&EventRecord {
+        name: mfn_llm::REQUEST_FINISHED_EVENT.into(),
+        time_unix_nano: 5_600_000_000,
+        body: serde_json::to_value(&started_usage).unwrap(),
+        trace_context: None,
+    }));
+
+    // Bind leaf tool `bash` inside worker, emit oversized progress string, then redacted tool result.
+    observer.observe_snapshot(
+        &leaf_scope,
+        &mf_runtime::NodeSnapshot {
+            inputs: ValueRef::from(json!({
+                "call": {"id": "tc-bash", "name": "bash", "arguments": {"cmd": "ls"}}
+            })),
+            outputs: ValueRef::object([]),
+            skipped: Arc::from([]),
+            outcome: mf_runtime::SnapshotOutcome::Started,
+            error: None,
+        },
+    );
+    let huge_progress = "é".repeat(10_000); // > 16 KiB UTF-8 multi-byte truncation check
+    observer.observe_snapshot(
+        &leaf_inner_scope,
+        &mf_runtime::NodeSnapshot {
+            inputs: ValueRef::object([]),
+            outputs: ValueRef::from(json!({"progress": huge_progress})),
+            skipped: Arc::from([]),
+            outcome: mf_runtime::SnapshotOutcome::Emitted,
+            error: None,
+        },
+    );
+    observer.observe_snapshot(
+        &leaf_scope,
+        &mf_runtime::NodeSnapshot {
+            inputs: ValueRef::from(json!({
+                "call": {"id": "tc-bash", "name": "bash", "arguments": {"cmd": "ls"}}
+            })),
+            outputs: ValueRef::from(json!({"result": "[REDACTED]"})),
+            skipped: Arc::from([]),
+            outcome: mf_runtime::SnapshotOutcome::Succeeded,
+            error: None,
+        },
+    );
+
+    // Record inner node failure error and router outputs.status == "failed".
+    observer.observe_snapshot(
+        &parent_llm_scope,
+        &mf_runtime::NodeSnapshot {
+            inputs: ValueRef::object([]),
+            outputs: ValueRef::object([]),
+            skipped: Arc::from([]),
+            outcome: mf_runtime::SnapshotOutcome::Failed,
+            error: Some("inner llm failed".into()),
+        },
+    );
+    observer.observe_snapshot(
+        &parent_scope,
+        &mf_runtime::NodeSnapshot {
+            inputs: ValueRef::from(json!({"route": "worker", "arguments": {}})),
+            outputs: ValueRef::from(json!({
+                "result": {"outputs": {"status": "failed", "error": "rate limited"}}
+            })),
+            skipped: Arc::from([]),
+            outcome: mf_runtime::SnapshotOutcome::Succeeded,
+            error: None,
+        },
+    );
+
+    // Separate run that fails via router result.error, plus a nested open run closed by finish_open_runs.
+    let err_scope = vec![LoopPathEntry::Loop {
+        loop_id: LoopPathEntry::binding_key("dispatch", "body"),
+        index: 1.try_into().unwrap(),
+    }];
+    let err_llm_scope = vec![
+        err_scope[0].clone(),
+        LoopPathEntry::Call {
+            call_id: LoopPathEntry::binding_key("execute", "broken"),
+        },
+    ];
+    observer.observe_snapshot(
+        &err_scope,
+        &mf_runtime::NodeSnapshot {
+            inputs: ValueRef::from(json!({
+                "model_call_id": "root-m9",
+                "call": {"id": "tc-broken", "name": "broken", "arguments": {}}
+            })),
+            outputs: ValueRef::object([]),
+            skipped: Arc::from([]),
+            outcome: mf_runtime::SnapshotOutcome::Started,
+            error: None,
+        },
+    );
+    observer.observe_snapshot(
+        &err_llm_scope,
+        &mf_runtime::NodeSnapshot {
+            inputs: ValueRef::object([]),
+            outputs: ValueRef::from(json!({
+                "delta": {"model_call_id": "broken-m1", "text": "partial"}
+            })),
+            skipped: Arc::from([]),
+            outcome: mf_runtime::SnapshotOutcome::Emitted,
+            error: None,
+        },
+    );
+    observer.observe_snapshot(
+        &err_scope,
+        &mf_runtime::NodeSnapshot {
+            inputs: ValueRef::from(json!({"route": "broken", "arguments": {}})),
+            outputs: ValueRef::from(json!({"result": {"error": "route exploded"}})),
+            skipped: Arc::from([]),
+            outcome: mf_runtime::SnapshotOutcome::Succeeded,
+            error: None,
+        },
+    );
+
+    // Open run + nested child closed by finish_open_runs (deepest first).
+    let open_parent = vec![LoopPathEntry::Loop {
+        loop_id: LoopPathEntry::binding_key("dispatch", "body"),
+        index: 2.try_into().unwrap(),
+    }];
+    let open_child = vec![
+        open_parent[0].clone(),
+        LoopPathEntry::Loop {
+            loop_id: LoopPathEntry::binding_key("dispatch", "body"),
+            index: 0.try_into().unwrap(),
+        },
+    ];
+    let open_child_llm = vec![
+        open_child[0].clone(),
+        open_child[1].clone(),
+        LoopPathEntry::Call {
+            call_id: LoopPathEntry::binding_key("execute", "inner"),
+        },
+    ];
+    observer.observe_snapshot(
+        &open_parent,
+        &mf_runtime::NodeSnapshot {
+            inputs: ValueRef::from(json!({
+                "model_call_id": "root-m9",
+                "call": {"id": "tc-open-parent", "name": "outer", "arguments": {}}
+            })),
+            outputs: ValueRef::object([]),
+            skipped: Arc::from([]),
+            outcome: mf_runtime::SnapshotOutcome::Started,
+            error: None,
+        },
+    );
+    observer.observe_snapshot(
+        &open_child,
+        &mf_runtime::NodeSnapshot {
+            inputs: ValueRef::from(json!({
+                "model_call_id": "outer-m1",
+                "call": {"id": "tc-open-child", "name": "inner", "arguments": {}}
+            })),
+            outputs: ValueRef::object([]),
+            skipped: Arc::from([]),
+            outcome: mf_runtime::SnapshotOutcome::Started,
+            error: None,
+        },
+    );
+    observer.observe_snapshot(
+        &open_child_llm,
+        &mf_runtime::NodeSnapshot {
+            inputs: ValueRef::object([]),
+            outputs: ValueRef::from(json!({
+                "delta": {"model_call_id": "inner-m1", "text": "still running"}
+            })),
+            skipped: Arc::from([]),
+            outcome: mf_runtime::SnapshotOutcome::Emitted,
+            error: None,
+        },
+    );
+    observer.finish_open_runs("cancelled", Some("user interrupted"));
+
+    let recorded = envelopes.lock().unwrap();
+    assert!(recorded.iter().any(|e| matches!(
+        &e.event,
+        SubAgentEvent::Text { delta } if delta.text == "thinking..."
+    )));
+    assert!(recorded.iter().any(|e| matches!(
+        &e.event,
+        SubAgentEvent::ToolCall { delta } if delta.name.as_deref() == Some("bash")
+    )));
+    assert!(recorded.iter().any(|e| matches!(
+        &e.event,
+        SubAgentEvent::ToolOutput { delta }
+            if delta.context.name == "bash" && delta.value.len() <= 16 * 1024
+    )));
+    assert!(recorded.iter().any(|e| matches!(
+        &e.event,
+        SubAgentEvent::Message { data }
+            if matches!(&data.message, ChatMessage::ToolResult { tool_call_id, content, .. } if tool_call_id == "tc-bash" && content == "[REDACTED]")
+    )));
+    assert!(recorded.iter().any(|e| matches!(
+        &e.event,
+        SubAgentEvent::RunFinished { data }
+            if data.status == "failed" && data.error.as_deref() == Some("rate limited") && data.duration_ms == Some(600)
+    )));
+    assert!(recorded.iter().any(|e| matches!(
+        &e.event,
+        SubAgentEvent::RunFinished { data }
+            if data.status == "failed" && data.error.as_deref() == Some("route exploded")
+    )));
+    // Deepest child (`inner`) finishes before `outer` when finish_open_runs is called.
+    let cancelled_names: Vec<&str> = recorded
+        .iter()
+        .filter_map(|e| match &e.event {
+            SubAgentEvent::RunFinished { data } if data.status == "cancelled" => {
+                Some(e.call_path.last().unwrap().name.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cancelled_names, vec!["inner", "outer"]);
+}
