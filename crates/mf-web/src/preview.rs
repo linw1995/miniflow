@@ -254,5 +254,21 @@ mod tests {
             preview.entries[1].body.len(),
             MAX_BYTES - "midlookup12345other".len()
         );
+        // Out-of-band sub-agent events are ignored by the flat web preview stream.
+        preview.push(PreviewDelta::from(mf_chat::SubAgentEventEnvelope {
+            call_path: vec![mf_chat::AgentCallFrame {
+                model_call_id: "m".into(),
+                tool_call_id: "t".into(),
+                name: "worker".into(),
+            }],
+            event: mf_chat::SubAgentEvent::RunStarted {
+                data: mf_chat::SubAgentRunStarted {
+                    agent_name: "worker".into(),
+                    model: None,
+                    started_at: None,
+                },
+            },
+        }));
+        assert_eq!(preview.entries.len(), 2);
     }
 }

@@ -1571,3 +1571,295 @@ fn subagent_observer_handles_streaming_progress_failures_redaction_and_open_runs
         .collect();
     assert_eq!(cancelled_names, vec!["inner", "outer"]);
 }
+
+#[test]
+fn subagent_validation_summary_queries_and_direct_node_failures() {
+    let valid_frame = AgentCallFrame {
+        model_call_id: "m1".into(),
+        tool_call_id: "t1".into(),
+        name: "worker".into(),
+    };
+    // AgentCallFrame & SubAgentEventEnvelope validation errors.
+    for bad_frame in [
+        AgentCallFrame {
+            model_call_id: " ".into(),
+            tool_call_id: "t1".into(),
+            name: "w".into(),
+        },
+        AgentCallFrame {
+            model_call_id: "m1".into(),
+            tool_call_id: "".into(),
+            name: "w".into(),
+        },
+        AgentCallFrame {
+            model_call_id: "m1".into(),
+            tool_call_id: "t1".into(),
+            name: " ".into(),
+        },
+    ] {
+        assert!(bad_frame.validate().is_err());
+    }
+    let invalid_envelopes = [
+        // Empty call_path
+        SubAgentEventEnvelope {
+            call_path: vec![],
+            event: SubAgentEvent::RunStarted {
+                data: SubAgentRunStarted {
+                    agent_name: "w".into(),
+                    model: None,
+                    started_at: None,
+                },
+            },
+        },
+        // Excessively deep call_path
+        SubAgentEventEnvelope {
+            call_path: vec![valid_frame.clone(); 17],
+            event: SubAgentEvent::RunStarted {
+                data: SubAgentRunStarted {
+                    agent_name: "w".into(),
+                    model: None,
+                    started_at: None,
+                },
+            },
+        },
+        // Blank agent_name
+        SubAgentEventEnvelope {
+            call_path: vec![valid_frame.clone()],
+            event: SubAgentEvent::RunStarted {
+                data: SubAgentRunStarted {
+                    agent_name: " ".into(),
+                    model: None,
+                    started_at: None,
+                },
+            },
+        },
+        // Empty text delta
+        SubAgentEventEnvelope {
+            call_path: vec![valid_frame.clone()],
+            event: SubAgentEvent::Text {
+                delta: TextDelta {
+                    model_call_id: "m1".into(),
+                    text: String::new(),
+                },
+            },
+        },
+        // Invalid tool call delta (blank model_call_id + empty payload)
+        SubAgentEventEnvelope {
+            call_path: vec![valid_frame.clone()],
+            event: SubAgentEvent::ToolCall {
+                delta: ToolCallDelta {
+                    model_call_id: "m1".into(),
+                    index: 0,
+                    arguments: String::new(),
+                    id: None,
+                    name: None,
+                },
+            },
+        },
+        // Invalid tool call delta (blank id hint with empty arguments)
+        SubAgentEventEnvelope {
+            call_path: vec![valid_frame.clone()],
+            event: SubAgentEvent::ToolCall {
+                delta: ToolCallDelta {
+                    model_call_id: "m1".into(),
+                    index: 0,
+                    arguments: String::new(),
+                    id: Some(" ".into()),
+                    name: None,
+                },
+            },
+        },
+        // Invalid tool output (blank name)
+        SubAgentEventEnvelope {
+            call_path: vec![valid_frame.clone()],
+            event: SubAgentEvent::ToolOutput {
+                delta: ToolOutputUpdate {
+                    context: ToolOutputContext {
+                        model_call_id: "m1".into(),
+                        tool_call_id: "t1".into(),
+                        name: "".into(),
+                    },
+                    value: "ok".into(),
+                },
+            },
+        },
+        // Invalid RunFinished status
+        SubAgentEventEnvelope {
+            call_path: vec![valid_frame.clone()],
+            event: SubAgentEvent::RunFinished {
+                data: SubAgentRunFinished {
+                    status: "bogus".into(),
+                    error: None,
+                    finished_at: None,
+                    duration_ms: None,
+                },
+            },
+        },
+        // Negative duration_ms
+        SubAgentEventEnvelope {
+            call_path: vec![valid_frame.clone()],
+            event: SubAgentEvent::RunFinished {
+                data: SubAgentRunFinished {
+                    status: "succeeded".into(),
+                    error: None,
+                    finished_at: None,
+                    duration_ms: Some(-5),
+                },
+            },
+        },
+    ];
+    for env in invalid_envelopes {
+        assert!(
+            env.validate().is_err(),
+            "expected invalid envelope: {env:?}"
+        );
+    }
+
+    // ChatDatabase::agent_run_summary, User message in agent_run_page, derived total_tokens, and missing run_id.
+    let root = tempfile::tempdir().unwrap();
+    let db = ChatDatabase::open(root.path().join("chat.sqlite")).unwrap();
+    let session = db.create_session("spec", None, None).unwrap();
+    let started = db
+        .begin_turn(
+            &session.id,
+            "check",
+            ModelIdentity {
+                model: Some("chat".into()),
+                profile: "spec".into(),
+            },
+            None,
+        )
+        .unwrap();
+    for env in [
+        SubAgentEventEnvelope {
+            call_path: vec![valid_frame.clone()],
+            event: SubAgentEvent::RunStarted {
+                data: SubAgentRunStarted {
+                    agent_name: "worker".into(),
+                    model: Some("m".into()),
+                    started_at: Some(100),
+                },
+            },
+        },
+        SubAgentEventEnvelope {
+            call_path: vec![valid_frame.clone()],
+            event: SubAgentEvent::Message {
+                data: SubAgentMessageCommitted {
+                    message: ChatMessage::User {
+                        content: "sub-task prompt".into(),
+                        metadata: None,
+                    },
+                },
+            },
+        },
+        SubAgentEventEnvelope {
+            call_path: vec![valid_frame.clone()],
+            event: SubAgentEvent::Usage {
+                data: SubAgentUsageRecorded {
+                    usage: CallUsage {
+                        attribution: None,
+                        started_at: Some(120),
+                        timing: None,
+                        call_id: "sub-u1".into(),
+                        node: None,
+                        model: "m".into(),
+                        usage: Some(BTreeMap::from([
+                            ("input_tokens".into(), 40),
+                            ("output_tokens".into(), 15),
+                        ])),
+                        error: None,
+                    },
+                },
+            },
+        },
+        SubAgentEventEnvelope {
+            call_path: vec![valid_frame],
+            event: SubAgentEvent::RunFinished {
+                data: SubAgentRunFinished {
+                    status: "succeeded".into(),
+                    error: None,
+                    finished_at: Some(250),
+                    duration_ms: Some(150),
+                },
+            },
+        },
+    ] {
+        db.record_subagent_event(&started.invocation, &env).unwrap();
+    }
+    let runs = db.agent_run_tree(&started.invocation.turn_id).unwrap();
+    let summary = db.agent_run_summary(&runs[0].id).unwrap().unwrap();
+    assert_eq!(summary.total_tokens, 55);
+    assert!(db.agent_run_summary("missing-run-id").unwrap().is_none());
+    assert!(db.agent_run_page("missing-run-id", 0..10).is_err());
+    let page = db.agent_run_page(&runs[0].id, 0..10).unwrap();
+    assert_eq!(page.messages.len(), 1);
+    assert!(matches!(
+        page.messages[0].message,
+        mf_chat::display::Message::User { .. }
+    ));
+
+    // SubAgentObserver: SnapshotOutcome::Failed directly on bound scope & failed LLM snapshot.
+    let envelopes = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&envelopes);
+    let observer = mf_chat::SubAgentObserver::new(move |env| {
+        sink.lock().unwrap().push(env);
+    });
+    let scope = vec![LoopPathEntry::Loop {
+        loop_id: LoopPathEntry::binding_key("dispatch", "body"),
+        index: 0.try_into().unwrap(),
+    }];
+    let llm_scope = vec![
+        scope[0].clone(),
+        LoopPathEntry::Call {
+            call_id: LoopPathEntry::binding_key("execute", "worker"),
+        },
+    ];
+    observer.observe_snapshot(
+        &scope,
+        &mf_runtime::NodeSnapshot {
+            inputs: ValueRef::from(json!({
+                "model_call_id": "m1",
+                "call": {"id": "tc-1", "name": "worker", "arguments": {}}
+            })),
+            outputs: ValueRef::object([]),
+            skipped: Arc::from([]),
+            outcome: mf_runtime::SnapshotOutcome::Started,
+            error: None,
+        },
+    );
+    observer.observe_snapshot(
+        &llm_scope,
+        &mf_runtime::NodeSnapshot {
+            inputs: ValueRef::object([]),
+            outputs: ValueRef::from(json!({
+                "outcome": "failed",
+                "status": "failed",
+                "error": "upstream timeout",
+                "usages": [{
+                    "call_id": "sub-err-1",
+                    "model": "m",
+                    "error": "upstream timeout"
+                }]
+            })),
+            skipped: Arc::from([]),
+            outcome: mf_runtime::SnapshotOutcome::Succeeded,
+            error: None,
+        },
+    );
+    observer.observe_snapshot(
+        &scope,
+        &mf_runtime::NodeSnapshot {
+            inputs: ValueRef::object([]),
+            outputs: ValueRef::object([]),
+            skipped: Arc::from([]),
+            outcome: mf_runtime::SnapshotOutcome::Failed,
+            error: Some("node crashed".into()),
+        },
+    );
+    let recorded = envelopes.lock().unwrap();
+    assert!(recorded.iter().any(|e| matches!(
+        &e.event,
+        SubAgentEvent::RunFinished { data }
+            if data.status == "failed" && data.error.as_deref() == Some("node crashed")
+    )));
+}

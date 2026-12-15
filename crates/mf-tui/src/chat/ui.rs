@@ -8793,4 +8793,555 @@ mod tests {
         );
         assert!(rendered.contains("approved"), "{rendered}");
     }
+
+    #[test]
+    fn subagent_ui_covers_navigation_mouse_streaming_errors_drafts_and_truncation() {
+        // 1. Formatting & truncation helpers across edge cases.
+        assert_eq!(format_duration_ms(65_000), "1m05s");
+        assert_eq!(truncate_inline("abcdefghij", 5), "abcd…");
+        assert_eq!(subagent_state_label("failed"), "Failed");
+        assert_eq!(subagent_state_label("cancelled"), "Cancelled");
+        assert_eq!(subagent_state_label("interrupted"), "Interrupted");
+        assert_eq!(subagent_state_label("other"), "Unknown");
+        let mut trunc_lines = Vec::new();
+        push_indented_text(
+            &mut trunc_lines,
+            "",
+            "line1\nline2\nline3\nline4\nline5",
+            Style::default(),
+        );
+        assert!(
+            trunc_lines
+                .iter()
+                .any(|l| l.to_string().contains("Enter/o for full transcript"))
+        );
+
+        // 2. Live sub-agent with >3 messages, leaf tool with result bytes, active text/tool/output,
+        //    error, nested child with duration, and full Mode::SubAgent keyboard + mouse interaction.
+        let root = tempfile::tempdir().unwrap();
+        let launch = super::super::tests::launch(root.path());
+        let mut view = ChatView::new(launch.runner.description()).unwrap();
+        view.show_execution = false;
+        let controller = ChatController::open(launch).unwrap();
+        let session = controller
+            ._database
+            .create_session("default", None, Some("Live edge cases".into()))
+            .unwrap();
+        let live_started = controller
+            ._database
+            .begin_turn(
+                &session.id,
+                "go",
+                mf_chat::ModelIdentity {
+                    profile: "default".into(),
+                    model: Some("chat-model".into()),
+                },
+                None,
+            )
+            .unwrap();
+        view.switch(Some(session.clone()));
+        view.latest_invocation = Some(live_started.invocation.clone());
+        view.running = true;
+
+        let mut cap = capture(&controller._database, &live_started.invocation);
+        cap.apply(mf_chat::PreviewEvent {
+            invocation: live_started.invocation.clone(),
+            delta: mf_chat::PreviewDelta::ToolCall {
+                delta: mf_chat::ToolCallDelta {
+                    model_call_id: "root-m1".into(),
+                    index: 0,
+                    arguments: "{}".into(),
+                    id: Some("call-worker".into()),
+                    name: Some("worker".into()),
+                },
+            },
+        })
+        .unwrap();
+        let parent_frame = mf_chat::AgentCallFrame {
+            model_call_id: "root-m1".into(),
+            tool_call_id: "call-worker".into(),
+            name: "worker".into(),
+        };
+        let child_frame = mf_chat::AgentCallFrame {
+            model_call_id: "worker-m1".into(),
+            tool_call_id: "call-sub".into(),
+            name: "helper".into(),
+        };
+        let parent_key =
+            mf_chat::subagent::call_path_key(std::slice::from_ref(&parent_frame)).unwrap();
+        let child_key =
+            mf_chat::subagent::call_path_key(&[parent_frame.clone(), child_frame.clone()]).unwrap();
+        let mut subagents = BTreeMap::new();
+        subagents.insert(
+            parent_key.clone(),
+            preview::LiveSubAgentRun {
+                call_path: vec![parent_frame.clone()],
+                call_path_key: parent_key.clone(),
+                parent_call_path_key: None,
+                parent_tool_call_id: "call-worker".into(),
+                agent_name: "worker".into(),
+                model: Some("model-a".into()),
+                state: "running".into(),
+                started_at: Some(1_000),
+                finished_at: None,
+                duration_ms: Some(1_250),
+                error: Some("partial warning".into()),
+                messages: vec![
+                    mf_chat::ChatMessage::User {
+                        content: "sub-task input".into(),
+                        metadata: None,
+                    },
+                    mf_chat::ChatMessage::Assistant {
+                        content: "round 1".into(),
+                        tool_calls: None,
+                        metadata: None,
+                    },
+                    mf_chat::ChatMessage::Assistant {
+                        content: "round 2".into(),
+                        tool_calls: None,
+                        metadata: None,
+                    },
+                    serde_json::from_value(serde_json::json!({
+                        "role": "assistant",
+                        "content": "round 3 calling leaf and child",
+                        "tool_calls": [
+                            {"id": "tc-leaf", "name": "calc", "arguments": {"x": 1}},
+                            {"id": "call-sub", "name": "helper", "arguments": {"y": 2}}
+                        ]
+                    }))
+                    .unwrap(),
+                    mf_chat::ChatMessage::ToolResult {
+                        tool_call_id: "tc-leaf".into(),
+                        content: "42".into(),
+                        metadata: None,
+                    },
+                    mf_chat::ChatMessage::Assistant {
+                        content: "round 4 summary".into(),
+                        tool_calls: None,
+                        metadata: None,
+                    },
+                ],
+                active_text: "streaming live text...".into(),
+                active_tool_name: Some("bash".into()),
+                active_tool_output: Some("running command".into()),
+                assistant_rounds: 4,
+                tool_call_count: 2,
+                input_tokens: 200,
+                output_tokens: 50,
+                total_tokens: 250,
+                llm_calls: 4,
+            },
+        );
+        subagents.insert(
+            child_key.clone(),
+            preview::LiveSubAgentRun {
+                call_path: vec![parent_frame, child_frame],
+                call_path_key: child_key.clone(),
+                parent_call_path_key: Some(parent_key.clone()),
+                parent_tool_call_id: "call-sub".into(),
+                agent_name: "helper".into(),
+                model: Some("model-b".into()),
+                state: "succeeded".into(),
+                started_at: Some(1_100),
+                finished_at: Some(1_500),
+                duration_ms: Some(400),
+                error: None,
+                messages: vec![mf_chat::ChatMessage::Assistant {
+                    content: "helper done".into(),
+                    tool_calls: None,
+                    metadata: None,
+                }],
+                active_text: String::new(),
+                active_tool_name: None,
+                active_tool_output: None,
+                assistant_rounds: 1,
+                tool_call_count: 0,
+                input_tokens: 30,
+                output_tokens: 10,
+                total_tokens: 40,
+                llm_calls: 1,
+            },
+        );
+        let order = vec![parent_key.clone(), child_key.clone()];
+        let mut live_lines = Vec::new();
+        push_live_subagent_lines(
+            &mut live_lines,
+            &subagents[&parent_key],
+            &subagents,
+            &order,
+            "",
+            1,
+        );
+        let live_text: String = live_lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(live_text.contains("1 earlier message"), "{live_text}");
+        assert!(
+            live_text.contains("Tool calc [tc-leaf] (2 bytes)"),
+            "{live_text}"
+        );
+        assert!(
+            live_text.contains("[Succeeded 400ms] helper"),
+            "{live_text}"
+        );
+        assert!(live_text.contains("Assistant (streaming)"), "{live_text}");
+        assert!(live_text.contains("Active tool: bash"), "{live_text}");
+        assert!(live_text.contains("Error: partial warning"), "{live_text}");
+
+        // Collapsed live line for active tool + output vs active text only.
+        let collapsed = ToolSubAgent::Live {
+            run: &subagents[&parent_key],
+            all_runs: &subagents,
+            order: &order,
+        }
+        .collapsed_live_line()
+        .unwrap()
+        .to_string();
+        assert!(
+            collapsed.contains("active: bash — running command"),
+            "{collapsed}"
+        );
+
+        // Attach to view and exercise Browse 'o' -> Mode::SubAgent keys & mouse!
+        cap.frame.subagents = subagents;
+        cap.frame.subagent_order = order;
+        view.replace_preview(cap.frame.clone());
+        let root_key = tool_key(&live_started.invocation.turn_id, "call-worker");
+        view.expanded_tools.remove(&root_key);
+        let main_screen = render(&view, 120, 24);
+        assert!(main_screen.contains("active: bash"), "{main_screen}");
+
+        // Open Mode::SubAgent via 'o' in Browse mode.
+        view.mode = Mode::Browse;
+        view.focused_tool = Some(root_key);
+        view.key(
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.mode, Mode::SubAgent);
+        let drill = render(&view, 120, 32);
+        assert!(drill.contains("250 tok"), "{drill}");
+        assert!(drill.contains("Assistant (streaming)"), "{drill}");
+        assert!(drill.contains("Active tool: bash"), "{drill}");
+        assert!(drill.contains("Error: partial warning"), "{drill}");
+
+        // Keyboard navigation & toggling in Mode::SubAgent.
+        for key in [
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+        ] {
+            view.key(key, &controller);
+        }
+        let _ = render(&view, 120, 32);
+
+        // Mouse interactions in Mode::SubAgent (outside viewport, scroll up/down, left click on tool).
+        let viewport = view.subagent_transcript.get_mut().viewport;
+        view.mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+            &controller,
+        );
+        view.mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: viewport.x + 1,
+                row: viewport.y + 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            &controller,
+        );
+        view.mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: viewport.x + 1,
+                row: viewport.y + 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            &controller,
+        );
+        // Click every visible row in viewport so the tool-row toggle path is exercised.
+        for row in viewport.y..viewport.y.saturating_add(viewport.height) {
+            view.mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: viewport.x + 2,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &controller,
+            );
+        }
+
+        // Pop back to Browse.
+        view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
+        assert_eq!(view.mode, Mode::Browse);
+
+        // 3. Persisted sub-agent with unfinished drafts, user message, >3 assistant messages,
+        //    leaf tool result bytes, error, loading state, and cache error state.
+        controller
+            ._database
+            .complete_turn(
+                live_started.invocation,
+                mf_chat::ConversationResult::assistant("done"),
+            )
+            .unwrap();
+        let started = controller
+            ._database
+            .begin_turn(
+                &session.id,
+                "persisted edge cases",
+                mf_chat::ModelIdentity {
+                    model: Some("chat".into()),
+                    profile: "default".into(),
+                },
+                None,
+            )
+            .unwrap();
+        let pf = mf_chat::AgentCallFrame {
+            model_call_id: "pm1".into(),
+            tool_call_id: "pt1".into(),
+            name: "persisted_worker".into(),
+        };
+        for env in [
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![pf.clone()],
+                event: mf_chat::SubAgentEvent::RunStarted {
+                    data: mf_chat::SubAgentRunStarted {
+                        agent_name: "persisted_worker".into(),
+                        model: Some("pmodel".into()),
+                        started_at: Some(1_000),
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![pf.clone()],
+                event: mf_chat::SubAgentEvent::Message {
+                    data: mf_chat::SubAgentMessageCommitted {
+                        message: mf_chat::ChatMessage::User {
+                            content: "sub prompt".into(),
+                            metadata: None,
+                        },
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![pf.clone()],
+                event: mf_chat::SubAgentEvent::Message {
+                    data: mf_chat::SubAgentMessageCommitted {
+                        message: mf_chat::ChatMessage::Assistant {
+                            content: "m1".into(),
+                            tool_calls: None,
+                            metadata: None,
+                        },
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![pf.clone()],
+                event: mf_chat::SubAgentEvent::Message {
+                    data: mf_chat::SubAgentMessageCommitted {
+                        message: mf_chat::ChatMessage::Assistant {
+                            content: "m2".into(),
+                            tool_calls: None,
+                            metadata: None,
+                        },
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![pf.clone()],
+                event: mf_chat::SubAgentEvent::Message {
+                    data: mf_chat::SubAgentMessageCommitted {
+                        message: mf_chat::ChatMessage::Assistant {
+                            content: "m3".into(),
+                            tool_calls: None,
+                            metadata: None,
+                        },
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![pf.clone()],
+                event: mf_chat::SubAgentEvent::Message {
+                    data: mf_chat::SubAgentMessageCommitted {
+                        message: serde_json::from_value(serde_json::json!({
+                            "role": "assistant",
+                            "content": "m4 calling tool",
+                            "tool_calls": [{"id": "leaf-1", "name": "calc", "arguments": {"a": 1}}]
+                        }))
+                        .unwrap(),
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![pf.clone()],
+                event: mf_chat::SubAgentEvent::Message {
+                    data: mf_chat::SubAgentMessageCommitted {
+                        message: mf_chat::ChatMessage::ToolResult {
+                            tool_call_id: "leaf-1".into(),
+                            content: "99".into(),
+                            metadata: None,
+                        },
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![pf.clone()],
+                event: mf_chat::SubAgentEvent::Text {
+                    delta: mf_chat::TextDelta {
+                        model_call_id: "pm-draft".into(),
+                        text: "unfinished text".into(),
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![pf.clone()],
+                event: mf_chat::SubAgentEvent::ToolCall {
+                    delta: mf_chat::ToolCallDelta {
+                        model_call_id: "pm-draft".into(),
+                        index: 0,
+                        arguments: "{\"k\":1}".into(),
+                        id: Some("draft-tc".into()),
+                        name: Some("bash".into()),
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![pf.clone()],
+                event: mf_chat::SubAgentEvent::ToolOutput {
+                    delta: mf_chat::ToolOutputUpdate {
+                        context: mf_chat::ToolOutputContext {
+                            model_call_id: "pm-draft".into(),
+                            tool_call_id: "draft-tc".into(),
+                            name: "bash".into(),
+                        },
+                        value: "partial stdout".into(),
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![pf],
+                event: mf_chat::SubAgentEvent::RunFinished {
+                    data: mf_chat::SubAgentRunFinished {
+                        status: "failed".into(),
+                        error: Some("subagent failed".into()),
+                        finished_at: Some(2_000),
+                        duration_ms: Some(1_000),
+                    },
+                },
+            },
+        ] {
+            controller
+                ._database
+                .record_subagent_event(&started.invocation, &env)
+                .unwrap();
+        }
+        let runs = controller
+            ._database
+            .agent_run_tree(&started.invocation.turn_id)
+            .unwrap();
+        assert!(format_turn_subagent_footer(&runs, 40).is_some());
+
+        // Render persisted subagent in loading state first.
+        view.mode = Mode::SubAgent;
+        view.subagent_stack = vec![SubAgentFocus::Persisted {
+            run_id: runs[0].id.clone(),
+            turn_id: started.invocation.turn_id.clone(),
+            label: "persisted_worker".into(),
+        }];
+        let loading_screen = render(&view, 120, 24);
+        assert!(
+            loading_screen.contains("Loading sub-agent transcript..."),
+            "{loading_screen}"
+        );
+
+        // Load persisted page into SubAgentCache and render both inline and drill-down views.
+        view.subagent_cache
+            .request(&controller._database, &runs[0].id)
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while view.subagent_cache.get(&runs[0].id).is_none() {
+            let _ = view.subagent_cache.poll().unwrap();
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let mut persisted_lines = Vec::new();
+        push_persisted_subagent_lines(
+            &mut persisted_lines,
+            &runs[0],
+            &runs,
+            &view.subagent_cache,
+            "",
+            1,
+        );
+        let ptext: String = persisted_lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(ptext.contains("1 earlier message"), "{ptext}");
+        assert!(ptext.contains("Tool calc [leaf-1] (2 bytes)"), "{ptext}");
+        assert!(ptext.contains("unfinished text"), "{ptext}");
+        assert!(ptext.contains("Tool bash:"), "{ptext}");
+        assert!(ptext.contains("Output bash:"), "{ptext}");
+        assert!(ptext.contains("Error: subagent failed"), "{ptext}");
+
+        let saved_drill = render(&view, 120, 32);
+        assert!(saved_drill.contains("unfinished text"), "{saved_drill}");
+        assert!(
+            saved_drill.contains("Error: subagent failed"),
+            "{saved_drill}"
+        );
+
+        // Render missing-run cache error state in both inline & drill-down views.
+        let mut missing_summary = runs[0].clone();
+        missing_summary.id = "missing-run".into();
+        view.subagent_cache
+            .request(&controller._database, "missing-run")
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while view.subagent_cache.error("missing-run").is_none() {
+            let _ = view.subagent_cache.poll();
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let mut err_lines = Vec::new();
+        push_persisted_subagent_lines(
+            &mut err_lines,
+            &missing_summary,
+            &[],
+            &view.subagent_cache,
+            "",
+            1,
+        );
+        assert!(
+            err_lines
+                .iter()
+                .any(|l| l.to_string().contains("Could not load transcript"))
+        );
+        view.subagent_stack = vec![SubAgentFocus::Persisted {
+            run_id: "missing-run".into(),
+            turn_id: started.invocation.turn_id,
+            label: "missing".into(),
+        }];
+        let err_drill = render(&view, 120, 24);
+        assert!(
+            err_drill.contains("Could not load sub-agent transcript"),
+            "{err_drill}"
+        );
+        controller.close().unwrap();
+    }
 }

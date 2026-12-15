@@ -344,4 +344,43 @@ mod tests {
         wait_poll(&mut history).unwrap();
         assert!(history.pages().is_empty());
     }
+
+    #[test]
+    fn subagent_cache_tracks_errors_stale_clears_and_drop_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Arc::new(ChatDatabase::open(root.path().join("chat.sqlite")).unwrap());
+        let mut cache = SubAgentCache::default();
+
+        // Missing run records an error in cache.failed.
+        cache.request(&db, "missing-run").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let err = loop {
+            match cache.poll() {
+                Ok(_) if cache.pending.is_none() => panic!("expected missing-run error"),
+                Ok(_) => {
+                    assert!(Instant::now() < deadline);
+                    thread::yield_now();
+                }
+                Err(err) => break err,
+            }
+        };
+        assert!(!err.to_string().is_empty());
+        assert!(cache.error("missing-run").is_some());
+
+        // Clear while a request is pending marks it stale so poll drops the result.
+        cache.clear();
+        cache.request(&db, "missing-run").unwrap();
+        cache.clear();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cache.pending.is_some() {
+            assert!(!cache.poll().unwrap());
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(cache.error("missing-run").is_none());
+
+        // Dropping with a pending worker joins cleanly.
+        cache.request(&db, "missing-run").unwrap();
+        drop(cache);
+    }
 }
