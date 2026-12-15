@@ -27,8 +27,6 @@ use snafu::{OptionExt, ResultExt, ensure};
 use std::{collections::BTreeMap, ops::Range, path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
-pub const MAX_CALL_PATH_DEPTH: usize = 16;
-const MAX_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
 pub const SUBAGENT_PURPOSE: &str = "subagent";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, NodeValue)]
@@ -116,10 +114,10 @@ pub struct SubAgentEventEnvelope {
 impl SubAgentEventEnvelope {
     pub fn validate(&self) -> Result<(), ChatError> {
         ensure!(
-            !self.call_path.is_empty() && self.call_path.len() <= MAX_CALL_PATH_DEPTH,
+            !self.call_path.is_empty(),
             InvalidSnafu {
                 field: "agent_event stream",
-                reason: "requires a non-empty call_path within the nesting depth limit"
+                reason: "requires a non-empty call_path"
             }
         );
         for frame in &self.call_path {
@@ -133,39 +131,15 @@ impl SubAgentEventEnvelope {
                     reason: "requires a nonblank agent_name"
                 }
             ),
-            SubAgentEvent::Text { delta } => ensure!(
-                !delta.text.is_empty() && !delta.model_call_id.trim().is_empty(),
-                InvalidSnafu {
-                    field: "agent_event text",
-                    reason: "requires nonempty text and a model call identity"
-                }
-            ),
-            SubAgentEvent::ToolCall { delta } => ensure!(
-                !delta.model_call_id.trim().is_empty()
-                    && (!delta.arguments.is_empty()
-                        || [&delta.id, &delta.name]
-                            .into_iter()
-                            .flatten()
-                            .any(|hint| !hint.trim().is_empty())),
-                InvalidSnafu {
-                    field: "agent_event tool_call",
-                    reason: "requires a model call identity and an argument fragment or wire hint"
-                }
-            ),
-            SubAgentEvent::ToolOutput { delta } => ensure!(
-                [
-                    &delta.context.model_call_id,
-                    &delta.context.tool_call_id,
-                    &delta.context.name,
-                ]
-                .into_iter()
-                .all(|s| !s.trim().is_empty())
-                    && (1..=MAX_TOOL_OUTPUT_BYTES).contains(&delta.value.len()),
-                InvalidSnafu {
-                    field: "agent_event tool_output",
-                    reason: "requires model and tool identities and a nonempty snapshot up to 16 KiB"
-                }
-            ),
+            SubAgentEvent::Text { delta } => {
+                crate::preview::validate_text_delta(delta, "agent_event text")?
+            }
+            SubAgentEvent::ToolCall { delta } => {
+                crate::preview::validate_tool_call_delta(delta, "agent_event tool_call")?
+            }
+            SubAgentEvent::ToolOutput { delta } => {
+                crate::preview::validate_tool_output_update(delta, "agent_event tool_output")?
+            }
             SubAgentEvent::Message { .. } => {}
             SubAgentEvent::Usage { data } => {
                 crate::turn::validate_usages(std::slice::from_ref(&data.usage))?;

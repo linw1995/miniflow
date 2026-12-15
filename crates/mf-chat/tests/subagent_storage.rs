@@ -1622,17 +1622,6 @@ fn subagent_validation_summary_queries_and_direct_node_failures() {
                 },
             },
         },
-        // Excessively deep call_path
-        SubAgentEventEnvelope {
-            call_path: vec![valid_frame.clone(); 17],
-            event: SubAgentEvent::RunStarted {
-                data: SubAgentRunStarted {
-                    agent_name: "w".into(),
-                    model: None,
-                    started_at: None,
-                },
-            },
-        },
         // Blank agent_name
         SubAgentEventEnvelope {
             call_path: vec![valid_frame.clone()],

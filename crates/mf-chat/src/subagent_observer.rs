@@ -9,7 +9,7 @@ use crate::{
     AgentCallFrame, CallUsage, ChatMessage, SubAgentEvent, SubAgentEventEnvelope,
     SubAgentMessageCommitted, SubAgentRunFinished, SubAgentRunStarted, SubAgentUsageRecorded,
     TextDelta, ToolCallDelta, ToolOutputContext, ToolOutputUpdate, call_events::CallEventCollector,
-    subagent::MAX_CALL_PATH_DEPTH,
+    preview::MAX_TOOL_OUTPUT_BYTES,
 };
 use mf_runtime::{NodeSnapshot, SnapshotOutcome, ValueRef};
 use mf_telemetry::{
@@ -22,9 +22,6 @@ use std::{
     sync::{Arc, Mutex},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
-
-const MAX_BINDINGS: usize = 256;
-const MAX_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
 
 type EmitEnvelope = dyn Fn(SubAgentEventEnvelope) + Send + Sync;
 
@@ -372,9 +369,6 @@ fn observe_tool_binding(state: &mut ObserverState, scope: &[LoopPathEntry], inpu
         }
         return;
     }
-    if state.bindings.len() >= MAX_BINDINGS {
-        return;
-    }
 
     let parent_scope = deepest_enclosing_scope(&state.bindings, scope);
     let model_call_id = explicit_model_call_id
@@ -396,9 +390,6 @@ fn observe_tool_binding(state: &mut ObserverState, scope: &[LoopPathEntry], inpu
         .and_then(|ps| state.bindings.get(ps))
         .map(|parent| parent.call_path.clone())
         .unwrap_or_default();
-    if call_path.len() >= MAX_CALL_PATH_DEPTH {
-        return;
-    }
     call_path.push(frame.clone());
 
     state.bindings.insert(

@@ -445,15 +445,10 @@ fn push_leaf_tool_lines(
     prefix: &str,
     name: &str,
     id: &str,
-    result_bytes: Option<usize>,
     is_final_tool_call: bool,
     arguments: Option<&str>,
 ) {
-    let suffix = match result_bytes {
-        Some(bytes) => format!(" ({bytes} bytes)"),
-        None if is_final_tool_call => " (final)".into(),
-        None => String::new(),
-    };
+    let suffix = if is_final_tool_call { " (final)" } else { "" };
     lines.push(Line::from(vec![
         Span::styled(format!("{prefix}├─ "), Style::default().fg(Color::DarkGray)),
         Span::styled(
@@ -477,15 +472,10 @@ fn push_live_subagent_lines(
     prefix: &str,
     depth: usize,
 ) {
-    let mut result_bytes: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut completed_tools: BTreeSet<&str> = BTreeSet::new();
     for msg in &run.messages {
-        if let mf_chat::ChatMessage::ToolResult {
-            tool_call_id,
-            content,
-            ..
-        } = msg
-        {
-            result_bytes.insert(tool_call_id.as_str(), content.len());
+        if let mf_chat::ChatMessage::ToolResult { tool_call_id, .. } = msg {
+            completed_tools.insert(tool_call_id.as_str());
         }
     }
 
@@ -579,8 +569,9 @@ fn push_live_subagent_lines(
                     depth + 1,
                 );
             } else {
-                let bytes = result_bytes.get(call.id.as_str()).copied();
-                let is_final = is_last_assistant && run.state == "succeeded" && bytes.is_none();
+                let is_final = is_last_assistant
+                    && run.state == "succeeded"
+                    && !completed_tools.contains(call.id.as_str());
                 let args = is_final
                     .then(|| serde_json::to_string(&call.arguments).ok())
                     .flatten();
@@ -589,7 +580,6 @@ fn push_live_subagent_lines(
                     prefix,
                     &call.name,
                     &call.id,
-                    bytes,
                     is_final,
                     args.as_deref(),
                 );
@@ -663,10 +653,10 @@ fn push_persisted_subagent_lines(
     depth: usize,
 ) {
     if let Some(page) = cache.get(&summary.id) {
-        let mut result_bytes: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut completed_tools: BTreeSet<&str> = BTreeSet::new();
         for record in &page.messages {
-            if let DisplayMessage::ToolResult { id, bytes, .. } = &record.message {
-                result_bytes.insert(id.as_str(), *bytes);
+            if let DisplayMessage::ToolResult { id, .. } = &record.message {
+                completed_tools.insert(id.as_str());
             }
         }
         let assistant_msgs: Vec<_> = page
@@ -753,16 +743,15 @@ fn push_persisted_subagent_lines(
                         depth + 1,
                     );
                 } else {
-                    let bytes = result_bytes.get(call.id.as_str()).copied();
-                    let is_final =
-                        is_last_assistant && summary.state == "succeeded" && bytes.is_none();
+                    let is_final = is_last_assistant
+                        && summary.state == "succeeded"
+                        && !completed_tools.contains(call.id.as_str());
                     let args = is_final.then(|| call.arguments.load().ok()).flatten();
                     push_leaf_tool_lines(
                         lines,
                         prefix,
                         &call.name,
                         &call.id,
-                        bytes,
                         is_final,
                         args.as_deref(),
                     );
@@ -8979,7 +8968,8 @@ mod tests {
             .join("\n");
         assert!(live_text.contains("1 earlier message"), "{live_text}");
         assert!(
-            live_text.contains("Tool calc [tc-leaf] (2 bytes)"),
+            live_text.contains("Tool calc [tc-leaf]")
+                && !live_text.contains("Tool calc [tc-leaf] (2 bytes)"),
             "{live_text}"
         );
         assert!(
@@ -9293,7 +9283,10 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(ptext.contains("1 earlier message"), "{ptext}");
-        assert!(ptext.contains("Tool calc [leaf-1] (2 bytes)"), "{ptext}");
+        assert!(
+            ptext.contains("Tool calc [leaf-1]") && !ptext.contains("Tool calc [leaf-1] (2 bytes)"),
+            "{ptext}"
+        );
         assert!(ptext.contains("unfinished text"), "{ptext}");
         assert!(ptext.contains("Tool bash:"), "{ptext}");
         assert!(ptext.contains("Output bash:"), "{ptext}");
