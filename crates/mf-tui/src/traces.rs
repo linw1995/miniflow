@@ -372,17 +372,35 @@ impl TraceView {
             let first = selected
                 .saturating_sub(rows / 2)
                 .min(snapshot.traces.rows.len().saturating_sub(rows));
-            let items: Vec<_> = snapshot.traces.rows.iter().skip(first).take(rows).map(|row| {
-                let span = &row.observation.span;
-                let node = span.attributes.iter().find(|attribute| attribute.key == "mf.node.id")
-                    .and_then(|attribute| attribute.value.as_ref()).and_then(|value| match value.value.as_ref() {
-                        Some(opentelemetry_proto::tonic::common::v1::any_value::Value::StringValue(value)) => Some(value.as_str()), _ => None,
-                    });
-                ListItem::new(format!("{}{}{} {} {}", "  ".repeat(row.depth.min(16)), label(&span.name),
-                    node.map_or(String::new(), |node| format!(" [{}]", label(node))), row.observation.status(),
-                    format_duration_ns(span.end_time_unix_nano.saturating_sub(span.start_time_unix_nano))))
-                    .style(Style::default().fg(match row.observation.status() { "ERROR" => Color::Red, "OK" => Color::Green, _ => Color::Gray }))
-            }).collect();
+            let items: Vec<_> = snapshot
+                .traces
+                .rows
+                .iter()
+                .skip(first)
+                .take(rows)
+                .map(|row| {
+                    let span = &row.observation.span;
+                    let tag = span_label(span);
+                    ListItem::new(format!(
+                        "{}{}{} {} {}",
+                        "  ".repeat(row.depth.min(16)),
+                        label(&span.name),
+                        tag.map_or(String::new(), |tag| format!(" [{}]", label(&tag))),
+                        row.observation.status(),
+                        format_duration_ns(
+                            span.end_time_unix_nano
+                                .saturating_sub(span.start_time_unix_nano)
+                        )
+                    ))
+                    .style(Style::default().fg(
+                        match row.observation.status() {
+                            "ERROR" => Color::Red,
+                            "OK" => Color::Green,
+                            _ => Color::Gray,
+                        },
+                    ))
+                })
+                .collect();
             let mut state =
                 ListState::default().with_selected((!items.is_empty()).then_some(selected - first));
             frame.render_stateful_widget(
@@ -609,6 +627,57 @@ impl DataList {
         });
         true
     }
+}
+
+fn span_string_attribute<'a>(
+    span: &'a opentelemetry_proto::tonic::trace::v1::Span,
+    key: &str,
+) -> Option<&'a str> {
+    span.attributes
+        .iter()
+        .find(|attribute| attribute.key == key)
+        .and_then(|attribute| attribute.value.as_ref())
+        .and_then(|value| match value.value.as_ref() {
+            Some(opentelemetry_proto::tonic::common::v1::any_value::Value::StringValue(value)) => {
+                Some(value.as_str())
+            }
+            _ => None,
+        })
+}
+
+fn span_int_attribute(
+    span: &opentelemetry_proto::tonic::trace::v1::Span,
+    key: &str,
+) -> Option<i64> {
+    span.attributes
+        .iter()
+        .find(|attribute| attribute.key == key)
+        .and_then(|attribute| attribute.value.as_ref())
+        .and_then(|value| match value.value.as_ref() {
+            Some(opentelemetry_proto::tonic::common::v1::any_value::Value::IntValue(value)) => {
+                Some(*value)
+            }
+            _ => None,
+        })
+}
+
+fn span_label(span: &opentelemetry_proto::tonic::trace::v1::Span) -> Option<String> {
+    if let Some(node) = span_string_attribute(span, "mf.node.id") {
+        return Some(node.to_owned());
+    }
+    if let Some(loop_id) = span_string_attribute(span, "mf.loop.id") {
+        return Some(match span_int_attribute(span, "mf.loop.index") {
+            Some(index) => format!("{loop_id} #{index}"),
+            None => loop_id.to_owned(),
+        });
+    }
+    if let Some(iteration_id) = span_string_attribute(span, "mf.iteration.id") {
+        return Some(match span_int_attribute(span, "mf.iteration.index") {
+            Some(index) => format!("{iteration_id} #{index}"),
+            None => iteration_id.to_owned(),
+        });
+    }
+    span_string_attribute(span, "mf.call.id").map(ToOwned::to_owned)
 }
 
 fn format_timestamp_ns(ns: u64) -> String {
@@ -1585,5 +1654,37 @@ mod tests {
             assert!(preview.len() < PREVIEW_BYTES + 100);
         }
         assert_eq!(span.span.name.len(), PREVIEW_BYTES * 2);
+    }
+
+    #[test]
+    fn span_label_formats_node_loop_iteration_and_call_identities() {
+        use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
+        let kv_str = |key: &str, value: &str| KeyValue {
+            key: key.into(),
+            value: Some(AnyValue {
+                value: Some(any_value::Value::StringValue(value.into())),
+            }),
+            ..Default::default()
+        };
+        let kv_int = |key: &str, value: i64| KeyValue {
+            key: key.into(),
+            value: Some(AnyValue {
+                value: Some(any_value::Value::IntValue(value)),
+            }),
+            ..Default::default()
+        };
+        let mut span = self::observation(1, 1, None, 0).span;
+        assert_eq!(span_label(&span), None);
+        span.attributes = vec![kv_str("mf.node.id", "step")];
+        assert_eq!(span_label(&span).as_deref(), Some("step"));
+        span.attributes = vec![kv_str("mf.loop.id", "repeat"), kv_int("mf.loop.index", 2)];
+        assert_eq!(span_label(&span).as_deref(), Some("repeat #2"));
+        span.attributes = vec![
+            kv_str("mf.iteration.id", "each"),
+            kv_int("mf.iteration.index", 0),
+        ];
+        assert_eq!(span_label(&span).as_deref(), Some("each #0"));
+        span.attributes = vec![kv_str("mf.call.id", "agent")];
+        assert_eq!(span_label(&span).as_deref(), Some("agent"));
     }
 }

@@ -106,34 +106,56 @@ fn iteration_calls_isolate_item_bindings_and_observe_nested_skips() {
         harness.traces.force_flush().unwrap();
         let spans = harness.spans.get_finished_spans().unwrap();
         for index in 0..2 {
-            let node_span = |id: &str| {
-                let matching: Vec<_> = spans
-                    .iter()
-                    .filter(|span| {
-                        span.attributes.iter().any(|attribute| {
-                            attribute.key.as_str() == "mf.node.id" && attribute.value.as_str() == id
-                        }) && span.attributes.iter().any(|attribute| {
+            let item = spans
+                .iter()
+                .find(|span| {
+                    span.name == "mf.iteration.item"
+                        && span.attributes.iter().any(|attribute| {
                             attribute.key.as_str() == "mf.iteration.index"
                                 && attribute.value.as_str() == index.to_string()
                         })
+                })
+                .unwrap();
+            let child_node = |parent_id, id: &str| {
+                let matching: Vec<_> = spans
+                    .iter()
+                    .filter(|span| {
+                        span.name == "mf.node"
+                            && span.parent_span_id == parent_id
+                            && span.attributes.iter().any(|attribute| {
+                                attribute.key.as_str() == "mf.node.id"
+                                    && attribute.value.as_str() == id
+                            })
                     })
                     .collect();
                 assert_eq!(matching.len(), 1, "{mode}: item {index}, node {id}");
                 matching[0]
             };
-            let invoke = node_span("invoke");
-            let inner = node_span("inner");
-            assert_eq!(invoke.name, "mf.iteration.node");
-            assert_eq!(inner.name, "mf.iteration.node");
-            assert_eq!(inner.parent_span_id, invoke.span_context.span_id());
+            let child_call = |parent_id, call_id: &str| {
+                let matching: Vec<_> = spans
+                    .iter()
+                    .filter(|span| {
+                        span.name == "mf.call"
+                            && span.parent_span_id == parent_id
+                            && span.attributes.iter().any(|attribute| {
+                                attribute.key.as_str() == "mf.call.id"
+                                    && attribute.value.as_str() == call_id
+                            })
+                    })
+                    .collect();
+                assert_eq!(matching.len(), 1, "{mode}: item {index}, call {call_id}");
+                matching[0]
+            };
+            let invoke = child_node(item.span_context.span_id(), "invoke");
+            let invoke_call = child_call(invoke.span_context.span_id(), "invoke");
+            let inner = child_node(invoke_call.span_context.span_id(), "inner");
+            let inner_call = child_call(inner.span_context.span_id(), "inner");
             assert_eq!(
                 inner.span_context.trace_id(),
                 invoke.span_context.trace_id()
             );
             for id in ["input", "echo", "route", "gated"] {
-                let leaf = node_span(id);
-                assert_eq!(leaf.name, "mf.iteration.node");
-                assert_eq!(leaf.parent_span_id, inner.span_context.span_id());
+                let leaf = child_node(inner_call.span_context.span_id(), id);
                 assert_eq!(leaf.span_context.trace_id(), inner.span_context.trace_id());
                 let event_name = if id == "gated" && index == 1 {
                     "mf.iteration.node.skipped"
@@ -223,6 +245,36 @@ fn iteration_calls_can_contain_loop_containers_in_either_preparation_path() {
                     .iter()
                     .any(|entry| matches!(entry, mf_telemetry::event::LoopPathEntry::Loop { loop_id, .. } if loop_id == "repeat"))
             );
+        }
+        harness.traces.force_flush().unwrap();
+        let spans = harness.spans.get_finished_spans().unwrap();
+        let passes: Vec<_> = spans
+            .iter()
+            .filter(|span| span.name == "mf.loop.pass")
+            .collect();
+        assert_eq!(passes.len(), 2);
+        for pass in passes {
+            assert!(
+                !pass
+                    .attributes
+                    .iter()
+                    .any(|attribute| attribute.key.as_str() == "mf.loop.path")
+            );
+            let repeat = spans
+                .iter()
+                .find(|span| span.span_context.span_id() == pass.parent_span_id)
+                .unwrap();
+            assert_eq!(repeat.name, "mf.node");
+            assert!(repeat.attributes.iter().any(|attribute| {
+                attribute.key.as_str() == "mf.node.id" && attribute.value.as_str() == "repeat"
+            }));
+            assert!(spans.iter().any(|span| {
+                span.name == "mf.node"
+                    && span.parent_span_id == pass.span_context.span_id()
+                    && span.attributes.iter().any(|attribute| {
+                        attribute.key.as_str() == "mf.node.id" && attribute.value.as_str() == "noop"
+                    })
+            }));
         }
     }
 }
@@ -739,12 +791,28 @@ fn nested_calls_have_distinct_lifecycle_and_redacted_capture_paths() {
         assert_eq!(matching.len(), 1, "node {id}");
         matching[0]
     };
+    let call_span = |parent_id, call_id: &str| {
+        let matching: Vec<_> = spans
+            .iter()
+            .filter(|span| {
+                span.name == "mf.call"
+                    && span.parent_span_id == parent_id
+                    && span.attributes.iter().any(|attribute| {
+                        attribute.key.as_str() == "mf.call.id"
+                            && attribute.value.as_str() == call_id
+                    })
+            })
+            .collect();
+        assert_eq!(matching.len(), 1, "call {call_id}");
+        matching[0]
+    };
     for (parent_id, child_id) in [("outer", "inner"), ("inner", "input"), ("inner", "echo")] {
         let parent = node_span(parent_id);
+        let call = call_span(parent.span_context.span_id(), parent_id);
         let child = node_span(child_id);
         assert_eq!(parent.name, "mf.node");
         assert_eq!(child.name, "mf.node");
-        assert_eq!(child.parent_span_id, parent.span_context.span_id());
+        assert_eq!(child.parent_span_id, call.span_context.span_id());
         assert_eq!(
             child.span_context.trace_id(),
             parent.span_context.trace_id()
@@ -1102,12 +1170,28 @@ fn call_loop_call_execution_preserves_complete_observation_paths() {
         assert_eq!(matching.len(), 1, "node {id}");
         matching[0]
     };
+    let call_span = |parent_id, call_id: &str| {
+        let matching: Vec<_> = spans
+            .iter()
+            .filter(|span| {
+                span.name == "mf.call"
+                    && span.parent_span_id == parent_id
+                    && span.attributes.iter().any(|attribute| {
+                        attribute.key.as_str() == "mf.call.id"
+                            && attribute.value.as_str() == call_id
+                    })
+            })
+            .collect();
+        assert_eq!(matching.len(), 1, "call {call_id}");
+        matching[0]
+    };
     for (parent_id, child_id) in [("outer", "repeat"), ("inner", "input"), ("inner", "echo")] {
         let parent = node_span(parent_id);
+        let call = call_span(parent.span_context.span_id(), parent_id);
         let child = node_span(child_id);
         assert_eq!(parent.name, "mf.node");
         assert_eq!(child.name, "mf.node");
-        assert_eq!(child.parent_span_id, parent.span_context.span_id());
+        assert_eq!(child.parent_span_id, call.span_context.span_id());
         assert_eq!(
             child.span_context.trace_id(),
             parent.span_context.trace_id()
@@ -1122,17 +1206,16 @@ fn call_loop_call_execution_preserves_complete_observation_paths() {
         })
         .unwrap();
     assert_eq!(inner.parent_span_id, pass.span_context.span_id());
-    let path = pass
-        .attributes
-        .iter()
-        .find(|attribute| attribute.key.as_str() == "mf.loop.path")
-        .unwrap()
-        .value
-        .as_str();
-    assert_eq!(
-        serde_json::from_str::<Vec<ScopePathEntry>>(&path).unwrap(),
-        loop_path
+    assert!(
+        !pass
+            .attributes
+            .iter()
+            .any(|attribute| attribute.key.as_str() == "mf.loop.path")
     );
+    assert!(pass.attributes.iter().any(|attribute| {
+        attribute.key.as_str() == "mf.loop.id" && attribute.value.as_str() == "repeat"
+    }));
+    let _ = loop_path;
 }
 
 #[test]

@@ -534,3 +534,54 @@ fn dynamic_skip_dependencies_are_checked_in_the_target_not_caller() {
     }
     assert!(event.validate_for(&graph).is_err());
 }
+
+#[test]
+fn call_and_loop_pass_observations_cover_root_body_failure_and_abandonment() {
+    use mf_telemetry::event::LoopPassOutcome;
+    let graph = graph();
+    let observer = mf_telemetry::observation::Observer::stderr(0);
+    let mut run = observer
+        .start_with_description(graph.clone(), RunId::new())
+        .unwrap();
+    let _run_guard = run.enter();
+    let target = origin(&graph, &["producer"]);
+    let path = invocation(&graph);
+
+    // Successful, failed, idempotent double-finish, and abandoned CallObservation.
+    let mut ok_call = run
+        .begin_call("invoke", path.clone(), Some(&target))
+        .unwrap();
+    let _guard = ok_call.enter();
+    ok_call.finish(false);
+    ok_call.finish(false);
+    drop(_guard);
+
+    let mut failed_call = run.begin_call("invoke", path.clone(), None).unwrap();
+    failed_call.finish(true);
+
+    let abandoned_call = run
+        .begin_call("invoke", path.clone(), Some(&target))
+        .unwrap();
+    drop(abandoned_call);
+
+    // BodyObservation call & loop pass observations + rebind_context.
+    let iteration = run
+        .iteration_observation("each", "each", &path, Vec::new())
+        .unwrap();
+    let mut item = iteration.begin_item(0).unwrap();
+    let mut body = item.body_observation();
+    let mut body_call = body.begin_call("invoke", Some(&target));
+    {
+        let _call_guard = body_call.enter();
+        body.rebind_context();
+        let mut body_pass = body.begin_loop_pass("repeat", 0);
+        let _pass_guard = body_pass.enter();
+        body_pass.finish(LoopPassOutcome::Completed);
+    }
+    body_call.finish(false);
+    item.finish(None);
+    drop(iteration);
+
+    run.finish(None);
+    assert!(run.begin_call("invoke", path, None).is_none());
+}

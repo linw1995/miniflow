@@ -964,9 +964,11 @@ impl PreparedStream {
             .clock
             .register_waker(Waker::from(Arc::new(ClockWake(Arc::downgrade(&shared)))));
         let coordinator_shared = Arc::clone(&shared);
+        let parent_context = opentelemetry::Context::current();
         let coordinator = thread::Builder::new()
             .name("workflow-stream".into())
             .spawn(move || {
+                let _parent_guard = parent_context.attach();
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     coordinate(&coordinator_shared, &plan, options.clock.as_ref(), &workers)
                 }));
@@ -1161,7 +1163,10 @@ fn start_workers(
 }
 
 fn run_domain_job(mut job: DomainJob, shared: Arc<Shared>, plan: Arc<StreamPlan>) {
-    let _context = job.context.observation().map(crate::RunObservation::enter);
+    let _context = shared
+        .observation
+        .as_ref()
+        .and_then(|_| job.context.observation().map(crate::RunObservation::enter));
     let domain = plan.execution_domain(job.execution_domain);
     let first_node = domain
         .nodes
@@ -1554,7 +1559,9 @@ fn tick<'a>(
                     execution_domain,
                     context,
                 };
+                let parent_context = opentelemetry::Context::current();
                 match workers.try_submit(crate::worker::WorkerJob::new(move || {
+                    let _guard = parent_context.attach();
                     run_domain_job(job, job_shared, job_plan)
                 })) {
                     Ok(()) => {

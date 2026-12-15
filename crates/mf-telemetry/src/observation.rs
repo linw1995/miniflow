@@ -638,6 +638,35 @@ impl RunObservation {
         );
     }
 
+    /// Starts a call span and, when supported, its correlated lifecycle boundary.
+    pub fn begin_call(
+        &mut self,
+        call_id: &str,
+        path: Vec<LoopPathEntry>,
+        target: Option<&FlowOrigin>,
+    ) -> Option<CallObservation> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let context = start_call_span(
+            &self.backend,
+            &self.workflow_id,
+            self.run_id,
+            call_id,
+            target,
+        );
+        if self.supports_loops() {
+            let _guard = context.clone().attach();
+            self.call_started(path.clone());
+        }
+        Some(CallObservation {
+            observation: Some(self.clone()),
+            path,
+            context,
+            finished: false,
+        })
+    }
+
     pub fn call_finished(&mut self, path: Vec<LoopPathEntry>, failed: bool) {
         self.record(
             Event::CallFinished {
@@ -672,30 +701,19 @@ impl RunObservation {
         let LoopPathEntry::Loop { loop_id, index } = path.last()? else {
             return None;
         };
-        let path_attribute = serde_json::to_string(&path).ok()?;
-        let parent = Context::current();
-        let span = self
-            .backend
-            .tracer
-            .span_builder("mf.loop.pass")
-            .with_attributes([
-                KeyValue::new("mf.workflow.id", self.workflow_id.to_string()),
-                KeyValue::new("mf.run.id", self.run_id.to_string()),
-                KeyValue::new("mf.loop.id", loop_id.clone()),
-                KeyValue::new("mf.loop.index", index.get()),
-                KeyValue::new("mf.loop.path", path_attribute),
-            ])
-            .start_with_context(&self.backend.tracer, &parent);
-        let context = parent.with_span(span);
-        if let Some(invocation) = context.get::<StreamInvocation>() {
-            invocation.annotate(&context);
-        }
+        let context = start_loop_pass_span(
+            &self.backend,
+            &self.workflow_id,
+            self.run_id,
+            loop_id.clone(),
+            index.get(),
+        );
         if self.supports_loops() {
             let _guard = context.clone().attach();
             self.loop_pass_started(path.clone());
         }
         Some(LoopPassObservation {
-            observation: self.clone(),
+            observation: Some(self.clone()),
             path,
             context,
             finished: false,
@@ -829,9 +847,118 @@ impl RunObservation {
     }
 }
 
+fn start_loop_pass_span(
+    backend: &Backend,
+    workflow_id: &WorkflowId,
+    run_id: RunId,
+    loop_id: String,
+    index: i64,
+) -> Context {
+    let parent = Context::current();
+    let span = backend
+        .tracer
+        .span_builder("mf.loop.pass")
+        .with_attributes([
+            KeyValue::new("mf.workflow.id", workflow_id.to_string()),
+            KeyValue::new("mf.run.id", run_id.to_string()),
+            KeyValue::new("mf.loop.id", loop_id),
+            KeyValue::new("mf.loop.index", index),
+        ])
+        .start_with_context(&backend.tracer, &parent);
+    let context = parent.with_span(span);
+    if let Some(invocation) = context.get::<StreamInvocation>() {
+        invocation.annotate(&context);
+    }
+    context
+}
+
+fn start_call_span(
+    backend: &Backend,
+    workflow_id: &WorkflowId,
+    run_id: RunId,
+    call_id: &str,
+    target: Option<&FlowOrigin>,
+) -> Context {
+    let parent = Context::current();
+    let mut attributes = vec![
+        KeyValue::new("mf.workflow.id", workflow_id.to_string()),
+        KeyValue::new("mf.run.id", run_id.to_string()),
+        KeyValue::new("mf.call.id", call_id.to_owned()),
+    ];
+    if let Some(origin) = target {
+        attributes.push(KeyValue::new(
+            "mf.flow.workflow_id",
+            origin.workflow_id.to_string(),
+        ));
+        if let Ok(path) = serde_json::to_string(&origin.path) {
+            attributes.push(KeyValue::new("mf.flow.path", path));
+        }
+    }
+    let span = backend
+        .tracer
+        .span_builder("mf.call")
+        .with_attributes(attributes)
+        .start_with_context(&backend.tracer, &parent);
+    let context = parent.with_span(span);
+    if let Some(invocation) = context.get::<StreamInvocation>() {
+        invocation.annotate(&context);
+    }
+    context
+}
+
+/// Owns one Flow call span until it is finished or abandoned.
+pub struct CallObservation {
+    observation: Option<RunObservation>,
+    path: Vec<LoopPathEntry>,
+    context: Context,
+    finished: bool,
+}
+
+impl CallObservation {
+    pub fn enter(&self) -> ContextGuard {
+        self.context.clone().attach()
+    }
+
+    pub fn finish(&mut self, failed: bool) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.context.span().set_attribute(KeyValue::new(
+            "mf.outcome",
+            if failed { "failed" } else { "succeeded" },
+        ));
+        if failed {
+            self.context
+                .span()
+                .set_status(Status::error("Flow call failed"));
+        }
+        if let Some(observation) = self
+            .observation
+            .as_mut()
+            .filter(|observation| observation.supports_loops())
+        {
+            let _guard = self.context.clone().attach();
+            observation.call_finished(self.path.clone(), failed);
+        }
+        self.context.span().end();
+    }
+}
+
+impl Drop for CallObservation {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.context
+                .span()
+                .set_status(Status::error("Flow call observation abandoned"));
+            self.context.span().end();
+        }
+    }
+}
+
 /// Owns one Loop pass span until it is finished or abandoned.
 pub struct LoopPassObservation {
-    observation: RunObservation,
+    observation: Option<RunObservation>,
     path: Vec<LoopPathEntry>,
     context: Context,
     finished: bool,
@@ -860,10 +987,13 @@ impl LoopPassObservation {
                 .span()
                 .set_status(Status::error("Loop pass failed"));
         }
-        if self.observation.supports_loops() {
+        if let Some(observation) = self
+            .observation
+            .as_mut()
+            .filter(|observation| observation.supports_loops())
+        {
             let _guard = self.context.clone().attach();
-            self.observation
-                .loop_pass_finished(self.path.clone(), outcome);
+            observation.loop_pass_finished(self.path.clone(), outcome);
         }
         self.context.span().end();
     }
@@ -1364,17 +1494,55 @@ impl BodyObservation {
         )
     }
 
+    /// Rebinds this body observation to the currently active OTel span context.
+    pub fn rebind_context(&mut self) {
+        self.context = Context::current();
+    }
+
+    /// Starts a call span inside this iteration body.
+    pub fn begin_call(&self, call_id: &str, target: Option<&FlowOrigin>) -> CallObservation {
+        let context = start_call_span(
+            &self.backend,
+            &self.workflow_id,
+            self.run_id,
+            call_id,
+            target,
+        );
+        CallObservation {
+            observation: None,
+            path: Vec::new(),
+            context,
+            finished: false,
+        }
+    }
+
+    /// Starts a loop pass span inside this iteration body.
+    pub fn begin_loop_pass(&self, scope_key: &str, index: usize) -> LoopPassObservation {
+        let index = i64::try_from(index).expect("loop pass index fits in signed 64-bit range");
+        let context = start_loop_pass_span(
+            &self.backend,
+            &self.workflow_id,
+            self.run_id,
+            scope_key.to_owned(),
+            index,
+        );
+        LoopPassObservation {
+            observation: None,
+            path: Vec::new(),
+            context,
+            finished: false,
+        }
+    }
+
     pub fn begin_node(&self, id: &str) -> Option<BodyNodeObservation> {
         let node = self.body_nodes.get(id)?.clone();
         let span = self
             .backend
             .tracer
-            .span_builder("mf.iteration.node")
+            .span_builder("mf.node")
             .with_attributes([
                 KeyValue::new("mf.workflow.id", self.workflow_id.to_string()),
                 KeyValue::new("mf.run.id", self.run_id.to_string()),
-                KeyValue::new("mf.iteration.id", self.iteration_id.clone()),
-                KeyValue::new("mf.iteration.index", self.index),
                 KeyValue::new("mf.node.id", node.id.clone()),
                 KeyValue::new("mf.node.kind", node.kind.clone()),
             ])

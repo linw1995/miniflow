@@ -810,31 +810,29 @@ impl ExecutionContext {
                 message: "invalid or excessively nested Flow call scope"
             }
         );
+        let mut path = self.invocation_path();
+        path.push(LoopPathEntry::Call { call_id: id.into() });
+        let mut call = if let Some(observation) = self.observation.as_mut() {
+            observation.begin_call(id, path.clone(), None)
+        } else {
+            self.body_observation
+                .as_ref()
+                .map(|observation| observation.begin_call(id, None))
+        };
+        let _call_guard = call
+            .as_ref()
+            .map(mf_telemetry::observation::CallObservation::enter);
         let body_observation = self
             .body_observation
             .as_ref()
             .map(|observation| observation.for_call_node(id, nodes));
         let mut child = self.fork_body(body_observation);
         child.observation = self.observation.clone();
-        child
-            .scope_prefix
-            .push(LoopPathEntry::Call { call_id: id.into() });
+        child.scope_prefix = path;
         child.set_workflow_arguments(arguments);
-        let path = child.invocation_path();
-        if let Some(observation) = child
-            .observation
-            .as_mut()
-            .filter(|observation| observation.supports_loops())
-        {
-            observation.call_started(path.clone());
-        }
         let result = run(&mut child);
-        if let Some(observation) = child
-            .observation
-            .as_mut()
-            .filter(|observation| observation.supports_loops())
-        {
-            observation.call_finished(path, result.is_err());
+        if let Some(call) = &mut call {
+            call.finish(result.is_err());
         }
         result
     }
@@ -877,7 +875,7 @@ impl ExecutionContext {
                 .context(crate::NodePluginFailedSnafu)
                 .context(NodeExecutionSnafu { definition_id: id })?;
         }
-        let body_observation = self
+        let mut body_observation = self
             .body_observation
             .as_ref()
             .zip(origin)
@@ -886,9 +884,8 @@ impl ExecutionContext {
             .boxed()
             .context(crate::NodePluginFailedSnafu)
             .context(NodeExecutionSnafu { definition_id: id })?;
-        let mut child = self.fork_body(body_observation);
-        child.observation = self.observation.clone();
-        child.scope_prefix.push(match origin {
+        let mut path = parent_path;
+        path.push(match origin {
             Some(origin) => LoopPathEntry::Flow {
                 call_id: id.into(),
                 definition: origin.clone(),
@@ -897,15 +894,23 @@ impl ExecutionContext {
             // lookup is allowed for an anonymous native body (checked above).
             None => LoopPathEntry::Call { call_id: id.into() },
         });
-        child.set_workflow_arguments(arguments);
-        let path = child.invocation_path();
-        if let Some(observation) = child
-            .observation
-            .as_mut()
-            .filter(|observation| observation.supports_loops())
-        {
-            observation.call_started(path.clone());
+        let mut call = if let Some(observation) = self.observation.as_mut() {
+            observation.begin_call(id, path.clone(), origin)
+        } else {
+            self.body_observation
+                .as_ref()
+                .map(|observation| observation.begin_call(id, origin))
+        };
+        let _call_guard = call
+            .as_ref()
+            .map(mf_telemetry::observation::CallObservation::enter);
+        if let Some(observation) = &mut body_observation {
+            observation.rebind_context();
         }
+        let mut child = self.fork_body(body_observation);
+        child.observation = self.observation.clone();
+        child.scope_prefix = path;
+        child.set_workflow_arguments(arguments);
         let result = (|| {
             crate::flow_invocation::workflow_result(
                 child.cancellation().failure().map_or(Ok(()), Err),
@@ -916,12 +921,8 @@ impl ExecutionContext {
             )?;
             Ok(result)
         })();
-        if let Some(observation) = child
-            .observation
-            .as_mut()
-            .filter(|observation| observation.supports_loops())
-        {
-            observation.call_finished(path, result.is_err());
+        if let Some(call) = &mut call {
+            call.finish(result.is_err());
         }
         result
     }
@@ -1323,20 +1324,25 @@ impl ExecutionContext {
         let scope_key = scope.node_id.clone();
         let pass_index = scope.index;
         self.run_scope(scope, |state| {
-            let previous_body = state
-                .body_observation
-                .as_ref()
-                .map(|obs| obs.for_loop_pass(&scope_key, pass_index, nodes))
-                .map(|nested| state.body_observation.replace(nested));
             let path = state.invocation_path();
-            let mut pass = state.observation_mut().and_then(|observation| {
+            let mut pass = if let Some(observation) = state.observation_mut() {
                 let pass = observation.begin_loop_pass(path.clone());
                 if pass.is_none() && observation.supports_loops() {
                     observation.loop_pass_started(path.clone());
                 }
                 pass
-            });
+            } else {
+                state
+                    .body_observation
+                    .as_ref()
+                    .map(|obs| obs.begin_loop_pass(&scope_key, pass_index))
+            };
             let _guard = pass.as_ref().map(|pass| pass.enter());
+            let previous_body = state
+                .body_observation
+                .as_ref()
+                .map(|obs| obs.for_loop_pass(&scope_key, pass_index, nodes))
+                .map(|nested| state.body_observation.replace(nested));
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(state)));
             if let Some(previous) = previous_body {
                 state.body_observation = previous;
