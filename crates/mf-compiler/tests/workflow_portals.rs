@@ -411,3 +411,223 @@ fn generated_portals_match_memory_without_sources() {
         expected
     );
 }
+
+#[test]
+fn scoped_portals_work_across_static_dynamic_router_and_parallel_iteration() {
+    let registry = NodeRegistry::from_inventory().unwrap();
+    let child = json!({
+        "version": "2026-12-02",
+        "portals": [
+            {"name": "policy", "type": {"nullable": "object"}, "default": null},
+            {"name": "host", "type": "string", "default": "missing"}
+        ],
+        "nodes": [
+            {
+                "id": "pair",
+                "kind": "builtin.object",
+                "config": {
+                    "fields": {
+                        "policy": {"nullable": "object"},
+                        "host": "string"
+                    }
+                },
+                "inputs": {
+                    "policy": {"$ref": "%portal.policy"},
+                    "host": {"$ref": "%portal.host"}
+                }
+            }
+        ],
+        "outputs": [{"name": "observed", "node": "pair", "port": "value"}]
+    });
+
+    let caller = definition(json!({
+        "version": "2026-12-02",
+        "portals": [{"name": "policy", "type": {"nullable": "object"}, "default": null}],
+        "nodes": [
+            {
+                "id": "cfg",
+                "kind": "builtin.constant",
+                "config": {"value": {"window": 32}}
+            },
+            {
+                "id": "static_override",
+                "kind": "workflow.call",
+                "config": {
+                    "flow": "child",
+                    "body": child,
+                    "portals": {"policy": {"$ref": "cfg.value"}}
+                }
+            },
+            {
+                "id": "flow_bound",
+                "kind": "builtin.constant",
+                "config": {
+                    "type": "flow",
+                    "value": child,
+                    "portals": {"policy": {"window": 64}}
+                }
+            },
+            {
+                "id": "dynamic_inherit_bound",
+                "kind": "workflow.call",
+                "config": {
+                    "inputs": [],
+                    "outputs": [{"name": "observed", "value_type": {"map": "any"}, "required": true}]
+                },
+                "inputs": {"flow": {"$ref": "flow_bound.value"}}
+            },
+            {
+                "id": "dynamic_override_bound",
+                "kind": "workflow.call",
+                "config": {
+                    "inputs": [],
+                    "outputs": [{"name": "observed", "value_type": {"map": "any"}, "required": true}],
+                    "portals": {"policy": null}
+                },
+                "inputs": {"flow": {"$ref": "flow_bound.value"}}
+            },
+            {
+                "id": "route_name",
+                "kind": "builtin.constant",
+                "config": {"value": "tool"}
+            },
+            {
+                "id": "empty_args",
+                "kind": "builtin.constant",
+                "config": {"value": {}}
+            },
+            {
+                "id": "tool_map",
+                "kind": "builtin.object",
+                "config": {"fields": {"tool": "flow"}},
+                "inputs": {"tool": {"$ref": "flow_bound.value"}}
+            },
+            {
+                "id": "router",
+                "kind": "builtin.router",
+                "config": {"routes": ["tool"]},
+                "inputs": {
+                    "route": {"$ref": "route_name.value"},
+                    "arguments": {"$ref": "empty_args.value"},
+                    "flows": {"$ref": "tool_map.value"}
+                }
+            },
+            {
+                "id": "windows",
+                "kind": "builtin.constant",
+                "config": {"value": [{"window": 11}, {"window": 22}, {"window": 33}]}
+            },
+            {
+                "id": "parallel_items",
+                "kind": "builtin.iteration",
+                "config": {
+                    "mode": "parallel",
+                    "body": {
+                        "version": "2026-12-02",
+                        "nodes": [
+                            {
+                                "id": "item_policy",
+                                "kind": "builtin.identity",
+                                "inputs": {"input": {"$ref": "%iteration.item"}}
+                            },
+                            {
+                                "id": "item_call",
+                                "kind": "workflow.call",
+                                "config": {
+                                    "flow": "child",
+                                    "body": child,
+                                    "portals": {"policy": {"$ref": "item_policy.value"}}
+                                }
+                            }
+                        ],
+                        "edges": [{"from_node": "item_policy", "to_node": "item_call"}],
+                        "outputs": [{"name": "result", "node": "item_call", "port": "observed"}]
+                    }
+                },
+                "inputs": {"items": {"$ref": "windows.value"}}
+            },
+            {
+                "id": "parent_after",
+                "kind": "builtin.identity",
+                "inputs": {"input": {"$ref": "%portal.policy"}}
+            }
+        ],
+        "edges": [
+            {"from_node": "cfg", "to_node": "static_override"},
+            {"from_node": "static_override", "to_node": "parent_after"},
+            {"from_node": "dynamic_override_bound", "to_node": "parent_after"}
+        ],
+        "outputs": [
+            {"name": "static_override", "node": "static_override", "port": "observed"},
+            {"name": "dynamic_inherit_bound", "node": "dynamic_inherit_bound", "port": "observed"},
+            {"name": "dynamic_override_bound", "node": "dynamic_override_bound", "port": "observed"},
+            {"name": "router_bound", "node": "router", "port": "result"},
+            {"name": "parallel_items", "node": "parallel_items", "port": "results"},
+            {"name": "parent_after", "node": "parent_after", "port": "value"}
+        ]
+    }));
+
+    let plan = compile_definition(&caller, &registry).unwrap();
+    let flow = instantiate_compiled(&plan, &registry).unwrap();
+    let mut context = ExecutionContext::default();
+    context.set_portals(BTreeMap::from([
+        ("host".into(), ValueRef::from("root-host")),
+        ("policy".into(), ValueRef::from(json!({"window": 999}))),
+    ]));
+    let outputs = flow.execute_in_context(&mut context).unwrap();
+    assert_eq!(
+        outputs["static_override"],
+        json!({"host": "root-host", "policy": {"window": 32}})
+    );
+    assert_eq!(
+        outputs["dynamic_inherit_bound"],
+        json!({"host": "root-host", "policy": {"window": 64}})
+    );
+    assert_eq!(
+        outputs["dynamic_override_bound"],
+        json!({"host": "root-host", "policy": null})
+    );
+    assert_eq!(
+        outputs["router_bound"],
+        json!({"outputs": {"observed": {"host": "root-host", "policy": {"window": 64}}}})
+    );
+    assert_eq!(
+        outputs["parallel_items"],
+        json!([
+            {"host": "root-host", "policy": {"window": 11}},
+            {"host": "root-host", "policy": {"window": 22}},
+            {"host": "root-host", "policy": {"window": 33}}
+        ])
+    );
+    assert_eq!(outputs["parent_after"], json!({"window": 999}));
+    assert_eq!(context.portals()["policy"], json!({"window": 999}));
+}
+
+#[test]
+fn scoped_portal_templates_require_explicit_producer_dependencies() {
+    let registry = NodeRegistry::from_inventory().unwrap();
+    let child = portal_flow(Some(json!({"default": true})));
+    let unordered = definition(json!({
+        "version": "2026-12-02",
+        "nodes": [
+            {"id": "cfg", "kind": "builtin.constant", "config": {"value": {"window": 16}}},
+            {
+                "id": "call",
+                "kind": "workflow.call",
+                "config": {
+                    "flow": "child",
+                    "body": child,
+                    "portals": {"policy": {"$ref": "cfg.value"}}
+                }
+            }
+        ],
+        "outputs": [{"name": "observed", "node": "call", "port": "observed"}]
+    }));
+    let error = compile_definition(&unordered, &registry)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("cfg.value") && error.contains("portals.policy"),
+        "{error}"
+    );
+}

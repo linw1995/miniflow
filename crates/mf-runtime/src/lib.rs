@@ -82,6 +82,7 @@ pub use flow_invocation::{FlowEmission, FlowInvocation};
 pub use flow_properties::{interface_properties, value_schema};
 pub use flow_value::{
     FlowInputConfiguration, FlowInputConfigurationError, FlowValue, FlowValueBuildError,
+    PortalConfiguration, PortalConfigurationError,
 };
 #[cfg(feature = "async")]
 pub use future_execution::FutureExecutionError;

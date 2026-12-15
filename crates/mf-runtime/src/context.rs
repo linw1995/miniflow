@@ -795,11 +795,32 @@ impl ExecutionContext {
         child
     }
 
+    fn override_portals(&mut self, portals: &BTreeMap<String, crate::ValueRef>) {
+        self.portals.extend(
+            portals
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone())),
+        );
+    }
+
     /// Isolates a call's values and loop control while charging work to the caller's budget.
     pub fn run_call<T>(
         &mut self,
         id: &str,
         arguments: crate::WorkflowArguments,
+        nodes: &[crate::NodeIdentity],
+        run: impl FnOnce(&mut Self) -> Result<T, WorkflowRunError>,
+    ) -> Result<T, WorkflowRunError> {
+        self.run_call_with_portals(id, arguments, &BTreeMap::new(), nodes, run)
+    }
+
+    /// Isolates a call's values and loop control while overlaying scoped portal bindings
+    /// for the child invocation and its descendants.
+    pub fn run_call_with_portals<T>(
+        &mut self,
+        id: &str,
+        arguments: crate::WorkflowArguments,
+        portals: &BTreeMap<String, crate::ValueRef>,
         nodes: &[crate::NodeIdentity],
         run: impl FnOnce(&mut Self) -> Result<T, WorkflowRunError>,
     ) -> Result<T, WorkflowRunError> {
@@ -830,6 +851,7 @@ impl ExecutionContext {
         child.observation = self.observation.clone();
         child.scope_prefix = path;
         child.set_workflow_arguments(arguments);
+        child.override_portals(portals);
         let result = run(&mut child);
         if let Some(call) = &mut call {
             call.finish(result.is_err());
@@ -846,6 +868,20 @@ impl ExecutionContext {
         &mut self,
         id: &str,
         arguments: crate::WorkflowArguments,
+        origin: Option<&crate::FlowOrigin>,
+        nodes: &[crate::NodeIdentity],
+        run: impl FnOnce(&mut Self) -> Result<T, WorkflowRunError>,
+    ) -> Result<T, WorkflowRunError> {
+        self.run_flow_with_portals(id, arguments, &BTreeMap::new(), origin, nodes, run)
+    }
+
+    /// Invokes an edge-carried Flow with scoped portal bindings overlaid on top of
+    /// the caller's portals.
+    pub fn run_flow_with_portals<T>(
+        &mut self,
+        id: &str,
+        arguments: crate::WorkflowArguments,
+        portals: &BTreeMap<String, crate::ValueRef>,
         origin: Option<&crate::FlowOrigin>,
         nodes: &[crate::NodeIdentity],
         run: impl FnOnce(&mut Self) -> Result<T, WorkflowRunError>,
@@ -911,6 +947,7 @@ impl ExecutionContext {
         child.observation = self.observation.clone();
         child.scope_prefix = path;
         child.set_workflow_arguments(arguments);
+        child.override_portals(portals);
         let result = (|| {
             crate::flow_invocation::workflow_result(
                 child.cancellation().failure().map_or(Ok(()), Err),
@@ -935,9 +972,20 @@ impl ExecutionContext {
         arguments: crate::WorkflowArguments,
         run: impl FnOnce(&mut Self) -> Result<T, WorkflowRunError>,
     ) -> Result<T, WorkflowRunError> {
+        self.run_external_flow_with_portals(id, arguments, &BTreeMap::new(), run)
+    }
+
+    /// Invokes an independently observed executor with scoped portal bindings.
+    pub fn run_external_flow_with_portals<T>(
+        &mut self,
+        id: &str,
+        arguments: crate::WorkflowArguments,
+        portals: &BTreeMap<String, crate::ValueRef>,
+        run: impl FnOnce(&mut Self) -> Result<T, WorkflowRunError>,
+    ) -> Result<T, WorkflowRunError> {
         let mut child = self.fork_body(None);
         child.snapshots = None;
-        child.run_flow(id, arguments, None, &[], run)
+        child.run_flow_with_portals(id, arguments, portals, None, &[], run)
     }
 
     /// Includes enclosing body scopes even when observation and snapshots are disabled.
@@ -3120,5 +3168,67 @@ mod tests {
                 assert_eq!(calls.load(Ordering::SeqCst), 0);
             }
         }
+    }
+
+    #[test]
+    fn scoped_portal_calls_overlay_descendants_without_mutating_parent() {
+        let mut parent = ExecutionContext::default();
+        parent.set_portals(BTreeMap::from([
+            ("tenant".into(), json!("root").into()),
+            ("policy".into(), json!({"window": 100}).into()),
+        ]));
+        let secret = crate::ValueRef::from(json!({"window": 10})).into_secret();
+        let overrides = BTreeMap::from([("policy".into(), secret.clone())]);
+
+        parent
+            .run_call_with_portals("call", Default::default(), &overrides, &[], |child| {
+                assert_eq!(child.portals().get("tenant"), Some(&json!("root").into()));
+                let policy = child.portals().get("policy").unwrap();
+                assert_eq!(policy, &secret);
+                assert!(policy.is_secret());
+                child.run_flow_with_portals(
+                    "nested",
+                    Default::default(),
+                    &BTreeMap::from([("extra".into(), json!(true).into())]),
+                    None,
+                    &[],
+                    |grandchild| {
+                        assert_eq!(
+                            grandchild.portals().get("tenant"),
+                            Some(&json!("root").into())
+                        );
+                        assert_eq!(grandchild.portals().get("policy"), Some(&secret));
+                        assert_eq!(grandchild.portals().get("extra"), Some(&json!(true).into()));
+                        Ok(())
+                    },
+                )?;
+                assert!(!child.portals().contains_key("extra"));
+                Ok(())
+            })
+            .unwrap();
+
+        parent
+            .run_external_flow("ext", Default::default(), |child| {
+                assert_eq!(
+                    child.portals().get("policy"),
+                    Some(&json!({"window": 100}).into())
+                );
+                Ok(())
+            })
+            .unwrap();
+        parent
+            .run_external_flow_with_portals("ext", Default::default(), &overrides, |child| {
+                assert_eq!(child.portals().get("tenant"), Some(&json!("root").into()));
+                assert_eq!(child.portals().get("policy"), Some(&secret));
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(parent.portals().get("tenant"), Some(&json!("root").into()));
+        assert_eq!(
+            parent.portals().get("policy"),
+            Some(&json!({"window": 100}).into())
+        );
+        assert!(!parent.portals().contains_key("extra"));
     }
 }

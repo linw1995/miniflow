@@ -19,7 +19,84 @@ pub struct FlowValue(
     Arc<PreparedSubgraph>,
     InvocationBoundary,
     Arc<WorkflowArguments>,
+    Arc<BTreeMap<String, crate::ValueRef>>,
 );
+
+/// Prepared portal templates resolved when publishing a Flow value or invoking a call.
+/// Only their resulting values survive; the producer's context is never retained.
+pub struct PortalConfiguration {
+    templates: BTreeMap<String, crate::ConfigTemplate>,
+}
+
+#[derive(Debug, Snafu)]
+pub enum PortalConfigurationError {
+    #[snafu(display("portal name `{portal}` must be nonblank"))]
+    PortalName { portal: String },
+    #[snafu(display("portal `{portal}` configuration: {source}"))]
+    PortalTemplate {
+        portal: String,
+        source: crate::ConfigTemplateError,
+    },
+}
+
+impl From<PortalConfigurationError> for NodeBuildError {
+    fn from(source: PortalConfigurationError) -> Self {
+        Box::<dyn std::error::Error + Send + Sync>::from(source).into()
+    }
+}
+
+impl From<PortalConfigurationError> for crate::NodeExecutionError {
+    fn from(source: PortalConfigurationError) -> Self {
+        Box::<dyn std::error::Error + Send + Sync>::from(source).into()
+    }
+}
+
+impl PortalConfiguration {
+    pub fn new(portals: BTreeMap<String, Value>) -> Result<Self, PortalConfigurationError> {
+        let mut templates = BTreeMap::new();
+        for (name, value) in portals {
+            ensure!(!name.trim().is_empty(), PortalNameSnafu { portal: &name });
+            let template = crate::ConfigTemplate::parse(value)
+                .context(PortalTemplateSnafu { portal: &name })?;
+            templates.insert(name, template);
+        }
+        Ok(Self { templates })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.templates.is_empty()
+    }
+
+    pub fn references(&self) -> Vec<crate::ContextReference> {
+        self.templates
+            .iter()
+            .flat_map(|(portal, template)| template.references(&format!("portals.{portal}")))
+            .collect()
+    }
+
+    pub fn resolve(
+        &self,
+        context: &ExecutionContext,
+    ) -> Result<BTreeMap<String, crate::ValueRef>, PortalConfigurationError> {
+        self.templates
+            .iter()
+            .map(|(portal, template)| {
+                let value = template
+                    .resolve(context)
+                    .context(PortalTemplateSnafu { portal })?;
+                Ok((portal.clone(), value))
+            })
+            .collect()
+    }
+}
+
+impl fmt::Debug for PortalConfiguration {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PortalConfiguration")
+            .finish_non_exhaustive()
+    }
+}
 
 /// Prepared startup templates resolved only when a producer publishes its Flow.
 /// Only their resulting values survive; the producer's context is never retained.
@@ -162,6 +239,7 @@ impl FlowValue {
         Ok(Self(
             Arc::new(body),
             InvocationBoundary::Local,
+            Arc::default(),
             Arc::default(),
         ))
     }
@@ -335,7 +413,38 @@ impl FlowValue {
         self.0.inputs.mark_secrets(&mut arguments);
         let mut bound = self.2.as_ref().clone();
         bound.0.extend(arguments.0);
-        Ok(Self(self.0.clone(), self.1, Arc::new(bound)))
+        Ok(Self(
+            self.0.clone(),
+            self.1,
+            Arc::new(bound),
+            self.3.clone(),
+        ))
+    }
+
+    pub fn portals(&self) -> &BTreeMap<String, crate::ValueRef> {
+        &self.3
+    }
+
+    /// Immutably overlays call-scoped portal values onto this callable handle,
+    /// preserving native values and secret markers without retaining producer context.
+    pub fn bind_portals(
+        &self,
+        portals: BTreeMap<String, crate::ValueRef>,
+    ) -> Result<Self, PortalConfigurationError> {
+        for name in portals.keys() {
+            ensure!(!name.trim().is_empty(), PortalNameSnafu { portal: name });
+        }
+        if portals.is_empty() {
+            return Ok(self.clone());
+        }
+        let mut bound = self.3.as_ref().clone();
+        bound.extend(portals);
+        Ok(Self(
+            self.0.clone(),
+            self.1,
+            self.2.clone(),
+            Arc::new(bound),
+        ))
     }
 
     /// Combines caller arguments with configured inputs without allowing overrides.
@@ -445,20 +554,36 @@ impl FlowValue {
         );
         let arguments = self.invocation_arguments(arguments)?;
         if matches!(self.1, InvocationBoundary::External) {
-            return context.run_external_flow(id, arguments, |child| {
-                let mut emitter =
-                    crate::Emitter::new(id, self.stream_output_ports(), child.cancellation(), sink);
-                let mut stream = crate::SubgraphStream::new(id, child, &mut emitter);
-                let outputs = self.0.execute_with_sink(child, &mut stream)?;
-                self.validate_outputs(id, &outputs)?;
-                Ok(outputs)
-            });
+            return context.run_external_flow_with_portals(
+                id,
+                arguments,
+                self.portals(),
+                |child| {
+                    let mut emitter = crate::Emitter::new(
+                        id,
+                        self.stream_output_ports(),
+                        child.cancellation(),
+                        sink,
+                    );
+                    let mut stream = crate::SubgraphStream::new(id, child, &mut emitter);
+                    let outputs = self.0.execute_with_sink(child, &mut stream)?;
+                    self.validate_outputs(id, &outputs)?;
+                    Ok(outputs)
+                },
+            );
         }
         let origin = self.0.origin();
-        context.run_flow(id, arguments, origin.as_ref(), &self.0.nodes, |child| {
-            let mut stream = crate::SubgraphStream::new(id, child, sink);
-            self.0.invoke_with_sink(child, &mut stream)
-        })
+        context.run_flow_with_portals(
+            id,
+            arguments,
+            self.portals(),
+            origin.as_ref(),
+            &self.0.nodes,
+            |child| {
+                let mut stream = crate::SubgraphStream::new(id, child, sink);
+                self.0.invoke_with_sink(child, &mut stream)
+            },
+        )
     }
 
     fn validate_outputs(&self, id: &str, outputs: &FlowOutputs) -> Result<(), WorkflowRunError> {
@@ -501,7 +626,9 @@ impl fmt::Debug for FlowValue {
 
 impl PartialEq for FlowValue {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0) && Arc::ptr_eq(&self.2, &other.2)
+        Arc::ptr_eq(&self.0, &other.0)
+            && Arc::ptr_eq(&self.2, &other.2)
+            && Arc::ptr_eq(&self.3, &other.3)
     }
 }
 
@@ -1245,5 +1372,147 @@ mod tests {
             flow.output_ports(),
             [PortSpec::new("result", ValueType::Flow, true)]
         );
+    }
+
+    #[test]
+    fn portal_configuration_resolves_templates_preserves_secrets_and_validates_names() {
+        let empty = PortalConfiguration::new(BTreeMap::new()).unwrap();
+        assert!(empty.is_empty());
+        assert!(empty.references().is_empty());
+        assert_eq!(format!("{empty:?}"), "PortalConfiguration { .. }");
+
+        let config = PortalConfiguration::new(BTreeMap::from([
+            (
+                "auth".into(),
+                json!({"$template": "Bearer {{ source.token }}"}),
+            ),
+            ("window".into(), json!(4096)),
+        ]))
+        .unwrap();
+        assert!(!config.is_empty());
+        assert_eq!(
+            config.references(),
+            vec![crate::ContextReference::new("source.token", "portals.auth")]
+        );
+
+        let context = producer_context(ValueRef::from("synthetic-portal-secret").into_secret());
+        let resolved = config.resolve(&context).unwrap();
+        assert_eq!(resolved["window"], json!(4096));
+        assert_eq!(
+            resolved["auth"].as_str(),
+            Some("Bearer synthetic-portal-secret")
+        );
+        assert!(resolved["auth"].is_secret());
+
+        let missing = config.resolve(&ExecutionContext::default()).unwrap_err();
+        assert!(matches!(
+            missing,
+            PortalConfigurationError::PortalTemplate { .. }
+        ));
+        let exec_err: crate::NodeExecutionError = missing.into();
+        assert!(matches!(
+            exec_err,
+            crate::NodeExecutionError::PluginFailed { .. }
+        ));
+
+        let blank = PortalConfiguration::new(BTreeMap::from([(" ".into(), json!(1))])).unwrap_err();
+        assert!(matches!(blank, PortalConfigurationError::PortalName { .. }));
+        let build_err: NodeBuildError = blank.into();
+        assert!(matches!(build_err, NodeBuildError::FactoryFailed { .. }));
+
+        let bad_template =
+            PortalConfiguration::new(BTreeMap::from([("bad".into(), json!({"$ref": 42}))]))
+                .unwrap_err();
+        assert!(matches!(
+            bad_template,
+            PortalConfigurationError::PortalTemplate { .. }
+        ));
+    }
+
+    #[test]
+    fn flow_value_bound_portals_override_caller_and_support_local_and_external_boundaries() {
+        let local = FlowValue::new(PreparedSubgraph::new(
+            vec![],
+            vec![PortSpec::new("portals", ValueType::Object, true)],
+            |context| {
+                Ok(crate::FlowOutputs::from([(
+                    "portals".into(),
+                    ValueRef::object(
+                        context
+                            .portals()
+                            .iter()
+                            .map(|(k, v)| (k.as_str().into(), v.clone())),
+                    ),
+                )]))
+            },
+        ))
+        .unwrap();
+
+        assert!(local.portals().is_empty());
+        assert_eq!(local.bind_portals(BTreeMap::new()).unwrap(), local);
+        assert!(matches!(
+            local.bind_portals(BTreeMap::from([(" ".into(), json!(1).into())])),
+            Err(PortalConfigurationError::PortalName { .. })
+        ));
+
+        let first = local
+            .bind_portals(BTreeMap::from([
+                ("policy".into(), json!({"window": 100}).into()),
+                ("shared".into(), json!("from-flow").into()),
+            ]))
+            .unwrap();
+        assert_ne!(first, local);
+        let second = first
+            .bind_portals(BTreeMap::from([(
+                "policy".into(),
+                json!({"window": 200}).into(),
+            )]))
+            .unwrap();
+        assert_ne!(second, first);
+        assert_eq!(second.portals()["policy"], json!({"window": 200}));
+        assert_eq!(second.portals()["shared"], json!("from-flow"));
+
+        let mut caller = ExecutionContext::default();
+        caller.set_portals(BTreeMap::from([
+            ("host".into(), json!("keep").into()),
+            ("policy".into(), json!({"window": 10}).into()),
+        ]));
+        let outputs = second
+            .invoke("invoke", WorkflowArguments::default(), &mut caller)
+            .unwrap();
+        assert_eq!(
+            outputs["portals"],
+            json!({"host": "keep", "policy": {"window": 200}, "shared": "from-flow"})
+        );
+        assert_eq!(caller.portals()["policy"], json!({"window": 10}));
+
+        let manifest = external_manifest();
+        let external = FlowValue::external(
+            &manifest,
+            vec![PortSpec::new("answer", ValueType::String, true)],
+            |context, _| {
+                assert_eq!(context.portals()["host"], json!("keep"));
+                assert_eq!(context.portals()["policy"], json!({"window": 300}));
+                Ok(crate::FlowOutputs::from([(
+                    "answer".into(),
+                    json!("ok").into(),
+                )]))
+            },
+        )
+        .unwrap()
+        .bind_portals(BTreeMap::from([(
+            "policy".into(),
+            json!({"window": 300}).into(),
+        )]))
+        .unwrap();
+        let outputs = external
+            .invoke(
+                "external",
+                WorkflowArguments(crate::Inputs::from([("text".into(), "hi".into())])),
+                &mut caller,
+            )
+            .unwrap();
+        assert_eq!(outputs["answer"], json!("ok"));
+        assert_eq!(caller.portals()["policy"], json!({"window": 10}));
     }
 }
