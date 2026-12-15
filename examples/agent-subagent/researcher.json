@@ -104,6 +104,9 @@
           "timeout_ms": {
             "$ref": "params.timeout_ms"
           }
+        },
+        "portals": {
+          "compaction": null
         }
       }
     },

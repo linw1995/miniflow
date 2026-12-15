@@ -184,6 +184,11 @@ impl SubAgentObserver {
                         && let Some(enclosing) =
                             deepest_enclosing_scope_for_usage(&state.bindings, &node.path)
                     {
+                        let is_compaction = facts
+                            .attribution
+                            .as_ref()
+                            .and_then(|a| a.purpose.as_deref())
+                            == Some("compaction");
                         promote_binding(
                             &mut state.bindings,
                             &enclosing,
@@ -192,7 +197,9 @@ impl SubAgentObserver {
                             &mut emitted,
                         );
                         if let Some(binding) = state.bindings.get_mut(&enclosing) {
-                            binding.last_llm_call_id = Some(call_id.clone());
+                            if !is_compaction {
+                                binding.last_llm_call_id = Some(call_id.clone());
+                            }
                             binding
                                 .first_llm_started_ns
                                 .get_or_insert(event.time_unix_nano);
@@ -621,12 +628,14 @@ fn observe_llm_completion(
     let Some(binding) = state.bindings.get_mut(&enclosing) else {
         return;
     };
-    binding.last_llm_call_id = Some(usage.call_id.clone());
-    if outputs.get("status").and_then(ValueRef::as_str) == Some("failed")
-        && let Some(err) = outputs.get("error").and_then(ValueRef::as_str)
-        && !err.trim().is_empty()
-    {
-        binding.last_error = Some(err.to_owned());
+    if !is_compaction {
+        binding.last_llm_call_id = Some(usage.call_id.clone());
+        if outputs.get("status").and_then(ValueRef::as_str) == Some("failed")
+            && let Some(err) = outputs.get("error").and_then(ValueRef::as_str)
+            && !err.trim().is_empty()
+        {
+            binding.last_error = Some(err.to_owned());
+        }
     }
     let call_path = binding.call_path.clone();
 

@@ -1863,3 +1863,160 @@ fn subagent_validation_summary_queries_and_direct_node_failures() {
             if data.status == "failed" && data.error.as_deref() == Some("node crashed")
     )));
 }
+
+#[test]
+fn subagent_scoped_compaction_portal_is_observed_and_isolated_from_parent() {
+    use std::path::Path;
+
+    // 1. Root calls researcher.
+    // 2. Researcher round 1 reports prompt_tokens=200 (exceeds its scoped context_window=64) and
+    //    calls calculator -> triggers researcher's own scoped compaction summary call (#3).
+    // 3. Researcher compaction summary call returns compacted notes (tokens 40+10).
+    // 4. Researcher round 2 sees compacted summary and calls reviewer.
+    // 5. Reviewer round 1 ALSO reports prompt_tokens=200 and calls fact_checker, but reviewer
+    //    overrides `portals.compaction = null` so NO compaction occurs inside reviewer.
+    // 6. Fact-checker confirms -> reviewer replies -> researcher replies -> root replies.
+    let server = Server::start(vec![
+        stream_tool_call(
+            "Delegating to researcher.",
+            "call-researcher",
+            "researcher",
+            r#"{"task":"Compute 6 * 7"}"#,
+        ),
+        json_tool_call(
+            "Calculating 6 * 7.",
+            "call-calc",
+            "calculator",
+            r#"{"operation":"multiply","left":6.0,"right":7.0}"#,
+            200,
+            20,
+        ),
+        json_text("Compacted researcher notes: 6 * 7 = 42.", 40, 10),
+        json_tool_call(
+            "Asking reviewer to verify 42.",
+            "call-reviewer",
+            "reviewer",
+            r#"{"draft":"6 * 7 = 42"}"#,
+            30,
+            10,
+        ),
+        json_tool_call(
+            "Checking claim with fact_checker.",
+            "call-fact-check",
+            "fact_checker",
+            r#"{"claim":"6 * 7 = 42"}"#,
+            200,
+            15,
+        ),
+        json_text("Confirmed 42.", 25, 5),
+        json_text("Approved 42.", 35, 10),
+        json_text("Verified 42 after compaction.", 30, 10),
+        Reply::stream_text("Final answer: 42."),
+    ]);
+
+    let example_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/chat-subagent-flow.json");
+    let mut workflow_value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&example_path).unwrap()).unwrap();
+    let researcher_node = workflow_value["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|node| node["id"] == "researcher")
+        .unwrap();
+    researcher_node["config"]["value"]["path"] = json!(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/agent-subagent/researcher.json")
+            .to_str()
+            .unwrap()
+    );
+    researcher_node["config"]["portals"] = json!({
+        "compaction": {"context_window": 64, "reserve_tokens": 0, "keep_recent_tokens": 0}
+    });
+    let root = tempfile::tempdir().unwrap();
+    let workflow_file = root.path().join("chat-subagent-tight-compaction.json");
+    std::fs::write(
+        &workflow_file,
+        serde_json::to_string_pretty(&workflow_value).unwrap(),
+    )
+    .unwrap();
+
+    let profile = WorkflowProfile::from_path(
+        "subagent-scoped-compaction",
+        &workflow_file,
+        WorkflowArguments::try_from(json!({
+            "params.model": "fixture",
+            "params.base_url": server.base_url,
+            "params.api_key": "synthetic-private-key"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut config = HostConfig::new(profile);
+    config.automatic_titles = false;
+    config.automatic_compaction.enabled = true;
+    config.automatic_compaction.context_window = Some(100_000);
+    config.automatic_compaction.reserve_tokens = 0;
+    config.automatic_compaction.keep_recent_tokens = 0;
+
+    let host = ChatHost::open(root.path().join("chat.sqlite"), config).unwrap();
+    let session = host
+        .database()
+        .create_session("subagent-scoped-compaction", None, None)
+        .unwrap();
+
+    let (job, _rx) = host
+        .submit_stream(&session.id, "Compute 6 * 7 with scoped compaction.")
+        .unwrap();
+    let turn_id = job.invocation().turn_id.clone();
+    let completion = job.join().unwrap();
+    assert_eq!(completion.result.final_text(), Some("Final answer: 42."));
+    assert_eq!(completion.result.compaction_status(), None);
+    assert_eq!(completion.result.usages.len(), 2);
+
+    // Confirm researcher compacted (request index 3 saw the compacted summary),
+    // while reviewer did NOT compact (total requests = 9, not 10).
+    let requests = server.requests();
+    assert_eq!(requests.len(), 9);
+    assert!(
+        requests[3].body["messages"]
+            .to_string()
+            .contains("Compacted researcher notes: 6 * 7 = 42."),
+        "{}",
+        requests[3].body["messages"]
+    );
+
+    let runs = host.database().agent_run_tree(&turn_id).unwrap();
+    assert_eq!(runs.len(), 3, "{runs:#?}");
+    let researcher = &runs[0];
+    let reviewer = &runs[1];
+    let fact_checker = &runs[2];
+
+    assert_eq!(researcher.agent_name, "researcher");
+    assert_eq!(researcher.state, "succeeded");
+    // Compaction call is NOT counted as a conversation assistant round, but its tokens are tracked.
+    assert_eq!(researcher.assistant_rounds, 3);
+    assert_eq!(
+        researcher.total_tokens,
+        (200 + 20) + (40 + 10) + (30 + 10) + (30 + 10)
+    );
+    let researcher_page = host
+        .database()
+        .agent_run_page(&researcher.id, 0..50)
+        .unwrap();
+    assert_eq!(researcher_page.messages.len(), 5);
+    assert!(
+        !researcher_page
+            .messages
+            .iter()
+            .any(|msg| format!("{msg:?}").contains("Compacted researcher notes"))
+    );
+
+    assert_eq!(reviewer.agent_name, "reviewer");
+    assert_eq!(reviewer.assistant_rounds, 2);
+    assert_eq!(reviewer.total_tokens, (200 + 15) + (35 + 10));
+
+    assert_eq!(fact_checker.agent_name, "fact_checker");
+    assert_eq!(fact_checker.assistant_rounds, 1);
+    assert_eq!(fact_checker.total_tokens, 25 + 5);
+}

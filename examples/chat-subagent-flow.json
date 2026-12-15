@@ -77,6 +77,13 @@
           "timeout_ms": {
             "$ref": "params.timeout_ms"
           }
+        },
+        "portals": {
+          "compaction": {
+            "context_window": 32768,
+            "reserve_tokens": 4096,
+            "keep_recent_tokens": 8192
+          }
         }
       }
     },
