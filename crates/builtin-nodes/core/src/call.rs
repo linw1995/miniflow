@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 struct Config {
     flow: String,
     body: PreparedSubgraph,
+    #[serde(default)]
+    portals: BTreeMap<String, Value>,
 }
 
 fn plain(config: Value) -> Result<PreparedNode, NodeBuildError> {
@@ -40,6 +42,7 @@ pub struct CallNode {
     scope_key: String,
     flow: String,
     body: PreparedSubgraph,
+    portals: Option<mf_runtime::PortalConfiguration>,
 }
 
 impl NodePortContract for CallNode {
@@ -92,8 +95,14 @@ impl SubgraphNode for CallNode {
         context: &mut ExecutionContext,
         sink: &mut dyn mf_runtime::EmissionSink,
     ) -> Result<NodeResult, NodeExecutionError> {
+        let portals = self
+            .portals
+            .as_ref()
+            .map(|portals| portals.resolve(context))
+            .transpose()?
+            .unwrap_or_default();
         let outputs = self
-            .invoke(WorkflowArguments(inputs), context, sink)
+            .invoke(WorkflowArguments(inputs), &portals, context, sink)
             .context(CallFailureSnafu {
                 node: &self.id,
                 flow: &self.flow,
@@ -133,19 +142,30 @@ impl CallNode {
             scope_key: body.scope_key(id, binding),
             flow,
             body,
+            portals: None,
         })
+    }
+
+    fn with_portals(mut self, portals: mf_runtime::PortalConfiguration) -> Self {
+        self.portals = (!portals.is_empty()).then_some(portals);
+        self
     }
 
     fn invoke(
         &self,
         arguments: WorkflowArguments,
+        portals: &BTreeMap<String, mf_runtime::ValueRef>,
         context: &mut ExecutionContext,
         sink: &mut dyn mf_runtime::EmissionSink,
     ) -> Result<mf_runtime::FlowOutputs, mf_runtime::WorkflowRunError> {
         let mut stream = SubgraphStream::new(self.id.as_str(), context, sink);
-        context.run_call(&self.scope_key, arguments, &self.body.nodes, |state| {
-            self.body.invoke_with_sink(state, &mut stream)
-        })
+        context.run_call_with_portals(
+            &self.scope_key,
+            arguments,
+            portals,
+            &self.body.nodes,
+            |state| self.body.invoke_with_sink(state, &mut stream),
+        )
     }
 
     /// The caller selects which child emissions to forward independently of the terminal envelope.
@@ -167,13 +187,15 @@ impl CallNode {
                 .map(|(name, value)| (name.to_string(), value.clone()))
                 .collect(),
         );
+        let empty = BTreeMap::new();
+        let portals = flow.map_or(&empty, mf_runtime::FlowValue::portals);
         let outputs = (|| {
             if let Some(flow) = flow {
                 arguments = flow.invocation_arguments(arguments)?;
             }
             arguments.qualify_inputs(&self.body.inputs)?;
             self.body.inputs.mark_secrets(&mut arguments);
-            self.invoke(arguments, context, sink)
+            self.invoke(arguments, portals, context, sink)
         })();
         if let Some(error) = context.cancellation().failure() {
             return Err(error.into());
@@ -259,7 +281,13 @@ fn factory(
     config: Value,
     bodies: BTreeMap<String, PreparedSubgraph>,
 ) -> Result<PreparedNode, NodeBuildError> {
-    let Config { flow, body } = Config::from_config(config, bodies)?;
+    let Config {
+        flow,
+        body,
+        portals,
+    } = Config::from_config(config, bodies)?;
+    let portals = mf_runtime::PortalConfiguration::new(portals)?;
+    let context_references = portals.references();
     let input_bindings: BTreeMap<_, _> = body
         .inputs
         .inputs
@@ -279,9 +307,10 @@ fn factory(
                 })
         })
         .collect();
-    let node = CallNode::new(id, "body", flow, body)?;
+    let node = CallNode::new(id, "body", flow, body)?.with_portals(portals);
     let metadata = NodeMetadata {
         input_bindings,
+        context_references,
         ..Default::default()
     };
     PreparedNode::subgraph(node, metadata)
@@ -713,5 +742,114 @@ mod tests {
         .err()
         .unwrap();
         assert!(matches!(business_error(&error), CallBuildError::ScopedBody));
+    }
+
+    #[test]
+    fn static_and_packed_calls_apply_scoped_portals_without_mutating_caller() {
+        let observer = || {
+            PreparedSubgraph::new(
+                vec![],
+                vec![PortSpec::new(
+                    "portals",
+                    mf_runtime::ValueType::Object,
+                    true,
+                )],
+                |context| {
+                    Ok(mf_runtime::Outputs::from([(
+                        "portals".into(),
+                        mf_runtime::ValueRef::object(
+                            context
+                                .portals()
+                                .iter()
+                                .map(|(k, v)| (k.as_str().into(), v.clone())),
+                        ),
+                    )]))
+                },
+            )
+        };
+
+        let blank_error = factory(
+            "invoke",
+            json!({"flow": "child", "body": {}, "portals": {" ": 1}}),
+            BTreeMap::from([("body".into(), observer())]),
+        )
+        .err()
+        .unwrap();
+        assert!(blank_error.to_string().contains("nonblank"));
+
+        let prepared = factory(
+            "invoke",
+            json!({
+                "flow": "child",
+                "body": {},
+                "portals": {
+                    "policy": {"$ref": "cfg.value"},
+                    "tag": "static"
+                }
+            }),
+            BTreeMap::from([("body".into(), observer())]),
+        )
+        .unwrap();
+        assert_eq!(
+            prepared.metadata.context_references,
+            vec![mf_runtime::ContextReference::new(
+                "cfg.value",
+                "portals.policy"
+            )]
+        );
+        let source = mf_runtime::FlowNode {
+            definition_id: "cfg".into(),
+            node: (),
+            metadata: NodePorts {
+                inputs: vec![],
+                outputs: vec![PortSpec::new("value", mf_runtime::ValueType::Object, true)],
+            }
+            .into(),
+            output_keys: Default::default(),
+        };
+        let mut context = ExecutionContext::for_message(
+            &source,
+            mf_runtime::Outputs::from([("value".into(), json!({"window": 32}).into())]).into(),
+        )
+        .unwrap();
+        context.set_portals(BTreeMap::from([
+            ("host".into(), json!("root").into()),
+            ("policy".into(), json!({"window": 1000}).into()),
+        ]));
+
+        let result = prepared
+            .execution
+            .as_task_node()
+            .unwrap()
+            .execute(Inputs::new(), &mut context)
+            .unwrap();
+        assert_eq!(
+            result.outputs["portals"],
+            json!({"host": "root", "policy": {"window": 32}, "tag": "static"})
+        );
+        assert_eq!(context.portals()["policy"], json!({"window": 1000}));
+
+        // Packed calls (used by builtin.router) forward FlowValue-bound portals.
+        let flow = mf_runtime::FlowValue::new(observer())
+            .unwrap()
+            .bind_portals(BTreeMap::from([(
+                "policy".into(),
+                json!({"window": 64}).into(),
+            )]))
+            .unwrap();
+        let packed_node = CallNode::new("router", "tool", "tool".into(), observer()).unwrap();
+        let packed_result = packed_node
+            .execute_packed(
+                Inputs::from([("arguments".into(), json!({}).into())]),
+                &mut context,
+                Some(&flow),
+                &mut mf_runtime::DiscardSink,
+            )
+            .unwrap();
+        assert_eq!(
+            packed_result.outputs["result"]["outputs"]["portals"],
+            json!({"host": "root", "policy": {"window": 64}})
+        );
+        assert_eq!(context.portals()["policy"], json!({"window": 1000}));
     }
 }

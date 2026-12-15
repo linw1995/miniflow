@@ -404,7 +404,23 @@ fn typed_builtin_config_validation_rejects_legacy_malformed_and_null_required_fi
         json!({"flow": 42}),
         json!({"flow": "child", "body": {"nodes": []}}),
         json!({"flow": "child", "definition": definition("2026-10-25")}),
+        json!({"flow": "child", "portals": null}),
+        json!({"flow": "child", "portals": []}),
     ]);
+    let with_portals: CallConfig =
+        serde_json::from_value(json!({"flow": "child", "portals": {"policy": {"window": 64}}}))
+            .unwrap();
+    assert_eq!(with_portals.portals["policy"], json!({"window": 64}));
+    assert_eq!(
+        serde_json::to_value(&with_portals).unwrap(),
+        json!({"flow": "child", "portals": {"policy": {"window": 64}}})
+    );
+    assert!(CallConfig::is_dynamic(
+        &json!({"inputs": [], "outputs": [], "portals": {"policy": null}})
+    ));
+    assert!(!CallConfig::is_dynamic(
+        &json!({"inputs": [], "outputs": [], "portals": null})
+    ));
     reject::<LoopDefinition>([
         Value::Null,
         json!({}),

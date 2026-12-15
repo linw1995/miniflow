@@ -1613,3 +1613,187 @@ fn nested_agent_tool_calls_run_in_parallel_for_sync_and_streaming_runs() {
         }));
     }
 }
+
+#[test]
+fn nested_agent_subagents_support_independent_scoped_compaction_portals() {
+    fn subagent_tool(server: &Server) -> FlowTool {
+        let mut definition = configured_agent(calculator_tools());
+        let mut value = serde_json::to_value(&definition).unwrap();
+        let nodes = value["nodes"].as_array_mut().unwrap();
+        nodes.retain(|node| node["id"] != "params");
+        nodes.extend([
+            json!({
+                "id": "params",
+                "kind": "builtin.parameters",
+                "config": {
+                    "parameters": {
+                        "task": {"type": "string", "secret": false},
+                        "api_key": {"type": "string", "default": "synthetic-subagent-key"}
+                    }
+                }
+            }),
+            json!({
+                "id": "sub_messages",
+                "kind": "builtin.code",
+                "config": {
+                    "language": "cel",
+                    "inputs": {"task": "string"},
+                    "code": {"content": "[{'role': 'user', 'content': task}]"}
+                },
+                "inputs": {"task": {"$ref": "params.task"}}
+            }),
+            json!({
+                "id": "sub_model",
+                "kind": "builtin.constant",
+                "config": {"value": "sub-model"}
+            }),
+            json!({
+                "id": "sub_base_url",
+                "kind": "builtin.constant",
+                "config": {"value": server.base_url}
+            }),
+            json!({
+                "id": "sub_timeout",
+                "kind": "builtin.constant",
+                "config": {"value": 300000}
+            }),
+        ]);
+        let agent = nodes.iter_mut().find(|node| node["id"] == "agent").unwrap();
+        agent["inputs"]["params.messages"] = json!({"$ref": "sub_messages.content"});
+        agent["inputs"]["params.model"] = json!({"$ref": "sub_model.value"});
+        agent["inputs"]["params.base_url"] = json!({"$ref": "sub_base_url.value"});
+        agent["inputs"]["params.api_key"] = json!({"$ref": "params.api_key"});
+        agent["inputs"]["params.timeout_ms"] = json!({"$ref": "sub_timeout.value"});
+        value["edges"] = json!([
+            {"from_node": "params", "from_output": "task", "to_node": "tool_calculator"},
+            {"from_node": "params", "from_output": "task", "to_node": "tool_calculator_description"},
+            {"from_node": "params", "from_output": "task", "to_node": "tool_calculator_parameters"},
+            {"from_node": "params", "from_output": "task", "to_node": "sub_model"},
+            {"from_node": "params", "from_output": "task", "to_node": "sub_base_url"},
+            {"from_node": "params", "from_output": "task", "to_node": "sub_timeout"}
+        ]);
+        value["outputs"] = json!([{"name": "result", "node": "agent", "port": "text"}]);
+        definition = serde_json::from_value(value).unwrap();
+        FlowTool {
+            description: "Delegate a task to a nested mf-chat.agent.".into(),
+            parameters: serde_json::from_value(json!({
+                "task": {"description": "Task description for the sub-agent."}
+            }))
+            .unwrap(),
+            body: definition,
+        }
+    }
+
+    let root_server = Server::start(vec![
+        tool_reply(
+            json!([
+                call("sub-compact", "sub_compact", json!({"task": "compact me"})),
+                call(
+                    "sub-disabled",
+                    "sub_disabled",
+                    json!({"task": "no compact"})
+                )
+            ]),
+            false,
+        ),
+        Reply::text("Parent combined results"),
+    ]);
+    // sub_compact has a tight context_window (64) and reports prompt_tokens=200 on turn 1,
+    // triggering its own compaction call (turn 2) before answering (turn 3).
+    let sub_compact_server = Server::start(vec![
+        tool_reply_with_usage(
+            json!([call(
+                "calc-a",
+                "calculator",
+                json!({"operation": "add", "left": 2.0, "right": 3.0})
+            )]),
+            false,
+            200,
+        ),
+        Reply::text("Compacted sub-agent history"),
+        Reply::text("Compact subagent got 5"),
+    ]);
+    // sub_disabled overrides compaction to null, so prompt_tokens=200 does NOT trigger compaction.
+    let sub_disabled_server = Server::start(vec![
+        tool_reply_with_usage(
+            json!([call(
+                "calc-b",
+                "calculator",
+                json!({"operation": "multiply", "left": 3.0, "right": 4.0})
+            )]),
+            false,
+            200,
+        ),
+        Reply::text("Uncompacted subagent got 12"),
+    ]);
+
+    let mut root_value = serde_json::to_value(configured_agent(BTreeMap::from([
+        ("sub_compact".into(), subagent_tool(&sub_compact_server)),
+        ("sub_disabled".into(), subagent_tool(&sub_disabled_server)),
+    ])))
+    .unwrap();
+    let nodes = root_value["nodes"].as_array_mut().unwrap();
+    nodes
+        .iter_mut()
+        .find(|node| node["id"] == "tool_sub_compact")
+        .unwrap()["config"]["portals"] = json!({
+        "compaction": {"context_window": 64, "reserve_tokens": 0, "keep_recent_tokens": 0},
+        "user_agent": "sub-compact-ua/1.0"
+    });
+    nodes
+        .iter_mut()
+        .find(|node| node["id"] == "tool_sub_disabled")
+        .unwrap()["config"]["portals"] = json!({
+        "compaction": null
+    });
+    let root: WorkflowDefinition = serde_json::from_value(root_value).unwrap();
+
+    // Parent has a generous context_window so parent itself does not compact, plus its own UA.
+    let (output, _) = memory_with_portals(
+        root,
+        inputs(&root_server),
+        BTreeMap::from([
+            (
+                "compaction".into(),
+                json!({"context_window": 100_000, "reserve_tokens": 0, "keep_recent_tokens": 0})
+                    .into(),
+            ),
+            ("user_agent".into(), "parent-ua/1.0".into()),
+        ]),
+    );
+    assert_success(&output, "Parent combined results", 2);
+
+    // sub_compact ran: turn 1 -> compaction summary -> turn 2, all with its scoped user_agent.
+    let compact_requests = sub_compact_server.requests();
+    assert_eq!(compact_requests.len(), 3);
+    assert!(
+        compact_requests
+            .iter()
+            .all(|req| req.header("user-agent") == Some("sub-compact-ua/1.0"))
+    );
+    assert!(
+        compact_requests[2].body["messages"][0]["content"]
+            .as_str()
+            .is_some_and(|content| content.contains("Compacted sub-agent history")),
+        "{}",
+        compact_requests[2].body["messages"]
+    );
+
+    // sub_disabled skipped compaction and inherited parent's user_agent.
+    let disabled_requests = sub_disabled_server.requests();
+    assert_eq!(disabled_requests.len(), 2);
+    assert!(
+        disabled_requests
+            .iter()
+            .all(|req| req.header("user-agent") == Some("parent-ua/1.0"))
+    );
+
+    // Parent kept its own user_agent and did not compact.
+    let root_requests = root_server.requests();
+    assert_eq!(root_requests.len(), 2);
+    assert!(
+        root_requests
+            .iter()
+            .all(|req| req.header("user-agent") == Some("parent-ua/1.0"))
+    );
+}

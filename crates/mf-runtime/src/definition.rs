@@ -240,6 +240,8 @@ pub struct CallConfig {
     pub flow: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<Box<WorkflowDefinition>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub portals: BTreeMap<String, Value>,
 }
 
 impl CallConfig {
@@ -256,6 +258,8 @@ impl CallConfig {
             _outputs: Vec<crate::PortSpec>,
             #[serde(default, rename = "stream_outputs")]
             _stream_outputs: Vec<crate::PortSpec>,
+            #[serde(default, rename = "portals")]
+            _portals: BTreeMap<String, Value>,
         }
 
         serde_json::from_value::<InputContract>(config.clone()).is_ok()

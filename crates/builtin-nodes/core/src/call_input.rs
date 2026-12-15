@@ -5,7 +5,7 @@ use mf_runtime::{
 use serde::Deserialize;
 use serde_json::Value;
 use snafu::{OptionExt, ResultExt, Snafu, ensure};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14,6 +14,8 @@ struct Config {
     outputs: Vec<PortSpec>,
     #[serde(default)]
     stream_outputs: Vec<PortSpec>,
+    #[serde(default)]
+    portals: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Snafu)]
@@ -71,6 +73,7 @@ impl From<CallInputError> for NodeExecutionError {
 struct CallInputNode {
     signature: NodePorts,
     stream_outputs: Vec<PortSpec>,
+    portals: Option<mf_runtime::PortalConfiguration>,
 }
 
 impl NodePortContract for CallInputNode {
@@ -139,6 +142,14 @@ impl CallInputNode {
             .current_node()
             .unwrap_or(mf_runtime::CALL_KIND)
             .to_owned();
+        let bound;
+        let flow = match &self.portals {
+            Some(portals) => {
+                bound = flow.bind_portals(portals.resolve(context)?)?;
+                &bound
+            }
+            None => flow,
+        };
         let outputs: mf_runtime::Outputs = flow
             .invoke_with_sink(
                 &id,
@@ -214,9 +225,12 @@ pub fn factory(config: Value) -> Result<PreparedNode, NodeBuildError> {
         mut inputs,
         mut outputs,
         mut stream_outputs,
+        portals,
     } = mf_runtime::deserialize_config(config)?;
     validate_ports(&inputs, "input")?;
     validate_ports(outputs.iter().chain(&stream_outputs), "output")?;
+    let portals = mf_runtime::PortalConfiguration::new(portals)?;
+    let context_references = portals.references();
     inputs.sort_by(|left, right| left.name.cmp(&right.name));
     outputs.sort_by(|left, right| left.name.cmp(&right.name));
     stream_outputs.sort_by(|left, right| left.name.cmp(&right.name));
@@ -236,9 +250,11 @@ pub fn factory(config: Value) -> Result<PreparedNode, NodeBuildError> {
     let node = CallInputNode {
         signature: NodePorts { inputs, outputs },
         stream_outputs,
+        portals: (!portals.is_empty()).then_some(portals),
     };
     let metadata = NodeMetadata {
         input_bindings,
+        context_references,
         ..Default::default()
     };
     if streaming {
@@ -918,5 +934,85 @@ mod tests {
         assert_eq!(effects.load(Ordering::SeqCst), 0);
         assert_eq!(flow.execute().unwrap()["value"], json!(42));
         assert_eq!(effects.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn dynamic_call_portals_overlay_flow_bound_and_caller_portals() {
+        assert!(factory(json!({"inputs": [], "outputs": [], "portals": {" ": 1}})).is_err());
+        let config = json!({
+            "inputs": [],
+            "outputs": [PortSpec::new("portals", ValueType::Object, true)],
+            "portals": {
+                "override": {"$ref": "cfg.value"},
+                "call_only": "from-call"
+            }
+        });
+        assert!(mf_runtime::CallConfig::is_dynamic(&config));
+        let prepared = factory(config).unwrap();
+        assert_eq!(
+            prepared.metadata.context_references,
+            vec![mf_runtime::ContextReference::new(
+                "cfg.value",
+                "portals.override"
+            )]
+        );
+        let flow = FlowValue::new(PreparedSubgraph::new(
+            vec![],
+            vec![PortSpec::new("portals", ValueType::Object, true)],
+            |context| {
+                Ok(Outputs::from([(
+                    "portals".into(),
+                    ValueRef::object(
+                        context
+                            .portals()
+                            .iter()
+                            .map(|(k, v)| (k.as_str().into(), v.clone())),
+                    ),
+                )]))
+            },
+        ))
+        .unwrap()
+        .bind_portals(BTreeMap::from([
+            ("override".into(), json!("from-flow").into()),
+            ("flow_only".into(), json!("from-flow").into()),
+        ]))
+        .unwrap();
+
+        let source = mf_runtime::FlowNode {
+            definition_id: "cfg".into(),
+            node: (),
+            metadata: NodePorts {
+                inputs: vec![],
+                outputs: vec![PortSpec::new("value", ValueType::String, true)],
+            }
+            .into(),
+            output_keys: Default::default(),
+        };
+        let mut context = ExecutionContext::for_message(
+            &source,
+            Outputs::from([("value".into(), json!("from-call-ref").into())]).into(),
+        )
+        .unwrap();
+        context.set_portals(BTreeMap::from([
+            ("host".into(), json!("from-host").into()),
+            ("override".into(), json!("from-host").into()),
+        ]));
+
+        let result = prepared
+            .execution
+            .as_task_node()
+            .unwrap()
+            .execute(Inputs::from([("flow".into(), flow.into())]), &mut context)
+            .unwrap();
+        assert_eq!(
+            result.outputs["portals"],
+            json!({
+                "host": "from-host",
+                "flow_only": "from-flow",
+                "override": "from-call-ref",
+                "call_only": "from-call"
+            })
+        );
+        assert_eq!(context.portals()["override"], json!("from-host"));
     }
 }

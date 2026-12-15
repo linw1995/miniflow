@@ -1711,6 +1711,30 @@ Read `%portal.<name>` like any other source output. Values come from the host th
 inherits the caller's portals automatically; intermediate Flows need no declaration or forwarding.
 Hosted executables receive the same map through [hosted I/O](#optional-hosted-io).
 
+To scope or override portals for a child invocation without mutating the caller or parallel siblings,
+add an optional `portals` object to `workflow.call` (static or input-call mode) or to
+`builtin.constant` with `type: "flow"`:
+
+```json
+{
+  "id": "subagent",
+  "kind": "builtin.constant",
+  "config": {
+    "type": "flow",
+    "value": {"builtin": "mf-chat.agent"},
+    "portals": {
+      "compaction": {"enabled": true, "context_window": 32000}
+    }
+  }
+}
+```
+
+Portal values accept literal JSON or the same execution-time `$ref` and `$template` expressions as
+`config.inputs` (with an explicit dependency on any referenced producer). Overrides apply lexically
+to the invoked Flow and its descendants: call-site `workflow.call` portals override Flow-bound
+portals, which override portals inherited from the caller context. Passing `null` overrides a
+nullable portal locally (for example, disabling inherited `compaction` for one sub-agent).
+
 A declared portal without a supplied value uses its `default` when one is present. Defaults are local
 and are not installed for descendants. Without a default, `%portal` skips just that port and nodes
 connected to it skip normally. An optional workflow output is then omitted; selecting the skipped

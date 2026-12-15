@@ -33,6 +33,8 @@ struct FlowConfig {
     value: PreparedSubgraph,
     #[serde(default)]
     inputs: BTreeMap<String, Value>,
+    #[serde(default)]
+    portals: BTreeMap<String, Value>,
 }
 
 fn is_flow(config: &Value) -> bool {
@@ -57,6 +59,7 @@ struct FlowConstantNode {
     value: ValueRef,
     properties: ValueRef,
     inputs: Option<mf_runtime::FlowInputConfiguration>,
+    portals: Option<mf_runtime::PortalConfiguration>,
 }
 
 #[derive(NodeValue)]
@@ -85,9 +88,18 @@ impl mf_runtime::TaskNode for FlowConstantNode {
         _inputs: mf_runtime::Inputs,
         context: &mut mf_runtime::ExecutionContext,
     ) -> Result<mf_runtime::NodeResult, NodeExecutionError> {
-        let value = match &self.inputs {
-            Some(inputs) => inputs.resolve(context)?.into(),
-            None => self.value.clone(),
+        let value = if self.inputs.is_none() && self.portals.is_none() {
+            self.value.clone()
+        } else {
+            let flow = match &self.inputs {
+                Some(inputs) => inputs.resolve(context)?,
+                None => self.value.as_flow().expect("flow constant value").clone(),
+            };
+            let flow = match &self.portals {
+                Some(portals) => flow.bind_portals(portals.resolve(context)?)?,
+                None => flow,
+            };
+            flow.into()
         };
         Ok(mf_runtime::Outputs::from([
             ("value".into(), value),
@@ -140,16 +152,20 @@ fn flow_factory(
         value_type: FlowType::Flow,
         value,
         inputs,
+        portals,
     } = FlowConfig::from_config(config, flows)?;
     let value = FlowValue::new(value)?;
     let configured = !inputs.is_empty();
     let inputs = value.configure_inputs(inputs)?;
-    let context_references = inputs.references();
+    let portals = mf_runtime::PortalConfiguration::new(portals)?;
+    let mut context_references = inputs.references();
+    context_references.extend(portals.references());
     let properties: ValueRef = inputs.properties().into();
     let node = FlowConstantNode {
         value: value.into(),
         properties: properties.clone(),
         inputs: configured.then_some(inputs),
+        portals: (!portals.is_empty()).then_some(portals),
     };
     // Native capabilities are never literal evidence: only their known type may
     // be serialized into compiler metadata. Keep the ordinary typed task adapter.
@@ -329,5 +345,150 @@ mod tests {
                 BTreeMap::from([("value".into(), body())]),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn flow_constant_binds_scoped_portals_with_and_without_configured_inputs() {
+        let schema: mf_runtime::WorkflowInputSchema = serde_json::from_value(json!({
+            "inputs": {"params": {"name": {"type": "string", "required": true}}},
+            "stdin": {}
+        }))
+        .unwrap();
+        let body = || {
+            PreparedSubgraph::new(
+                Vec::new(),
+                vec![
+                    PortSpec::new("portals", ValueType::Object, true),
+                    PortSpec::new("name", ValueType::String, false),
+                ],
+                |context| {
+                    let mut outputs = mf_runtime::Outputs::from([(
+                        "portals".into(),
+                        ValueRef::object(
+                            context
+                                .portals()
+                                .iter()
+                                .map(|(k, v)| (k.as_str().into(), v.clone())),
+                        ),
+                    )]);
+                    if let Some(name) = context.workflow_arguments().0.get("params.name") {
+                        outputs.insert("name".into(), name.clone());
+                    }
+                    Ok(outputs)
+                },
+            )
+            .with_input_schema(schema.clone())
+        };
+
+        assert!(
+            flow_factory(
+                "constant",
+                json!({"type": "flow", "value": {}, "portals": {" ": 1}}),
+                BTreeMap::from([("value".into(), body())]),
+            )
+            .is_err()
+        );
+
+        let source = mf_runtime::FlowNode {
+            definition_id: "cfg".into(),
+            node: (),
+            metadata: mf_runtime::NodePorts {
+                inputs: vec![],
+                outputs: vec![
+                    PortSpec::new("policy", ValueType::Object, true),
+                    PortSpec::new("name", ValueType::String, true),
+                ],
+            }
+            .into(),
+            output_keys: Default::default(),
+        };
+        let mut context = ExecutionContext::for_message(
+            &source,
+            mf_runtime::Outputs::from([
+                ("policy".into(), json!({"window": 128}).into()),
+                ("name".into(), json!("alpha").into()),
+            ])
+            .into(),
+        )
+        .unwrap();
+        context.set_portals(BTreeMap::from([("host".into(), json!("root").into())]));
+
+        // Portals only (no configured inputs).
+        let portals_only = flow_factory(
+            "constant",
+            json!({
+                "type": "flow",
+                "value": {},
+                "portals": {"policy": {"$ref": "cfg.policy"}}
+            }),
+            BTreeMap::from([("value".into(), body())]),
+        )
+        .unwrap();
+        assert_eq!(
+            portals_only.metadata.context_references,
+            vec![mf_runtime::ContextReference::new(
+                "cfg.policy",
+                "portals.policy"
+            )]
+        );
+        let published = portals_only
+            .execution
+            .as_task_node()
+            .unwrap()
+            .execute(Inputs::new(), &mut context)
+            .unwrap();
+        let outputs = published.outputs["value"]
+            .as_flow()
+            .unwrap()
+            .invoke(
+                "call",
+                mf_runtime::WorkflowArguments(Inputs::from([(
+                    "name".into(),
+                    json!("manual").into(),
+                )])),
+                &mut context,
+            )
+            .unwrap();
+        assert_eq!(
+            outputs["portals"],
+            json!({"host": "root", "policy": {"window": 128}})
+        );
+        assert_eq!(outputs["name"], json!("manual"));
+
+        // Both inputs and portals configured together.
+        let combined = flow_factory(
+            "constant",
+            json!({
+                "type": "flow",
+                "value": {},
+                "inputs": {"name": {"$ref": "cfg.name"}},
+                "portals": {"policy": {"$ref": "cfg.policy"}}
+            }),
+            BTreeMap::from([("value".into(), body())]),
+        )
+        .unwrap();
+        assert_eq!(
+            combined.metadata.context_references,
+            vec![
+                mf_runtime::ContextReference::new("cfg.name", "inputs.params.name"),
+                mf_runtime::ContextReference::new("cfg.policy", "portals.policy"),
+            ]
+        );
+        let published = combined
+            .execution
+            .as_task_node()
+            .unwrap()
+            .execute(Inputs::new(), &mut context)
+            .unwrap();
+        let outputs = published.outputs["value"]
+            .as_flow()
+            .unwrap()
+            .invoke("call", Default::default(), &mut context)
+            .unwrap();
+        assert_eq!(
+            outputs["portals"],
+            json!({"host": "root", "policy": {"window": 128}})
+        );
+        assert_eq!(outputs["name"], json!("alpha"));
     }
 }
