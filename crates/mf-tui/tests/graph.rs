@@ -3906,3 +3906,65 @@ fn scoped_stream_history_requires_the_matching_correlation() {
         .render(buffer.area, &mut buffer);
     assert!(route_transfer_cells(&buffer, &layout, edge).is_empty());
 }
+
+#[test]
+fn mf_chat_builtin_flows_lay_out_compactly_with_default_clusters() {
+    use mf_chat as _;
+
+    let registry = mf_runtime::BuiltinFlowRegistry::from_inventory().unwrap();
+    let flows: Vec<_> = registry
+        .iter()
+        .filter(|(name, _)| name.starts_with("mf-chat."))
+        .collect();
+    assert_eq!(flows.len(), 12);
+    for (name, registration) in flows {
+        let definition = (registration.definition)().unwrap();
+        let resolved = mf_compiler::resolve_flows(&definition, None).unwrap();
+        let plan = mf_compiler::plan_resolved_workflow(&resolved).unwrap();
+        let description = mf_compiler::describe_compiled(&plan).unwrap();
+
+        let root = GraphLayout::with_view(&description, ConnectionView::Ports).unwrap();
+        assert_eq!(
+            root.unresolved_count(),
+            0,
+            "{name} root layout has unresolved routes"
+        );
+        let root_authored = root
+            .nodes()
+            .iter()
+            .filter(|node| !node.id.starts_with('%'))
+            .count();
+        assert!(
+            root_authored <= 6,
+            "{name} root default layout has {root_authored} authored nodes, expected <= 6",
+        );
+        let (width, height) = root.size();
+        let mut buffer = Buffer::empty(Rect::new(0, 0, width.max(1) as u16, height.max(1) as u16));
+        GraphView::new(&root).render(buffer.area, &mut buffer);
+
+        for body in &description.loop_bodies {
+            if body.nodes.is_empty() {
+                continue;
+            }
+            let layout =
+                GraphLayout::from_body_with_view(&description, &body.path, ConnectionView::Ports)
+                    .unwrap();
+            assert_eq!(
+                layout.unresolved_count(),
+                0,
+                "{name}::{} layout has unresolved routes",
+                body.path.join(".")
+            );
+            let body_authored = layout
+                .nodes()
+                .iter()
+                .filter(|node| !node.id.starts_with('%'))
+                .count();
+            assert!(
+                body_authored <= 6,
+                "{name}::{} default layout has {body_authored} authored nodes, expected <= 6",
+                body.path.join("."),
+            );
+        }
+    }
+}

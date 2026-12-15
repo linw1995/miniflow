@@ -266,6 +266,39 @@
       "to_node": "no_usages"
     }
   ],
+  "clusters": [
+    {
+      "label": "Gate and build prompt",
+      "annotation": "Check title eligibility and format the system and user messages for the title model.",
+      "collapsed": true,
+      "nodes": [
+        "params",
+        "eligible",
+        "title_route",
+        "title_prompt",
+        "title_system",
+        "title_model_messages"
+      ]
+    },
+    {
+      "label": "Generate title",
+      "annotation": "Call the LLM with title attribution to produce a concise single-line title.",
+      "nodes": [
+        "title_model"
+      ]
+    },
+    {
+      "label": "Collect result",
+      "annotation": "Publish the generated title on success and merge model or skipped usages.",
+      "collapsed": true,
+      "nodes": [
+        "title_success",
+        "title",
+        "no_usages",
+        "usages"
+      ]
+    }
+  ],
   "outputs": [
     {
       "name": "title",
