@@ -557,6 +557,13 @@ pub fn complete(
                 })?;
         }
         crate::display::settle_drafts(connection, &turn.id, &input.response)?;
+        crate::subagent::settle_turn_runs(
+            connection,
+            &turn.id,
+            &input.response.status,
+            timestamp,
+            input.response.error.as_deref().map(failure_summary),
+        )?;
         save_response(
             connection,
             &call.id,
@@ -666,6 +673,13 @@ pub fn finalize_call(
         .context(DatabaseSnafu {
             operation: "finalize failed chat turn",
         })?;
+        crate::subagent::settle_turn_runs(
+            connection,
+            turn_id,
+            state,
+            timestamp,
+            Some(failure_summary(error)),
+        )?;
     }
     Ok(Changed { changed: true })
 }
@@ -770,6 +784,7 @@ pub fn recover(input: RecoveryInputs) -> Result<RecoveryOutputs, ChatError> {
             .context(DatabaseSnafu {
                 operation: "recover interrupted chat turns",
             })?;
+        crate::subagent::recover_running_runs(connection, timestamp)?;
         Ok(RecoveryOutputs {
             recovered: RecoveryCounts {
                 turns: i64::try_from(turns).context(IntegerSnafu {

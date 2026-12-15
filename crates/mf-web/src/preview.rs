@@ -42,7 +42,9 @@ struct Entry {
 
 impl TurnPreview {
     pub fn push(&mut self, delta: PreviewDelta) {
-        let fragment = delta.fragment();
+        let Some(fragment) = delta.fragment() else {
+            return;
+        };
         let entry = match self
             .entries
             .iter()

@@ -17,6 +17,8 @@ mod schema;
 mod session;
 mod steering;
 mod storage;
+pub mod subagent;
+mod subagent_observer;
 mod title;
 mod tool_metrics;
 mod turn;
@@ -42,6 +44,12 @@ pub use preview::{
 pub use session::{MessagePage, MessageRecord, SessionPage};
 pub use steering::SteeringInbox;
 pub use storage::ChatDatabase;
+pub use subagent::{
+    AgentCallFrame, AgentRunDraft, AgentRunPage, AgentRunRecord, AgentRunSummary, SubAgentEvent,
+    SubAgentEventEnvelope, SubAgentMessageCommitted, SubAgentRunFinished, SubAgentRunStarted,
+    SubAgentTurnSummary, SubAgentUsageRecorded,
+};
+pub use subagent_observer::{SubAgentObserver, SubAgentObserverGuard};
 pub use tool_metrics::{ToolExecution, ToolExecutionMetrics, ToolExecutionPhase};
 pub use turn::{Invocation, ModelIdentity};
 pub use usage::CallPurpose;

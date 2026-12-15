@@ -1,4 +1,4 @@
-use crate::{ChatError, Invocation, TextDelta, ToolCallDelta, error::*};
+use crate::{ChatError, Invocation, SubAgentEventEnvelope, TextDelta, ToolCallDelta, error::*};
 use mf_runtime::{NodeEnum, NodeValue, StreamCancellation, StreamDelivery};
 use snafu::ensure;
 use std::sync::mpsc;
@@ -24,6 +24,7 @@ pub enum PreviewDelta {
     Text { delta: TextDelta },
     ToolCall { delta: ToolCallDelta },
     ToolOutput { delta: ToolOutputUpdate },
+    SubAgent { delta: SubAgentEventEnvelope },
 }
 
 impl From<TextDelta> for PreviewDelta {
@@ -35,6 +36,12 @@ impl From<TextDelta> for PreviewDelta {
 impl From<ToolCallDelta> for PreviewDelta {
     fn from(delta: ToolCallDelta) -> Self {
         Self::ToolCall { delta }
+    }
+}
+
+impl From<SubAgentEventEnvelope> for PreviewDelta {
+    fn from(delta: SubAgentEventEnvelope) -> Self {
+        Self::SubAgent { delta }
     }
 }
 
@@ -86,29 +93,30 @@ impl PreviewFragment<'_> {
 }
 
 impl PreviewDelta {
-    pub fn fragment(&self) -> PreviewFragment<'_> {
+    pub fn fragment(&self) -> Option<PreviewFragment<'_>> {
         match self {
-            Self::Text { delta } => PreviewFragment {
+            Self::Text { delta } => Some(PreviewFragment {
                 model_call_id: &delta.model_call_id,
                 part: PreviewPart::Text,
                 tool_id: None,
                 name: None,
                 body: &delta.text,
-            },
-            Self::ToolCall { delta } => PreviewFragment {
+            }),
+            Self::ToolCall { delta } => Some(PreviewFragment {
                 model_call_id: &delta.model_call_id,
                 part: PreviewPart::Arguments(delta.index),
                 tool_id: delta.id.as_deref(),
                 name: delta.name.as_deref(),
                 body: &delta.arguments,
-            },
-            Self::ToolOutput { delta } => PreviewFragment {
+            }),
+            Self::ToolOutput { delta } => Some(PreviewFragment {
                 model_call_id: &delta.context.model_call_id,
                 part: PreviewPart::Output(&delta.context.tool_call_id),
                 tool_id: Some(&delta.context.tool_call_id),
                 name: Some(&delta.context.name),
                 body: &delta.value,
-            },
+            }),
+            Self::SubAgent { .. } => None,
         }
     }
 
@@ -147,6 +155,7 @@ impl PreviewDelta {
                     reason: "requires a model call identity and an argument fragment or wire hint"
                 }
             ),
+            Self::SubAgent { delta } => delta.validate()?,
         }
         Ok(())
     }
@@ -219,6 +228,18 @@ impl PreviewConsumer {
         check_cancellation(cancellation)?;
         (self.consume)(event, cancellation)?;
         receipt.acknowledge()?;
+        check_cancellation(cancellation)
+    }
+
+    /// Delivers an out-of-band preview event (such as an observer-projected sub-agent update)
+    /// without a runtime stream delivery receipt.
+    pub fn notify(
+        &self,
+        event: PreviewEvent,
+        cancellation: &StreamCancellation,
+    ) -> Result<(), ChatError> {
+        check_cancellation(cancellation)?;
+        (self.consume)(event, cancellation)?;
         check_cancellation(cancellation)
     }
 

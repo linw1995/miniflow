@@ -79,17 +79,92 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    agent_runs (id) {
+        id -> Text,
+        session_id -> Text,
+        turn_id -> Text,
+        parent_run_id -> Nullable<Text>,
+        parent_model_call_id -> Text,
+        parent_tool_call_id -> Text,
+        call_path_key -> Text,
+        agent_name -> Text,
+        model -> Nullable<Text>,
+        depth -> BigInt,
+        state -> Text,
+        started_at -> BigInt,
+        finished_at -> Nullable<BigInt>,
+        duration_ms -> Nullable<BigInt>,
+        error -> Nullable<Text>,
+    }
+}
+
+diesel::table! {
+    agent_run_messages (id) {
+        id -> Text,
+        run_id -> Text,
+        sequence -> BigInt,
+        payload -> Text,
+        created_at -> BigInt,
+    }
+}
+
+diesel::table! {
+    agent_run_usages (id) {
+        id -> Text,
+        session_id -> Text,
+        turn_id -> Text,
+        run_id -> Text,
+        call_id -> Text,
+        purpose -> Text,
+        profile -> Text,
+        model -> Text,
+        state -> Text,
+        started_at -> Nullable<BigInt>,
+        input_tokens -> Nullable<BigInt>,
+        output_tokens -> Nullable<BigInt>,
+        total_tokens -> Nullable<BigInt>,
+        elapsed_us -> Nullable<BigInt>,
+        first_token_us -> Nullable<BigInt>,
+        error -> Nullable<Text>,
+        payload -> Text,
+    }
+}
+
+diesel::table! {
+    agent_run_drafts (id) {
+        id -> BigInt,
+        run_id -> Text,
+        model_call_id -> Text,
+        part -> Text,
+        tool_id -> Nullable<Text>,
+        name -> Nullable<Text>,
+        value -> Text,
+    }
+}
+
 diesel::joinable!(turns -> sessions (session_id));
 diesel::joinable!(messages -> sessions (session_id));
 diesel::joinable!(messages -> turns (turn_id));
 diesel::joinable!(model_calls -> sessions (session_id));
 diesel::joinable!(model_calls -> turns (turn_id));
+diesel::joinable!(agent_runs -> sessions (session_id));
+diesel::joinable!(agent_runs -> turns (turn_id));
+diesel::joinable!(agent_run_messages -> agent_runs (run_id));
+diesel::joinable!(agent_run_usages -> sessions (session_id));
+diesel::joinable!(agent_run_usages -> turns (turn_id));
+diesel::joinable!(agent_run_usages -> agent_runs (run_id));
+diesel::joinable!(agent_run_drafts -> agent_runs (run_id));
 diesel::allow_tables_to_appear_in_same_query!(
     sessions,
     turns,
     messages,
     model_calls,
-    context_revisions
+    context_revisions,
+    agent_runs,
+    agent_run_messages,
+    agent_run_usages,
+    agent_run_drafts
 );
 
 diesel::table! {

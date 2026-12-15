@@ -154,6 +154,7 @@ fn parallel_tool_argument_previews_precede_the_answer_without_changing_the_trans
         );
         match event.delta {
             PreviewDelta::ToolOutput { .. } => panic!("this tool has no output stream"),
+            PreviewDelta::SubAgent { .. } => panic!("this tool has no sub-agent event stream"),
             PreviewDelta::Text { delta } => {
                 if delta.text == "Final answer" {
                     assert_eq!(fragments.len(), 2);

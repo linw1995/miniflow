@@ -126,26 +126,34 @@ fn staged_receipts_use_the_same_stream_keys_as_live_fragments() {
         PreviewPart::Arguments(0),
         PreviewPart::Output("id"),
     ]) {
-        let fragment = delta.fragment();
+        let fragment = delta.fragment().unwrap();
         let stored_key = fragment.part.into_owned();
         assert_eq!(stored_key.as_deref(), part);
         assert!(segment.matches_receipt(&fragment).unwrap());
     }
-    assert!(!segments[0].same_stream(&text("m2", "answer").fragment()));
-    assert!(segments[1].same_stream(&tool("m", 0, Some("id"), "}").fragment()));
-    assert!(!segments[1].same_stream(&deltas[2].fragment()));
-    assert!(!segments[2].same_stream(&output("m", "other", "stdout").fragment()));
+    assert!(!segments[0].same_stream(&text("m2", "answer").fragment().unwrap()));
+    assert!(segments[1].same_stream(&tool("m", 0, Some("id"), "}").fragment().unwrap()));
+    assert!(!segments[1].same_stream(&deltas[2].fragment().unwrap()));
+    assert!(!segments[2].same_stream(&output("m", "other", "stdout").fragment().unwrap()));
 
     let mut next = output("m", "id", "stderr");
-    assert!(segments[2].same_stream(&next.fragment()));
-    assert!(!segments[2].matches_receipt(&next.fragment()).unwrap());
+    assert!(segments[2].same_stream(&next.fragment().unwrap()));
+    assert!(
+        !segments[2]
+            .matches_receipt(&next.fragment().unwrap())
+            .unwrap()
+    );
     let PreviewDelta::ToolOutput { delta } = &mut next else {
         unreachable!()
     };
     delta.context.name = "other tool".into();
     delta.value = "stdout".into();
-    assert!(segments[2].same_stream(&next.fragment()));
-    assert!(!segments[2].matches_receipt(&next.fragment()).unwrap());
+    assert!(segments[2].same_stream(&next.fragment().unwrap()));
+    assert!(
+        !segments[2]
+            .matches_receipt(&next.fragment().unwrap())
+            .unwrap()
+    );
 }
 
 fn chunk_count(path: &Path) -> i64 {

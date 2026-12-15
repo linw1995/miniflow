@@ -103,6 +103,8 @@ pub enum ChatError {
     TurnMissing { id: String },
     #[snafu(display("model call {id:?} does not exist"))]
     CallMissing { id: String },
+    #[snafu(display("sub-agent run {id:?} does not exist"))]
+    AgentRunMissing { id: String },
     #[snafu(display("model call {id:?} has a conflicting identity, state, or response"))]
     Conflict { id: String },
     #[snafu(display("model context {revision} for session {session_id:?} does not exist"))]

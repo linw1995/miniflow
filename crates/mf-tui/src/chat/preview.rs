@@ -1,9 +1,14 @@
 use mf_chat::{
-    ChatDatabase, Invocation,
+    AgentCallFrame, ChatDatabase, ChatMessage, Invocation, PreviewDelta, SubAgentEvent,
+    SubAgentEventEnvelope,
     display::{DraftWriter, PreviewSegment},
+    subagent::call_path_key,
 };
 use snafu::Snafu;
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+};
 
 #[derive(Debug, Snafu)]
 pub enum PreviewError {
@@ -13,13 +18,160 @@ pub enum PreviewError {
     ReceiptMismatch,
 }
 
+#[derive(Clone, Debug)]
+pub struct LiveSubAgentRun {
+    pub call_path: Vec<AgentCallFrame>,
+    pub call_path_key: String,
+    pub parent_call_path_key: Option<String>,
+    pub parent_tool_call_id: String,
+    pub agent_name: String,
+    pub model: Option<String>,
+    pub state: String,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub error: Option<String>,
+    pub messages: Vec<ChatMessage>,
+    pub active_text: String,
+    pub active_tool_name: Option<String>,
+    pub active_tool_output: Option<String>,
+    pub assistant_rounds: usize,
+    pub tool_call_count: usize,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub total_tokens: i64,
+    pub llm_calls: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LivePreview {
     pub invocation: Option<Invocation>,
     pub segments: Vec<Arc<PreviewSegment>>,
+    pub subagents: BTreeMap<String, LiveSubAgentRun>,
+    pub subagent_order: Vec<String>,
     pub warning: Option<Arc<PreviewError>>,
     pub incomplete: bool,
     pub revision: u64,
+}
+
+impl LivePreview {
+    pub fn apply_subagent(
+        &mut self,
+        envelope: &SubAgentEventEnvelope,
+    ) -> Result<(), mf_chat::ChatError> {
+        let mut parent_key: Option<String> = None;
+        for depth in 1..=envelope.call_path.len() {
+            let prefix = &envelope.call_path[..depth];
+            let frame = &prefix[depth - 1];
+            let key = call_path_key(prefix)?;
+            if !self.subagents.contains_key(&key) {
+                self.subagent_order.push(key.clone());
+                self.subagents.insert(
+                    key.clone(),
+                    LiveSubAgentRun {
+                        call_path: prefix.to_vec(),
+                        call_path_key: key.clone(),
+                        parent_call_path_key: parent_key.clone(),
+                        parent_tool_call_id: frame.tool_call_id.clone(),
+                        agent_name: frame.name.clone(),
+                        model: None,
+                        state: "running".into(),
+                        started_at: None,
+                        finished_at: None,
+                        duration_ms: None,
+                        error: None,
+                        messages: Vec::new(),
+                        active_text: String::new(),
+                        active_tool_name: None,
+                        active_tool_output: None,
+                        assistant_rounds: 0,
+                        tool_call_count: 0,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        total_tokens: 0,
+                        llm_calls: 0,
+                    },
+                );
+            }
+            parent_key = Some(key);
+        }
+        let leaf_key = parent_key.expect("validated non-empty call_path");
+        let run = self
+            .subagents
+            .get_mut(&leaf_key)
+            .expect("inserted leaf sub-agent run");
+        match &envelope.event {
+            SubAgentEvent::RunStarted { data } => {
+                run.agent_name = data.agent_name.clone();
+                if data.model.is_some() {
+                    run.model = data.model.clone();
+                }
+                if data.started_at.is_some() {
+                    run.started_at = data.started_at;
+                }
+                run.state = "running".into();
+                run.error = None;
+            }
+            SubAgentEvent::Text { delta } => {
+                run.active_text.push_str(&delta.text);
+            }
+            SubAgentEvent::ToolCall { delta } => {
+                if let Some(name) = &delta.name {
+                    run.active_tool_name = Some(name.clone());
+                }
+            }
+            SubAgentEvent::ToolOutput { delta } => {
+                run.active_tool_name = Some(delta.context.name.clone());
+                run.active_tool_output = Some(delta.value.clone());
+            }
+            SubAgentEvent::Message { data } => {
+                match &data.message {
+                    ChatMessage::Assistant { tool_calls, .. } => {
+                        run.assistant_rounds += 1;
+                        run.tool_call_count += tool_calls.as_ref().map_or(0, Vec::len);
+                    }
+                    ChatMessage::ToolResult { .. } => {
+                        run.active_tool_name = None;
+                        run.active_tool_output = None;
+                    }
+                    _ => {}
+                }
+                run.active_text.clear();
+                run.messages.push(data.message.clone());
+            }
+            SubAgentEvent::Usage { data } => {
+                run.llm_calls += 1;
+                if run.model.is_none() {
+                    run.model = Some(data.usage.model.clone());
+                }
+                if let Some(usage) = &data.usage.usage {
+                    let input = usage.get("input_tokens").copied().unwrap_or(0);
+                    let output = usage.get("output_tokens").copied().unwrap_or(0);
+                    let total = usage
+                        .get("total_tokens")
+                        .copied()
+                        .unwrap_or(input.saturating_add(output));
+                    run.input_tokens = run.input_tokens.saturating_add(input);
+                    run.output_tokens = run.output_tokens.saturating_add(output);
+                    run.total_tokens = run.total_tokens.saturating_add(total);
+                }
+            }
+            SubAgentEvent::RunFinished { data } => {
+                run.state = data.status.clone();
+                run.error = data.error.clone();
+                run.finished_at = data.finished_at;
+                run.duration_ms = data
+                    .duration_ms
+                    .or_else(|| Some((data.finished_at? - run.started_at?).max(0)));
+                if data.status == "succeeded" {
+                    run.active_text.clear();
+                    run.active_tool_name = None;
+                    run.active_tool_output = None;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 // Only the runner owns a writer. Published frames and body handles are read-only.
@@ -69,7 +221,14 @@ impl Capture {
             return Ok(());
         }
         event.validate()?;
-        let fragment = event.delta.fragment();
+        if let PreviewDelta::SubAgent { delta } = &event.delta {
+            self.frame.apply_subagent(delta)?;
+            self.frame.revision = self.revision.saturating_add(1);
+            return Ok(());
+        }
+        let Some(fragment) = event.delta.fragment() else {
+            return Ok(());
+        };
         let Some(segment) = self.pending.pop_front() else {
             return Ok(());
         };

@@ -152,21 +152,22 @@ impl DraftWriter {
                     })?,
                 ConflictSnafu { id: &inv.call_id }
             );
-            deltas
-                .iter()
-                .map(|delta| {
-                    delta.validate()?;
-                    let fragment = delta.fragment();
-                    let mut segment =
-                        append_chunk(conn, &inv.turn_id, &fragment)?.segment(&self.reader)?;
-                    if fragment.part.is_snapshot() {
-                        // Rolling snapshots replace the row. A previously published frame
-                        // must not read a newer snapshot before its application receipt.
-                        segment.text = Text::inline(fragment.body.to_owned());
-                    }
-                    Ok(segment)
-                })
-                .collect()
+            let mut segments = Vec::with_capacity(deltas.len());
+            for delta in deltas {
+                delta.validate()?;
+                let Some(fragment) = delta.fragment() else {
+                    continue;
+                };
+                let mut segment =
+                    append_chunk(conn, &inv.turn_id, &fragment)?.segment(&self.reader)?;
+                if fragment.part.is_snapshot() {
+                    // Rolling snapshots replace the row. A previously published frame
+                    // must not read a newer snapshot before its application receipt.
+                    segment.text = Text::inline(fragment.body.to_owned());
+                }
+                segments.push(segment);
+            }
+            Ok(segments)
         })
     }
 

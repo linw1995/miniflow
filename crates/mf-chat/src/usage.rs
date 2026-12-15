@@ -91,6 +91,9 @@ pub enum CallPurpose {
     Conversation,
     #[value(rename = "title")]
     Title,
+    #[value(rename = "subagent")]
+    #[serde(rename = "subagent")]
+    SubAgent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, NodeEnum)]
@@ -322,6 +325,7 @@ impl CallPurpose {
         match self {
             Self::Conversation => "conversation",
             Self::Title => "title",
+            Self::SubAgent => "subagent",
         }
     }
 }
