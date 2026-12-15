@@ -1401,15 +1401,9 @@ pub fn run_observed_conversation(
             calls.observe(event);
         }
     });
-    let subagent_lifecycle = Arc::downgrade(&subagent_observer);
-    let lifecycle_tools = tools.clone();
-    let _execution = mf_telemetry::observation::collect(move |record| {
-        if let Some(tools) = &lifecycle_tools {
-            tools.observe(record, false);
-        }
-        if let Some(subagents) = subagent_lifecycle.upgrade() {
-            subagents.observe_lifecycle(record);
-        }
+    let _execution = tools.as_ref().map(|tools| {
+        let tools = tools.clone();
+        mf_telemetry::observation::collect(move |record| tools.observe(record, false))
     });
     let registered = backend.registered_workflow();
     let embedded = registered

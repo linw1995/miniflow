@@ -49,7 +49,7 @@ pub use subagent::{
     SubAgentEventEnvelope, SubAgentMessageCommitted, SubAgentRunFinished, SubAgentRunStarted,
     SubAgentTurnSummary, SubAgentUsageRecorded,
 };
-pub use subagent_observer::{SubAgentObserver, SubAgentObserverGuard};
+pub use subagent_observer::SubAgentObserver;
 pub use tool_metrics::{ToolExecution, ToolExecutionMetrics, ToolExecutionPhase};
 pub use turn::{Invocation, ModelIdentity};
 pub use usage::CallPurpose;

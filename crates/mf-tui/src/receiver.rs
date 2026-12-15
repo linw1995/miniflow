@@ -973,9 +973,6 @@ fn observe_tools(context: &Context, record: LocalRecord<'_>, admission: Admissio
         context
             .tools
             .observe(record, admission == Admission::Conflict);
-        if let Some(subagents) = &context.subagents {
-            subagents.observe_lifecycle(record);
-        }
     }
 }
 

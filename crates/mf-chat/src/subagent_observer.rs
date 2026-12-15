@@ -6,20 +6,18 @@
 //! per-call usage/timing, and terminal status.
 
 use crate::{
-    AgentCallFrame, CallTiming, CallUsage, ChatMessage, SubAgentEvent, SubAgentEventEnvelope,
+    AgentCallFrame, CallUsage, ChatMessage, SubAgentEvent, SubAgentEventEnvelope,
     SubAgentMessageCommitted, SubAgentRunFinished, SubAgentRunStarted, SubAgentUsageRecorded,
     TextDelta, ToolCallDelta, ToolOutputContext, ToolOutputUpdate, call_events::CallEventCollector,
     subagent::MAX_CALL_PATH_DEPTH,
 };
 use mf_runtime::{NodeSnapshot, SnapshotOutcome, ValueRef};
 use mf_telemetry::{
-    event::{Event, LoopPassOutcome, LoopPathEntry, Outcome, validate_path},
+    event::{LoopPathEntry, validate_path},
     events::EventRecord,
-    iteration::IterationEvent,
-    observation::LocalRecord,
 };
+use opentelemetry::{Context, ContextGuard};
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -30,49 +28,6 @@ const MAX_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
 
 type EmitEnvelope = dyn Fn(SubAgentEventEnvelope) + Send + Sync;
 
-thread_local! {
-    static CURRENT_OBSERVER: RefCell<Option<Arc<SubAgentObserver>>> = const { RefCell::new(None) };
-}
-
-/// Restores the previous thread-local `SubAgentObserver` when dropped.
-pub struct SubAgentObserverGuard {
-    previous: Option<Arc<SubAgentObserver>>,
-}
-
-impl Drop for SubAgentObserverGuard {
-    fn drop(&mut self) {
-        let previous = self.previous.take();
-        CURRENT_OBSERVER.with(|slot| {
-            *slot.borrow_mut() = previous;
-        });
-    }
-}
-
-#[derive(Default)]
-struct ObservedTiming {
-    started_ns: Option<u64>,
-    first_output_ns: Option<u64>,
-    finished_ns: Option<u64>,
-}
-
-impl ObservedTiming {
-    fn to_call_timing(&self) -> Option<CallTiming> {
-        let start = self.started_ns?;
-        let end = self.finished_ns?;
-        let elapsed_us = i64::try_from(end.checked_sub(start)? / 1_000).ok()?;
-        let first_token_us = match self.first_output_ns {
-            Some(first) if first >= start && first <= end => {
-                Some(i64::try_from((first - start) / 1_000).ok()?)
-            }
-            _ => None,
-        };
-        Some(CallTiming {
-            elapsed_us,
-            first_token_us,
-        })
-    }
-}
-
 struct ToolBinding {
     scope: Vec<LoopPathEntry>,
     parent_scope: Option<Vec<LoopPathEntry>>,
@@ -80,7 +35,6 @@ struct ToolBinding {
     call_path: Vec<AgentCallFrame>,
     started_at_ms: i64,
     started_instant: Instant,
-    start_elapsed_ns: Option<u64>,
     first_llm_started_ns: Option<u64>,
     last_llm_finished_ns: Option<u64>,
     model: Option<String>,
@@ -94,14 +48,13 @@ struct ToolBinding {
 #[derive(Default)]
 struct ObserverState {
     bindings: BTreeMap<Vec<LoopPathEntry>, ToolBinding>,
-    call_start_elapsed_ns: BTreeMap<Vec<LoopPathEntry>, u64>,
-    llm_timings: BTreeMap<String, ObservedTiming>,
+    call_events: CallEventCollector,
     subagent_call_scopes: BTreeMap<String, Vec<LoopPathEntry>>,
     seen_llm_completions: BTreeSet<String>,
 }
 
 /// Invocation-local observer that projects nested sub-agent events from existing
-/// runtime `SnapshotEvent`, `LifecycleEvent`/`IterationRecord`, and `mfn_llm` `EventRecord`s.
+/// runtime `SnapshotEvent` and `mfn_llm` `EventRecord` observations.
 pub struct SubAgentObserver {
     state: Mutex<ObserverState>,
     emit: Arc<EmitEnvelope>,
@@ -115,15 +68,14 @@ impl SubAgentObserver {
         }
     }
 
-    /// Binds this observer as active on the current thread until the returned guard drops.
-    pub fn enter(observer: Arc<Self>) -> SubAgentObserverGuard {
-        let previous = CURRENT_OBSERVER.with(|slot| slot.borrow_mut().replace(observer));
-        SubAgentObserverGuard { previous }
+    /// Attaches this observer to the active OpenTelemetry context and its descendants.
+    pub fn enter(observer: Arc<Self>) -> ContextGuard {
+        Context::current().with_value(observer).attach()
     }
 
-    /// Returns the observer active on the current thread, if any.
+    /// Returns the observer attached to the active OpenTelemetry context, if any.
     pub fn current() -> Option<Arc<Self>> {
-        CURRENT_OBSERVER.with(|slot| slot.borrow().clone())
+        Context::current().get::<Arc<Self>>().cloned()
     }
 
     fn deliver(&self, envelopes: Vec<SubAgentEventEnvelope>) {
@@ -185,7 +137,6 @@ impl SubAgentObserver {
                             scope,
                             "failed",
                             snapshot.error.as_deref().map(ToOwned::to_owned),
-                            None,
                             &mut emitted,
                         );
                     } else if let Some(enclosing) = deepest_enclosing_scope(&state.bindings, scope)
@@ -224,10 +175,9 @@ impl SubAgentObserver {
                 .state
                 .lock()
                 .expect("sub-agent observer state was not poisoned");
-            let timing = state.llm_timings.entry(call_id.clone()).or_default();
+            let _ = state.call_events.observe(event);
             match event.name.as_str() {
                 mfn_llm::REQUEST_STARTED_EVENT => {
-                    timing.started_ns.get_or_insert(event.time_unix_nano);
                     if let Ok(facts) =
                         serde_json::from_value::<mfn_llm::CallUsage>(event.body.clone())
                         && let Some(node) = &facts.node
@@ -253,12 +203,8 @@ impl SubAgentObserver {
                         false
                     }
                 }
-                mfn_llm::FIRST_OUTPUT_EVENT => {
-                    timing.first_output_ns.get_or_insert(event.time_unix_nano);
-                    state.subagent_call_scopes.contains_key(&call_id)
-                }
+                mfn_llm::FIRST_OUTPUT_EVENT => state.subagent_call_scopes.contains_key(&call_id),
                 mfn_llm::REQUEST_FINISHED_EVENT => {
-                    timing.finished_ns.get_or_insert(event.time_unix_nano);
                     if let Some(enclosing) = state.subagent_call_scopes.get(&call_id).cloned() {
                         if let Some(binding) = state.bindings.get_mut(&enclosing) {
                             binding.last_llm_finished_ns = Some(
@@ -279,109 +225,6 @@ impl SubAgentObserver {
         };
         self.deliver(emitted);
         is_subagent
-    }
-
-    /// Observes workflow lifecycle and iteration events to capture exact call durations and exits.
-    pub fn observe_lifecycle(&self, record: LocalRecord<'_>) {
-        let mut emitted = Vec::new();
-        {
-            let mut state = self
-                .state
-                .lock()
-                .expect("sub-agent observer state was not poisoned");
-            match record {
-                LocalRecord::Finite(ev) => match &ev.event {
-                    Event::CallStarted { path, elapsed_ns } => {
-                        if let Some((entry, parent)) = path.split_last()
-                            && entry.is_call()
-                        {
-                            let ns = elapsed_ns.get().max(0) as u64;
-                            state.call_start_elapsed_ns.insert(parent.to_vec(), ns);
-                            if let Some(binding) = state.bindings.get_mut(parent) {
-                                binding.start_elapsed_ns.get_or_insert(ns);
-                            }
-                        }
-                    }
-                    Event::CallFinished {
-                        path,
-                        elapsed_ns,
-                        outcome,
-                    } => {
-                        if let Some((entry, parent)) = path.split_last()
-                            && entry.is_call()
-                            && let Some(binding) = state.bindings.get(parent)
-                            && binding.promoted
-                            && !binding.finished
-                        {
-                            let end_ns = elapsed_ns.get().max(0) as u64;
-                            let duration_ms = binding
-                                .start_elapsed_ns
-                                .and_then(|start| end_ns.checked_sub(start))
-                                .and_then(|delta| i64::try_from(delta / 1_000_000).ok());
-                            let status = match outcome {
-                                LoopPassOutcome::Completed => "succeeded",
-                                LoopPassOutcome::Failed | LoopPassOutcome::Exit => "failed",
-                            };
-                            finish_binding(
-                                &mut state.bindings,
-                                parent,
-                                status,
-                                None,
-                                duration_ms,
-                                &mut emitted,
-                            );
-                        }
-                    }
-                    _ => {}
-                },
-                LocalRecord::Iteration(_, rec) => {
-                    let context = &rec.context;
-                    if let Some(loop_id) = context.iteration_path.last() {
-                        let mut item_scope = context.parent_path.clone();
-                        item_scope.push(LoopPathEntry::Loop {
-                            loop_id: loop_id.clone(),
-                            index: context.index,
-                        });
-                        match &rec.event {
-                            IterationEvent::ItemStarted => {
-                                let ns = context.elapsed_ns.get().max(0) as u64;
-                                state.call_start_elapsed_ns.insert(item_scope.clone(), ns);
-                                if let Some(binding) = state.bindings.get_mut(&item_scope) {
-                                    binding.start_elapsed_ns.get_or_insert(ns);
-                                }
-                            }
-                            IterationEvent::ItemFinished {
-                                outcome,
-                                duration_ns,
-                            } => {
-                                if let Some(binding) = state.bindings.get(&item_scope)
-                                    && binding.promoted
-                                    && !binding.finished
-                                {
-                                    let duration_ms =
-                                        duration_ns.map(|ns| ns.get().max(0) / 1_000_000);
-                                    let status = match outcome {
-                                        Outcome::Succeeded => "succeeded",
-                                        Outcome::Failed => "failed",
-                                    };
-                                    finish_binding(
-                                        &mut state.bindings,
-                                        &item_scope,
-                                        status,
-                                        None,
-                                        duration_ms,
-                                        &mut emitted,
-                                    );
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                LocalRecord::Stream(_) => {}
-            }
-        }
-        self.deliver(emitted);
     }
 
     /// Closes any promoted runs that did not emit a terminal finish event before turn exit.
@@ -406,7 +249,6 @@ impl SubAgentObserver {
                     &scope,
                     status,
                     error.map(ToOwned::to_owned),
-                    None,
                     &mut emitted,
                 );
             }
@@ -552,7 +394,6 @@ fn observe_tool_binding(state: &mut ObserverState, scope: &[LoopPathEntry], inpu
     }
     call_path.push(frame.clone());
 
-    let start_elapsed_ns = state.call_start_elapsed_ns.get(&key).copied();
     state.bindings.insert(
         key.clone(),
         ToolBinding {
@@ -562,7 +403,6 @@ fn observe_tool_binding(state: &mut ObserverState, scope: &[LoopPathEntry], inpu
             call_path,
             started_at_ms: now_ms(),
             started_instant: Instant::now(),
-            start_elapsed_ns,
             first_llm_started_ns: None,
             last_llm_finished_ns: None,
             model: None,
@@ -616,7 +456,6 @@ fn finish_binding(
     scope: &[LoopPathEntry],
     status: &str,
     error: Option<String>,
-    duration_ms: Option<i64>,
     emitted: &mut Vec<SubAgentEventEnvelope>,
 ) {
     let mut open_descendants: Vec<Vec<LoopPathEntry>> = bindings
@@ -628,7 +467,7 @@ fn finish_binding(
         .collect();
     open_descendants.sort_by_key(|s| std::cmp::Reverse(s.len()));
     for child in open_descendants {
-        finish_binding(bindings, &child, status, error.clone(), None, emitted);
+        finish_binding(bindings, &child, status, error.clone(), emitted);
     }
 
     let Some(binding) = bindings.get_mut(scope) else {
@@ -638,13 +477,11 @@ fn finish_binding(
         return;
     }
     binding.finished = true;
-    let source_duration_ms = binding
+    let duration_ms = binding
         .first_llm_started_ns
         .zip(binding.last_llm_finished_ns)
         .and_then(|(start, end)| end.checked_sub(start))
-        .and_then(|delta| i64::try_from(delta / 1_000_000).ok());
-    let duration_ms = duration_ms
-        .or(source_duration_ms)
+        .and_then(|delta| i64::try_from(delta / 1_000_000).ok())
         .or_else(|| i64::try_from(binding.started_instant.elapsed().as_millis()).ok());
     let final_error = if status == "succeeded" {
         None
@@ -764,10 +601,8 @@ fn observe_llm_completion(
     {
         return;
     }
-    if usage.timing.is_none()
-        && let Some(observed) = state.llm_timings.get(&usage.call_id)
-    {
-        usage.timing = observed.to_call_timing();
+    if usage.timing.is_none() {
+        state.call_events.apply(std::slice::from_mut(&mut usage));
     }
 
     let is_compaction = usage
@@ -837,7 +672,7 @@ fn observe_router_completion(
         return;
     }
     let (status, error) = router_result_outcome(result);
-    finish_binding(&mut state.bindings, scope, status, error, None, emitted);
+    finish_binding(&mut state.bindings, scope, status, error, emitted);
 }
 
 fn router_result_outcome(result: &ValueRef) -> (&'static str, Option<String>) {
@@ -907,7 +742,7 @@ fn observe_tool_result_completion(
     };
 
     if promoted && !finished {
-        finish_binding(&mut state.bindings, scope, "succeeded", None, None, emitted);
+        finish_binding(&mut state.bindings, scope, "succeeded", None, emitted);
     }
 
     if let Some(parent_scope) = parent_scope
