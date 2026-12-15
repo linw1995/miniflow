@@ -19,6 +19,12 @@ pub fn stage_example(root: &std::path::Path, name: &str) -> std::path::PathBuf {
             "agent-calculator/calculator.json",
         ],
         "chat-deepseek-flow.json" => &["agent-deepseek/search.json", "agent-deepseek/fetch.json"],
+        "chat-subagent-flow.json" => &[
+            "agent-calculator/calculator.json",
+            "agent-subagent/researcher.json",
+            "agent-subagent/reviewer.json",
+            "agent-subagent/fact-checker.json",
+        ],
         CODING_AGENT => &[
             "coding-read.json",
             "agent-coding/instructions.json",

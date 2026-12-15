@@ -243,7 +243,7 @@ fn call_context_tokens(call: &CallUsage) -> Option<u64> {
         .attribution
         .as_ref()
         .and_then(|attribution| attribution.purpose.as_deref())
-        .is_some_and(|purpose| matches!(purpose, "title" | "compaction"))
+        .is_some_and(|purpose| matches!(purpose, "title" | "compaction" | "subagent"))
     {
         return None;
     }

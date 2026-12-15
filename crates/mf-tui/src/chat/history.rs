@@ -1,7 +1,8 @@
 use super::{ChatRunError, IoSnafu, WorkerPanicSnafu};
-use mf_chat::{ChatDatabase, ChatError, display::Page};
+use mf_chat::{AgentRunPage, ChatDatabase, ChatError, display::Page};
 use snafu::{OptionExt, ResultExt};
 use std::{
+    collections::BTreeMap,
     ops::Range,
     sync::Arc,
     thread::{self, JoinHandle},
@@ -136,6 +137,103 @@ impl Drop for History {
     }
 }
 
+struct PendingSubAgent {
+    run_id: String,
+    stale: bool,
+    reader: JoinHandle<Result<AgentRunPage, ChatError>>,
+}
+
+/// Non-blocking on-demand cache for persisted sub-agent transcripts.
+#[derive(Default)]
+pub struct SubAgentCache {
+    pages: BTreeMap<String, AgentRunPage>,
+    pending: Option<PendingSubAgent>,
+    failed: BTreeMap<String, String>,
+}
+
+impl SubAgentCache {
+    pub fn get(&self, run_id: &str) -> Option<&AgentRunPage> {
+        self.pages.get(run_id)
+    }
+
+    pub fn error(&self, run_id: &str) -> Option<&str> {
+        self.failed.get(run_id).map(String::as_str)
+    }
+
+    pub fn is_loading(&self, run_id: &str) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| !pending.stale && pending.run_id == run_id)
+    }
+
+    pub fn clear(&mut self) {
+        self.pages.clear();
+        self.failed.clear();
+        if let Some(pending) = &mut self.pending {
+            pending.stale = true;
+        }
+    }
+
+    pub fn request(&mut self, db: &Arc<ChatDatabase>, run_id: &str) -> Result<(), ChatRunError> {
+        if self.pages.contains_key(run_id)
+            || self.failed.contains_key(run_id)
+            || self.pending.is_some()
+        {
+            return Ok(());
+        }
+        let database = Arc::clone(db);
+        let id = run_id.to_owned();
+        let read = thread::Builder::new()
+            .name("mf-chat-subagent".into())
+            .spawn(move || database.agent_run_page(&id, 0..1000));
+        match read {
+            Ok(reader) => {
+                self.pending = Some(PendingSubAgent {
+                    run_id: run_id.to_owned(),
+                    stale: false,
+                    reader,
+                });
+                Ok(())
+            }
+            Err(error) => {
+                self.failed.insert(run_id.to_owned(), error.to_string());
+                Err(error).context(IoSnafu {
+                    operation: "start sub-agent history reader",
+                })
+            }
+        }
+    }
+
+    pub fn poll(&mut self) -> Result<bool, ChatRunError> {
+        let Some(read) = self.pending.take_if(|p| p.reader.is_finished()) else {
+            return Ok(false);
+        };
+        let result = read.reader.join();
+        if read.stale {
+            return Ok(false);
+        }
+        match result.ok().context(WorkerPanicSnafu)? {
+            Ok(page) => {
+                self.failed.remove(&read.run_id);
+                self.pages.insert(read.run_id, page);
+                Ok(true)
+            }
+            Err(error) => {
+                self.failed.insert(read.run_id, error.to_string());
+                Err(error.into())
+            }
+        }
+    }
+}
+
+impl Drop for SubAgentCache {
+    fn drop(&mut self) {
+        if let Some(read) = self.pending.take() {
+            let _ = read.reader.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,5 +343,44 @@ mod tests {
         history.clear();
         wait_poll(&mut history).unwrap();
         assert!(history.pages().is_empty());
+    }
+
+    #[test]
+    fn subagent_cache_tracks_errors_stale_clears_and_drop_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Arc::new(ChatDatabase::open(root.path().join("chat.sqlite")).unwrap());
+        let mut cache = SubAgentCache::default();
+
+        // Missing run records an error in cache.failed.
+        cache.request(&db, "missing-run").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let err = loop {
+            match cache.poll() {
+                Ok(_) if cache.pending.is_none() => panic!("expected missing-run error"),
+                Ok(_) => {
+                    assert!(Instant::now() < deadline);
+                    thread::yield_now();
+                }
+                Err(err) => break err,
+            }
+        };
+        assert!(!err.to_string().is_empty());
+        assert!(cache.error("missing-run").is_some());
+
+        // Clear while a request is pending marks it stale so poll drops the result.
+        cache.clear();
+        cache.request(&db, "missing-run").unwrap();
+        cache.clear();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cache.pending.is_some() {
+            assert!(!cache.poll().unwrap());
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(cache.error("missing-run").is_none());
+
+        // Dropping with a pending worker joins cleanly.
+        cache.request(&db, "missing-run").unwrap();
+        drop(cache);
     }
 }

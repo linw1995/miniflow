@@ -13,6 +13,11 @@ diesel::table! {
         created_at -> BigInt,
         updated_at -> BigInt,
         context_revision -> BigInt,
+        root_session_id -> Nullable<Text>,
+        root_turn_id -> Nullable<Text>,
+        parent_session_id -> Nullable<Text>,
+        call_path_key -> Nullable<Text>,
+        duration_ms -> Nullable<BigInt>,
     }
 }
 

@@ -1819,6 +1819,47 @@ fn iteration_runtime_path(
     }
 }
 
+fn format_scope_segment(id: &str) -> String {
+    if let Some((owner, binding)) = ScopePathEntry::split_binding_key(id) {
+        if binding == "body" {
+            display_text(&owner).replace('\n', " ")
+        } else {
+            display_text(&binding).replace('\n', " ")
+        }
+    } else {
+        display_text(id).replace('\n', " ")
+    }
+}
+
+fn iteration_pip_scope_label(parent_path: &[ScopePathEntry], runtime: &[ScopePathEntry]) -> String {
+    let mut parts = Vec::new();
+    for entry in parent_path.iter().chain(runtime.iter()) {
+        match entry {
+            ScopePathEntry::Flow {
+                call_id,
+                definition,
+            } => parts.push(format!(
+                "{} → {}",
+                display_text(call_id).replace('\n', " "),
+                display_text(&definition.path.join(" / ")).replace('\n', " ")
+            )),
+            ScopePathEntry::Call { call_id } => {
+                if let Some((_, binding)) = ScopePathEntry::split_binding_key(call_id)
+                    && binding != "body"
+                {
+                    parts.push(display_text(&binding).replace('\n', " "));
+                }
+            }
+            ScopePathEntry::Loop { .. } => {}
+        }
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", parts.join(" → "))
+    }
+}
+
 fn runtime_scope_owner(entry: &ScopePathEntry) -> String {
     if entry.is_flow() {
         entry.node_id().to_owned()
@@ -1918,21 +1959,7 @@ fn execution_pips<'a>(
                         display_text(&observed.node.id).replace('\n', " "),
                         item.identity.index.get(),
                         item.identity.invocation.get(),
-                        runtime
-                            .iter()
-                            .rev()
-                            .find_map(|entry| match entry {
-                                ScopePathEntry::Flow {
-                                    call_id,
-                                    definition,
-                                } => Some(format!(
-                                    " · {} → {}",
-                                    display_text(call_id).replace('\n', " "),
-                                    display_text(&definition.path.join(" / ")).replace('\n', " ")
-                                )),
-                                _ => None,
-                            })
-                            .unwrap_or_default()
+                        iteration_pip_scope_label(&item.parent_path, runtime),
                     ),
                     source: PipSource::Iteration { item, observed },
                 });
@@ -1993,11 +2020,14 @@ fn execution_pips<'a>(
                         ScopePathEntry::Flow {
                             call_id,
                             definition,
-                        } => format!("{call_id} → {}", definition.path.join(" / ")),
-                        _ => entry.node_id().to_owned(),
+                        } => format!(
+                            "{} → {}",
+                            display_text(call_id).replace('\n', " "),
+                            display_text(&definition.path.join(" / ")).replace('\n', " ")
+                        ),
+                        _ => format_scope_segment(entry.node_id()),
                     })
-                    .chain(std::iter::once(node.id.clone()))
-                    .map(|id| display_text(&id).replace('\n', " "))
+                    .chain(std::iter::once(display_text(&node.id).replace('\n', " ")))
                     .collect::<Vec<_>>()
                     .join(" / ");
                 views.push(ExecutionPip {
@@ -2020,8 +2050,8 @@ fn execution_pips<'a>(
         let title = layout
             .node_path(display)
             .iter()
-            .chain(std::iter::once(&node.id))
-            .map(|id| display_text(id).replace('\n', " "))
+            .map(|id| format_scope_segment(id))
+            .chain(std::iter::once(display_text(&node.id).replace('\n', " ")))
             .collect::<Vec<_>>()
             .join(" / ");
         views.push(ExecutionPip {
@@ -8231,5 +8261,37 @@ assert not reply.readline()
         ] {
             assert_eq!(session.handle(closing, &mut terminal).unwrap(), Some(0));
         }
+    }
+
+    #[test]
+    fn iteration_pip_titles_surface_nested_subagent_route_paths_and_decode_binding_keys() {
+        let call = |owner: &str, binding: &str| ScopePathEntry::Call {
+            call_id: ScopePathEntry::binding_key(owner, binding),
+        };
+        let parent_path = vec![
+            call("agent", "body"),
+            ScopePathEntry::Loop {
+                loop_id: ScopePathEntry::binding_key("repeat", "body"),
+                index: mf_telemetry::Count::try_from(0).unwrap(),
+            },
+            call("execute", "researcher"),
+            call("agent", "body"),
+            call("execute", "reviewer"),
+        ];
+        let runtime = vec![call("execute", "fact_checker"), call("turn", "body")];
+        assert_eq!(
+            iteration_pip_scope_label(&parent_path, &runtime),
+            " · researcher → reviewer → fact_checker"
+        );
+        assert_eq!(iteration_pip_scope_label(&[], &[call("agent", "body")]), "");
+        assert_eq!(
+            format_scope_segment(&ScopePathEntry::binding_key("execute", "researcher")),
+            "researcher"
+        );
+        assert_eq!(
+            format_scope_segment(&ScopePathEntry::binding_key("agent", "body")),
+            "agent"
+        );
+        assert_eq!(format_scope_segment("plain"), "plain");
     }
 }

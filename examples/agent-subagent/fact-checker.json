@@ -1,0 +1,129 @@
+{
+  "version": "2026-11-28",
+  "dependencies": {
+    "core": {
+      "package": "mfn-core",
+      "path": "../../crates/builtin-nodes/core"
+    },
+    "code": {
+      "package": "mfn-code",
+      "path": "../../crates/builtin-nodes/code"
+    },
+    "llm": {
+      "package": "mfn-llm",
+      "path": "../../crates/builtin-nodes/llm"
+    },
+    "chat": {
+      "package": "mf-chat",
+      "path": "../../crates/mf-chat"
+    }
+  },
+  "flows": {
+    "agent-turn": {
+      "builtin": "mf-chat.agent-turn"
+    }
+  },
+  "nodes": [
+    {
+      "id": "params",
+      "kind": "builtin.parameters",
+      "config": {
+        "parameters": {
+          "claim": {
+            "type": "string",
+            "secret": false
+          },
+          "model": {
+            "type": "string",
+            "default": "your-model",
+            "secret": false
+          },
+          "base_url": {
+            "type": "string",
+            "default": "https://api.openai.com/v1",
+            "secret": false
+          },
+          "api_key": {
+            "type": "string",
+            "env": "OPENAI_API_KEY"
+          },
+          "timeout_ms": {
+            "type": "uint",
+            "default": 300000,
+            "secret": false
+          }
+        }
+      }
+    },
+    {
+      "id": "messages",
+      "kind": "builtin.code",
+      "config": {
+        "language": "cel",
+        "inputs": {
+          "claim": "string"
+        },
+        "code": {
+          "value": "[dyn({'role': 'system', 'content': 'You are a concise fact-checker sub-agent. Verify the claim and reply with a short confirmation or correction.'}), dyn({'role': 'user', 'content': claim})]"
+        }
+      },
+      "inputs": {
+        "claim": {
+          "$ref": "params.claim"
+        }
+      }
+    },
+    {
+      "id": "empty_tools",
+      "kind": "builtin.constant",
+      "config": {
+        "value": []
+      }
+    },
+    {
+      "id": "turn",
+      "kind": "workflow.call",
+      "config": {
+        "flow": "agent-turn"
+      },
+      "inputs": {
+        "params.messages": {
+          "$ref": "messages.value"
+        },
+        "params.tools": {
+          "$ref": "empty_tools.value"
+        },
+        "params.model": {
+          "$ref": "params.model"
+        },
+        "params.base_url": {
+          "$ref": "params.base_url"
+        },
+        "params.api_key": {
+          "$ref": "params.api_key"
+        },
+        "params.timeout_ms": {
+          "$ref": "params.timeout_ms"
+        }
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from_node": "params",
+      "to_node": "empty_tools"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "status",
+      "node": "turn",
+      "port": "status"
+    },
+    {
+      "name": "content",
+      "node": "turn",
+      "port": "text"
+    }
+  ]
+}

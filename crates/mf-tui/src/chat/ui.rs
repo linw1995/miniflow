@@ -135,12 +135,15 @@ fn user_label(placement: UserPlacement) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_message_group(
     transcript: &mut super::transcript::Transcript,
     key: &str,
     group: &MessageGroup<'_>,
     turn: &str,
     executions: &BTreeMap<String, mf_chat::ToolExecution>,
+    subagents: &[mf_chat::AgentRunSummary],
+    cache: &history::SubAgentCache,
     expanded: &BTreeSet<String>,
     focused: Option<&str>,
 ) {
@@ -151,15 +154,26 @@ fn render_message_group(
         DisplayMessage::User { content, placement } => (user_label(*placement), content),
         DisplayMessage::System(content) => ("System", content),
         DisplayMessage::Assistant { content, tools } => {
-            let tools = tools.iter().map(|call| ToolGroup {
-                key: tool_key(turn, &call.id),
-                title: tool_call_label(Some(&call.name), &call.id),
-                arguments: Some(&call.arguments),
-                result: group.results.get(call.id.as_str()).copied(),
-                output: None,
-                execution: executions
-                    .get(&call.id)
-                    .filter(|execution| execution.name == call.name),
+            let tools = tools.iter().map(|call| {
+                let subagent = subagents
+                    .iter()
+                    .find(|run| run.parent_run_id.is_none() && run.parent_tool_call_id == call.id)
+                    .map(|summary| ToolSubAgent::Persisted {
+                        summary,
+                        turn_runs: subagents,
+                        cache,
+                    });
+                ToolGroup {
+                    key: tool_key(turn, &call.id),
+                    title: tool_call_label(Some(&call.name), &call.id),
+                    arguments: Some(&call.arguments),
+                    result: group.results.get(call.id.as_str()).copied(),
+                    output: None,
+                    execution: executions
+                        .get(&call.id)
+                        .filter(|execution| execution.name == call.name),
+                    subagent,
+                }
             });
             render_assistant(
                 transcript,
@@ -201,6 +215,614 @@ fn tool_call_label(name: Option<&str>, reference: &str) -> String {
     }
 }
 
+fn format_duration_ms(ms: i64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        let secs = ms / 1000;
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    }
+}
+
+fn truncate_inline(text: &str, max_chars: usize) -> String {
+    let single = safe(text).replace('\n', " ");
+    let trimmed = single.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_owned()
+    } else {
+        let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn subagent_state_label(state: &str) -> &'static str {
+    match state {
+        "running" => "Running",
+        "succeeded" => "Succeeded",
+        "failed" => "Failed",
+        "cancelled" => "Cancelled",
+        "interrupted" => "Interrupted",
+        _ => "Unknown",
+    }
+}
+
+fn format_subagent_badge(tools: usize, total_tokens: i64, child_runs: usize) -> String {
+    let mut parts = Vec::new();
+    if tools > 0 {
+        parts.push(format!(
+            "{tools} {}",
+            if tools == 1 { "tool" } else { "tools" }
+        ));
+    }
+    if child_runs > 0 {
+        parts.push(format!(
+            "{child_runs} {}",
+            if child_runs == 1 { "child" } else { "children" }
+        ));
+    }
+    if total_tokens > 0 {
+        parts.push(format!("{} tok", format_token_count(total_tokens as u64)));
+    }
+    if parts.is_empty() {
+        "sub-agent".into()
+    } else {
+        format!("sub-agent ({})", parts.join(" · "))
+    }
+}
+
+fn format_turn_subagent_footer(runs: &[mf_chat::AgentRunSummary], columns: u16) -> Option<String> {
+    if runs.is_empty() {
+        return None;
+    }
+    let summary = mf_chat::SubAgentTurnSummary::from_runs(runs);
+    let label = if columns < mf_chat::performance::FULL_FOOTER_COLUMNS {
+        "Sub"
+    } else {
+        "Sub-agents"
+    };
+    let run_word = if summary.runs == 1 { "run" } else { "runs" };
+    if summary.total_tokens > 0 {
+        Some(format!(
+            "{label}: {} {run_word}, {} tok",
+            summary.runs,
+            format_token_count(summary.total_tokens as u64)
+        ))
+    } else {
+        Some(format!("{label}: {} {run_word}", summary.runs))
+    }
+}
+
+const MAX_INLINE_SUBAGENT_DEPTH: usize = 3;
+
+enum ToolSubAgent<'a> {
+    Live {
+        run: &'a preview::LiveSubAgentRun,
+        all_runs: &'a BTreeMap<String, preview::LiveSubAgentRun>,
+        order: &'a [String],
+    },
+    Persisted {
+        summary: &'a mf_chat::AgentRunSummary,
+        turn_runs: &'a [mf_chat::AgentRunSummary],
+        cache: &'a history::SubAgentCache,
+    },
+}
+
+impl<'a> ToolSubAgent<'a> {
+    fn status_badge(&self) -> String {
+        match self {
+            Self::Live { run, .. } => match run.duration_ms {
+                Some(ms) => format!(
+                    "{} {}",
+                    subagent_state_label(&run.state),
+                    format_duration_ms(ms)
+                ),
+                None => subagent_state_label(&run.state).into(),
+            },
+            Self::Persisted { summary, .. } => match summary.duration_ms {
+                Some(ms) => format!(
+                    "{} {}",
+                    subagent_state_label(&summary.state),
+                    format_duration_ms(ms)
+                ),
+                None => subagent_state_label(&summary.state).into(),
+            },
+        }
+    }
+
+    fn summary_suffix(&self) -> String {
+        match self {
+            Self::Live { run, all_runs, .. } => {
+                let child_runs = all_runs
+                    .values()
+                    .filter(|c| c.parent_call_path_key.as_deref() == Some(&run.call_path_key))
+                    .count();
+                format_subagent_badge(run.tool_call_count, run.total_tokens, child_runs)
+            }
+            Self::Persisted { summary, .. } => format_subagent_badge(
+                summary.tool_call_count.max(0) as usize,
+                summary.total_tokens,
+                summary.child_run_count.max(0) as usize,
+            ),
+        }
+    }
+
+    fn collapsed_live_line(&self) -> Option<Line<'static>> {
+        let Self::Live { run, .. } = self else {
+            return None;
+        };
+        if run.state != "running" {
+            return None;
+        }
+        let detail = if let Some(tool) = &run.active_tool_name {
+            if let Some(output) = &run.active_tool_output {
+                format!("active: {tool} — {}", truncate_inline(output, 60))
+            } else {
+                format!("active: {tool}")
+            }
+        } else if !run.active_text.trim().is_empty() {
+            truncate_inline(&run.active_text, 76)
+        } else {
+            return None;
+        };
+        Some(Line::styled(
+            format!("  └─ {detail}"),
+            Style::default().fg(Color::DarkGray),
+        ))
+    }
+
+    fn render_expanded(&self, transcript: &mut super::transcript::Transcript, key: &str) {
+        let mut lines = Vec::new();
+        match self {
+            Self::Live {
+                run,
+                all_runs,
+                order,
+            } => {
+                lines.push(role_label(
+                    &format!(
+                        "Sub-agent {} [{}] (Enter/o to inspect)",
+                        run.agent_name,
+                        self.status_badge()
+                    ),
+                    Color::Cyan,
+                    None,
+                ));
+                push_live_subagent_lines(&mut lines, run, all_runs, order, "", 1);
+            }
+            Self::Persisted {
+                summary,
+                turn_runs,
+                cache,
+            } => {
+                lines.push(role_label(
+                    &format!(
+                        "Sub-agent {} [{}] (Enter/o to inspect)",
+                        summary.agent_name,
+                        self.status_badge()
+                    ),
+                    Color::Cyan,
+                    None,
+                ));
+                push_persisted_subagent_lines(&mut lines, summary, turn_runs, cache, "", 1);
+            }
+        }
+        transcript.plain(format!("{key}:subagent"), lines);
+    }
+}
+
+const MAX_INLINE_SUBAGENT_MESSAGES: usize = 3;
+const MAX_INLINE_MESSAGE_LINES: usize = 4;
+
+fn push_indented_text(lines: &mut Vec<Line<'static>>, prefix: &str, body: &str, style: Style) {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let mut truncated = false;
+    for (rendered, raw_line) in trimmed.lines().enumerate() {
+        if rendered >= MAX_INLINE_MESSAGE_LINES {
+            truncated = true;
+            break;
+        }
+        lines.push(Line::from(vec![
+            Span::styled(format!("{prefix}│ "), Style::default().fg(Color::DarkGray)),
+            Span::styled(safe(raw_line), style),
+        ]));
+    }
+    if truncated {
+        lines.push(Line::styled(
+            format!("{prefix}│ … (Enter/o for full transcript)"),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+}
+
+fn push_leaf_tool_lines(
+    lines: &mut Vec<Line<'static>>,
+    prefix: &str,
+    name: &str,
+    id: &str,
+    is_final_tool_call: bool,
+    arguments: Option<&str>,
+) {
+    let suffix = if is_final_tool_call { " (final)" } else { "" };
+    lines.push(Line::from(vec![
+        Span::styled(format!("{prefix}├─ "), Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("Tool {} [{}]{suffix}", safe(name), safe(id)),
+            Style::default().fg(Color::Yellow),
+        ),
+    ]));
+    if is_final_tool_call && let Some(args) = arguments.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(Line::from(vec![
+            Span::styled(format!("{prefix}│  "), Style::default().fg(Color::DarkGray)),
+            Span::styled(truncate_inline(args, 76), Style::default().fg(Color::Gray)),
+        ]));
+    }
+}
+
+fn push_live_subagent_lines(
+    lines: &mut Vec<Line<'static>>,
+    run: &preview::LiveSubAgentRun,
+    all_runs: &BTreeMap<String, preview::LiveSubAgentRun>,
+    order: &[String],
+    prefix: &str,
+    depth: usize,
+) {
+    let mut completed_tools: BTreeSet<&str> = BTreeSet::new();
+    for msg in &run.messages {
+        if let mf_chat::ChatMessage::ToolResult { tool_call_id, .. } = msg {
+            completed_tools.insert(tool_call_id.as_str());
+        }
+    }
+
+    let assistant_msgs: Vec<_> = run
+        .messages
+        .iter()
+        .filter_map(|msg| match msg {
+            mf_chat::ChatMessage::Assistant {
+                content,
+                tool_calls,
+                ..
+            } => Some((content.as_str(), tool_calls.as_deref().unwrap_or_default())),
+            _ => None,
+        })
+        .collect();
+    let skipped = assistant_msgs
+        .len()
+        .saturating_sub(MAX_INLINE_SUBAGENT_MESSAGES);
+    if skipped > 0 {
+        lines.push(Line::styled(
+            format!(
+                "{prefix}│ … {skipped} earlier {} (Enter/o for full transcript)",
+                if skipped == 1 { "message" } else { "messages" }
+            ),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+
+    let mut had_block = false;
+    let visible = &assistant_msgs[skipped..];
+    for (idx, (content, tool_calls)) in visible.iter().enumerate() {
+        let is_last_assistant = idx + 1 == visible.len();
+        if had_block {
+            lines.push(Line::styled(
+                format!("{prefix}│"),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        had_block = true;
+        if !content.trim().is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled(format!("{prefix}│ "), Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    "Assistant",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            push_indented_text(lines, prefix, content, Style::default());
+        }
+        for call in *tool_calls {
+            let child = (depth < MAX_INLINE_SUBAGENT_DEPTH)
+                .then(|| {
+                    order.iter().find_map(|child_key| {
+                        let candidate = all_runs.get(child_key)?;
+                        (candidate.parent_call_path_key.as_deref() == Some(&run.call_path_key)
+                            && candidate.parent_tool_call_id == call.id)
+                            .then_some(candidate)
+                    })
+                })
+                .flatten();
+            if let Some(child) = child {
+                let child_runs = all_runs
+                    .values()
+                    .filter(|c| c.parent_call_path_key.as_deref() == Some(&child.call_path_key))
+                    .count();
+                let badge =
+                    format_subagent_badge(child.tool_call_count, child.total_tokens, child_runs);
+                let status = match child.duration_ms {
+                    Some(ms) => format!(
+                        "{} {}",
+                        subagent_state_label(&child.state),
+                        format_duration_ms(ms)
+                    ),
+                    None => subagent_state_label(&child.state).into(),
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{prefix}├─ "), Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        format!("[{status}] {} · {badge}", safe(&child.agent_name)),
+                        Style::default().fg(Color::Cyan),
+                    ),
+                ]));
+                push_live_subagent_lines(
+                    lines,
+                    child,
+                    all_runs,
+                    order,
+                    &format!("{prefix}│  "),
+                    depth + 1,
+                );
+            } else {
+                let is_final = is_last_assistant
+                    && run.state == "succeeded"
+                    && !completed_tools.contains(call.id.as_str());
+                let args = is_final
+                    .then(|| serde_json::to_string(&call.arguments).ok())
+                    .flatten();
+                push_leaf_tool_lines(
+                    lines,
+                    prefix,
+                    &call.name,
+                    &call.id,
+                    is_final,
+                    args.as_deref(),
+                );
+            }
+        }
+    }
+    if !run.active_text.trim().is_empty() {
+        if had_block {
+            lines.push(Line::styled(
+                format!("{prefix}│"),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        lines.push(Line::from(vec![
+            Span::styled(format!("{prefix}│ "), Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                "Assistant (streaming)",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        push_indented_text(lines, prefix, &run.active_text, Style::default());
+    }
+    if let Some(tool) = &run.active_tool_name {
+        let suffix = run
+            .active_tool_output
+            .as_deref()
+            .map(|out| format!(" — {}", truncate_inline(out, 60)))
+            .unwrap_or_default();
+        lines.push(Line::styled(
+            format!("{prefix}├─ Active tool: {}{suffix}", safe(tool)),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    if let Some(error) = &run.error {
+        lines.push(Line::styled(
+            format!("{prefix}├─ Error: {}", truncate_inline(error, 84)),
+            Style::default().fg(Color::Red),
+        ));
+    }
+    let mut meta = Vec::new();
+    if let Some(model) = &run.model {
+        meta.push(safe(model));
+    }
+    if run.total_tokens > 0 {
+        meta.push(format!(
+            "{} in / {} out ({} tok)",
+            format_token_count(run.input_tokens.max(0) as u64),
+            format_token_count(run.output_tokens.max(0) as u64),
+            format_token_count(run.total_tokens.max(0) as u64),
+        ));
+    }
+    if let Some(ms) = run.duration_ms {
+        meta.push(format_duration_ms(ms));
+    }
+    if !meta.is_empty() {
+        lines.push(Line::styled(
+            format!("{prefix}└─ {}", meta.join(" · ")),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+}
+
+fn push_persisted_subagent_lines(
+    lines: &mut Vec<Line<'static>>,
+    summary: &mf_chat::AgentRunSummary,
+    turn_runs: &[mf_chat::AgentRunSummary],
+    cache: &history::SubAgentCache,
+    prefix: &str,
+    depth: usize,
+) {
+    if let Some(page) = cache.get(&summary.id) {
+        let mut completed_tools: BTreeSet<&str> = BTreeSet::new();
+        for record in &page.messages {
+            if let DisplayMessage::ToolResult { id, .. } = &record.message {
+                completed_tools.insert(id.as_str());
+            }
+        }
+        let assistant_msgs: Vec<_> = page
+            .messages
+            .iter()
+            .filter_map(|record| match &record.message {
+                DisplayMessage::Assistant { content, tools } => Some((content, tools.as_slice())),
+                _ => None,
+            })
+            .collect();
+        let skipped = assistant_msgs
+            .len()
+            .saturating_sub(MAX_INLINE_SUBAGENT_MESSAGES);
+        if skipped > 0 {
+            lines.push(Line::styled(
+                format!(
+                    "{prefix}│ … {skipped} earlier {} (Enter/o for full transcript)",
+                    if skipped == 1 { "message" } else { "messages" }
+                ),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        let mut had_block = false;
+        let visible = &assistant_msgs[skipped..];
+        for (idx, (content, tools)) in visible.iter().enumerate() {
+            let is_last_assistant = idx + 1 == visible.len();
+            if had_block {
+                lines.push(Line::styled(
+                    format!("{prefix}│"),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            had_block = true;
+            if let Ok(body) = content.load()
+                && !body.trim().is_empty()
+            {
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{prefix}│ "), Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        "Assistant",
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+                push_indented_text(lines, prefix, &body, Style::default());
+            }
+            for call in *tools {
+                let child = (depth < MAX_INLINE_SUBAGENT_DEPTH)
+                    .then(|| {
+                        turn_runs.iter().find(|c| {
+                            c.parent_run_id.as_deref() == Some(&summary.id)
+                                && c.parent_tool_call_id == call.id
+                        })
+                    })
+                    .flatten();
+                if let Some(child) = child {
+                    let badge = format_subagent_badge(
+                        child.tool_call_count.max(0) as usize,
+                        child.total_tokens,
+                        child.child_run_count.max(0) as usize,
+                    );
+                    let status = match child.duration_ms {
+                        Some(ms) => format!(
+                            "{} {}",
+                            subagent_state_label(&child.state),
+                            format_duration_ms(ms)
+                        ),
+                        None => subagent_state_label(&child.state).into(),
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("{prefix}├─ "), Style::default().fg(Color::DarkGray)),
+                        Span::styled(
+                            format!("[{status}] {} · {badge}", safe(&child.agent_name)),
+                            Style::default().fg(Color::Cyan),
+                        ),
+                    ]));
+                    push_persisted_subagent_lines(
+                        lines,
+                        child,
+                        turn_runs,
+                        cache,
+                        &format!("{prefix}│  "),
+                        depth + 1,
+                    );
+                } else {
+                    let is_final = is_last_assistant
+                        && summary.state == "succeeded"
+                        && !completed_tools.contains(call.id.as_str());
+                    let args = is_final.then(|| call.arguments.load().ok()).flatten();
+                    push_leaf_tool_lines(
+                        lines,
+                        prefix,
+                        &call.name,
+                        &call.id,
+                        is_final,
+                        args.as_deref(),
+                    );
+                }
+            }
+        }
+        for draft in &page.unfinished {
+            if let Ok(body) = draft.text.load()
+                && !body.trim().is_empty()
+            {
+                let label = draft
+                    .output
+                    .as_ref()
+                    .map(|o| format!("Output {}: ", safe(&o.name)))
+                    .or_else(|| {
+                        draft
+                            .tool
+                            .as_ref()
+                            .and_then(|t| t.name.as_deref())
+                            .map(|name| format!("Tool {}: ", safe(name)))
+                    })
+                    .unwrap_or_else(|| "Unfinished: ".into());
+                lines.push(Line::styled(
+                    format!("{prefix}├─ {label}{}", truncate_inline(&body, 76)),
+                    Style::default().fg(Color::Yellow),
+                ));
+            }
+        }
+    } else if let Some(error) = cache.error(&summary.id) {
+        lines.push(Line::styled(
+            format!(
+                "{prefix}├─ Could not load transcript: {}",
+                truncate_inline(error, 72)
+            ),
+            Style::default().fg(Color::Yellow),
+        ));
+    } else if cache.is_loading(&summary.id) || summary.message_count > 0 {
+        lines.push(Line::styled(
+            format!("{prefix}├─ Loading sub-agent transcript..."),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    if let Some(error) = &summary.error {
+        lines.push(Line::styled(
+            format!("{prefix}├─ Error: {}", truncate_inline(error, 84)),
+            Style::default().fg(Color::Red),
+        ));
+    }
+    let mut meta = Vec::new();
+    if let Some(model) = &summary.model {
+        meta.push(safe(model));
+    }
+    if summary.total_tokens > 0 {
+        meta.push(format!(
+            "{} in / {} out ({} tok)",
+            format_token_count(summary.input_tokens.max(0) as u64),
+            format_token_count(summary.output_tokens.max(0) as u64),
+            format_token_count(summary.total_tokens.max(0) as u64),
+        ));
+    }
+    if let Some(ms) = summary.duration_ms {
+        meta.push(format_duration_ms(ms));
+    }
+    if !meta.is_empty() {
+        lines.push(Line::styled(
+            format!("{prefix}└─ {}", meta.join(" · ")),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+}
+
 struct ToolGroup<'a> {
     key: String,
     title: String,
@@ -208,6 +830,7 @@ struct ToolGroup<'a> {
     result: Option<(&'a Text, usize)>,
     output: Option<&'a Text>,
     execution: Option<&'a mf_chat::ToolExecution>,
+    subagent: Option<ToolSubAgent<'a>>,
 }
 
 impl<'a> ToolGroup<'a> {
@@ -224,6 +847,7 @@ impl<'a> ToolGroup<'a> {
             result: Some(content),
             output: None,
             execution,
+            subagent: None,
         }
     }
 
@@ -240,13 +864,23 @@ impl<'a> ToolGroup<'a> {
             result,
             output,
             execution,
+            subagent,
         } = self;
         let open = expanded.contains(&key);
         let marker = if open { "[-]" } else { "[+]" };
-        let label = if let Some(execution) = execution {
-            format!("{marker} [{}] {title}", tool_status(execution))
+        let status = if let Some(sub) = &subagent {
+            Some(sub.status_badge())
         } else {
-            format!("{marker} {title}")
+            execution.map(tool_status_with_duration)
+        };
+        let suffix = subagent
+            .as_ref()
+            .map(|sub| format!(" · {}", sub.summary_suffix()))
+            .unwrap_or_default();
+        let label = if let Some(status) = status {
+            format!("{marker} [{status}] {title}{suffix}")
+        } else {
+            format!("{marker} {title}{suffix}")
         };
         let mut header = role_label(&label, Color::Yellow, None);
         if focused == Some(key.as_str()) {
@@ -254,10 +888,19 @@ impl<'a> ToolGroup<'a> {
         }
         transcript.plain(key.clone(), vec![header]);
         if !open {
+            if let Some(line) = subagent
+                .as_ref()
+                .and_then(ToolSubAgent::collapsed_live_line)
+            {
+                transcript.plain(format!("{key}:subagent:live"), vec![line]);
+            }
             return;
         }
         if let Some(arguments) = arguments {
             transcript.deferred(format!("{key}:arguments"), arguments, Format::Json);
+        }
+        if let Some(subagent) = &subagent {
+            subagent.render_expanded(transcript, &key);
         }
         if let Some(output) = output {
             transcript.plain(
@@ -267,7 +910,7 @@ impl<'a> ToolGroup<'a> {
             transcript.deferred(format!("{key}:output"), output, Format::Literal);
         }
         if let Some((content, bytes)) = result {
-            if arguments.is_some() {
+            if arguments.is_some() || subagent.is_some() {
                 transcript.plain(
                     format!("{key}:result:label"),
                     vec![role_label(
@@ -278,7 +921,7 @@ impl<'a> ToolGroup<'a> {
                 );
             }
             transcript.deferred(format!("{key}:result"), content, Format::Literal);
-        } else if arguments.is_none() && output.is_none() {
+        } else if arguments.is_none() && output.is_none() && subagent.is_none() {
             transcript.plain(
                 format!("{key}:arguments"),
                 vec![Line::styled(
@@ -320,6 +963,10 @@ fn live_messages<'a>(
     turn: &str,
     segments: &'a [Arc<PreviewSegment>],
     executions: &'a BTreeMap<String, mf_chat::ToolExecution>,
+    live_subagents: &'a BTreeMap<String, preview::LiveSubAgentRun>,
+    live_subagent_order: &'a [String],
+    persisted_subagents: &'a [mf_chat::AgentRunSummary],
+    subagent_cache: &'a history::SubAgentCache,
 ) -> LiveMessages<'a> {
     let unique = unique_preview_ids(segments);
     let outputs: BTreeMap<_, _> = segments
@@ -342,6 +989,28 @@ fn live_messages<'a>(
         })
         .collect();
     let output_ids: BTreeSet<_> = outputs.keys().map(|(_, id)| *id).collect();
+    let find_subagent = |tool_id: Option<&str>| -> Option<ToolSubAgent<'a>> {
+        let id = tool_id?;
+        if let Some(run) = live_subagent_order.iter().find_map(|key| {
+            live_subagents
+                .get(key)
+                .filter(|run| run.parent_call_path_key.is_none() && run.parent_tool_call_id == id)
+        }) {
+            return Some(ToolSubAgent::Live {
+                run,
+                all_runs: live_subagents,
+                order: live_subagent_order,
+            });
+        }
+        persisted_subagents
+            .iter()
+            .find(|run| run.parent_run_id.is_none() && run.parent_tool_call_id == id)
+            .map(|summary| ToolSubAgent::Persisted {
+                summary,
+                turn_runs: persisted_subagents,
+                cache: subagent_cache,
+            })
+    };
     let mut messages = Vec::new();
     let mut positions = BTreeMap::new();
     for segment in segments {
@@ -367,6 +1036,7 @@ fn live_messages<'a>(
                     result: None,
                     output: Some(&segment.text),
                     execution: executions.get(id).filter(|e| e.name == output.name),
+                    subagent: find_subagent(Some(id)),
                 });
             }
             continue;
@@ -396,9 +1066,10 @@ fn live_messages<'a>(
             output: id.and_then(|id| outputs.get(&(model_call_id, id)).copied()),
             result: None,
             execution,
+            subagent: find_subagent(id),
         });
     }
-    let unmatched = executions
+    let mut unmatched: Vec<ToolGroup<'a>> = executions
         .iter()
         .filter(|(id, _)| !unique.contains(id.as_str()) && !output_ids.contains(id.as_str()))
         .map(|(id, execution)| ToolGroup {
@@ -408,8 +1079,35 @@ fn live_messages<'a>(
             result: None,
             output: None,
             execution: Some(execution),
+            subagent: find_subagent(Some(id.as_str())),
         })
         .collect();
+    // Surface any top-level live sub-agent whose parent tool call had no argument/output delta.
+    for key in live_subagent_order {
+        let Some(run) = live_subagents.get(key) else {
+            continue;
+        };
+        if run.parent_call_path_key.is_some() {
+            continue;
+        }
+        let id = run.parent_tool_call_id.as_str();
+        if unique.contains(id) || output_ids.contains(id) || executions.contains_key(id) {
+            continue;
+        }
+        unmatched.push(ToolGroup {
+            key: tool_key(turn, id),
+            title: tool_call_label(Some(&run.agent_name), id),
+            arguments: None,
+            result: None,
+            output: None,
+            execution: None,
+            subagent: Some(ToolSubAgent::Live {
+                run,
+                all_runs: live_subagents,
+                order: live_subagent_order,
+            }),
+        });
+    }
     LiveMessages {
         messages,
         unmatched,
@@ -425,6 +1123,10 @@ fn tool_status(execution: &mf_chat::ToolExecution) -> &'static str {
         Some(ToolExecutionPhase::Interrupted) => "Interrupted",
         None => "Unknown",
     }
+}
+
+fn tool_status_with_duration(execution: &mf_chat::ToolExecution) -> String {
+    tool_status(execution).to_owned()
 }
 
 fn execution_areas(body: Rect) -> (Rect, Rect) {
@@ -643,6 +1345,28 @@ enum Mode {
     Sessions,
     Models,
     Inspect,
+    SubAgent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SubAgentFocus {
+    Persisted {
+        run_id: String,
+        turn_id: String,
+        label: String,
+    },
+    Live {
+        call_path_key: String,
+        label: String,
+    },
+}
+
+impl SubAgentFocus {
+    fn label(&self) -> &str {
+        match self {
+            Self::Persisted { label, .. } | Self::Live { label, .. } => label,
+        }
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -859,6 +1583,12 @@ struct ActivePrompt {
 struct ChatView {
     session: Option<Session>,
     history: history::History,
+    subagent_cache: history::SubAgentCache,
+    subagent_stack: Vec<SubAgentFocus>,
+    subagent_expanded: BTreeSet<String>,
+    subagent_focused: Option<String>,
+    subagent_scroll: Cell<usize>,
+    subagent_transcript: RefCell<super::transcript::Transcript>,
     editor: Editor,
     drafts: BTreeMap<String, Editor>,
     mode: Mode,
@@ -959,6 +1689,12 @@ impl ChatView {
         Ok(Self {
             session: None,
             history: history::History::default(),
+            subagent_cache: history::SubAgentCache::default(),
+            subagent_stack: Vec::new(),
+            subagent_expanded: BTreeSet::new(),
+            subagent_focused: None,
+            subagent_scroll: Cell::new(0),
+            subagent_transcript: RefCell::default(),
             editor: Editor::default(),
             drafts: BTreeMap::new(),
             mode: Mode::Input,
@@ -1033,8 +1769,14 @@ impl ChatView {
         self.session = session;
         self.context_tokens = self.session.is_none().then_some(0);
         self.transcript.get_mut().clear();
+        self.subagent_transcript.get_mut().clear();
         self.mouse_layout.set(MouseLayout::default());
         self.history.clear();
+        self.subagent_cache.clear();
+        self.subagent_stack.clear();
+        self.subagent_expanded.clear();
+        self.subagent_focused = None;
+        self.subagent_scroll.set(0);
         self.active = None;
         self.running = false;
         self.compacting = false;
@@ -1705,17 +2447,26 @@ impl ChatView {
 
     fn tool_keys(&self) -> Vec<String> {
         let mut keys = Vec::new();
+        let no_live = BTreeMap::new();
         for turn in self.history.pages().iter().flat_map(display::Page::turns) {
             for group in message_groups(turn.records.iter().map(|record| &record.message)) {
                 keys.extend(group.tool_ids().map(|id| tool_key(turn.id, id)));
             }
             let no_executions = BTreeMap::new();
             keys.extend(
-                live_messages(turn.id, turn.unfinished, &no_executions)
-                    .messages
-                    .into_iter()
-                    .flat_map(|message| message.tools)
-                    .map(|tool| tool.key),
+                live_messages(
+                    turn.id,
+                    turn.unfinished,
+                    &no_executions,
+                    &no_live,
+                    &[],
+                    turn.subagents,
+                    &self.subagent_cache,
+                )
+                .messages
+                .into_iter()
+                .flat_map(|message| message.tools)
+                .map(|tool| tool.key),
             );
         }
         let turn = self
@@ -1736,7 +2487,15 @@ impl ChatView {
             let LiveMessages {
                 messages,
                 unmatched,
-            } = live_messages(turn, &self.preview.segments, &executions);
+            } = live_messages(
+                turn,
+                &self.preview.segments,
+                &executions,
+                &self.preview.subagents,
+                &self.preview.subagent_order,
+                &[],
+                &self.subagent_cache,
+            );
             keys.extend(
                 messages
                     .into_iter()
@@ -1748,6 +2507,220 @@ impl ChatView {
         let mut seen = BTreeSet::new();
         keys.retain(|key| seen.insert(key.clone()));
         keys
+    }
+
+    fn resolve_subagent_for_tool_key(&self, key: &str) -> Option<SubAgentFocus> {
+        let current_turn = self
+            .latest_invocation
+            .as_ref()
+            .map_or("", |i| i.turn_id.as_str());
+        for path_key in &self.preview.subagent_order {
+            if let Some(run) = self.preview.subagents.get(path_key)
+                && run.parent_call_path_key.is_none()
+                && tool_key(current_turn, &run.parent_tool_call_id) == key
+            {
+                return Some(SubAgentFocus::Live {
+                    call_path_key: path_key.clone(),
+                    label: run.agent_name.clone(),
+                });
+            }
+        }
+        for turn in self.history.pages().iter().flat_map(display::Page::turns) {
+            for run in turn.subagents {
+                if run.parent_run_id.is_none() && tool_key(turn.id, &run.parent_tool_call_id) == key
+                {
+                    return Some(SubAgentFocus::Persisted {
+                        run_id: run.id.clone(),
+                        turn_id: turn.id.to_owned(),
+                        label: run.agent_name.clone(),
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    fn open_focused_subagent(&mut self, controller: &ChatController) -> bool {
+        let Some(focused) = self.focused_tool.as_deref() else {
+            return false;
+        };
+        let Some(target) = self.resolve_subagent_for_tool_key(focused) else {
+            return false;
+        };
+        if let SubAgentFocus::Persisted { run_id, .. } = &target
+            && let Err(error) = self.subagent_cache.request(&controller._database, run_id)
+        {
+            self.notice = error.to_string();
+        }
+        self.subagent_stack.clear();
+        self.subagent_stack.push(target);
+        self.subagent_focused = None;
+        self.subagent_scroll.set(0);
+        self.subagent_transcript.get_mut().clear();
+        self.mode = Mode::SubAgent;
+        true
+    }
+
+    fn subagent_tool_keys(&self) -> Vec<String> {
+        let Some(current) = self.subagent_stack.last() else {
+            return Vec::new();
+        };
+        let mut keys = Vec::new();
+        match current {
+            SubAgentFocus::Live { call_path_key, .. } => {
+                if let Some(run) = self.preview.subagents.get(call_path_key) {
+                    for msg in &run.messages {
+                        if let mf_chat::ChatMessage::Assistant { tool_calls, .. } = msg {
+                            for call in tool_calls.as_deref().unwrap_or_default() {
+                                keys.push(tool_key(call_path_key, &call.id));
+                            }
+                        }
+                    }
+                }
+            }
+            SubAgentFocus::Persisted { run_id, .. } => {
+                if let Some(page) = self.subagent_cache.get(run_id) {
+                    for group in message_groups(page.messages.iter().map(|r| &r.message)) {
+                        keys.extend(group.tool_ids().map(|id| tool_key(run_id, id)));
+                    }
+                }
+            }
+        }
+        let mut seen = BTreeSet::new();
+        keys.retain(|key| seen.insert(key.clone()));
+        keys
+    }
+
+    fn focus_subagent_tool(&mut self, previous: bool) {
+        let keys = self.subagent_tool_keys();
+        if keys.is_empty() {
+            self.subagent_focused = None;
+            return;
+        }
+        let current = self
+            .subagent_focused
+            .as_ref()
+            .and_then(|key| keys.iter().position(|k| k == key));
+        let index = match current {
+            Some(index) if previous => (index + keys.len() - 1) % keys.len(),
+            Some(index) => (index + 1) % keys.len(),
+            None => keys.len() - 1,
+        };
+        let key = keys[index].clone();
+        if self.subagent_transcript.get_mut().focus(&key) {
+            self.subagent_scroll.set(1);
+        }
+        self.subagent_focused = Some(key);
+    }
+
+    fn toggle_subagent_tool(&mut self) {
+        if self
+            .subagent_focused
+            .as_ref()
+            .is_none_or(|key| !self.subagent_tool_keys().contains(key))
+        {
+            self.focus_subagent_tool(false);
+        }
+        if let Some(key) = &self.subagent_focused {
+            if !self.subagent_expanded.remove(key) {
+                self.subagent_expanded.insert(key.clone());
+            }
+            if self.subagent_transcript.get_mut().focus(key) {
+                self.subagent_scroll.set(1);
+            }
+        }
+    }
+
+    fn open_nested_subagent(&mut self, controller: &ChatController) -> bool {
+        let (Some(current), Some(focused)) =
+            (self.subagent_stack.last(), self.subagent_focused.as_deref())
+        else {
+            return false;
+        };
+        let next = match current {
+            SubAgentFocus::Live { call_path_key, .. } => {
+                self.preview.subagent_order.iter().find_map(|child_key| {
+                    let child = self.preview.subagents.get(child_key)?;
+                    (child.parent_call_path_key.as_deref() == Some(call_path_key.as_str())
+                        && tool_key(call_path_key, &child.parent_tool_call_id) == focused)
+                        .then(|| SubAgentFocus::Live {
+                            call_path_key: child_key.clone(),
+                            label: child.agent_name.clone(),
+                        })
+                })
+            }
+            SubAgentFocus::Persisted {
+                run_id, turn_id, ..
+            } => self.subagent_cache.get(run_id).and_then(|page| {
+                page.children
+                    .iter()
+                    .find(|child| tool_key(run_id, &child.parent_tool_call_id) == focused)
+                    .map(|child| SubAgentFocus::Persisted {
+                        run_id: child.id.clone(),
+                        turn_id: turn_id.clone(),
+                        label: child.agent_name.clone(),
+                    })
+            }),
+        };
+        let Some(target) = next else {
+            return false;
+        };
+        if let SubAgentFocus::Persisted { run_id, .. } = &target
+            && let Err(error) = self.subagent_cache.request(&controller._database, run_id)
+        {
+            self.notice = error.to_string();
+        }
+        self.subagent_stack.push(target);
+        self.subagent_focused = None;
+        self.subagent_scroll.set(0);
+        self.subagent_transcript.get_mut().clear();
+        true
+    }
+
+    fn pop_subagent(&mut self) {
+        self.subagent_stack.pop();
+        self.subagent_focused = None;
+        self.subagent_scroll.set(0);
+        self.subagent_transcript.get_mut().clear();
+        if self.subagent_stack.is_empty() {
+            self.mode = Mode::Browse;
+        }
+    }
+
+    fn needed_subagent_runs(&self) -> Vec<String> {
+        let mut needed = Vec::new();
+        if let Some(SubAgentFocus::Persisted { run_id, .. }) = self.subagent_stack.last() {
+            needed.push(run_id.clone());
+        }
+        fn collect_inline_descendants(
+            parent_id: &str,
+            depth: usize,
+            turn_runs: &[mf_chat::AgentRunSummary],
+            needed: &mut Vec<String>,
+        ) {
+            if depth >= MAX_INLINE_SUBAGENT_DEPTH {
+                return;
+            }
+            for child in turn_runs {
+                if child.parent_run_id.as_deref() == Some(parent_id) {
+                    needed.push(child.id.clone());
+                    collect_inline_descendants(&child.id, depth + 1, turn_runs, needed);
+                }
+            }
+        }
+        for turn in self.history.pages().iter().flat_map(display::Page::turns) {
+            for run in turn.subagents {
+                if run.parent_run_id.is_none()
+                    && self
+                        .expanded_tools
+                        .contains(&tool_key(turn.id, &run.parent_tool_call_id))
+                {
+                    needed.push(run.id.clone());
+                    collect_inline_descendants(&run.id, 1, turn.subagents, &mut needed);
+                }
+            }
+        }
+        needed
     }
 
     fn focus_tool(&mut self, previous: bool) {
@@ -1834,6 +2807,58 @@ impl ChatView {
                 self.mouse_chat(mouse.kind, position);
                 false
             }
+            Mode::SubAgent => {
+                self.mouse_subagent(mouse.kind, position);
+                false
+            }
+        }
+    }
+
+    fn mouse_subagent(&mut self, kind: MouseEventKind, position: Position) {
+        let viewport = self.subagent_transcript.get_mut().viewport;
+        if !viewport.contains(position) {
+            return;
+        }
+        match kind {
+            MouseEventKind::ScrollUp => {
+                self.subagent_scroll
+                    .set(self.subagent_scroll.get().saturating_add(3));
+            }
+            MouseEventKind::ScrollDown => {
+                self.subagent_scroll
+                    .set(self.subagent_scroll.get().saturating_sub(3));
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let hit = self
+                    .subagent_transcript
+                    .get_mut()
+                    .row_at(position.x, position.y)
+                    .map(|(key, pos, inset)| (key.to_owned(), pos, inset));
+                if let Some((key, pos, inset)) = hit
+                    && self
+                        .subagent_tool_keys()
+                        .iter()
+                        .any(|candidate| candidate == &key)
+                {
+                    self.subagent_focused = Some(key.clone());
+                    let expanded = if self.subagent_expanded.remove(&key) {
+                        false
+                    } else {
+                        self.subagent_expanded.insert(key.clone());
+                        true
+                    };
+                    if self.subagent_scroll.get() == 0
+                        && expanded
+                        && self
+                            .subagent_transcript
+                            .get_mut()
+                            .anchor_row(&key, pos, inset)
+                    {
+                        self.subagent_scroll.set(1);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1955,8 +2980,12 @@ impl ChatView {
                     self.show_execution = !self.show_execution;
                     return false;
                 }
-                KeyCode::Char('t') if self.mode != Mode::Inspect => {
+                KeyCode::Char('t') if !matches!(self.mode, Mode::Inspect | Mode::SubAgent) => {
                     self.toggle_tool();
+                    return false;
+                }
+                KeyCode::Char('t') if self.mode == Mode::SubAgent => {
+                    self.toggle_subagent_tool();
                     return false;
                 }
                 KeyCode::Char('u') if self.mode == Mode::Input => {
@@ -2063,13 +3092,47 @@ impl ChatView {
                 KeyCode::Tab | KeyCode::Char('j') => self.focus_tool(false),
                 KeyCode::BackTab | KeyCode::Char('k') => self.focus_tool(true),
                 KeyCode::Char(' ') => self.toggle_tool(),
-                KeyCode::Enter => self.submit(controller),
+                KeyCode::Char('o') => {
+                    self.open_focused_subagent(controller);
+                }
+                KeyCode::Enter => {
+                    if !self.open_focused_subagent(controller) {
+                        self.submit(controller);
+                    }
+                }
                 KeyCode::Char('i') | KeyCode::Esc => self.mode = Mode::Input,
                 KeyCode::Up => self.scroll_by(true, 1),
                 KeyCode::Down => self.scroll_by(false, 1),
                 KeyCode::PageUp => self.scroll_by(true, 10),
                 KeyCode::PageDown => self.scroll_by(false, 10),
                 KeyCode::End => self.scroll_to_latest(),
+                _ => {}
+            },
+            Mode::SubAgent => match key.code {
+                KeyCode::Esc | KeyCode::Backspace => self.pop_subagent(),
+                KeyCode::Tab | KeyCode::Char('j') => self.focus_subagent_tool(false),
+                KeyCode::BackTab | KeyCode::Char('k') => self.focus_subagent_tool(true),
+                KeyCode::Char(' ') => self.toggle_subagent_tool(),
+                KeyCode::Enter | KeyCode::Char('o') => {
+                    self.open_nested_subagent(controller);
+                }
+                KeyCode::Up => {
+                    self.subagent_scroll
+                        .set(self.subagent_scroll.get().saturating_add(1));
+                }
+                KeyCode::Down => {
+                    self.subagent_scroll
+                        .set(self.subagent_scroll.get().saturating_sub(1));
+                }
+                KeyCode::PageUp => {
+                    self.subagent_scroll
+                        .set(self.subagent_scroll.get().saturating_add(10));
+                }
+                KeyCode::PageDown => {
+                    self.subagent_scroll
+                        .set(self.subagent_scroll.get().saturating_sub(10));
+                }
+                KeyCode::End => self.subagent_scroll.set(0),
                 _ => {}
             },
         }
@@ -2215,6 +3278,9 @@ impl ChatView {
         if let Err(error) = self.history.poll() {
             self.notice = error.to_string();
         }
+        if let Err(error) = self.subagent_cache.poll() {
+            self.notice = error.to_string();
+        }
         let pending = self.pending_inputs(controller);
         terminal
             .draw(|frame| self.render(frame, &pending))
@@ -2235,8 +3301,18 @@ impl ChatView {
         {
             self.notice = error.to_string();
         }
+        for run_id in self.needed_subagent_runs() {
+            if let Err(error) = self.subagent_cache.request(&controller._database, &run_id) {
+                self.notice = error.to_string();
+                break;
+            }
+        }
     }
     fn render(&self, frame: &mut ratatui::Frame, pending: &PendingInputs) {
+        if self.mode == Mode::SubAgent {
+            self.render_subagent_view(frame);
+            return;
+        }
         let area = frame.area();
         let input = self.editor.display(self.mode == Mode::Input);
         let input_lines = Paragraph::new(input.clone())
@@ -2310,6 +3386,7 @@ impl ChatView {
             .map_or("", |invocation| invocation.turn_id.as_str());
         let executions = self.tool_executions();
         let no_executions = BTreeMap::new();
+        let no_live_subagents = BTreeMap::new();
         let mut end = 0;
         for page in self.history.pages() {
             if end < page.range.start {
@@ -2332,6 +3409,8 @@ impl ChatView {
                         &group,
                         turn,
                         executions,
+                        slice.subagents,
+                        &self.subagent_cache,
                         &self.expanded_tools,
                         self.focused_tool.as_deref(),
                     );
@@ -2341,7 +3420,17 @@ impl ChatView {
                 }
                 let mut metadata = vec![];
                 if !slice.unfinished.is_empty() {
-                    for message in live_messages(turn, slice.unfinished, &no_executions).messages {
+                    for message in live_messages(
+                        turn,
+                        slice.unfinished,
+                        &no_executions,
+                        &no_live_subagents,
+                        &[],
+                        slice.subagents,
+                        &self.subagent_cache,
+                    )
+                    .messages
+                    {
                         let key = format!("turn:{turn}:unfinished:{}", message.model_call_id);
                         group_gap(&mut transcript, &key);
                         render_assistant(
@@ -2361,10 +3450,14 @@ impl ChatView {
                 }
                 if let Some(usages) = slice.usages {
                     let calls = crate::performance::conversation_calls(usages);
-                    metadata.push(Line::styled(
-                        crate::performance::footer(&calls, body.width),
-                        Style::default().fg(Color::DarkGray),
-                    ));
+                    let mut line = crate::performance::footer(&calls, body.width);
+                    if let Some(sub) = format_turn_subagent_footer(slice.subagents, body.width) {
+                        line.push_str(" · ");
+                        line.push_str(&sub);
+                    }
+                    metadata.push(Line::styled(line, Style::default().fg(Color::DarkGray)));
+                } else if let Some(sub) = format_turn_subagent_footer(slice.subagents, body.width) {
+                    metadata.push(Line::styled(sub, Style::default().fg(Color::DarkGray)));
                 }
                 let state = slice.state;
                 if matches!(state, "failed" | "cancelled" | "interrupted") {
@@ -2421,6 +3514,8 @@ impl ChatView {
                     &group,
                     turn,
                     &executions,
+                    &[],
+                    &self.subagent_cache,
                     &self.expanded_tools,
                     self.focused_tool.as_deref(),
                 );
@@ -2456,7 +3551,15 @@ impl ChatView {
             let LiveMessages {
                 messages,
                 unmatched,
-            } = live_messages(turn, &self.preview.segments, executions);
+            } = live_messages(
+                turn,
+                &self.preview.segments,
+                executions,
+                &self.preview.subagents,
+                &self.preview.subagent_order,
+                &[],
+                &self.subagent_cache,
+            );
             let count = messages.len();
             if count == 0 && loading && !compacting {
                 transcript.plain(
@@ -2654,6 +3757,289 @@ impl ChatView {
             editor: input_area,
             popup,
         });
+    }
+
+    fn render_subagent_view(&self, frame: &mut ratatui::Frame) {
+        self.inspector.hide_pips();
+        let area = frame.area();
+        let [header, body, footer] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+
+        let breadcrumb = self
+            .subagent_stack
+            .iter()
+            .map(SubAgentFocus::label)
+            .map(safe)
+            .collect::<Vec<_>>()
+            .join(" > ");
+
+        let mut transcript = self.subagent_transcript.borrow_mut();
+        transcript.begin(body.width);
+        let no_executions = BTreeMap::new();
+        let mut header_meta = String::new();
+
+        match self.subagent_stack.last() {
+            Some(SubAgentFocus::Live { call_path_key, .. }) => {
+                if let Some(run) = self.preview.subagents.get(call_path_key) {
+                    let mut parts = vec![subagent_state_label(&run.state).to_owned()];
+                    if let Some(model) = &run.model {
+                        parts.push(safe(model));
+                    }
+                    if run.total_tokens > 0 {
+                        parts.push(format!(
+                            "{} tok",
+                            format_token_count(run.total_tokens.max(0) as u64)
+                        ));
+                    }
+                    if let Some(ms) = run.duration_ms {
+                        parts.push(format_duration_ms(ms));
+                    }
+                    header_meta = parts.join(" · ");
+
+                    let (staged, _) = display::stage(run.messages.clone());
+                    for group in message_groups(staged.iter()) {
+                        let key = format!("sub:live:{call_path_key}:{}", group.index);
+                        if group.index > 0 {
+                            group_gap(&mut transcript, &key);
+                        }
+                        match group.message {
+                            DisplayMessage::Assistant { content, tools } => {
+                                let tool_groups = tools.iter().map(|call| {
+                                    let child_sub =
+                                        self.preview.subagent_order.iter().find_map(|child_key| {
+                                            let child = self.preview.subagents.get(child_key)?;
+                                            (child.parent_call_path_key.as_deref()
+                                                == Some(call_path_key.as_str())
+                                                && child.parent_tool_call_id == call.id)
+                                                .then(|| ToolSubAgent::Live {
+                                                    run: child,
+                                                    all_runs: &self.preview.subagents,
+                                                    order: &self.preview.subagent_order,
+                                                })
+                                        });
+                                    ToolGroup {
+                                        key: tool_key(call_path_key, &call.id),
+                                        title: tool_call_label(Some(&call.name), &call.id),
+                                        arguments: Some(&call.arguments),
+                                        result: group.results.get(call.id.as_str()).copied(),
+                                        output: None,
+                                        execution: None,
+                                        subagent: child_sub,
+                                    }
+                                });
+                                render_assistant(
+                                    &mut transcript,
+                                    &key,
+                                    Some(content),
+                                    tool_groups,
+                                    None,
+                                    &self.subagent_expanded,
+                                    self.subagent_focused.as_deref(),
+                                );
+                            }
+                            _ => {
+                                render_message_group(
+                                    &mut transcript,
+                                    &key,
+                                    &group,
+                                    call_path_key,
+                                    &no_executions,
+                                    &[],
+                                    &self.subagent_cache,
+                                    &self.subagent_expanded,
+                                    self.subagent_focused.as_deref(),
+                                );
+                            }
+                        }
+                    }
+                    if !run.active_text.trim().is_empty() {
+                        group_gap(&mut transcript, "sub:live:streaming");
+                        transcript.plain(
+                            "sub:live:streaming:label".into(),
+                            vec![role_label("Assistant (streaming)", Color::Cyan, None)],
+                        );
+                        transcript.literal(
+                            "sub:live:streaming:body".into(),
+                            &run.active_text,
+                            Style::default(),
+                        );
+                    }
+                    if let Some(tool) = &run.active_tool_name {
+                        let mut lines = vec![role_label(
+                            &format!("Active tool: {}", safe(tool)),
+                            Color::Yellow,
+                            None,
+                        )];
+                        if let Some(output) = &run.active_tool_output {
+                            lines.push(Line::raw(safe(output)));
+                        }
+                        transcript.plain("sub:live:active-tool".into(), lines);
+                    }
+                    if let Some(error) = &run.error {
+                        transcript.literal(
+                            "sub:live:error".into(),
+                            &format!("Error: {error}"),
+                            Style::default().fg(Color::Red),
+                        );
+                    }
+                }
+            }
+            Some(SubAgentFocus::Persisted {
+                run_id, turn_id, ..
+            }) => {
+                let turn_runs: &[mf_chat::AgentRunSummary] = self
+                    .history
+                    .pages()
+                    .iter()
+                    .flat_map(display::Page::turns)
+                    .find(|t| t.id == turn_id)
+                    .map_or(&[], |t| t.subagents);
+                if let Some(page) = self.subagent_cache.get(run_id) {
+                    let run = &page.run;
+                    let mut parts = vec![subagent_state_label(&run.state).to_owned()];
+                    if let Some(model) = &run.model {
+                        parts.push(safe(model));
+                    }
+                    if run.total_tokens > 0 {
+                        parts.push(format!(
+                            "{} in / {} out ({} tok)",
+                            format_token_count(run.input_tokens.max(0) as u64),
+                            format_token_count(run.output_tokens.max(0) as u64),
+                            format_token_count(run.total_tokens.max(0) as u64),
+                        ));
+                    }
+                    if let Some(ms) = run.duration_ms {
+                        parts.push(format_duration_ms(ms));
+                    }
+                    header_meta = parts.join(" · ");
+
+                    for group in message_groups(page.messages.iter().map(|r| &r.message)) {
+                        let key = format!("sub:saved:{run_id}:{}", page.messages[group.index].id);
+                        if group.index > 0 {
+                            group_gap(&mut transcript, &key);
+                        }
+                        match group.message {
+                            DisplayMessage::Assistant { content, tools } => {
+                                let tool_groups = tools.iter().map(|call| {
+                                    let child_sub = page
+                                        .children
+                                        .iter()
+                                        .find(|child| child.parent_tool_call_id == call.id)
+                                        .map(|summary| ToolSubAgent::Persisted {
+                                            summary,
+                                            turn_runs,
+                                            cache: &self.subagent_cache,
+                                        });
+                                    ToolGroup {
+                                        key: tool_key(run_id, &call.id),
+                                        title: tool_call_label(Some(&call.name), &call.id),
+                                        arguments: Some(&call.arguments),
+                                        result: group.results.get(call.id.as_str()).copied(),
+                                        output: None,
+                                        execution: None,
+                                        subagent: child_sub,
+                                    }
+                                });
+                                render_assistant(
+                                    &mut transcript,
+                                    &key,
+                                    Some(content),
+                                    tool_groups,
+                                    None,
+                                    &self.subagent_expanded,
+                                    self.subagent_focused.as_deref(),
+                                );
+                            }
+                            _ => {
+                                render_message_group(
+                                    &mut transcript,
+                                    &key,
+                                    &group,
+                                    run_id,
+                                    &no_executions,
+                                    &page.children,
+                                    &self.subagent_cache,
+                                    &self.subagent_expanded,
+                                    self.subagent_focused.as_deref(),
+                                );
+                            }
+                        }
+                    }
+                    for (idx, draft) in page.unfinished.iter().enumerate() {
+                        if let Ok(body) = draft.text.load()
+                            && !body.trim().is_empty()
+                        {
+                            transcript.literal(
+                                format!("sub:saved:{run_id}:draft:{idx}"),
+                                &body,
+                                Style::default().fg(Color::Yellow),
+                            );
+                        }
+                    }
+                    if let Some(error) = &run.error {
+                        transcript.literal(
+                            format!("sub:saved:{run_id}:error"),
+                            &format!("Error: {error}"),
+                            Style::default().fg(Color::Red),
+                        );
+                    }
+                } else if let Some(error) = self.subagent_cache.error(run_id) {
+                    transcript.literal(
+                        format!("sub:saved:{run_id}:load-error"),
+                        &format!("Could not load sub-agent transcript: {error}"),
+                        Style::default().fg(Color::Yellow),
+                    );
+                } else {
+                    transcript.plain(
+                        format!("sub:saved:{run_id}:loading"),
+                        vec![Line::styled(
+                            "Loading sub-agent transcript...",
+                            Style::default().fg(Color::DarkGray),
+                        )],
+                    );
+                }
+            }
+            None => {}
+        }
+
+        if transcript.is_empty() {
+            transcript.plain(
+                "sub:empty".into(),
+                vec![Line::styled(
+                    "No sub-agent transcript messages recorded.",
+                    Style::default().fg(Color::DarkGray),
+                )],
+            );
+        }
+
+        let header_line = if header_meta.is_empty() {
+            format!("Sub-agent  /  {breadcrumb}")
+        } else {
+            format!("Sub-agent  /  {breadcrumb}  ·  {header_meta}")
+        };
+        frame.render_widget(
+            Paragraph::new(header_line).style(Style::default().fg(Color::Cyan)),
+            header,
+        );
+        self.subagent_scroll.set(transcript.render_images(
+            frame,
+            body,
+            self.subagent_scroll.get(),
+            true,
+        ));
+        drop(transcript);
+        frame.render_widget(
+            Paragraph::new(
+                "Esc/Backspace back | j/k tool | Space fold | Enter/o open child | arrows scroll",
+            )
+            .style(Style::default().fg(Color::DarkGray)),
+            footer,
+        );
+        self.mouse_layout.set(MouseLayout::default());
     }
 }
 
@@ -4188,10 +5574,19 @@ mod tests {
                 )
             })
             .collect();
+        let subagent_cache = history::SubAgentCache::default();
         let LiveMessages {
             messages,
             unmatched,
-        } = live_messages(turn, &preview.segments, &executions);
+        } = live_messages(
+            turn,
+            &preview.segments,
+            &executions,
+            &preview.subagents,
+            &preview.subagent_order,
+            &[],
+            &subagent_cache,
+        );
         let [message] = messages.as_slice() else {
             panic!("expected one preview batch");
         };
@@ -6907,6 +8302,1039 @@ mod tests {
         assert_ne!(before, after);
         assert_eq!(view.scroll.get(), 0);
         assert_eq!(view.mode, Mode::Inspect);
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn live_subagent_tree_renders_and_drills_down() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = super::super::tests::launch(root.path());
+        let mut view = ChatView::new(launch.runner.description()).unwrap();
+        view.show_execution = false;
+        let controller = ChatController::open(launch).unwrap();
+        let session = controller
+            ._database
+            .create_session("default", None, Some("Live multi-agent".into()))
+            .unwrap();
+        let started = controller
+            ._database
+            .begin_turn(
+                &session.id,
+                "Draft spec",
+                mf_chat::ModelIdentity {
+                    profile: "default".into(),
+                    model: Some("chat-model".into()),
+                },
+                None,
+            )
+            .unwrap();
+        view.switch(Some(session));
+        view.latest_invocation = Some(started.invocation.clone());
+        view.running = true;
+
+        let mut cap = capture(&controller._database, &started.invocation);
+        cap.apply(mf_chat::PreviewEvent {
+            invocation: started.invocation.clone(),
+            delta: mf_chat::PreviewDelta::ToolCall {
+                delta: mf_chat::ToolCallDelta {
+                    model_call_id: "root-m1".into(),
+                    index: 0,
+                    arguments: "{\"instruction\":\"add rule\"}".into(),
+                    id: Some("call-draft".into()),
+                    name: Some("spec_draft_agent".into()),
+                },
+            },
+        })
+        .unwrap();
+        let parent_frame = mf_chat::AgentCallFrame {
+            model_call_id: "root-m1".into(),
+            tool_call_id: "call-draft".into(),
+            name: "spec_draft_agent".into(),
+        };
+        let child_frame = mf_chat::AgentCallFrame {
+            model_call_id: "draft-m1".into(),
+            tool_call_id: "call-verify".into(),
+            name: "verify_spec_branch".into(),
+        };
+        for env in [
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![parent_frame.clone()],
+                event: mf_chat::SubAgentEvent::RunStarted {
+                    data: mf_chat::SubAgentRunStarted {
+                        agent_name: "spec_draft_agent".into(),
+                        model: Some("lean-model".into()),
+                        started_at: Some(1_000),
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![parent_frame.clone()],
+                event: mf_chat::SubAgentEvent::Message {
+                    data: mf_chat::SubAgentMessageCommitted {
+                        message: serde_json::from_value(serde_json::json!({
+                            "role": "assistant",
+                            "content": "Checking branch",
+                            "tool_calls": [{
+                                "id": "call-verify",
+                                "name": "verify_spec_branch",
+                                "arguments": {"spec_branch": "spec/demo"}
+                            }]
+                        }))
+                        .unwrap(),
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![parent_frame.clone(), child_frame.clone()],
+                event: mf_chat::SubAgentEvent::RunStarted {
+                    data: mf_chat::SubAgentRunStarted {
+                        agent_name: "verify_spec_branch".into(),
+                        model: Some("judge-model".into()),
+                        started_at: Some(1_500),
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![parent_frame.clone()],
+                event: mf_chat::SubAgentEvent::ToolOutput {
+                    delta: mf_chat::ToolOutputUpdate {
+                        context: mf_chat::ToolOutputContext {
+                            model_call_id: "draft-m1".into(),
+                            tool_call_id: "call-verify".into(),
+                            name: "verify_spec_branch".into(),
+                        },
+                        value: "running lake build".into(),
+                    },
+                },
+            },
+        ] {
+            cap.apply(mf_chat::PreviewEvent {
+                invocation: started.invocation.clone(),
+                delta: mf_chat::PreviewDelta::SubAgent { delta: env },
+            })
+            .unwrap();
+        }
+        view.replace_preview(cap.frame.clone());
+        // Collapse first to verify compact live active preview line.
+        let root_key = tool_key(&started.invocation.turn_id, "call-draft");
+        view.expanded_tools.remove(&root_key);
+        let collapsed = render(&view, 120, 24);
+        assert!(
+            collapsed.contains("[+] [Running] Tool call spec_draft_agent [call-draft] · sub-agent"),
+            "{collapsed}"
+        );
+        assert!(
+            collapsed.contains("active: verify_spec_branch — running lake build"),
+            "{collapsed}"
+        );
+
+        // Expand inline to verify nested tree lines.
+        view.expanded_tools.insert(root_key.clone());
+        let expanded = render(&view, 120, 30);
+        assert!(
+            expanded.contains("Sub-agent spec_draft_agent [Running]"),
+            "{expanded}"
+        );
+        assert!(expanded.contains("Checking branch"), "{expanded}");
+        assert!(
+            expanded.contains("[Running] verify_spec_branch · sub-agent"),
+            "{expanded}"
+        );
+
+        // Enter Browse mode, focus spec_draft_agent, press Enter -> drills into Mode::SubAgent.
+        view.mode = Mode::Browse;
+        view.focused_tool = Some(root_key);
+        view.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.mode, Mode::SubAgent);
+        let drill = render(&view, 120, 24);
+        assert!(
+            drill.contains("Sub-agent  /  spec_draft_agent  ·  Running · lean-model"),
+            "{drill}"
+        );
+        assert!(drill.contains("Checking branch"), "{drill}");
+
+        // Focus nested verify_spec_branch tool and drill deeper!
+        view.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &controller);
+        view.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &controller,
+        );
+        let nested_drill = render(&view, 120, 24);
+        assert!(
+            nested_drill.contains(
+                "Sub-agent  /  spec_draft_agent > verify_spec_branch  ·  Running · judge-model"
+            ),
+            "{nested_drill}"
+        );
+
+        // Esc pops back one level, second Esc returns to Mode::Browse.
+        view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
+        assert_eq!(view.mode, Mode::SubAgent);
+        assert_eq!(view.subagent_stack.len(), 1);
+        view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
+        assert_eq!(view.mode, Mode::Browse);
+        assert!(view.subagent_stack.is_empty());
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn persisted_subagent_turn_replays_lazily_and_navigates_nested_drilldown() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = super::super::tests::launch(root.path());
+        let mut view = ChatView::new(launch.runner.description()).unwrap();
+        view.show_execution = false;
+        let controller = ChatController::open(launch).unwrap();
+        let session = controller
+            ._database
+            .create_session("default", None, Some("Saved multi-agent".into()))
+            .unwrap();
+        let started = controller
+            ._database
+            .begin_turn(
+                &session.id,
+                "Verify rules",
+                mf_chat::ModelIdentity {
+                    profile: "default".into(),
+                    model: Some("chat-model".into()),
+                },
+                None,
+            )
+            .unwrap();
+        let parent_frame = mf_chat::AgentCallFrame {
+            model_call_id: "root-m1".into(),
+            tool_call_id: "call-draft".into(),
+            name: "spec_draft_agent".into(),
+        };
+        let child_frame = mf_chat::AgentCallFrame {
+            model_call_id: "draft-m1".into(),
+            tool_call_id: "call-verify".into(),
+            name: "verify_spec_branch".into(),
+        };
+        for env in [
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![parent_frame.clone()],
+                event: mf_chat::SubAgentEvent::RunStarted {
+                    data: mf_chat::SubAgentRunStarted {
+                        agent_name: "spec_draft_agent".into(),
+                        model: Some("lean-model".into()),
+                        started_at: Some(1_000),
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![parent_frame.clone()],
+                event: mf_chat::SubAgentEvent::Message {
+                    data: mf_chat::SubAgentMessageCommitted {
+                        message: serde_json::from_value(serde_json::json!({
+                            "role": "assistant",
+                            "content": "Drafted formal proof",
+                            "tool_calls": [{
+                                "id": "call-verify",
+                                "name": "verify_spec_branch",
+                                "arguments": {"spec_branch": "spec/demo"}
+                            }]
+                        }))
+                        .unwrap(),
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![parent_frame.clone()],
+                event: mf_chat::SubAgentEvent::Usage {
+                    data: mf_chat::SubAgentUsageRecorded {
+                        usage: serde_json::from_value(serde_json::json!({
+                            "call_id": "draft-m1",
+                            "model": "lean-model",
+                            "usage": {"input_tokens": 1200, "output_tokens": 300, "total_tokens": 1500}
+                        }))
+                        .unwrap(),
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![parent_frame.clone(), child_frame.clone()],
+                event: mf_chat::SubAgentEvent::RunStarted {
+                    data: mf_chat::SubAgentRunStarted {
+                        agent_name: "verify_spec_branch".into(),
+                        model: Some("judge-model".into()),
+                        started_at: Some(2_000),
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![parent_frame.clone(), child_frame.clone()],
+                event: mf_chat::SubAgentEvent::Message {
+                    data: mf_chat::SubAgentMessageCommitted {
+                        message: mf_chat::ChatMessage::Assistant {
+                            content: "All checks green".into(),
+                            tool_calls: None,
+                            metadata: None,
+                        },
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![parent_frame.clone(), child_frame.clone()],
+                event: mf_chat::SubAgentEvent::Usage {
+                    data: mf_chat::SubAgentUsageRecorded {
+                        usage: serde_json::from_value(serde_json::json!({
+                            "call_id": "verify-m1",
+                            "model": "judge-model",
+                            "usage": {"input_tokens": 500, "output_tokens": 100, "total_tokens": 600}
+                        }))
+                        .unwrap(),
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![parent_frame.clone(), child_frame],
+                event: mf_chat::SubAgentEvent::RunFinished {
+                    data: mf_chat::SubAgentRunFinished {
+                        status: "succeeded".into(),
+                        error: None,
+                        finished_at: Some(2_800),
+                        duration_ms: Some(800),
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![parent_frame],
+                event: mf_chat::SubAgentEvent::RunFinished {
+                    data: mf_chat::SubAgentRunFinished {
+                        status: "succeeded".into(),
+                        error: None,
+                        finished_at: Some(4_200),
+                        duration_ms: Some(3_200),
+                    },
+                },
+            },
+        ] {
+            controller
+                ._database
+                .record_subagent_event(&started.invocation, &env)
+                .unwrap();
+        }
+        let messages: Vec<mf_chat::ChatMessage> = serde_json::from_value(serde_json::json!([
+            {
+                "role": "assistant",
+                "content": "Running draft",
+                "tool_calls": [{
+                    "id": "call-draft",
+                    "name": "spec_draft_agent",
+                    "arguments": {"instruction": "add rule"}
+                }]
+            },
+            {"role": "tool", "tool_call_id": "call-draft", "content": "{\"ok\":true}"},
+            {"role": "assistant", "content": "Finished!"}
+        ]))
+        .unwrap();
+        let mut reply = mf_chat::ConversationResult::append(messages);
+        reply.usages = vec![
+            serde_json::from_value(serde_json::json!({
+                "call_id": "root-m1",
+                "model": "chat-model",
+                "timing": {"elapsed_us": 2_000_000, "first_token_us": 500_000},
+                "usage": {"input_tokens": 1000, "output_tokens": 100, "total_tokens": 1100}
+            }))
+            .unwrap(),
+        ];
+        controller
+            ._database
+            .complete_turn(started.invocation.clone(), reply)
+            .unwrap();
+
+        let reloaded = controller._database.session(&session.id).unwrap();
+        view.switch(Some(reloaded));
+        view.load_latest(&controller);
+        pump(&mut view, &controller, |v| !v.history.pages().is_empty());
+
+        let summary_screen = render(&view, 120, 24);
+        assert!(
+            summary_screen.contains("[+] [Succeeded 3.2s] Tool call spec_draft_agent [call-draft] · sub-agent (1 tool · 1 child · 1500 tok)"),
+            "{summary_screen}"
+        );
+        assert!(
+            summary_screen.contains("Sub-agents: 2 runs, 2100 tok"),
+            "{summary_screen}"
+        );
+
+        // Expand persisted tool and wait for lazy SubAgentCache load.
+        let key = tool_key(&started.invocation.turn_id, "call-draft");
+        view.expanded_tools.insert(key.clone());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            view.request_visible_history(&controller);
+            let _ = view.subagent_cache.poll().unwrap();
+            let expanded = render(&view, 120, 32);
+            if expanded.contains("Drafted formal proof")
+                && expanded.contains("[Succeeded 800ms] verify_spec_branch")
+                && expanded.contains("All checks green")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for lazy subagent cache:\n{expanded}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Open Mode::SubAgent drill-down and navigate into verify_spec_branch.
+        view.mode = Mode::Browse;
+        view.focused_tool = Some(key);
+        view.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.mode, Mode::SubAgent);
+        let drill = render(&view, 120, 24);
+        assert!(
+            drill.contains("Sub-agent  /  spec_draft_agent  ·  Succeeded · lean-model"),
+            "{drill}"
+        );
+        assert!(drill.contains("Drafted formal proof"), "{drill}");
+
+        view.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &controller);
+        view.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &controller,
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            view.request_visible_history(&controller);
+            let _ = view.subagent_cache.poll().unwrap();
+            let nested = render(&view, 120, 24);
+            if nested.contains("Sub-agent  /  spec_draft_agent > verify_spec_branch")
+                && nested.contains("All checks green")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for nested subagent drill-down:\n{nested}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
+        view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
+        assert_eq!(view.mode, Mode::Browse);
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn final_tool_call_subagent_renders_final_marker_and_arguments_preview() {
+        let mut live_lines = Vec::new();
+        let frame = mf_chat::AgentCallFrame {
+            model_call_id: "root-m1".into(),
+            tool_call_id: "call-submitter".into(),
+            name: "submitter".into(),
+        };
+        let key = mf_chat::subagent::call_path_key(std::slice::from_ref(&frame)).unwrap();
+        let run = preview::LiveSubAgentRun {
+            call_path: vec![frame],
+            call_path_key: key.clone(),
+            parent_call_path_key: None,
+            parent_tool_call_id: "call-submitter".into(),
+            agent_name: "submitter".into(),
+            model: Some("judge".into()),
+            state: "succeeded".into(),
+            started_at: Some(1_000),
+            finished_at: Some(1_500),
+            duration_ms: Some(500),
+            error: None,
+            messages: vec![
+                serde_json::from_value(serde_json::json!({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "tc-final",
+                        "name": "submit_verdict",
+                        "arguments": {"approved": true}
+                    }]
+                }))
+                .unwrap(),
+            ],
+            active_text: String::new(),
+            active_tool_name: None,
+            active_tool_output: None,
+            assistant_rounds: 1,
+            tool_call_count: 1,
+            input_tokens: 40,
+            output_tokens: 10,
+            total_tokens: 50,
+            llm_calls: 1,
+        };
+        let mut runs = BTreeMap::new();
+        runs.insert(key.clone(), run);
+        let order = vec![key.clone()];
+        push_live_subagent_lines(&mut live_lines, &runs[&key], &runs, &order, "", 1);
+        let rendered: String = live_lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("Tool submit_verdict [tc-final] (final)"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("approved"), "{rendered}");
+    }
+
+    #[test]
+    fn subagent_ui_covers_navigation_mouse_streaming_errors_drafts_and_truncation() {
+        // 1. Formatting & truncation helpers across edge cases.
+        assert_eq!(format_duration_ms(65_000), "1m05s");
+        assert_eq!(truncate_inline("abcdefghij", 5), "abcd…");
+        assert_eq!(subagent_state_label("failed"), "Failed");
+        assert_eq!(subagent_state_label("cancelled"), "Cancelled");
+        assert_eq!(subagent_state_label("interrupted"), "Interrupted");
+        assert_eq!(subagent_state_label("other"), "Unknown");
+        let mut trunc_lines = Vec::new();
+        push_indented_text(
+            &mut trunc_lines,
+            "",
+            "line1\nline2\nline3\nline4\nline5",
+            Style::default(),
+        );
+        assert!(
+            trunc_lines
+                .iter()
+                .any(|l| l.to_string().contains("Enter/o for full transcript"))
+        );
+
+        // 2. Live sub-agent with >3 messages, leaf tool with result bytes, active text/tool/output,
+        //    error, nested child with duration, and full Mode::SubAgent keyboard + mouse interaction.
+        let root = tempfile::tempdir().unwrap();
+        let launch = super::super::tests::launch(root.path());
+        let mut view = ChatView::new(launch.runner.description()).unwrap();
+        view.show_execution = false;
+        let controller = ChatController::open(launch).unwrap();
+        let session = controller
+            ._database
+            .create_session("default", None, Some("Live edge cases".into()))
+            .unwrap();
+        let live_started = controller
+            ._database
+            .begin_turn(
+                &session.id,
+                "go",
+                mf_chat::ModelIdentity {
+                    profile: "default".into(),
+                    model: Some("chat-model".into()),
+                },
+                None,
+            )
+            .unwrap();
+        view.switch(Some(session.clone()));
+        view.latest_invocation = Some(live_started.invocation.clone());
+        view.running = true;
+
+        let mut cap = capture(&controller._database, &live_started.invocation);
+        cap.apply(mf_chat::PreviewEvent {
+            invocation: live_started.invocation.clone(),
+            delta: mf_chat::PreviewDelta::ToolCall {
+                delta: mf_chat::ToolCallDelta {
+                    model_call_id: "root-m1".into(),
+                    index: 0,
+                    arguments: "{}".into(),
+                    id: Some("call-worker".into()),
+                    name: Some("worker".into()),
+                },
+            },
+        })
+        .unwrap();
+        let parent_frame = mf_chat::AgentCallFrame {
+            model_call_id: "root-m1".into(),
+            tool_call_id: "call-worker".into(),
+            name: "worker".into(),
+        };
+        let child_frame = mf_chat::AgentCallFrame {
+            model_call_id: "worker-m1".into(),
+            tool_call_id: "call-sub".into(),
+            name: "helper".into(),
+        };
+        let parent_key =
+            mf_chat::subagent::call_path_key(std::slice::from_ref(&parent_frame)).unwrap();
+        let child_key =
+            mf_chat::subagent::call_path_key(&[parent_frame.clone(), child_frame.clone()]).unwrap();
+        let mut subagents = BTreeMap::new();
+        subagents.insert(
+            parent_key.clone(),
+            preview::LiveSubAgentRun {
+                call_path: vec![parent_frame.clone()],
+                call_path_key: parent_key.clone(),
+                parent_call_path_key: None,
+                parent_tool_call_id: "call-worker".into(),
+                agent_name: "worker".into(),
+                model: Some("model-a".into()),
+                state: "running".into(),
+                started_at: Some(1_000),
+                finished_at: None,
+                duration_ms: Some(1_250),
+                error: Some("partial warning".into()),
+                messages: vec![
+                    mf_chat::ChatMessage::User {
+                        content: "sub-task input".into(),
+                        metadata: None,
+                    },
+                    mf_chat::ChatMessage::Assistant {
+                        content: "round 1".into(),
+                        tool_calls: None,
+                        metadata: None,
+                    },
+                    mf_chat::ChatMessage::Assistant {
+                        content: "round 2".into(),
+                        tool_calls: None,
+                        metadata: None,
+                    },
+                    serde_json::from_value(serde_json::json!({
+                        "role": "assistant",
+                        "content": "round 3 calling leaf and child",
+                        "tool_calls": [
+                            {"id": "tc-leaf", "name": "calc", "arguments": {"x": 1}},
+                            {"id": "call-sub", "name": "helper", "arguments": {"y": 2}}
+                        ]
+                    }))
+                    .unwrap(),
+                    mf_chat::ChatMessage::ToolResult {
+                        tool_call_id: "tc-leaf".into(),
+                        content: "42".into(),
+                        metadata: None,
+                    },
+                    mf_chat::ChatMessage::Assistant {
+                        content: "round 4 summary".into(),
+                        tool_calls: None,
+                        metadata: None,
+                    },
+                ],
+                active_text: "streaming live text...".into(),
+                active_tool_name: Some("bash".into()),
+                active_tool_output: Some("running command".into()),
+                assistant_rounds: 4,
+                tool_call_count: 2,
+                input_tokens: 200,
+                output_tokens: 50,
+                total_tokens: 250,
+                llm_calls: 4,
+            },
+        );
+        subagents.insert(
+            child_key.clone(),
+            preview::LiveSubAgentRun {
+                call_path: vec![parent_frame, child_frame],
+                call_path_key: child_key.clone(),
+                parent_call_path_key: Some(parent_key.clone()),
+                parent_tool_call_id: "call-sub".into(),
+                agent_name: "helper".into(),
+                model: Some("model-b".into()),
+                state: "succeeded".into(),
+                started_at: Some(1_100),
+                finished_at: Some(1_500),
+                duration_ms: Some(400),
+                error: None,
+                messages: vec![mf_chat::ChatMessage::Assistant {
+                    content: "helper done".into(),
+                    tool_calls: None,
+                    metadata: None,
+                }],
+                active_text: String::new(),
+                active_tool_name: None,
+                active_tool_output: None,
+                assistant_rounds: 1,
+                tool_call_count: 0,
+                input_tokens: 30,
+                output_tokens: 10,
+                total_tokens: 40,
+                llm_calls: 1,
+            },
+        );
+        let order = vec![parent_key.clone(), child_key.clone()];
+        let mut live_lines = Vec::new();
+        push_live_subagent_lines(
+            &mut live_lines,
+            &subagents[&parent_key],
+            &subagents,
+            &order,
+            "",
+            1,
+        );
+        let live_text: String = live_lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(live_text.contains("1 earlier message"), "{live_text}");
+        assert!(
+            live_text.contains("Tool calc [tc-leaf]")
+                && !live_text.contains("Tool calc [tc-leaf] (2 bytes)"),
+            "{live_text}"
+        );
+        assert!(
+            live_text.contains("[Succeeded 400ms] helper"),
+            "{live_text}"
+        );
+        assert!(live_text.contains("Assistant (streaming)"), "{live_text}");
+        assert!(live_text.contains("Active tool: bash"), "{live_text}");
+        assert!(live_text.contains("Error: partial warning"), "{live_text}");
+
+        // Collapsed live line for active tool + output vs active text only.
+        let collapsed = ToolSubAgent::Live {
+            run: &subagents[&parent_key],
+            all_runs: &subagents,
+            order: &order,
+        }
+        .collapsed_live_line()
+        .unwrap()
+        .to_string();
+        assert!(
+            collapsed.contains("active: bash — running command"),
+            "{collapsed}"
+        );
+
+        // Attach to view and exercise Browse 'o' -> Mode::SubAgent keys & mouse!
+        cap.frame.subagents = subagents;
+        cap.frame.subagent_order = order;
+        view.replace_preview(cap.frame.clone());
+        let root_key = tool_key(&live_started.invocation.turn_id, "call-worker");
+        view.expanded_tools.remove(&root_key);
+        let main_screen = render(&view, 120, 24);
+        assert!(main_screen.contains("active: bash"), "{main_screen}");
+
+        // Open Mode::SubAgent via 'o' in Browse mode.
+        view.mode = Mode::Browse;
+        view.focused_tool = Some(root_key);
+        view.key(
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.mode, Mode::SubAgent);
+        let drill = render(&view, 120, 32);
+        assert!(drill.contains("250 tok"), "{drill}");
+        assert!(drill.contains("Assistant (streaming)"), "{drill}");
+        assert!(drill.contains("Active tool: bash"), "{drill}");
+        assert!(drill.contains("Error: partial warning"), "{drill}");
+
+        // Keyboard navigation & toggling in Mode::SubAgent.
+        for key in [
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+        ] {
+            view.key(key, &controller);
+        }
+        let _ = render(&view, 120, 32);
+
+        // Mouse interactions in Mode::SubAgent (outside viewport, scroll up/down, left click on tool).
+        let viewport = view.subagent_transcript.get_mut().viewport;
+        view.mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+            &controller,
+        );
+        view.mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: viewport.x + 1,
+                row: viewport.y + 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            &controller,
+        );
+        view.mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: viewport.x + 1,
+                row: viewport.y + 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            &controller,
+        );
+        // Click every visible row in viewport so the tool-row toggle path is exercised.
+        for row in viewport.y..viewport.y.saturating_add(viewport.height) {
+            view.mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: viewport.x + 2,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &controller,
+            );
+        }
+
+        // Pop back to Browse.
+        view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
+        assert_eq!(view.mode, Mode::Browse);
+
+        // 3. Persisted sub-agent with unfinished drafts, user message, >3 assistant messages,
+        //    leaf tool result bytes, error, loading state, and cache error state.
+        controller
+            ._database
+            .complete_turn(
+                live_started.invocation,
+                mf_chat::ConversationResult::assistant("done"),
+            )
+            .unwrap();
+        let started = controller
+            ._database
+            .begin_turn(
+                &session.id,
+                "persisted edge cases",
+                mf_chat::ModelIdentity {
+                    model: Some("chat".into()),
+                    profile: "default".into(),
+                },
+                None,
+            )
+            .unwrap();
+        let pf = mf_chat::AgentCallFrame {
+            model_call_id: "pm1".into(),
+            tool_call_id: "pt1".into(),
+            name: "persisted_worker".into(),
+        };
+        for env in [
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![pf.clone()],
+                event: mf_chat::SubAgentEvent::RunStarted {
+                    data: mf_chat::SubAgentRunStarted {
+                        agent_name: "persisted_worker".into(),
+                        model: Some("pmodel".into()),
+                        started_at: Some(1_000),
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![pf.clone()],
+                event: mf_chat::SubAgentEvent::Message {
+                    data: mf_chat::SubAgentMessageCommitted {
+                        message: mf_chat::ChatMessage::User {
+                            content: "sub prompt".into(),
+                            metadata: None,
+                        },
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![pf.clone()],
+                event: mf_chat::SubAgentEvent::Message {
+                    data: mf_chat::SubAgentMessageCommitted {
+                        message: mf_chat::ChatMessage::Assistant {
+                            content: "m1".into(),
+                            tool_calls: None,
+                            metadata: None,
+                        },
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![pf.clone()],
+                event: mf_chat::SubAgentEvent::Message {
+                    data: mf_chat::SubAgentMessageCommitted {
+                        message: mf_chat::ChatMessage::Assistant {
+                            content: "m2".into(),
+                            tool_calls: None,
+                            metadata: None,
+                        },
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![pf.clone()],
+                event: mf_chat::SubAgentEvent::Message {
+                    data: mf_chat::SubAgentMessageCommitted {
+                        message: mf_chat::ChatMessage::Assistant {
+                            content: "m3".into(),
+                            tool_calls: None,
+                            metadata: None,
+                        },
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![pf.clone()],
+                event: mf_chat::SubAgentEvent::Message {
+                    data: mf_chat::SubAgentMessageCommitted {
+                        message: serde_json::from_value(serde_json::json!({
+                            "role": "assistant",
+                            "content": "m4 calling tool",
+                            "tool_calls": [{"id": "leaf-1", "name": "calc", "arguments": {"a": 1}}]
+                        }))
+                        .unwrap(),
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![pf.clone()],
+                event: mf_chat::SubAgentEvent::Message {
+                    data: mf_chat::SubAgentMessageCommitted {
+                        message: mf_chat::ChatMessage::ToolResult {
+                            tool_call_id: "leaf-1".into(),
+                            content: "99".into(),
+                            metadata: None,
+                        },
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![pf.clone()],
+                event: mf_chat::SubAgentEvent::Text {
+                    delta: mf_chat::TextDelta {
+                        model_call_id: "pm-draft".into(),
+                        text: "unfinished text".into(),
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![pf.clone()],
+                event: mf_chat::SubAgentEvent::ToolCall {
+                    delta: mf_chat::ToolCallDelta {
+                        model_call_id: "pm-draft".into(),
+                        index: 0,
+                        arguments: "{\"k\":1}".into(),
+                        id: Some("draft-tc".into()),
+                        name: Some("bash".into()),
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![pf.clone()],
+                event: mf_chat::SubAgentEvent::ToolOutput {
+                    delta: mf_chat::ToolOutputUpdate {
+                        context: mf_chat::ToolOutputContext {
+                            model_call_id: "pm-draft".into(),
+                            tool_call_id: "draft-tc".into(),
+                            name: "bash".into(),
+                        },
+                        value: "partial stdout".into(),
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![pf],
+                event: mf_chat::SubAgentEvent::RunFinished {
+                    data: mf_chat::SubAgentRunFinished {
+                        status: "failed".into(),
+                        error: Some("subagent failed".into()),
+                        finished_at: Some(2_000),
+                        duration_ms: Some(1_000),
+                    },
+                },
+            },
+        ] {
+            controller
+                ._database
+                .record_subagent_event(&started.invocation, &env)
+                .unwrap();
+        }
+        let runs = controller
+            ._database
+            .agent_run_tree(&started.invocation.turn_id)
+            .unwrap();
+        assert!(format_turn_subagent_footer(&runs, 40).is_some());
+
+        // Render persisted subagent in loading state first.
+        view.mode = Mode::SubAgent;
+        view.subagent_stack = vec![SubAgentFocus::Persisted {
+            run_id: runs[0].id.clone(),
+            turn_id: started.invocation.turn_id.clone(),
+            label: "persisted_worker".into(),
+        }];
+        let loading_screen = render(&view, 120, 24);
+        assert!(
+            loading_screen.contains("Loading sub-agent transcript..."),
+            "{loading_screen}"
+        );
+
+        // Load persisted page into SubAgentCache and render both inline and drill-down views.
+        view.subagent_cache
+            .request(&controller._database, &runs[0].id)
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while view.subagent_cache.get(&runs[0].id).is_none() {
+            let _ = view.subagent_cache.poll().unwrap();
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let mut persisted_lines = Vec::new();
+        push_persisted_subagent_lines(
+            &mut persisted_lines,
+            &runs[0],
+            &runs,
+            &view.subagent_cache,
+            "",
+            1,
+        );
+        let ptext: String = persisted_lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(ptext.contains("1 earlier message"), "{ptext}");
+        assert!(
+            ptext.contains("Tool calc [leaf-1]") && !ptext.contains("Tool calc [leaf-1] (2 bytes)"),
+            "{ptext}"
+        );
+        assert!(ptext.contains("unfinished text"), "{ptext}");
+        assert!(ptext.contains("Tool bash:"), "{ptext}");
+        assert!(ptext.contains("Output bash:"), "{ptext}");
+        assert!(ptext.contains("Error: subagent failed"), "{ptext}");
+
+        let saved_drill = render(&view, 120, 32);
+        assert!(saved_drill.contains("unfinished text"), "{saved_drill}");
+        assert!(
+            saved_drill.contains("Error: subagent failed"),
+            "{saved_drill}"
+        );
+
+        // Render missing-run cache error state in both inline & drill-down views.
+        let mut missing_summary = runs[0].clone();
+        missing_summary.id = "missing-run".into();
+        view.subagent_cache
+            .request(&controller._database, "missing-run")
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while view.subagent_cache.error("missing-run").is_none() {
+            let _ = view.subagent_cache.poll();
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let mut err_lines = Vec::new();
+        push_persisted_subagent_lines(
+            &mut err_lines,
+            &missing_summary,
+            &[],
+            &view.subagent_cache,
+            "",
+            1,
+        );
+        assert!(
+            err_lines
+                .iter()
+                .any(|l| l.to_string().contains("Could not load transcript"))
+        );
+        view.subagent_stack = vec![SubAgentFocus::Persisted {
+            run_id: "missing-run".into(),
+            turn_id: started.invocation.turn_id,
+            label: "missing".into(),
+        }];
+        let err_drill = render(&view, 120, 24);
+        assert!(
+            err_drill.contains("Could not load sub-agent transcript"),
+            "{err_drill}"
+        );
         controller.close().unwrap();
     }
 }

@@ -313,6 +313,18 @@ impl ToolExecutionMetrics {
         }
         let key = (run, scope.to_vec());
         let mut state = self.0.lock().expect("tool metrics were not poisoned");
+        // Ignore tool calls executing inside a nested sub-agent call scope so inner
+        // sub-agent tools do not leak into the parent turn's top-level observed list
+        // or exhaust the parent turn's binding budget.
+        let is_nested = state.bindings.values().any(|parent| {
+            parent.scope.0 == key.0
+                && !parent.scope.1.is_empty()
+                && key.1.len() > parent.scope.1.len()
+                && key.1.starts_with(&parent.scope.1)
+        });
+        if is_nested {
+            return;
+        }
         let Some(scope) = state.scope(key.clone()) else {
             return;
         };
@@ -387,6 +399,14 @@ impl ToolExecutionMetrics {
             return;
         };
         let mut state = self.0.lock().expect("tool metrics were not poisoned");
+        if state.bindings.values().any(|binding| {
+            binding.scope.0 == run
+                && !binding.scope.1.is_empty()
+                && parent.len() > binding.scope.1.len()
+                && parent.starts_with(&binding.scope.1)
+        }) {
+            return;
+        }
         let Some(scope) = state.scope((run, parent.to_vec())) else {
             return;
         };
@@ -427,6 +447,16 @@ impl ToolExecutionMetrics {
         });
         path.extend(relative.iter().cloned());
         let mut state = self.0.lock().expect("tool metrics were not poisoned");
+        // Only the bound tool scope and its direct runtime child contribute to parent
+        // tool metrics; deeper sub-agent nodes must not exhaust the parent node budget.
+        if state.bindings.values().any(|binding| {
+            binding.scope.0 == run
+                && !binding.scope.1.is_empty()
+                && path.len() > binding.scope.1.len() + 1
+                && path.starts_with(&binding.scope.1)
+        }) {
+            return;
+        }
         let full = state.node_count == MAX_NODES;
         let Some(scope) = state.scope((run, path)) else {
             return;

@@ -236,6 +236,8 @@ fn list(input: ListSessionsInputs) -> Result<SessionPageOutputs, ChatError> {
     validate_page(input.limit)?;
     let mut connection = storage::connect(Path::new(&input.database_path))?;
     let mut query = sessions::table
+        .select(Session::as_select())
+        .filter(sessions::parent_session_id.is_null())
         .filter(sessions::archived.eq(input.archived))
         .into_boxed();
     if let Some(id) = &input.after_id {
@@ -248,11 +250,10 @@ fn list(input: ListSessionsInputs) -> Result<SessionPageOutputs, ChatError> {
                     .and(sessions::id.gt(cursor.id))),
         );
     }
-    let mut rows = query
+    let mut rows: Vec<Session> = query
         .order((sessions::created_at.asc(), sessions::id.asc()))
         .limit((input.limit + 1) as i64)
-        .select(Session::as_select())
-        .load::<Session>(&mut connection)
+        .load(&mut connection)
         .context(DatabaseSnafu {
             operation: "list chat sessions",
         })?;

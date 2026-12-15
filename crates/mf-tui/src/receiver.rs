@@ -85,6 +85,7 @@ struct Context {
     logs: Mutex<LogStore>,
     calls: Mutex<mf_chat::CallEventCollector>,
     parent_events: Option<mf_telemetry::events::EventCollector>,
+    subagents: Option<Arc<mf_chat::SubAgentObserver>>,
     tools: mf_chat::ToolExecutionMetrics,
     workflow_id: WorkflowId,
     run: RunId,
@@ -112,6 +113,7 @@ fn session_context(
         logs: Mutex::new(LogStore::default()),
         calls: Mutex::new(mf_chat::CallEventCollector::default()),
         parent_events: mf_telemetry::events::EventCollector::current(),
+        subagents: mf_chat::SubAgentObserver::current(),
         tools: mf_chat::ToolExecutionMetrics::default(),
         workflow_id,
         run: run_id,
@@ -649,6 +651,9 @@ fn receive_snapshot(record: LogRecord, context: &Context) -> Result<(), IngestEr
             context
                 .tools
                 .observe_snapshot(context.run, scope, &node.inputs);
+            if let Some(subagents) = &context.subagents {
+                subagents.observe_snapshot(scope, node);
+            }
         })?;
     Ok(())
 }

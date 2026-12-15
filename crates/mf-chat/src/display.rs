@@ -1,6 +1,6 @@
 //! Reloadable display indexes; drafts are separate from audit and model-context messages.
 
-mod drafts;
+pub(crate) mod drafts;
 pub(crate) use drafts::settle as settle_drafts;
 pub use drafts::{DraftWriter, PreviewCoverage, PreviewSegment, ToolCallPreview};
 
@@ -155,6 +155,8 @@ pub struct Record {
     pub usages: Option<Vec<CallUsage>>,
     /// Turn-level fact, attached to the first visible record of that turn on the page.
     pub compaction: Option<CompactionStatus>,
+    /// Turn-level sub-agent run summaries, attached to the first visible record of that turn.
+    pub subagents: Vec<crate::AgentRunSummary>,
 }
 
 impl Record {
@@ -180,6 +182,7 @@ pub struct TurnSlice<'a> {
     pub usages: Option<&'a [CallUsage]>,
     pub compaction: Option<CompactionStatus>,
     pub unfinished: &'a [Arc<PreviewSegment>],
+    pub subagents: &'a [crate::AgentRunSummary],
 }
 
 impl Page {
@@ -198,6 +201,11 @@ impl Page {
                     .find_map(|record| record.usages.as_deref()),
                 compaction: records.iter().rev().find_map(|record| record.compaction),
                 unfinished: &last.unfinished,
+                subagents: records
+                    .iter()
+                    .rev()
+                    .find(|record| !record.subagents.is_empty())
+                    .map_or(&[], |record| record.subagents.as_slice()),
             }
         })
     }
@@ -215,7 +223,7 @@ impl std::fmt::Debug for Reader {
 }
 
 impl Reader {
-    fn open(path: &Path) -> Result<Self, ChatError> {
+    pub(crate) fn open(path: &Path) -> Result<Self, ChatError> {
         let mut conn = storage::connect(path)?;
         conn.batch_execute("PRAGMA query_only = ON; PRAGMA cache_size = -512;")
             .context(DatabaseSnafu {
@@ -373,6 +381,7 @@ impl Header {
             unfinished: Vec::new(),
             usages: None,
             compaction: None,
+            subagents: Vec::new(),
             turn_id: self.turn_id,
             turn_state: self.state,
             ends_turn: self.ends_turn,
@@ -487,10 +496,12 @@ impl ChatDatabase {
                 .map(|records| records[0].turn_id.as_str())
                 .collect();
             let mut checkpoints = page_checkpoints(conn, id, &turn_ids)?;
+            let mut subagents = crate::subagent::load_turn_runs(conn, &turn_ids)?;
             let mut usages = session::page_usages(conn, id, turn_ids)?;
             for records in messages.chunk_by_mut(Record::same_turn) {
                 let first = &mut records[0];
                 first.usages = usages.remove(&first.turn_id);
+                first.subagents = subagents.remove(&first.turn_id).unwrap_or_default();
                 let checkpoint = checkpoints.remove(&first.turn_id);
                 first.compaction = CompactionStatus::from_facts(
                     first.usages.as_deref().unwrap_or_default(),

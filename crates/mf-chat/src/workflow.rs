@@ -835,6 +835,8 @@ struct InvocationCall {
     steering: Option<Arc<crate::steering::DeliveryLog>>,
     callbacks: mf_runtime::callback::HostCallbacks,
     previews: bool,
+    subagent_recorder: Arc<Mutex<crate::subagent::SubAgentRecorder>>,
+    subagent_observer: Arc<crate::SubAgentObserver>,
 }
 
 impl InvocationCall {
@@ -867,7 +869,16 @@ impl InvocationCall {
             &started.request,
             self.policy.compaction_parameters.as_ref(),
         )?;
-        let mut consume = |delta| emit_preview(&started.invocation, delta, sink);
+        let mut consume = |delta: crate::PreviewDelta| {
+            if let crate::PreviewDelta::SubAgent { delta: envelope } = &delta {
+                self.subagent_recorder
+                    .lock()
+                    .expect("sub-agent recorder was not poisoned")
+                    .record(envelope)?;
+            }
+            emit_preview(&started.invocation, delta, sink)
+        };
+        let _subagent_guard = crate::SubAgentObserver::enter(self.subagent_observer.clone());
         let response =
             self.capture
                 .steering
@@ -919,6 +930,14 @@ impl InvocationCall {
                         }
                     },
                 );
+        let finish_status = if response.is_ok() {
+            "succeeded"
+        } else if context.cancellation().failure().is_some() {
+            "cancelled"
+        } else {
+            "failed"
+        };
+        self.subagent_observer.finish_open_runs(finish_status, None);
         if let Err(error) = &response
             && let Some((_, Some(reply))) = backend_failure(error)
         {
@@ -1344,10 +1363,41 @@ pub fn run_observed_conversation(
         steering.is_none() || backend.supports_steering(),
         crate::error::SteeringClosedSnafu
     );
+    let seal_drafts = preview.as_mut().and_then(PreviewConsumer::take_draft_seal);
+    let preview = preview.map(Arc::new);
+    let subagent_recorder = Arc::new(Mutex::new(crate::subagent::SubAgentRecorder::new(
+        &request.database_path,
+        invocation.clone(),
+    )));
+    let subagent_observer = {
+        let recorder = subagent_recorder.clone();
+        let preview = preview.clone();
+        let invocation = invocation.clone();
+        let cancellation = cancellation.clone();
+        Arc::new(crate::SubAgentObserver::new(move |envelope| {
+            let _ = recorder
+                .lock()
+                .expect("sub-agent recorder was not poisoned")
+                .record(&envelope);
+            if let Some(consumer) = &preview {
+                let _ = consumer.notify(
+                    crate::PreviewEvent {
+                        invocation: invocation.clone(),
+                        delta: crate::PreviewDelta::from(envelope),
+                    },
+                    &cancellation,
+                );
+            }
+        }))
+    };
     let calls = Arc::new(crate::call_events::TurnCallObservations::new(compaction));
     let collected = Arc::downgrade(&calls);
+    let subagent_events = Arc::downgrade(&subagent_observer);
     let _events = mf_telemetry::events::collect(move |event| {
-        if let Some(calls) = collected.upgrade() {
+        let is_subagent = subagent_events
+            .upgrade()
+            .is_some_and(|subagents| subagents.observe_call_event(event));
+        if !is_subagent && let Some(calls) = collected.upgrade() {
             calls.observe(event);
         }
     });
@@ -1355,10 +1405,21 @@ pub fn run_observed_conversation(
         let tools = tools.clone();
         mf_telemetry::observation::collect(move |record| tools.observe(record, false))
     });
-    let snapshots = tools.map(|tools| {
+    let registered = backend.registered_workflow();
+    let embedded = registered
+        .is_none()
+        .then(|| backend.embedded_workflow())
+        .flatten();
+    let snapshots = (embedded.is_some() || tools.is_some()).then(|| {
+        let subagent_snapshots = Arc::downgrade(&subagent_observer);
         mf_runtime::SnapshotRecorder::new(move |event| {
-            if let Some(run) = mf_telemetry::observation::current_run_id() {
+            if let Some(tools) = &tools
+                && let Some(run) = mf_telemetry::observation::current_run_id()
+            {
                 tools.observe_snapshot(run, &event.scope, &event.snapshot.inputs);
+            }
+            if let Some(subagents) = subagent_snapshots.upgrade() {
+                subagents.observe_snapshot(&event.scope, &event.snapshot);
             }
         })
     });
@@ -1372,11 +1433,6 @@ pub fn run_observed_conversation(
         .iter()
         .map(|log| (crate::steering::CALLBACK_NAME.into(), log.callback()))
         .collect();
-    let registered = backend.registered_workflow();
-    let embedded = registered
-        .is_none()
-        .then(|| backend.embedded_workflow())
-        .flatten();
     let plan = conversation_plan(&registry, embedded.map(|(plan, _)| plan))?;
     let target = if let Some((manifest, parameters)) = registered {
         InvocationTarget::Runner {
@@ -1462,11 +1518,12 @@ pub fn run_observed_conversation(
             steering,
             callbacks,
             previews: preview.is_some(),
+            subagent_recorder,
+            subagent_observer,
         }
         .prepare(),
     )?;
     let finish = capture.clone();
-    let seal_drafts = preview.as_mut().and_then(PreviewConsumer::take_draft_seal);
     bind_call(
         &mut registry,
         &plan,

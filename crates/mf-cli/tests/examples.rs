@@ -132,7 +132,17 @@ fn deepseek_messages() -> Value {
     ])
 }
 
-fn examples() -> [(&'static str, Option<&'static str>, Value); 27] {
+fn subagent_messages() -> Value {
+    json!([
+        {"role":"assistant","content":"","tool_calls":[
+            {"id":"call_research","name":"researcher","arguments":{"task":"Compute 6 * 7"}}
+        ]},
+        {"role":"tool","tool_call_id":"call_research","content":json!({"content":"Verified 42","status":"succeeded"}).to_string()},
+        assistant("Verified 42")
+    ])
+}
+
+fn examples() -> [(&'static str, Option<&'static str>, Value); 28] {
     [
         (
             "deepseek-fetch.json",
@@ -186,6 +196,11 @@ fn examples() -> [(&'static str, Option<&'static str>, Value); 27] {
                 deepseek_messages(),
                 json!([agent_usage(0), agent_usage(1), agent_usage(2)]),
             ),
+        ),
+        (
+            "chat-subagent-flow.json",
+            None,
+            append_result(subagent_messages(), json!([agent_usage(0), agent_usage(1)])),
         ),
         (
             "chat-flow.json",
@@ -281,7 +296,7 @@ fn every_example_has_an_expected_result() {
 }
 
 #[cfg(unix)]
-fn assert_agent_layouts(executable: &Path, routes: &[&str]) {
+fn assert_agent_layouts(executable: &Path, routes: &[&str], nested_subagents: bool) {
     use mf_telemetry::event::ScopePathEntry;
     use mf_tui::graph::{BodyDisplay, ConnectionView, GraphLayout};
     use std::collections::{BTreeMap, BTreeSet};
@@ -367,7 +382,11 @@ fn assert_agent_layouts(executable: &Path, routes: &[&str]) {
         }
         count += body.nodes.len();
     }
-    assert_eq!(summary.nodes().len(), count);
+    if nested_subagents {
+        assert!(summary.nodes().len() > count);
+    } else {
+        assert_eq!(summary.nodes().len(), count);
+    }
     mf_tui::run::ObservationView::new(&description).unwrap();
 }
 
@@ -399,6 +418,47 @@ fn documented_examples_compile_and_produce_expected_outputs() {
                     llm_support::Reply::stream_text(
                         "DeepSeek findings: https://example.com/release",
                     ),
+                ]
+            } else if name == "chat-subagent-flow.json" {
+                let json_call = |id: &str, tool: &str, args: &str| {
+                    llm_support::Reply::json(json!({
+                        "id": format!("resp-{id}"),
+                        "object": "chat.completion",
+                        "created": 0,
+                        "model": "example-model",
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": id,
+                                    "type": "function",
+                                    "function": {"name": tool, "arguments": args}
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}
+                    }))
+                };
+                vec![
+                    streamed_tool_calls(json!([{
+                        "id": "call_research",
+                        "type": "function",
+                        "function": {"name": "researcher", "arguments": "{\"task\":\"Compute 6 * 7\"}"}
+                    }])),
+                    json_call(
+                        "call_calc",
+                        "calculator",
+                        "{\"operation\":\"multiply\",\"left\":6.0,\"right\":7.0}",
+                    ),
+                    json_call("call_review", "reviewer", "{\"draft\":\"6 * 7 = 42\"}"),
+                    json_call("call_fact", "fact_checker", "{\"claim\":\"6 * 7 = 42\"}"),
+                    llm_support::Reply::text("Confirmed"),
+                    llm_support::Reply::text("Approved"),
+                    llm_support::Reply::text("Verified 42"),
+                    llm_support::Reply::stream_text("Verified 42"),
                 ]
             } else if name == "chat-context-flow.json" {
                 vec![
@@ -489,6 +549,7 @@ fn documented_examples_compile_and_produce_expected_outputs() {
             "chat-calculator-flow.json"
                 | "chat-context-flow.json"
                 | "chat-deepseek-flow.json"
+                | "chat-subagent-flow.json"
                 | CODING_AGENT
         ) {
             fs::remove_dir_all(&build).unwrap();
@@ -547,11 +608,13 @@ fn documented_examples_compile_and_produce_expected_outputs() {
                 );
                 mf_tui::run::ObservationView::new(&description).unwrap();
             } else if name == "chat-deepseek-flow.json" {
-                assert_agent_layouts(&executable, &["search", "fetch"]);
+                assert_agent_layouts(&executable, &["search", "fetch"], false);
+            } else if name == "chat-subagent-flow.json" {
+                assert_agent_layouts(&executable, &["researcher"], true);
             } else if name == CODING_AGENT {
-                assert_agent_layouts(&executable, &["bash", "edit", "read", "write"]);
+                assert_agent_layouts(&executable, &["bash", "edit", "read", "write"], false);
             } else {
-                assert_agent_layouts(&executable, &["calculator"]);
+                assert_agent_layouts(&executable, &["calculator"], false);
             }
         }
         let mut command = Command::new(&executable);
@@ -657,6 +720,7 @@ fn documented_examples_compile_and_produce_expected_outputs() {
                 | "chat-calculator-flow.json"
                 | "chat-context-flow.json"
                 | "chat-deepseek-flow.json"
+                | "chat-subagent-flow.json"
                 | CODING_AGENT
         ) {
             let records: Vec<Value> = serde_json::Deserializer::from_slice(&output.stdout)
@@ -674,6 +738,8 @@ fn documented_examples_compile_and_produce_expected_outputs() {
                     "replyreply"
                 } else if name == "chat-deepseek-flow.json" {
                     "DeepSeek findings: https://example.com/release"
+                } else if name == "chat-subagent-flow.json" {
+                    "Verified 42"
                 } else if matches!(name, "chat-calculator-flow.json" | "chat-context-flow.json") {
                     CALCULATOR_ANSWER
                 } else {

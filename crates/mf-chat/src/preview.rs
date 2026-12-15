@@ -1,4 +1,4 @@
-use crate::{ChatError, Invocation, TextDelta, ToolCallDelta, error::*};
+use crate::{ChatError, Invocation, SubAgentEventEnvelope, TextDelta, ToolCallDelta, error::*};
 use mf_runtime::{NodeEnum, NodeValue, StreamCancellation, StreamDelivery};
 use snafu::ensure;
 use std::sync::mpsc;
@@ -24,6 +24,7 @@ pub enum PreviewDelta {
     Text { delta: TextDelta },
     ToolCall { delta: ToolCallDelta },
     ToolOutput { delta: ToolOutputUpdate },
+    SubAgent { delta: SubAgentEventEnvelope },
 }
 
 impl From<TextDelta> for PreviewDelta {
@@ -35,6 +36,12 @@ impl From<TextDelta> for PreviewDelta {
 impl From<ToolCallDelta> for PreviewDelta {
     fn from(delta: ToolCallDelta) -> Self {
         Self::ToolCall { delta }
+    }
+}
+
+impl From<SubAgentEventEnvelope> for PreviewDelta {
+    fn from(delta: SubAgentEventEnvelope) -> Self {
+        Self::SubAgent { delta }
     }
 }
 
@@ -85,68 +92,93 @@ impl PreviewFragment<'_> {
     }
 }
 
+pub(crate) const MAX_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
+
+pub(crate) fn validate_text_delta(delta: &TextDelta, field: &'static str) -> Result<(), ChatError> {
+    ensure!(
+        !delta.text.is_empty() && !delta.model_call_id.trim().is_empty(),
+        InvalidSnafu {
+            field,
+            reason: "requires nonempty text and a model call identity"
+        }
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_tool_call_delta(
+    delta: &ToolCallDelta,
+    field: &'static str,
+) -> Result<(), ChatError> {
+    ensure!(
+        !delta.model_call_id.trim().is_empty()
+            && (!delta.arguments.is_empty()
+                || [&delta.id, &delta.name]
+                    .into_iter()
+                    .flatten()
+                    .any(|hint| !hint.trim().is_empty())),
+        InvalidSnafu {
+            field,
+            reason: "requires a model call identity and an argument fragment or wire hint"
+        }
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_tool_output_update(
+    delta: &ToolOutputUpdate,
+    field: &'static str,
+) -> Result<(), ChatError> {
+    ensure!(
+        [
+            &delta.context.model_call_id,
+            &delta.context.tool_call_id,
+            &delta.context.name
+        ]
+        .into_iter()
+        .all(|s| !s.trim().is_empty())
+            && (1..=MAX_TOOL_OUTPUT_BYTES).contains(&delta.value.len()),
+        InvalidSnafu {
+            field,
+            reason: "requires model and tool identities and a nonempty snapshot up to 16 KiB"
+        }
+    );
+    Ok(())
+}
+
 impl PreviewDelta {
-    pub fn fragment(&self) -> PreviewFragment<'_> {
+    pub fn fragment(&self) -> Option<PreviewFragment<'_>> {
         match self {
-            Self::Text { delta } => PreviewFragment {
+            Self::Text { delta } => Some(PreviewFragment {
                 model_call_id: &delta.model_call_id,
                 part: PreviewPart::Text,
                 tool_id: None,
                 name: None,
                 body: &delta.text,
-            },
-            Self::ToolCall { delta } => PreviewFragment {
+            }),
+            Self::ToolCall { delta } => Some(PreviewFragment {
                 model_call_id: &delta.model_call_id,
                 part: PreviewPart::Arguments(delta.index),
                 tool_id: delta.id.as_deref(),
                 name: delta.name.as_deref(),
                 body: &delta.arguments,
-            },
-            Self::ToolOutput { delta } => PreviewFragment {
+            }),
+            Self::ToolOutput { delta } => Some(PreviewFragment {
                 model_call_id: &delta.context.model_call_id,
                 part: PreviewPart::Output(&delta.context.tool_call_id),
                 tool_id: Some(&delta.context.tool_call_id),
                 name: Some(&delta.context.name),
                 body: &delta.value,
-            },
+            }),
+            Self::SubAgent { .. } => None,
         }
     }
 
     pub fn validate(&self) -> Result<(), ChatError> {
         match self {
-            Self::ToolOutput { delta } => ensure!(
-                [
-                    &delta.context.model_call_id,
-                    &delta.context.tool_call_id,
-                    &delta.context.name
-                ]
-                .into_iter()
-                .all(|s| !s.trim().is_empty())
-                    && (1..=16 * 1024).contains(&delta.value.len()),
-                InvalidSnafu {
-                    field: "tool_output stream",
-                    reason: "requires model and tool identities and a nonempty snapshot up to 16 KiB"
-                }
-            ),
-            Self::Text { delta } => ensure!(
-                !delta.text.is_empty() && !delta.model_call_id.trim().is_empty(),
-                InvalidSnafu {
-                    field: "answer stream",
-                    reason: "requires nonempty text and a model call identity"
-                }
-            ),
-            Self::ToolCall { delta } => ensure!(
-                !delta.model_call_id.trim().is_empty()
-                    && (!delta.arguments.is_empty()
-                        || [&delta.id, &delta.name]
-                            .into_iter()
-                            .flatten()
-                            .any(|hint| !hint.trim().is_empty())),
-                InvalidSnafu {
-                    field: "tool_call_delta stream",
-                    reason: "requires a model call identity and an argument fragment or wire hint"
-                }
-            ),
+            Self::ToolOutput { delta } => validate_tool_output_update(delta, "tool_output stream")?,
+            Self::Text { delta } => validate_text_delta(delta, "answer stream")?,
+            Self::ToolCall { delta } => validate_tool_call_delta(delta, "tool_call_delta stream")?,
+            Self::SubAgent { delta } => delta.validate()?,
         }
         Ok(())
     }
@@ -219,6 +251,18 @@ impl PreviewConsumer {
         check_cancellation(cancellation)?;
         (self.consume)(event, cancellation)?;
         receipt.acknowledge()?;
+        check_cancellation(cancellation)
+    }
+
+    /// Delivers an out-of-band preview event (such as an observer-projected sub-agent update)
+    /// without a runtime stream delivery receipt.
+    pub fn notify(
+        &self,
+        event: PreviewEvent,
+        cancellation: &StreamCancellation,
+    ) -> Result<(), ChatError> {
+        check_cancellation(cancellation)?;
+        (self.consume)(event, cancellation)?;
         check_cancellation(cancellation)
     }
 
