@@ -536,6 +536,30 @@ impl ExecutionContext {
         Ok(self.initialize_workers()?.run_parallel(jobs))
     }
 
+    /// Runs up to `max_workers` cooperative pull-loop workers bounded by this execution's
+    /// shared worker pool without blocking on pool saturation.
+    pub fn run_parallel_cooperative<F>(
+        &mut self,
+        max_workers: usize,
+        build_worker: impl Fn(&Self) -> F,
+    ) -> Result<(), crate::WorkerPoolError>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let worker_count = max_workers.min(self.worker_limit.get());
+        if worker_count == 0 {
+            return Ok(());
+        }
+        let _workers = self.worker_scope();
+        if worker_count == 1 || self.worker_limit.get() == 1 {
+            build_worker(self)();
+            return Ok(());
+        }
+        self.initialize_workers()?
+            .run_cooperative(worker_count, || build_worker(self));
+        Ok(())
+    }
+
     pub fn replace_execution_position(&mut self, position: Option<usize>) -> Option<usize> {
         std::mem::replace(&mut self.current_position, position)
     }
@@ -749,6 +773,10 @@ impl ExecutionContext {
 
     pub fn snapshot_recorder(&self) -> Option<&crate::SnapshotRecorder> {
         self.snapshots.as_ref()
+    }
+
+    pub fn body_observation(&self) -> Option<&BodyObservation> {
+        self.body_observation.as_ref()
     }
 
     pub fn fork_body(&self, observation: Option<BodyObservation>) -> Self {
@@ -1280,8 +1308,26 @@ impl ExecutionContext {
         scope: ExecutionScope,
         run: impl FnOnce(&mut Self) -> Result<T, WorkflowRunError>,
     ) -> Result<(T, Outputs, bool), WorkflowRunError> {
+        self.run_loop_pass_with_nodes(scope, &[], run)
+    }
+
+    /// Executes one Loop pass inside its scope, retaining item-body observation ancestry when
+    /// running inside an iteration item.
+    pub fn run_loop_pass_with_nodes<T>(
+        &mut self,
+        scope: ExecutionScope,
+        nodes: &[crate::NodeIdentity],
+        run: impl FnOnce(&mut Self) -> Result<T, WorkflowRunError>,
+    ) -> Result<(T, Outputs, bool), WorkflowRunError> {
         use mf_telemetry::event::LoopPassOutcome;
+        let scope_key = scope.node_id.clone();
+        let pass_index = scope.index;
         self.run_scope(scope, |state| {
+            let previous_body = state
+                .body_observation
+                .as_ref()
+                .map(|obs| obs.for_loop_pass(&scope_key, pass_index, nodes))
+                .map(|nested| state.body_observation.replace(nested));
             let path = state.invocation_path();
             let mut pass = state.observation_mut().and_then(|observation| {
                 let pass = observation.begin_loop_pass(path.clone());
@@ -1292,6 +1338,9 @@ impl ExecutionContext {
             });
             let _guard = pass.as_ref().map(|pass| pass.enter());
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(state)));
+            if let Some(previous) = previous_body {
+                state.body_observation = previous;
+            }
             let outcome = if !matches!(&result, Ok(Ok(_))) {
                 LoopPassOutcome::Failed
             } else if state.scope_exit_requested() {

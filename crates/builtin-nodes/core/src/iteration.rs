@@ -6,6 +6,7 @@ use mf_runtime::{
     ValueRef, ValueType, execute_typed_task,
 };
 use mf_telemetry::observation::{ItemObservation, IterationObservation};
+use serde_json::Value;
 use snafu::{OptionExt, ResultExt, Snafu, ensure};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -14,8 +15,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-pub const MAX_PARALLEL_ITEMS: usize = 10;
-use serde_json::Value;
 
 pub const KIND: &str = mf_runtime::ITERATION_KIND;
 
@@ -357,8 +356,8 @@ impl IterationNode {
             }
         };
         let mut results = Vec::with_capacity(items.len());
-        // A single active item can borrow the caller's sink directly.
-        let mode = if sink.is_connected() && parent.worker_limit().get() == 1 {
+        // A single worker executes sequentially and can borrow the caller's sink directly.
+        let mode = if parent.worker_limit().get() == 1 {
             IterationMode::Sequential
         } else {
             self.mode
@@ -385,62 +384,55 @@ impl IterationNode {
                 }
             }
             IterationMode::Parallel => {
-                let worker_count = items.len().min(MAX_PARALLEL_ITEMS);
+                let worker_count = items.len().min(parent.worker_limit().get());
                 let queue = Arc::new(Mutex::new(items.enumerate().collect::<VecDeque<_>>()));
                 let completed = Arc::new(Mutex::new(Vec::new()));
                 let stopped = Arc::new(AtomicBool::new(false));
                 let observation = observation.map(Arc::new);
                 let run_workers =
                     |parent: &mut ExecutionContext, sender: Option<SubgraphStreamSender>| {
-                        parent.run_parallel(worker_count, |parent| {
-                            (0..worker_count)
-                                .map(|_| {
-                                    let queue = Arc::clone(&queue);
-                                    let completed = Arc::clone(&completed);
-                                    let stopped = Arc::clone(&stopped);
-                                    let observation = observation.clone();
-                                    let scope = Arc::clone(&scope);
-                                    let on_error = self.on_error;
-                                    let parent = parent.fork_body(None);
-                                    let sender = sender.clone();
-                                    move || loop {
-                                        let next = {
-                                            let mut queue = queue.lock().unwrap();
-                                            if stopped.load(Ordering::Acquire) {
-                                                None
-                                            } else {
-                                                queue.pop_front()
-                                            }
-                                        };
-                                        let Some((index, (key, item))) = next else {
-                                            break;
-                                        };
-                                        let mut forwarded = sender.clone();
-                                        let sink: &mut dyn EmissionSink = match &mut forwarded {
-                                            Some(sink) => sink,
-                                            None => &mut mf_runtime::DiscardSink,
-                                        };
-                                        let result = Self::run_item(
-                                            &scope,
-                                            (key, item),
-                                            index,
-                                            observation.as_deref(),
-                                            &parent,
-                                            sink,
-                                        );
-                                        if parent.cancellation().failure().is_some()
-                                            || (result.is_err()
-                                                && matches!(
-                                                    on_error,
-                                                    IterationErrorPolicy::Terminate
-                                                ))
-                                        {
-                                            stopped.store(true, Ordering::Release);
-                                        }
-                                        completed.lock().unwrap().push((index, result));
+                        parent.run_parallel_cooperative(worker_count, |parent| {
+                            let queue = Arc::clone(&queue);
+                            let completed = Arc::clone(&completed);
+                            let stopped = Arc::clone(&stopped);
+                            let observation = observation.clone();
+                            let scope = Arc::clone(&scope);
+                            let on_error = self.on_error;
+                            let parent = parent.fork_body(None);
+                            let sender = sender.clone();
+                            move || loop {
+                                let next = {
+                                    let mut queue = queue.lock().unwrap();
+                                    if stopped.load(Ordering::Acquire) {
+                                        None
+                                    } else {
+                                        queue.pop_front()
                                     }
-                                })
-                                .collect()
+                                };
+                                let Some((index, (key, item))) = next else {
+                                    break;
+                                };
+                                let mut forwarded = sender.clone();
+                                let sink: &mut dyn EmissionSink = match &mut forwarded {
+                                    Some(sink) => sink,
+                                    None => &mut mf_runtime::DiscardSink,
+                                };
+                                let result = Self::run_item(
+                                    &scope,
+                                    (key, item),
+                                    index,
+                                    observation.as_deref(),
+                                    &parent,
+                                    sink,
+                                );
+                                if parent.cancellation().failure().is_some()
+                                    || (result.is_err()
+                                        && matches!(on_error, IterationErrorPolicy::Terminate))
+                                {
+                                    stopped.store(true, Ordering::Release);
+                                }
+                                completed.lock().unwrap().push((index, result));
+                            }
                         })
                     };
                 if sink.is_connected() && worker_count > 0 {
@@ -472,6 +464,21 @@ impl IterationNode {
         }
         Ok(IterationOutputs { results: values })
     }
+
+    fn start_observation(&self, ctx: &ExecutionContext) -> Option<IterationObservation> {
+        let path = ctx.invocation_path();
+        if let Some(run) = ctx.observation() {
+            return run.iteration_observation(
+                &self.id,
+                &self.scope_key,
+                &path,
+                self.body.nodes.clone(),
+            );
+        }
+        ctx.body_observation().and_then(|body| {
+            body.iteration_observation(&self.id, &self.scope_key, &path, self.body.nodes.clone())
+        })
+    }
 }
 
 impl TypedTaskNode for IterationNode {
@@ -491,14 +498,7 @@ impl TypedTaskNode for IterationNode {
         } else {
             self.decode_inputs(Inputs::from([("items".into(), inputs.items)]))?
         };
-        let observation = ctx.observation().and_then(|run| {
-            run.iteration_observation(
-                &self.id,
-                &self.scope_key,
-                &ctx.invocation_path(),
-                self.body.nodes.clone(),
-            )
-        });
+        let observation = self.start_observation(ctx);
         let mut discard = mf_runtime::DiscardSink;
         let mut stream = SubgraphStream::new(self.id.as_str(), ctx, &mut discard);
         self.execute_items(items, shared, observation, ctx, &mut stream)
@@ -545,14 +545,7 @@ impl SubgraphNode for IterationNode {
         sink: &mut dyn EmissionSink,
     ) -> Result<NodeResult, NodeExecutionError> {
         let (items, shared) = self.decode_inputs(inputs)?;
-        let observation = context.observation().and_then(|run| {
-            run.iteration_observation(
-                &self.id,
-                &self.scope_key,
-                &context.invocation_path(),
-                self.body.nodes.clone(),
-            )
-        });
+        let observation = self.start_observation(context);
         let mut stream = SubgraphStream::new(self.id.as_str(), context, sink);
         let outputs = self.execute_items(items, shared, observation, context, &mut stream)?;
         mf_runtime::encode_typed_result(outputs.into())
@@ -1060,61 +1053,184 @@ mod tests {
     }
 
     #[test]
-    fn parallel_mode_is_bounded_and_returns_input_order() {
-        let values: Vec<_> = (0..64).map(Value::from).collect();
-        for items in [
-            Value::Array(values.clone()),
-            Value::Object(
-                values
-                    .iter()
-                    .enumerate()
-                    .map(|(index, item)| (format!("{index:02}"), item.clone()))
-                    .collect(),
-            ),
-        ] {
-            let active = Arc::new(AtomicUsize::new(0));
-            let peak = Arc::new(AtomicUsize::new(0));
-            let node = IterationNode::new(
-                "iteration",
+    fn parallel_mode_is_bounded_by_worker_limit_and_returns_input_order() {
+        let values: Vec<_> = (0..32).map(Value::from).collect();
+        for limit in [1usize, 3, 12] {
+            for items in [
+                Value::Array(values.clone()),
+                Value::Object(
+                    values
+                        .iter()
+                        .enumerate()
+                        .map(|(index, item)| (format!("{index:02}"), item.clone()))
+                        .collect(),
+                ),
+            ] {
+                let active = Arc::new(AtomicUsize::new(0));
+                let peak = Arc::new(AtomicUsize::new(0));
+                let node = IterationNode::new(
+                    "iteration",
+                    IterationMode::Parallel,
+                    IterationErrorPolicy::Terminate,
+                    PreparedSubgraph::new(
+                        Vec::new(),
+                        vec![PortSpec::new("result", ValueType::Int64, true)],
+                        {
+                            let active = Arc::clone(&active);
+                            let peak = Arc::clone(&peak);
+                            let source =
+                                mf_runtime::iteration_input_flow_node().into_task().unwrap();
+                            move |state| {
+                                execute_node_in_context(&source, &[], state)?;
+                                let item = state
+                                    .select_output(
+                                        "result",
+                                        mf_runtime::ITERATION_INPUT_ID,
+                                        "item",
+                                        false,
+                                    )?
+                                    .unwrap();
+                                let concurrent = active.fetch_add(1, Ordering::SeqCst) + 1;
+                                peak.fetch_max(concurrent, Ordering::SeqCst);
+                                std::thread::sleep(Duration::from_millis(4));
+                                active.fetch_sub(1, Ordering::SeqCst);
+                                Ok(Outputs::from([("result".into(), item)]))
+                            }
+                        },
+                    ),
+                )
+                .unwrap();
+                let mut context = ExecutionContext::default();
+                context.configure_worker_limit(std::num::NonZeroUsize::new(limit).unwrap());
+                let output = TaskNode::execute(
+                    &node,
+                    Inputs::from([("items".into(), items.into())]),
+                    &mut context,
+                )
+                .unwrap()
+                .outputs;
+                assert_eq!(output["results"], Value::Array(values.clone()));
+                let observed_peak = peak.load(Ordering::SeqCst);
+                if limit == 1 {
+                    assert_eq!(observed_peak, 1);
+                } else {
+                    assert!(
+                        (2..=limit).contains(&observed_peak),
+                        "expected peak in 2..={limit}, got {observed_peak}"
+                    );
+                }
+                assert_eq!(active.load(Ordering::SeqCst), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn nested_parallel_iterations_complete_without_deadlock_under_pool_limits() {
+        struct CollectingSink {
+            emissions: Vec<i64>,
+        }
+
+        impl EmissionSink for CollectingSink {
+            fn is_connected(&self) -> bool {
+                true
+            }
+
+            fn send(&mut self, result: NodeResult) -> Result<(), mf_runtime::StreamError> {
+                if let Some(value) = result.outputs.get("chunk").and_then(ValueRef::as_i64) {
+                    self.emissions.push(value);
+                }
+                Ok(())
+            }
+        }
+
+        let inner_source = mf_runtime::iteration_input_flow_node().into_task().unwrap();
+        let inner = Arc::new(
+            IterationNode::new(
+                "inner",
                 IterationMode::Parallel,
                 IterationErrorPolicy::Terminate,
-                PreparedSubgraph::new(
+                PreparedSubgraph::streaming(
                     Vec::new(),
                     vec![PortSpec::new("result", ValueType::Int64, true)],
-                    {
-                        let active = Arc::clone(&active);
-                        let peak = Arc::clone(&peak);
-                        let source = mf_runtime::iteration_input_flow_node().into_task().unwrap();
-                        move |state| {
-                            execute_node_in_context(&source, &[], state)?;
-                            let item = state
-                                .select_output(
-                                    "result",
-                                    mf_runtime::ITERATION_INPUT_ID,
-                                    "item",
-                                    false,
-                                )?
-                                .unwrap();
-                            let concurrent = active.fetch_add(1, Ordering::SeqCst) + 1;
-                            peak.fetch_max(concurrent, Ordering::SeqCst);
-                            std::thread::sleep(Duration::from_millis(2));
-                            active.fetch_sub(1, Ordering::SeqCst);
-                            Ok(Outputs::from([("result".into(), item)]))
+                    vec![PortSpec::new("chunk", ValueType::Int64, false)],
+                    move |state, sink| {
+                        execute_node_in_context(&inner_source, &[], state)?;
+                        let item = state
+                            .select_output("result", mf_runtime::ITERATION_INPUT_ID, "item", false)?
+                            .unwrap();
+                        std::thread::sleep(Duration::from_millis(2));
+                        if sink.is_connected() {
+                            let _ = sink.send(NodeResult {
+                                outputs: Outputs::from([("chunk".into(), item.clone())]),
+                                ..NodeResult::default()
+                            });
                         }
+                        Ok(Outputs::from([("result".into(), item)]))
                     },
                 ),
             )
-            .unwrap();
-            let output = TaskNode::execute(
-                &node,
-                Inputs::from([("items".into(), items.into())]),
-                &mut mf_runtime::ExecutionContext::default(),
+            .unwrap(),
+        );
+        let outer_source = mf_runtime::iteration_input_flow_node().into_task().unwrap();
+        let outer = IterationNode::new(
+            "outer",
+            IterationMode::Parallel,
+            IterationErrorPolicy::Terminate,
+            PreparedSubgraph::streaming(
+                Vec::new(),
+                vec![PortSpec::new(
+                    "result",
+                    ValueType::List(Box::new(ValueType::Int64)),
+                    true,
+                )],
+                vec![PortSpec::new("chunk", ValueType::Int64, false)],
+                {
+                    let inner = Arc::clone(&inner);
+                    move |state, sink| {
+                        execute_node_in_context(&outer_source, &[], state)?;
+                        let item = state
+                            .select_output("result", mf_runtime::ITERATION_INPUT_ID, "item", false)?
+                            .unwrap();
+                        let nested = SubgraphNode::execute(
+                            inner.as_ref(),
+                            Inputs::from([("items".into(), item)]),
+                            state,
+                            sink,
+                        )
+                        .map_err(|source| {
+                            mf_runtime::WorkflowRunError::NodeExecution {
+                                definition_id: "inner".into(),
+                                source,
+                            }
+                        })?;
+                        Ok(Outputs::from([(
+                            "result".into(),
+                            nested.outputs["results"].clone(),
+                        )]))
+                    }
+                },
+            ),
+        )
+        .unwrap();
+
+        let matrix = json!([[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]]);
+        for limit in [1usize, 2, 4] {
+            let mut context = ExecutionContext::default();
+            context.configure_worker_limit(std::num::NonZeroUsize::new(limit).unwrap());
+            let mut sink = CollectingSink {
+                emissions: Vec::new(),
+            };
+            let output = SubgraphNode::execute(
+                &outer,
+                Inputs::from([("items".into(), matrix.clone().into())]),
+                &mut context,
+                &mut sink,
             )
             .unwrap()
             .outputs;
-            assert_eq!(output["results"], Value::Array(values.clone()));
-            assert!((2..=MAX_PARALLEL_ITEMS).contains(&peak.load(Ordering::SeqCst)));
-            assert_eq!(active.load(Ordering::SeqCst), 0);
+            assert_eq!(output["results"], matrix);
+            sink.emissions.sort_unstable();
+            assert_eq!(sink.emissions, (1..=12).collect::<Vec<_>>());
         }
     }
 

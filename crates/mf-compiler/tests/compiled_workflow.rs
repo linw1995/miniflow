@@ -544,7 +544,7 @@ fn saved_container_frames_require_known_instruction_endpoints_and_distinct_bindi
             unsupported.nodes[0].config["body"]["nodes"]
                 .as_array_mut()
                 .unwrap()
-                .push(json!({"id": "unsupported-loop", "kind": mf_runtime::LOOP_KIND}));
+                .push(json!({"id": "unsupported-exit", "kind": mf_runtime::EXIT_LOOP_KIND}));
             // Raw kind restrictions belong to the authoring boundary, not saved graphs.
             let error = mf_compiler::plan_resolved_definition(&unsupported, &registry).unwrap_err();
             let WorkflowCompileError::ChildGraph {
@@ -559,14 +559,14 @@ fn saved_container_frames_require_known_instruction_endpoints_and_distinct_bindi
                 source.as_ref(),
                 WorkflowCompileError::ScopeStructure { source, .. }
                     if matches!(source, mf_compiler::ScopeStructureError::StateScope { node }
-                        if node.as_str() == "unsupported-loop")
+                        if node.as_str() == "unsupported-exit")
             ));
             assert!(matches!(
                 std::error::Error::source(source.as_ref())
                     .unwrap()
                     .downcast_ref::<mf_compiler::ScopeStructureError>(),
                 Some(mf_compiler::ScopeStructureError::StateScope { node })
-                    if node.as_str() == "unsupported-loop"
+                    if node.as_str() == "unsupported-exit"
             ));
         }
 

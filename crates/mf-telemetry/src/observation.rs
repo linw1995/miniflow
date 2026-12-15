@@ -971,8 +971,8 @@ impl IterationScope {
         };
         if body_scope
             .iter()
-            .chain(&self.parent_path)
-            .any(LoopPathEntry::is_flow)
+            .any(|entry| !matches!(entry, LoopPathEntry::Call { .. }))
+            || self.parent_path.iter().any(LoopPathEntry::is_flow)
         {
             let detail = crate::iteration::IterationDetailContext {
                 context: context.clone(),
@@ -1281,21 +1281,8 @@ impl BodyObservation {
             call_id: id.to_owned(),
             definition: origin.clone(),
         };
-        let path =
-            description.scope_definition_path_from(&self.path, std::slice::from_ref(&entry))?;
-        // Item observers correlate ordinary callable bodies, but do not yet carry
-        // nested pass/item frames. Reject that bounded grammar before body effects
-        // rather than emit outer-item nodes against an unrelated definition.
-        if description
-            .loop_bodies
-            .iter()
-            .any(|body| body.path.starts_with(&path) && body.source.is_some())
-        {
-            return crate::UnsupportedFlowIterationScopeSnafu {
-                definition: origin.clone(),
-            }
-            .fail();
-        }
+        let path = description
+            .iteration_scope_definition_path_from(&self.path, std::slice::from_ref(&entry))?;
         let mut body_scope = self.body_scope.clone();
         body_scope.push(entry);
         crate::event::validate_path(&body_scope)?;
@@ -1312,6 +1299,69 @@ impl BodyObservation {
             ),
             ..self.clone()
         })
+    }
+
+    /// Retains item/runtime ancestry across a nested stateful loop pass.
+    pub fn for_loop_pass(&self, scope_key: &str, index: usize, nodes: &[NodeIdentity]) -> Self {
+        let mut path = self.path.clone();
+        path.push(scope_key.to_owned());
+        let mut body_scope = self.body_scope.clone();
+        body_scope.push(LoopPathEntry::Loop {
+            loop_id: scope_key.to_owned(),
+            index: Count::try_from(
+                i64::try_from(index).expect("loop pass index fits in signed 64-bit range"),
+            )
+            .expect("loop pass index is nonnegative"),
+        });
+        Self {
+            scoped: self.scoped && !scope_key.trim().is_empty(),
+            path,
+            body_scope,
+            context: Context::current(),
+            body_nodes: Arc::new(
+                nodes
+                    .iter()
+                    .cloned()
+                    .map(|node| (node.id.clone(), node))
+                    .collect(),
+            ),
+            ..self.clone()
+        }
+    }
+
+    /// Starts a nested iteration observation inside this item body.
+    pub fn iteration_observation(
+        &self,
+        id: &str,
+        scope_key: &str,
+        parent_path: &[LoopPathEntry],
+        body_nodes: Vec<NodeIdentity>,
+    ) -> Option<IterationObservation> {
+        if !self.scoped {
+            return None;
+        }
+        let description = self.scope.description.as_ref()?;
+        description
+            .body(&self.path)?
+            .nodes
+            .iter()
+            .find(|node| node.id == id)?;
+        let mut body_path = self.path.clone();
+        body_path.push(scope_key.to_owned());
+        IterationObservation::new(
+            Arc::clone(&self.backend),
+            self.workflow_id.clone(),
+            self.run_id,
+            self.scope.description.clone(),
+            body_path,
+            parent_path.to_vec(),
+            Context::current()
+                .get::<StreamInvocation>()
+                .and_then(|invocation| invocation.parent_invocation())
+                .or(self.scope.parent_stream_invocation),
+            self.scope.started,
+            body_nodes,
+        )
     }
 
     pub fn begin_node(&self, id: &str) -> Option<BodyNodeObservation> {

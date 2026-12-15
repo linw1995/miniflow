@@ -328,6 +328,82 @@ impl WorkerHandle<WorkerJob> {
             )
             .collect()
     }
+
+    /// Runs cooperative pull-loop workers across the calling thread and any immediately
+    /// available pool workers without blocking on a saturated pool.
+    ///
+    /// At most `worker_count` concurrent executions run (1 on the caller plus up to
+    /// `worker_count - 1` accepted pool workers). Because every submitted closure drains the
+    /// same shared queue, rejecting excess helpers when the pool is full preserves progress
+    /// and prevents nested-pool starvation deadlocks.
+    pub fn run_cooperative<F>(&self, worker_count: usize, make_worker: impl Fn() -> F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        if worker_count == 0 {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let mut slots = Vec::with_capacity(worker_count.saturating_sub(1));
+        for _ in 1..worker_count {
+            let slot = Arc::new(Mutex::new(Some(make_worker())));
+            let worker_slot = Arc::clone(&slot);
+            let sender = sender.clone();
+            let job = WorkerJob::new(move || {
+                let Some(task) = worker_slot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take()
+                else {
+                    return;
+                };
+                let result = catch_unwind(AssertUnwindSafe(task));
+                let _ = sender.send(result);
+            });
+            if self.try_submit(job).is_ok() {
+                slots.push(slot);
+            } else {
+                break;
+            }
+        }
+        drop(sender);
+
+        let caller_task = make_worker();
+        let mut first_panic = catch_unwind(AssertUnwindSafe(caller_task)).err();
+
+        let mut running = 0usize;
+        for slot in slots {
+            let unclaimed = slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if unclaimed.is_some() {
+                drop(unclaimed);
+            } else {
+                running += 1;
+            }
+        }
+
+        let mut completed = 0usize;
+        while completed < running {
+            if self.help_one() {
+                continue;
+            }
+            let result = receiver
+                .recv()
+                .expect("every running cooperative worker reports completion");
+            if first_panic.is_none()
+                && let Err(payload) = result
+            {
+                first_panic = Some(payload);
+            }
+            completed += 1;
+        }
+
+        if let Some(payload) = first_panic {
+            resume_unwind(payload);
+        }
+    }
 }
 
 pub type RuntimeWorkerHandle = WorkerHandle<WorkerJob>;
@@ -517,5 +593,102 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(completed.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn cooperative_workers_handle_empty_saturated_nested_and_panicking_runs() {
+        let pool = WorkerPool::new(2, WorkerJob::run).unwrap();
+        let handle = pool.handle();
+
+        // Zero workers is a no-op without invoking the factory.
+        handle.run_cooperative(0, || -> fn() {
+            panic!("zero cooperative workers must not invoke factory")
+        });
+
+        // Saturated pool reclaims unclaimed helpers immediately on the caller without blocking.
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        for _ in 0..2 {
+            let started_tx = started_tx.clone();
+            let release_rx = Arc::clone(&release_rx);
+            pool.try_submit(WorkerJob::new(move || {
+                started_tx.send(()).unwrap();
+                let _ = release_rx.lock().unwrap().recv();
+            }))
+            .unwrap();
+        }
+        for _ in 0..2 {
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        let ran = Arc::new(AtomicUsize::new(0));
+        handle.run_cooperative(4, {
+            let ran = Arc::clone(&ran);
+            move || {
+                let ran = Arc::clone(&ran);
+                move || {
+                    ran.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        for _ in 0..2 {
+            release_tx.send(()).unwrap();
+        }
+        // Let the blocked workers drain the reclaimed no-op wrappers.
+        thread::sleep(Duration::from_millis(20));
+
+        // Helper panic propagates cleanly after the helper has started and finished.
+        let worker_done = Arc::new(AtomicUsize::new(0));
+        let next_id = Arc::new(AtomicUsize::new(0));
+        let (helper_started_tx, helper_started_rx) = mpsc::channel();
+        let helper_started_rx = Arc::new(Mutex::new(helper_started_rx));
+        let panic_res = catch_unwind(AssertUnwindSafe(|| {
+            handle.run_cooperative(2, {
+                let worker_done = Arc::clone(&worker_done);
+                let next_id = Arc::clone(&next_id);
+                let helper_started_tx = helper_started_tx.clone();
+                let helper_started_rx = Arc::clone(&helper_started_rx);
+                move || {
+                    let id = next_id.fetch_add(1, Ordering::SeqCst);
+                    let worker_done = Arc::clone(&worker_done);
+                    let helper_started_tx = helper_started_tx.clone();
+                    let helper_started_rx = Arc::clone(&helper_started_rx);
+                    move || {
+                        if id == 0 {
+                            helper_started_tx.send(()).unwrap();
+                            worker_done.fetch_add(1, Ordering::SeqCst);
+                            panic!("helper worker panicked");
+                        } else {
+                            let _ = helper_started_rx
+                                .lock()
+                                .unwrap()
+                                .recv_timeout(Duration::from_secs(2));
+                        }
+                    }
+                }
+            });
+        }));
+        assert!(panic_res.is_err());
+        assert_eq!(worker_done.load(Ordering::SeqCst), 1);
+
+        // Calling run_cooperative from inside a pool worker exercises help_one cleanly.
+        let (done_tx, done_rx) = mpsc::channel();
+        let nested_handle = handle.clone();
+        pool.try_submit(WorkerJob::new(move || {
+            let count = Arc::new(AtomicUsize::new(0));
+            nested_handle.run_cooperative(2, {
+                let count = Arc::clone(&count);
+                move || {
+                    let count = Arc::clone(&count);
+                    move || {
+                        count.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            });
+            done_tx.send(count.load(Ordering::SeqCst)).unwrap();
+        }))
+        .unwrap();
+        assert!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap() >= 1);
     }
 }

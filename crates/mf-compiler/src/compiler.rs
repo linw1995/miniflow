@@ -1699,7 +1699,6 @@ pub fn validate_graph_structure(
             depth: 0,
             call_depth: 0,
             state_depth: 0,
-            item_scope_ancestor: false,
             path: &[],
         },
     )
@@ -1709,7 +1708,6 @@ struct ScopeValidation<'a> {
     depth: usize,
     call_depth: usize,
     state_depth: usize,
-    item_scope_ancestor: bool,
     path: &'a [DefinitionId],
 }
 
@@ -1742,13 +1740,6 @@ fn validate_scope_graph(
     crate::validate_execution(&graph.definition).context(StreamConstructionSnafu)?;
     validate_relations(graph, scope.path)?;
     let frame = graph.relations.scope.as_ref();
-    ensure!(
-        !scope.item_scope_ancestor || frame.is_none(),
-        InvalidScopeSnafu {
-            path: crate::loops::path_label(scope.path),
-            message: "child scopes inside an item scope cannot contain container scopes"
-        }
-    );
     let inherited_state_depth = if graph.relations.is_callable() {
         0
     } else {
@@ -1763,8 +1754,6 @@ fn validate_scope_graph(
             message: "state-scope nesting exceeds four"
         }
     );
-    let item_scope_ancestor =
-        scope.item_scope_ancestor || frame.is_some_and(|frame| !frame.is_stateful());
     let mut child_keys = BTreeSet::new();
     for node in &graph.definition.nodes {
         let flows = graph.children.get(&node.id);
@@ -1819,7 +1808,6 @@ fn validate_scope_graph(
                         depth: depth + 1,
                         call_depth: child_call_depth,
                         state_depth,
-                        item_scope_ancestor,
                         path: &path,
                     },
                 ),

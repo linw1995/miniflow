@@ -1025,7 +1025,7 @@ impl SubgraphNode for LoopNode {
                 self.types.clone(),
             )?;
             let (updates, updated, exited) = ctx
-                .run_loop_pass(scope, |state| {
+                .run_loop_pass_with_nodes(scope, &self.body.nodes, |state| {
                     let updates = self.body.execute_with_sink(state, &mut stream)?;
                     if !state.scope_exit_requested() {
                         self.validate_updates(&updates).context(

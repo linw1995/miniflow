@@ -251,28 +251,14 @@ fn iteration_rejects_invalid_body_structure_and_result_ports() {
     );
 
     let mut invalid = definition(json!([1]), "sequential", "terminate");
-    invalid["nodes"][1]["config"]["body"]["nodes"][0]["kind"] = json!("builtin.iteration");
-    let invalid_definition: WorkflowDefinition = serde_json::from_value(invalid).unwrap();
-    let error = plan_definition(&invalid_definition).unwrap_err();
-    assert!(
-        matches!(&error, WorkflowCompileError::ChildGraph { definition_id, source }
-            if definition_id.as_str() == "iteration"
-                && matches!(source.as_ref(), WorkflowCompileError::ScopeStructure { source, .. }
-                    if matches!(source, ScopeStructureError::NestedScope { node }
-                        if node.as_str() == "map"))),
-        "{error:?}"
-    );
-
-    let mut invalid = definition(json!([1]), "sequential", "terminate");
-    invalid["nodes"][1]["config"]["body"]["nodes"][0] = json!({
-        "id": "inner_loop",
-        "kind": "loop.run",
-        "config": {
-            "max_iterations": 1,
-            "variables": [{"name": "value", "type": "int"}],
-            "body": {"version":"2026-09-26", "dependencies":{}, "nodes": [{"id": "assign", "kind": "workflow.assign", "config": {"variable": "value"}}]}
-        }
-    });
+    invalid["nodes"][1]["config"]["body"]["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id": "exit",
+            "kind": mf_runtime::EXIT_LOOP_KIND,
+            "config": {}
+        }));
     let invalid_definition: WorkflowDefinition = serde_json::from_value(invalid).unwrap();
     let error = plan_definition(&invalid_definition).unwrap_err();
     assert!(
@@ -280,7 +266,7 @@ fn iteration_rejects_invalid_body_structure_and_result_ports() {
             if definition_id.as_str() == "iteration"
                 && matches!(source.as_ref(), WorkflowCompileError::ScopeStructure { source, .. }
                     if matches!(source, ScopeStructureError::StateScope { node }
-                        if node.as_str() == "inner_loop"))),
+                        if node.as_str() == "exit"))),
         "{error:?}"
     );
 
