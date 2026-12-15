@@ -784,7 +784,6 @@ pub fn recover(input: RecoveryInputs) -> Result<RecoveryOutputs, ChatError> {
             .context(DatabaseSnafu {
                 operation: "recover interrupted chat turns",
             })?;
-        crate::subagent::recover_running_runs(connection, timestamp)?;
         Ok(RecoveryOutputs {
             recovered: RecoveryCounts {
                 turns: i64::try_from(turns).context(IntegerSnafu {

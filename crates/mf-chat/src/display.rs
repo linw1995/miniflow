@@ -1,6 +1,6 @@
 //! Reloadable display indexes; drafts are separate from audit and model-context messages.
 
-mod drafts;
+pub(crate) mod drafts;
 pub(crate) use drafts::settle as settle_drafts;
 pub use drafts::{DraftWriter, PreviewCoverage, PreviewSegment, ToolCallPreview};
 

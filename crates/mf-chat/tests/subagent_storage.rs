@@ -382,8 +382,19 @@ fn nested_subagents_persist_lazily_isolate_parent_context_and_attribute_usage() 
     ];
     assert_eq!(context_tokens(&mixed), Some(4200));
 
-    // 5. Turn lookup directly works too
+    // 5. Turn lookup directly works too, while child sub-agent sessions stay hidden from top-level list_sessions.
     assert_eq!(host.database().agent_run_tree(&turn_id).unwrap().len(), 2);
+    let listed = host.database().list_sessions(false, 50, None).unwrap();
+    assert_eq!(listed.sessions.len(), 1);
+    assert_eq!(listed.sessions[0].id, session.id);
+    assert!(
+        host.database()
+            .agent_run_summary(&session.id)
+            .unwrap()
+            .is_none()
+    );
+    let child_session = host.database().session(&draft_run.id).unwrap();
+    assert_eq!(child_session.title, "spec_draft_agent");
 }
 
 #[test]
@@ -1760,6 +1771,29 @@ fn subagent_validation_summary_queries_and_direct_node_failures() {
                         attribution: None,
                         started_at: Some(120),
                         timing: None,
+                        call_id: "sub-u1".into(),
+                        node: None,
+                        model: "m".into(),
+                        usage: Some(BTreeMap::from([
+                            ("input_tokens".into(), 40),
+                            ("output_tokens".into(), 15),
+                        ])),
+                        error: None,
+                    },
+                },
+            },
+        },
+        SubAgentEventEnvelope {
+            call_path: vec![valid_frame.clone()],
+            event: SubAgentEvent::Usage {
+                data: SubAgentUsageRecorded {
+                    usage: CallUsage {
+                        attribution: None,
+                        started_at: Some(125),
+                        timing: Some(CallTiming {
+                            elapsed_us: 1000,
+                            first_token_us: Some(200),
+                        }),
                         call_id: "sub-u1".into(),
                         node: None,
                         model: "m".into(),

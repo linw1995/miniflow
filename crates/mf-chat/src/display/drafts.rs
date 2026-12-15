@@ -185,6 +185,15 @@ impl DraftWriter {
     }
 }
 
+pub(crate) fn append_turn_fragment(
+    conn: &mut SqliteConnection,
+    turn: &str,
+    fragment: &PreviewFragment<'_>,
+) -> Result<(), ChatError> {
+    append_chunk(conn, turn, fragment)?;
+    Ok(())
+}
+
 fn append_chunk(
     conn: &mut SqliteConnection,
     turn: &str,

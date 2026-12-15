@@ -18,7 +18,19 @@ SELECT id, session_id, purpose, profile, model, state, started_at,
        input_tokens, output_tokens, total_tokens, NULL AS elapsed_us, NULL AS first_token_us
 FROM model_calls WHERE usages IS NULL AND model IS NOT NULL;
 
-DROP TABLE agent_run_drafts;
-DROP TABLE agent_run_usages;
-DROP TABLE agent_run_messages;
-DROP TABLE agent_runs;
+DELETE FROM preview_segments WHERE turn_id IN (SELECT id FROM sessions WHERE parent_session_id IS NOT NULL);
+DELETE FROM messages WHERE session_id IN (SELECT id FROM sessions WHERE parent_session_id IS NOT NULL);
+DELETE FROM model_calls WHERE session_id IN (SELECT id FROM sessions WHERE parent_session_id IS NOT NULL);
+DELETE FROM context_revisions WHERE session_id IN (SELECT id FROM sessions WHERE parent_session_id IS NOT NULL);
+DELETE FROM turns WHERE session_id IN (SELECT id FROM sessions WHERE parent_session_id IS NOT NULL);
+DELETE FROM sessions WHERE parent_session_id IS NOT NULL;
+
+DROP INDEX sessions_parent_order;
+DROP INDEX sessions_root_turn_order;
+DROP INDEX sessions_subagent_path;
+
+ALTER TABLE sessions DROP COLUMN duration_ms;
+ALTER TABLE sessions DROP COLUMN call_path_key;
+ALTER TABLE sessions DROP COLUMN parent_session_id;
+ALTER TABLE sessions DROP COLUMN root_turn_id;
+ALTER TABLE sessions DROP COLUMN root_session_id;

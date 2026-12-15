@@ -1,19 +1,19 @@
-//! Nested sub-agent event protocol, durable SQLite persistence, and lazy replay queries.
+//! Nested sub-agent event protocol, unified session-tree SQLite persistence, and lazy replay.
 //!
-//! Sub-agent runs and their internal transcripts are stored in dedicated tables (`agent_runs`,
-//! `agent_run_messages`, `agent_run_usages`, `agent_run_drafts`) strictly separated from the
-//! parent conversation's `messages` and `context_revisions`, ensuring zero parent context
-//! pollution while supporting full live streaming, crash recovery, usage attribution, and
-//! on-demand UI replay.
+//! Each sub-agent run is stored as a child `sessions` row linked to its parent session and root
+//! turn (`root_session_id`, `root_turn_id`, `parent_session_id`, `call_path_key`, `duration_ms`),
+//! reusing the existing `turns`, `messages`, `model_calls`, `preview_segments`/`preview_chunks`,
+//! and `usage_facts` structures with zero extra tables while keeping the parent session's
+//! conversation context strictly isolated by `session_id`.
 
 use crate::{
-    CallUsage, ChatDatabase, ChatError, ChatMessage, Invocation, TextDelta, ToolCallDelta,
-    ToolOutputContext, ToolOutputUpdate,
+    CallUsage, ChatDatabase, ChatError, ChatMessage, Invocation, PreviewFragment, PreviewPart,
+    TextDelta, ToolCallDelta, ToolOutputContext, ToolOutputUpdate,
     display::{
         self, Message as DisplayMessage, Reader, Text, Tool as DisplayTool, ToolCallPreview,
     },
     error::*,
-    schema::{agent_run_drafts, agent_run_messages, agent_runs, model_calls, turns},
+    schema::{messages, model_calls, sessions, turns},
     session, storage,
 };
 use diesel::{
@@ -354,92 +354,118 @@ fn record_in_tx(
     };
 
     let now = session::now()?;
-    let run_id = ensure_run_chain(conn, inv, &envelope.call_path, now)?;
+    let run_id = ensure_run_chain(conn, inv, &profile, &envelope.call_path, now)?;
 
     match &envelope.event {
         SubAgentEvent::RunStarted { data } => {
             let started_at = data.started_at.unwrap_or(now);
-            diesel::update(agent_runs::table.find(&run_id))
+            diesel::update(sessions::table.find(&run_id))
                 .set((
-                    agent_runs::agent_name.eq(&data.agent_name),
-                    agent_runs::model.eq(data.model.as_deref()),
-                    agent_runs::started_at.eq(started_at),
-                    agent_runs::state.eq("running"),
-                    agent_runs::finished_at.eq(None::<i64>),
-                    agent_runs::duration_ms.eq(None::<i64>),
-                    agent_runs::error.eq(None::<String>),
+                    sessions::title.eq(&data.agent_name),
+                    sessions::created_at.eq(started_at),
+                    sessions::updated_at.eq(now),
+                    sessions::duration_ms.eq(None::<i64>),
                 ))
                 .execute(conn)
                 .context(DatabaseSnafu {
-                    operation: "update subagent run start",
+                    operation: "update subagent session start",
+                })?;
+            diesel::update(turns::table.find(&run_id))
+                .set((
+                    turns::state.eq("running"),
+                    turns::created_at.eq(started_at),
+                    turns::finished_at.eq(None::<i64>),
+                    turns::error.eq(None::<String>),
+                ))
+                .execute(conn)
+                .context(DatabaseSnafu {
+                    operation: "update subagent turn start",
+                })?;
+            diesel::update(model_calls::table.find(&run_id))
+                .set((
+                    model_calls::model.eq(data.model.as_deref()),
+                    model_calls::state.eq("running"),
+                    model_calls::started_at.eq(Some(started_at)),
+                    model_calls::finished_at.eq(None::<i64>),
+                    model_calls::error.eq(None::<String>),
+                ))
+                .execute(conn)
+                .context(DatabaseSnafu {
+                    operation: "update subagent call start",
                 })?;
         }
         SubAgentEvent::Text { delta } => {
-            upsert_draft(
+            display::drafts::append_turn_fragment(
                 conn,
                 &run_id,
-                &delta.model_call_id,
-                "",
-                None,
-                None,
-                &delta.text,
-                false,
+                &PreviewFragment {
+                    model_call_id: &delta.model_call_id,
+                    part: PreviewPart::Text,
+                    tool_id: None,
+                    name: None,
+                    body: &delta.text,
+                },
             )?;
         }
         SubAgentEvent::ToolCall { delta } => {
-            let part = delta.index.to_string();
-            upsert_draft(
+            display::drafts::append_turn_fragment(
                 conn,
                 &run_id,
-                &delta.model_call_id,
-                &part,
-                delta.id.as_deref(),
-                delta.name.as_deref(),
-                &delta.arguments,
-                false,
+                &PreviewFragment {
+                    model_call_id: &delta.model_call_id,
+                    part: PreviewPart::Arguments(delta.index),
+                    tool_id: delta.id.as_deref(),
+                    name: delta.name.as_deref(),
+                    body: &delta.arguments,
+                },
             )?;
         }
         SubAgentEvent::ToolOutput { delta } => {
-            let part = format!("output:{}", delta.context.tool_call_id);
-            upsert_draft(
+            display::drafts::append_turn_fragment(
                 conn,
                 &run_id,
-                &delta.context.model_call_id,
-                &part,
-                Some(&delta.context.tool_call_id),
-                Some(&delta.context.name),
-                &delta.value,
-                true,
+                &PreviewFragment {
+                    model_call_id: &delta.context.model_call_id,
+                    part: PreviewPart::Output(&delta.context.tool_call_id),
+                    tool_id: Some(&delta.context.tool_call_id),
+                    name: Some(&delta.context.name),
+                    body: &delta.value,
+                },
             )?;
         }
         SubAgentEvent::Message { data } => {
-            let next_seq = agent_run_messages::table
-                .filter(agent_run_messages::run_id.eq(&run_id))
-                .select(sql::<Nullable<BigInt>>("MAX(sequence)"))
-                .first::<Option<i64>>(conn)
+            let next_seq = sessions::table
+                .find(&run_id)
+                .select(sessions::next_sequence)
+                .first::<i64>(conn)
                 .context(DatabaseSnafu {
                     operation: "read subagent message sequence",
-                })?
-                .map_or(0, |last| last + 1);
+                })?;
             let payload = serde_json::to_string(&data.message).context(JsonSnafu)?;
-            diesel::insert_into(agent_run_messages::table)
+            diesel::insert_into(messages::table)
                 .values((
-                    agent_run_messages::id.eq(Uuid::new_v4().to_string()),
-                    agent_run_messages::run_id.eq(&run_id),
-                    agent_run_messages::sequence.eq(next_seq),
-                    agent_run_messages::payload.eq(payload),
-                    agent_run_messages::created_at.eq(now),
+                    messages::id.eq(Uuid::new_v4().to_string()),
+                    messages::session_id.eq(&run_id),
+                    messages::turn_id.eq(&run_id),
+                    messages::sequence.eq(next_seq),
+                    messages::payload.eq(payload),
+                    messages::created_at.eq(now),
                 ))
                 .execute(conn)
                 .context(DatabaseSnafu {
                     operation: "insert subagent message",
                 })?;
-            // A committed assistant or tool result supersedes live drafts for this run's round.
-            diesel::delete(agent_run_drafts::table.filter(agent_run_drafts::run_id.eq(&run_id)))
+            diesel::update(sessions::table.find(&run_id))
+                .set((
+                    sessions::next_sequence.eq(next_seq + 1),
+                    sessions::updated_at.eq(now),
+                ))
                 .execute(conn)
                 .context(DatabaseSnafu {
-                    operation: "clear settled subagent drafts",
+                    operation: "advance subagent message sequence",
                 })?;
+            // A committed assistant or tool result supersedes live drafts for this run's round.
+            clear_run_drafts(conn, &run_id)?;
         }
         SubAgentEvent::Usage { data } => {
             let mut usage = data.usage.clone();
@@ -450,79 +476,44 @@ fn record_in_tx(
                 .unwrap_or_else(|| profile.clone());
             usage.attribution = Some(mfn_llm::UsageAttribution {
                 purpose: Some(SUBAGENT_PURPOSE.to_owned()),
-                profile: Some(usage_profile.clone()),
+                profile: Some(usage_profile),
             });
-            let state = if usage.error.is_some() {
-                "failed"
-            } else {
-                "succeeded"
+            usage.started_at = usage.started_at.or(Some(now));
+            if let Some(map) = usage.usage.as_mut()
+                && !map.contains_key("total_tokens")
+                && let (Some(&input), Some(&output)) =
+                    (map.get("input_tokens"), map.get("output_tokens"))
+                && let Some(total) = input.checked_add(output)
+            {
+                map.insert("total_tokens".into(), total);
+            }
+
+            let raw = model_calls::table
+                .find(&run_id)
+                .select(model_calls::usages)
+                .first::<Option<String>>(conn)
+                .context(DatabaseSnafu {
+                    operation: "read subagent usages",
+                })?;
+            let mut usages: Vec<CallUsage> = match raw.as_deref() {
+                Some(json) => serde_json::from_str(json).context(JsonSnafu)?,
+                None => Vec::new(),
             };
-            let input_tokens = usage
-                .usage
-                .as_ref()
-                .and_then(|map| map.get("input_tokens").copied());
-            let output_tokens = usage
-                .usage
-                .as_ref()
-                .and_then(|map| map.get("output_tokens").copied());
-            let total_tokens = usage
-                .usage
-                .as_ref()
-                .and_then(|map| map.get("total_tokens").copied())
-                .or_else(|| match (input_tokens, output_tokens) {
-                    (Some(i), Some(o)) => i.checked_add(o),
-                    _ => None,
-                });
-            let elapsed_us = usage.timing.as_ref().map(|t| t.elapsed_us);
-            let first_token_us = usage.timing.as_ref().and_then(|t| t.first_token_us);
-            let payload = serde_json::to_string(&usage).context(JsonSnafu)?;
-            let row_id = format!("{run_id}:{}", usage.call_id);
-            diesel::sql_query(
-                "INSERT INTO agent_run_usages (
-                    id, session_id, turn_id, run_id, call_id, purpose, profile, model, state,
-                    started_at, input_tokens, output_tokens, total_tokens, elapsed_us,
-                    first_token_us, error, payload
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(run_id, call_id) DO UPDATE SET
-                    model = excluded.model,
-                    state = excluded.state,
-                    started_at = COALESCE(excluded.started_at, started_at),
-                    input_tokens = COALESCE(excluded.input_tokens, input_tokens),
-                    output_tokens = COALESCE(excluded.output_tokens, output_tokens),
-                    total_tokens = COALESCE(excluded.total_tokens, total_tokens),
-                    elapsed_us = COALESCE(excluded.elapsed_us, elapsed_us),
-                    first_token_us = COALESCE(excluded.first_token_us, first_token_us),
-                    error = excluded.error,
-                    payload = excluded.payload",
-            )
-            .bind::<SqlText, _>(&row_id)
-            .bind::<SqlText, _>(&inv.session_id)
-            .bind::<SqlText, _>(&inv.turn_id)
-            .bind::<SqlText, _>(&run_id)
-            .bind::<SqlText, _>(&usage.call_id)
-            .bind::<SqlText, _>(SUBAGENT_PURPOSE)
-            .bind::<SqlText, _>(&usage_profile)
-            .bind::<SqlText, _>(&usage.model)
-            .bind::<SqlText, _>(state)
-            .bind::<Nullable<BigInt>, _>(usage.started_at.or(Some(now)))
-            .bind::<Nullable<BigInt>, _>(input_tokens)
-            .bind::<Nullable<BigInt>, _>(output_tokens)
-            .bind::<Nullable<BigInt>, _>(total_tokens)
-            .bind::<Nullable<BigInt>, _>(elapsed_us)
-            .bind::<Nullable<BigInt>, _>(first_token_us)
-            .bind::<Nullable<SqlText>, _>(usage.error.as_deref())
-            .bind::<SqlText, _>(&payload)
-            .execute(conn)
-            .context(DatabaseSnafu {
-                operation: "upsert subagent usage",
-            })?;
-            // Fill run.model if not yet known.
+            let model_name = usage.model.clone();
+            upsert_usage(&mut usages, usage);
+            let encoded = serde_json::to_string(&usages).context(JsonSnafu)?;
+            diesel::update(model_calls::table.find(&run_id))
+                .set(model_calls::usages.eq(Some(encoded)))
+                .execute(conn)
+                .context(DatabaseSnafu {
+                    operation: "update subagent usages",
+                })?;
             diesel::update(
-                agent_runs::table
-                    .filter(agent_runs::id.eq(&run_id))
-                    .filter(agent_runs::model.is_null()),
+                model_calls::table
+                    .filter(model_calls::id.eq(&run_id))
+                    .filter(model_calls::model.is_null()),
             )
-            .set(agent_runs::model.eq(Some(&usage.model)))
+            .set(model_calls::model.eq(Some(&model_name)))
             .execute(conn)
             .context(DatabaseSnafu {
                 operation: "update subagent model from usage",
@@ -530,9 +521,9 @@ fn record_in_tx(
         }
         SubAgentEvent::RunFinished { data } => {
             let finished_at = data.finished_at.unwrap_or(now);
-            let started_at = agent_runs::table
+            let started_at = turns::table
                 .find(&run_id)
-                .select(agent_runs::started_at)
+                .select(turns::created_at)
                 .first::<i64>(conn)
                 .context(DatabaseSnafu {
                     operation: "read subagent start timestamp",
@@ -540,25 +531,37 @@ fn record_in_tx(
             let duration_ms = data
                 .duration_ms
                 .or_else(|| Some((finished_at - started_at).max(0)));
-            diesel::update(agent_runs::table.find(&run_id))
+            diesel::update(sessions::table.find(&run_id))
                 .set((
-                    agent_runs::state.eq(&data.status),
-                    agent_runs::finished_at.eq(Some(finished_at)),
-                    agent_runs::duration_ms.eq(duration_ms),
-                    agent_runs::error.eq(data.error.as_deref()),
+                    sessions::duration_ms.eq(duration_ms),
+                    sessions::updated_at.eq(now),
                 ))
                 .execute(conn)
                 .context(DatabaseSnafu {
-                    operation: "finish subagent run",
+                    operation: "finish subagent session",
                 })?;
-            if data.status == "succeeded" {
-                diesel::delete(
-                    agent_run_drafts::table.filter(agent_run_drafts::run_id.eq(&run_id)),
-                )
+            diesel::update(turns::table.find(&run_id))
+                .set((
+                    turns::state.eq(&data.status),
+                    turns::finished_at.eq(Some(finished_at)),
+                    turns::error.eq(data.error.as_deref()),
+                ))
                 .execute(conn)
                 .context(DatabaseSnafu {
-                    operation: "clear completed subagent drafts",
+                    operation: "finish subagent turn",
                 })?;
+            diesel::update(model_calls::table.find(&run_id))
+                .set((
+                    model_calls::state.eq(&data.status),
+                    model_calls::finished_at.eq(Some(finished_at)),
+                    model_calls::error.eq(data.error.as_deref()),
+                ))
+                .execute(conn)
+                .context(DatabaseSnafu {
+                    operation: "finish subagent call",
+                })?;
+            if data.status == "succeeded" {
+                clear_run_drafts(conn, &run_id)?;
             }
         }
     }
@@ -566,93 +569,124 @@ fn record_in_tx(
     Ok(())
 }
 
+fn upsert_usage(usages: &mut Vec<CallUsage>, incoming: CallUsage) {
+    if let Some(existing) = usages.iter_mut().find(|u| u.call_id == incoming.call_id) {
+        existing.model = incoming.model;
+        if incoming.started_at.is_some() {
+            existing.started_at = incoming.started_at;
+        }
+        if incoming.usage.is_some() {
+            existing.usage = incoming.usage;
+        }
+        if incoming.timing.is_some() {
+            existing.timing = incoming.timing;
+        }
+        existing.error = incoming.error;
+        existing.attribution = incoming.attribution;
+    } else {
+        usages.push(incoming);
+    }
+}
+
+fn clear_run_drafts(conn: &mut SqliteConnection, run_id: &str) -> Result<(), ChatError> {
+    diesel::sql_query("DELETE FROM preview_segments WHERE turn_id = ?")
+        .bind::<SqlText, _>(run_id)
+        .execute(conn)
+        .context(DatabaseSnafu {
+            operation: "clear settled subagent drafts",
+        })?;
+    Ok(())
+}
+
 fn ensure_run_chain(
     conn: &mut SqliteConnection,
     inv: &Invocation,
+    profile: &str,
     call_path: &[AgentCallFrame],
     now: i64,
 ) -> Result<String, ChatError> {
-    let mut parent_run_id: Option<String> = None;
+    let mut parent_session_id = inv.session_id.clone();
     for depth in 1..=call_path.len() {
         let prefix = &call_path[..depth];
         let frame = &prefix[depth - 1];
         let path_key = call_path_key(prefix)?;
-        let existing = agent_runs::table
-            .filter(agent_runs::turn_id.eq(&inv.turn_id))
-            .filter(agent_runs::call_path_key.eq(&path_key))
-            .select(agent_runs::id)
+        let existing = sessions::table
+            .filter(sessions::root_turn_id.eq(&inv.turn_id))
+            .filter(sessions::call_path_key.eq(&path_key))
+            .select(sessions::id)
             .first::<String>(conn)
             .optional()
             .context(DatabaseSnafu {
-                operation: "lookup subagent run",
+                operation: "lookup subagent session",
             })?;
         let run_id = if let Some(id) = existing {
             id
         } else {
             let id = Uuid::new_v4().to_string();
-            diesel::insert_into(agent_runs::table)
+            diesel::insert_into(sessions::table)
                 .values((
-                    agent_runs::id.eq(&id),
-                    agent_runs::session_id.eq(&inv.session_id),
-                    agent_runs::turn_id.eq(&inv.turn_id),
-                    agent_runs::parent_run_id.eq(parent_run_id.as_deref()),
-                    agent_runs::parent_model_call_id.eq(&frame.model_call_id),
-                    agent_runs::parent_tool_call_id.eq(&frame.tool_call_id),
-                    agent_runs::call_path_key.eq(&path_key),
-                    agent_runs::agent_name.eq(&frame.name),
-                    agent_runs::model.eq(None::<String>),
-                    agent_runs::depth.eq(depth as i64),
-                    agent_runs::state.eq("running"),
-                    agent_runs::started_at.eq(now),
-                    agent_runs::finished_at.eq(None::<i64>),
-                    agent_runs::duration_ms.eq(None::<i64>),
-                    agent_runs::error.eq(None::<String>),
+                    sessions::id.eq(&id),
+                    sessions::title.eq(&frame.name),
+                    sessions::title_source.eq("manual"),
+                    sessions::title_revision.eq(0_i64),
+                    sessions::profile.eq(profile),
+                    sessions::system.eq(None::<String>),
+                    sessions::archived.eq(false),
+                    sessions::next_sequence.eq(0_i64),
+                    sessions::created_at.eq(now),
+                    sessions::updated_at.eq(now),
+                    sessions::context_revision.eq(0_i64),
+                    sessions::root_session_id.eq(Some(&inv.session_id)),
+                    sessions::root_turn_id.eq(Some(&inv.turn_id)),
+                    sessions::parent_session_id.eq(Some(&parent_session_id)),
+                    sessions::call_path_key.eq(Some(&path_key)),
+                    sessions::duration_ms.eq(None::<i64>),
                 ))
                 .execute(conn)
                 .context(DatabaseSnafu {
-                    operation: "create subagent run",
+                    operation: "create subagent session",
+                })?;
+            diesel::insert_into(turns::table)
+                .values((
+                    turns::id.eq(&id),
+                    turns::session_id.eq(&id),
+                    turns::retry_of.eq(None::<String>),
+                    turns::sequence.eq(0_i64),
+                    turns::state.eq("running"),
+                    turns::created_at.eq(now),
+                    turns::finished_at.eq(None::<i64>),
+                    turns::error.eq(None::<String>),
+                    turns::context_revision.eq(0_i64),
+                    turns::result_alternatives.eq(None::<String>),
+                ))
+                .execute(conn)
+                .context(DatabaseSnafu {
+                    operation: "create subagent turn",
+                })?;
+            diesel::insert_into(model_calls::table)
+                .values((
+                    model_calls::id.eq(&id),
+                    model_calls::session_id.eq(&id),
+                    model_calls::turn_id.eq(Some(&id)),
+                    model_calls::purpose.eq("conversation"),
+                    model_calls::profile.eq(profile),
+                    model_calls::model.eq(None::<String>),
+                    model_calls::state.eq("running"),
+                    model_calls::started_at.eq(Some(now)),
+                    model_calls::usages.eq(Some("[]")),
+                ))
+                .execute(conn)
+                .context(DatabaseSnafu {
+                    operation: "create subagent call",
                 })?;
             id
         };
-        parent_run_id = Some(run_id);
+        parent_session_id = run_id;
     }
-    Ok(parent_run_id.expect("validated non-empty call_path"))
+    Ok(parent_session_id)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn upsert_draft(
-    conn: &mut SqliteConnection,
-    run_id: &str,
-    model_call_id: &str,
-    part: &str,
-    tool_id: Option<&str>,
-    name: Option<&str>,
-    body: &str,
-    replace: bool,
-) -> Result<(), ChatError> {
-    diesel::sql_query(
-        "INSERT INTO agent_run_drafts (run_id, model_call_id, part, tool_id, name, value)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(run_id, model_call_id, part) DO UPDATE SET
-             value = CASE WHEN ? THEN excluded.value ELSE value || excluded.value END,
-             tool_id = COALESCE(excluded.tool_id, tool_id),
-             name = COALESCE(excluded.name, name)",
-    )
-    .bind::<SqlText, _>(run_id)
-    .bind::<SqlText, _>(model_call_id)
-    .bind::<SqlText, _>(part)
-    .bind::<Nullable<SqlText>, _>(tool_id.filter(|s| !s.trim().is_empty()))
-    .bind::<Nullable<SqlText>, _>(name.filter(|s| !s.trim().is_empty()))
-    .bind::<SqlText, _>(body)
-    .bind::<diesel::sql_types::Bool, _>(replace)
-    .execute(conn)
-    .context(DatabaseSnafu {
-        operation: "update subagent draft",
-    })?;
-    Ok(())
-}
-
-/// Settles any still-running sub-agent runs when their parent turn settles.
+/// Settles any still-running sub-agent child sessions when their root turn settles.
 pub(crate) fn settle_turn_runs(
     conn: &mut SqliteConnection,
     turn_id: &str,
@@ -667,26 +701,56 @@ pub(crate) fn settle_turn_runs(
         _ => "failed",
     };
     diesel::sql_query(
-        "UPDATE agent_runs
+        "UPDATE turns
          SET state = ?,
              finished_at = COALESCE(finished_at, ?),
-             duration_ms = COALESCE(duration_ms, MAX(0, COALESCE(finished_at, ?) - started_at)),
              error = COALESCE(error, ?)
-         WHERE turn_id = ? AND state = 'running'",
+         WHERE id IN (SELECT id FROM sessions WHERE root_turn_id = ?) AND state = 'running'",
     )
     .bind::<SqlText, _>(run_state)
-    .bind::<BigInt, _>(timestamp)
     .bind::<BigInt, _>(timestamp)
     .bind::<Nullable<SqlText>, _>(error)
     .bind::<SqlText, _>(turn_id)
     .execute(conn)
     .context(DatabaseSnafu {
-        operation: "settle running subagent runs",
+        operation: "settle running subagent turns",
+    })?;
+    diesel::sql_query(
+        "UPDATE model_calls
+         SET state = ?,
+             finished_at = COALESCE(finished_at, ?),
+             error = COALESCE(error, ?)
+         WHERE id IN (SELECT id FROM sessions WHERE root_turn_id = ?) AND state = 'running'",
+    )
+    .bind::<SqlText, _>(run_state)
+    .bind::<BigInt, _>(timestamp)
+    .bind::<Nullable<SqlText>, _>(error)
+    .bind::<SqlText, _>(turn_id)
+    .execute(conn)
+    .context(DatabaseSnafu {
+        operation: "settle running subagent calls",
+    })?;
+    diesel::sql_query(
+        "UPDATE sessions
+         SET duration_ms = COALESCE(duration_ms, MAX(0, ? - created_at)),
+             updated_at = ?
+         WHERE root_turn_id = ? AND duration_ms IS NULL",
+    )
+    .bind::<BigInt, _>(timestamp)
+    .bind::<BigInt, _>(timestamp)
+    .bind::<SqlText, _>(turn_id)
+    .execute(conn)
+    .context(DatabaseSnafu {
+        operation: "settle subagent session durations",
     })?;
     if terminal_state == "succeeded" {
         diesel::sql_query(
-            "DELETE FROM agent_run_drafts
-             WHERE run_id IN (SELECT id FROM agent_runs WHERE turn_id = ? AND state = 'succeeded')",
+            "DELETE FROM preview_segments
+             WHERE turn_id IN (
+                 SELECT s.id FROM sessions s
+                 JOIN turns t ON t.id = s.id
+                 WHERE s.root_turn_id = ? AND t.state = 'succeeded'
+             )",
         )
         .bind::<SqlText, _>(turn_id)
         .execute(conn)
@@ -695,27 +759,6 @@ pub(crate) fn settle_turn_runs(
         })?;
     }
     Ok(())
-}
-
-/// Marks any still-running sub-agent runs as interrupted during crash recovery.
-pub(crate) fn recover_running_runs(
-    conn: &mut SqliteConnection,
-    timestamp: i64,
-) -> Result<usize, ChatError> {
-    diesel::sql_query(
-        "UPDATE agent_runs
-         SET state = 'interrupted',
-             finished_at = ?,
-             duration_ms = MAX(0, ? - started_at),
-             error = COALESCE(error, 'previous owner exited')
-         WHERE state = 'running'",
-    )
-    .bind::<BigInt, _>(timestamp)
-    .bind::<BigInt, _>(timestamp)
-    .execute(conn)
-    .context(DatabaseSnafu {
-        operation: "recover interrupted subagent runs",
-    })
 }
 
 #[derive(QueryableByName)]
@@ -794,33 +837,46 @@ impl From<SummaryRow> for AgentRunSummary {
 
 const SUMMARY_SELECT: &str = "
 SELECT
-    r.id,
-    r.turn_id,
-    r.parent_run_id,
-    r.parent_model_call_id,
-    r.parent_tool_call_id,
-    r.agent_name,
-    r.model,
-    r.depth,
-    r.state,
-    r.started_at,
-    r.finished_at,
-    r.duration_ms,
-    r.error,
-    (SELECT COUNT(*) FROM agent_run_messages m WHERE m.run_id = r.id) AS message_count,
-    (SELECT COUNT(*) FROM agent_run_messages m
-        WHERE m.run_id = r.id AND m.payload ->> '$.role' = 'assistant') AS assistant_rounds,
+    s.id,
+    s.root_turn_id AS turn_id,
+    CASE WHEN json_array_length(s.call_path_key) > 1 THEN s.parent_session_id ELSE NULL END AS parent_run_id,
+    s.call_path_key ->> '$[#-1].model_call_id' AS parent_model_call_id,
+    s.call_path_key ->> '$[#-1].tool_call_id' AS parent_tool_call_id,
+    s.title AS agent_name,
+    c.model,
+    json_array_length(s.call_path_key) AS depth,
+    t.state,
+    t.created_at AS started_at,
+    t.finished_at,
+    COALESCE(
+        s.duration_ms,
+        CASE WHEN t.finished_at IS NOT NULL
+             THEN MAX(0, t.finished_at - t.created_at)
+             ELSE NULL END
+    ) AS duration_ms,
+    t.error,
+    (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS message_count,
+    (SELECT COUNT(*) FROM messages m
+        WHERE m.session_id = s.id AND m.payload ->> '$.role' = 'assistant') AS assistant_rounds,
     (SELECT COALESCE(SUM(
         CASE WHEN json_type(m.payload, '$.tool_calls') = 'array'
              THEN json_array_length(m.payload, '$.tool_calls')
              ELSE 0 END
-     ), 0) FROM agent_run_messages m WHERE m.run_id = r.id) AS tool_call_count,
-    (SELECT COUNT(*) FROM agent_runs c WHERE c.parent_run_id = r.id) AS child_run_count,
-    (SELECT COALESCE(SUM(u.input_tokens), 0) FROM agent_run_usages u WHERE u.run_id = r.id) AS input_tokens,
-    (SELECT COALESCE(SUM(u.output_tokens), 0) FROM agent_run_usages u WHERE u.run_id = r.id) AS output_tokens,
-    (SELECT COALESCE(SUM(u.total_tokens), 0) FROM agent_run_usages u WHERE u.run_id = r.id) AS total_tokens,
-    (SELECT COUNT(*) FROM agent_run_usages u WHERE u.run_id = r.id) AS llm_calls
-FROM agent_runs r
+     ), 0) FROM messages m WHERE m.session_id = s.id) AS tool_call_count,
+    (SELECT COUNT(*) FROM sessions ch WHERE ch.parent_session_id = s.id) AS child_run_count,
+    (SELECT COALESCE(SUM(CAST(json_extract(u.value, '$.usage.input_tokens') AS INTEGER)), 0)
+        FROM json_each(c.usages) u) AS input_tokens,
+    (SELECT COALESCE(SUM(CAST(json_extract(u.value, '$.usage.output_tokens') AS INTEGER)), 0)
+        FROM json_each(c.usages) u) AS output_tokens,
+    (SELECT COALESCE(SUM(COALESCE(
+        CAST(json_extract(u.value, '$.usage.total_tokens') AS INTEGER),
+        CAST(json_extract(u.value, '$.usage.input_tokens') AS INTEGER)
+            + CAST(json_extract(u.value, '$.usage.output_tokens') AS INTEGER)
+    )), 0) FROM json_each(c.usages) u) AS total_tokens,
+    (SELECT COUNT(*) FROM json_each(c.usages)) AS llm_calls
+FROM sessions s
+JOIN turns t ON t.id = s.id
+JOIN model_calls c ON c.id = s.id
 ";
 
 pub(crate) fn load_turn_runs(
@@ -830,7 +886,7 @@ pub(crate) fn load_turn_runs(
     let mut grouped: BTreeMap<String, Vec<AgentRunSummary>> = BTreeMap::new();
     for &turn_id in turn_ids {
         let rows = diesel::sql_query(format!(
-            "{SUMMARY_SELECT} WHERE r.turn_id = ? ORDER BY r.depth ASC, r.started_at ASC, r.id ASC"
+            "{SUMMARY_SELECT} WHERE s.root_turn_id = ? ORDER BY json_array_length(s.call_path_key) ASC, t.created_at ASC, s.id ASC"
         ))
         .bind::<SqlText, _>(turn_id)
         .load::<SummaryRow>(conn)
@@ -864,15 +920,6 @@ struct ToolHeader {
     name: String,
 }
 
-#[derive(Queryable)]
-struct DraftRow {
-    model_call_id: String,
-    part: String,
-    tool_id: Option<String>,
-    name: Option<String>,
-    value: String,
-}
-
 impl ChatDatabase {
     pub fn record_subagent_event(
         &self,
@@ -892,13 +939,15 @@ impl ChatDatabase {
 
     pub fn agent_run_summary(&self, run_id: &str) -> Result<Option<AgentRunSummary>, ChatError> {
         let mut conn = storage::connect(self.path())?;
-        let row = diesel::sql_query(format!("{SUMMARY_SELECT} WHERE r.id = ?"))
-            .bind::<SqlText, _>(run_id)
-            .get_result::<SummaryRow>(&mut conn)
-            .optional()
-            .context(DatabaseSnafu {
-                operation: "load subagent summary",
-            })?;
+        let row = diesel::sql_query(format!(
+            "{SUMMARY_SELECT} WHERE s.id = ? AND s.parent_session_id IS NOT NULL"
+        ))
+        .bind::<SqlText, _>(run_id)
+        .get_result::<SummaryRow>(&mut conn)
+        .optional()
+        .context(DatabaseSnafu {
+            operation: "load subagent summary",
+        })?;
         Ok(row.map(AgentRunSummary::from))
     }
 
@@ -910,37 +959,38 @@ impl ChatDatabase {
         let mut conn = storage::connect(self.path())?;
         let reader = Reader::open(self.path())?;
         conn.transaction(|conn| {
-            let run: AgentRunSummary =
-                diesel::sql_query(format!("{SUMMARY_SELECT} WHERE r.id = ?"))
-                    .bind::<SqlText, _>(run_id)
-                    .get_result::<SummaryRow>(conn)
-                    .optional()
-                    .context(DatabaseSnafu {
-                        operation: "load subagent run",
-                    })?
-                    .map(AgentRunSummary::from)
-                    .context(AgentRunMissingSnafu { id: run_id })?;
+            let run: AgentRunSummary = diesel::sql_query(format!(
+                "{SUMMARY_SELECT} WHERE s.id = ? AND s.parent_session_id IS NOT NULL"
+            ))
+            .bind::<SqlText, _>(run_id)
+            .get_result::<SummaryRow>(conn)
+            .optional()
+            .context(DatabaseSnafu {
+                operation: "load subagent run",
+            })?
+            .map(AgentRunSummary::from)
+            .context(AgentRunMissingSnafu { id: run_id })?;
 
-            let headers = agent_run_messages::table
-                .filter(agent_run_messages::run_id.eq(run_id))
-                .filter(agent_run_messages::sequence.ge(range.start))
-                .filter(agent_run_messages::sequence.lt(range.end))
+            let headers = messages::table
+                .filter(messages::session_id.eq(run_id))
+                .filter(messages::sequence.ge(range.start))
+                .filter(messages::sequence.lt(range.end))
                 .select((
-                    agent_run_messages::id,
-                    agent_run_messages::run_id,
-                    agent_run_messages::sequence,
+                    messages::id,
+                    messages::session_id,
+                    messages::sequence,
                     sql::<SqlText>("payload ->> '$.role'"),
                     sql::<BigInt>("length(CAST(payload ->> '$.content' AS BLOB))"),
                     sql::<Nullable<SqlText>>("payload ->> '$.tool_call_id'"),
-                    sql::<SqlText>("(SELECT json_group_array(json_object('id', value ->> '$.id', 'name', value ->> '$.name') ORDER BY key) FROM json_each(agent_run_messages.payload, '$.tool_calls') WHERE type = 'object')"),
+                    sql::<SqlText>("(SELECT json_group_array(json_object('id', value ->> '$.id', 'name', value ->> '$.name') ORDER BY key) FROM json_each(messages.payload, '$.tool_calls') WHERE type = 'object')"),
                 ))
-                .order(agent_run_messages::sequence.asc())
+                .order(messages::sequence.asc())
                 .load::<RunMessageHeader>(conn)
                 .context(DatabaseSnafu {
                     operation: "read subagent message index",
                 })?;
 
-            let mut messages = Vec::with_capacity(headers.len());
+            let mut records = Vec::with_capacity(headers.len());
             for header in headers {
                 let id: Arc<str> = header.id.into();
                 let bytes = usize::try_from(header.bytes).context(IntegerSnafu {
@@ -949,7 +999,7 @@ impl ChatDatabase {
                 let content = if bytes == 0 {
                     Text::default()
                 } else {
-                    reader.agent_run_message_text(&id, None)
+                    reader.message_text(&id, None)
                 };
                 let message = match header.role.as_str() {
                     "user" => DisplayMessage::User {
@@ -966,7 +1016,7 @@ impl ChatDatabase {
                             .map(|(index, call)| DisplayTool {
                                 id: call.id,
                                 name: call.name,
-                                arguments: reader.agent_run_message_text(&id, Some(index)),
+                                arguments: reader.message_text(&id, Some(index)),
                             })
                             .collect();
                         DisplayMessage::Assistant { content, tools }
@@ -987,7 +1037,7 @@ impl ChatDatabase {
                         .fail();
                     }
                 };
-                messages.push(AgentRunRecord {
+                records.push(AgentRunRecord {
                     id,
                     run_id: header.run_id,
                     sequence: header.sequence,
@@ -996,7 +1046,7 @@ impl ChatDatabase {
             }
 
             let children = diesel::sql_query(format!(
-                "{SUMMARY_SELECT} WHERE r.parent_run_id = ? ORDER BY r.started_at ASC, r.id ASC"
+                "{SUMMARY_SELECT} WHERE s.parent_session_id = ? ORDER BY t.created_at ASC, s.id ASC"
             ))
             .bind::<SqlText, _>(run_id)
             .load::<SummaryRow>(conn)
@@ -1007,74 +1057,32 @@ impl ChatDatabase {
             .map(AgentRunSummary::from)
             .collect();
 
-            let draft_rows = agent_run_drafts::table
-                .filter(agent_run_drafts::run_id.eq(run_id))
-                .order(agent_run_drafts::id.asc())
-                .select((
-                    agent_run_drafts::model_call_id,
-                    agent_run_drafts::part,
-                    agent_run_drafts::tool_id,
-                    agent_run_drafts::name,
-                    agent_run_drafts::value,
-                ))
-                .load::<DraftRow>(conn)
-                .context(DatabaseSnafu {
-                    operation: "read subagent drafts",
-                })?;
-
-            let mut unfinished = Vec::with_capacity(draft_rows.len());
-            for row in draft_rows {
-                let (tool, output) = if let Some(id) = row.part.strip_prefix("output:") {
-                    (
-                        None,
-                        Some(ToolOutputContext {
-                            model_call_id: row.model_call_id.clone(),
-                            tool_call_id: id.to_owned(),
-                            name: row.name.unwrap_or_default(),
-                        }),
-                    )
-                } else if row.part.is_empty() {
-                    (None, None)
-                } else {
-                    (
-                        Some(ToolCallPreview {
-                            index: serde_json::from_str(&row.part).context(JsonSnafu)?,
-                            id: row.tool_id,
-                            name: row.name,
-                        }),
-                        None,
-                    )
-                };
-                unfinished.push(AgentRunDraft {
-                    model_call_id: row.model_call_id,
-                    text: Text::inline(row.value),
-                    tool,
-                    output,
-                });
-            }
-
-            #[derive(QueryableByName)]
-            struct PayloadRow {
-                #[diesel(sql_type = SqlText)]
-                payload: String,
-            }
-            let usage_payloads = diesel::sql_query(
-                "SELECT payload FROM agent_run_usages WHERE run_id = ? ORDER BY started_at ASC, id ASC",
-            )
-            .bind::<SqlText, _>(run_id)
-            .load::<PayloadRow>(conn)
-            .context(DatabaseSnafu {
-                operation: "read subagent usages",
-            })?;
-            let usages = usage_payloads
+            let unfinished = display::drafts::unfinished(conn, &reader, run_id)?
                 .into_iter()
-                .map(|row| serde_json::from_str::<CallUsage>(&row.payload).context(JsonSnafu))
-                .collect::<Result<Vec<_>, _>>()?;
+                .map(|seg| AgentRunDraft {
+                    model_call_id: seg.model_call_id.clone(),
+                    text: seg.text.clone(),
+                    tool: seg.tool.clone(),
+                    output: seg.output.clone(),
+                })
+                .collect();
+
+            let raw_usages = model_calls::table
+                .find(run_id)
+                .select(model_calls::usages)
+                .first::<Option<String>>(conn)
+                .context(DatabaseSnafu {
+                    operation: "read subagent usages",
+                })?;
+            let usages: Vec<CallUsage> = match raw_usages.as_deref() {
+                Some(json) => serde_json::from_str(json).context(JsonSnafu)?,
+                None => Vec::new(),
+            };
 
             Ok(AgentRunPage {
                 run,
                 range,
-                messages,
+                messages: records,
                 children,
                 unfinished,
                 usages,

@@ -32,11 +32,6 @@ enum Source {
         id: Arc<str>,
         argument: Option<usize>,
     },
-    AgentRunMessage {
-        reader: Reader,
-        id: Arc<str>,
-        argument: Option<usize>,
-    },
     Fragment {
         store: Fragments,
         id: i64,
@@ -65,14 +60,6 @@ impl Reader {
         })))
     }
 
-    pub fn agent_run_message_text(&self, id: &Arc<str>, argument: Option<usize>) -> Text {
-        Text(Some(Arc::new(Source::AgentRunMessage {
-            reader: self.clone(),
-            id: id.clone(),
-            argument,
-        })))
-    }
-
     pub fn draft_text(&self, id: i64, bytes: i64) -> Text {
         if bytes == 0 {
             Text::default()
@@ -87,7 +74,7 @@ impl Reader {
 }
 
 impl Text {
-    pub(crate) fn inline(text: String) -> Self {
+    pub(super) fn inline(text: String) -> Self {
         if text.is_empty() {
             Self::default()
         } else {
@@ -111,44 +98,35 @@ impl Text {
                 reader,
                 id,
                 argument,
-            }) => load_message_text(reader, "messages", id, *argument),
-            Some(Source::AgentRunMessage {
-                reader,
-                id,
-                argument,
-            }) => load_message_text(reader, "agent_run_messages", id, *argument),
+            }) => {
+                let conn = &mut *reader.0.lock().unwrap();
+                if let Some(index) = argument {
+                    // The JSON operator retains JSON strings, booleans and null as JSON.
+                    let row = diesel::sql_query(
+                        "SELECT payload -> ? AS value FROM messages WHERE id = ?",
+                    )
+                    .bind::<sql_types::Text, _>(format!("$.tool_calls[{index}].arguments"))
+                    .bind::<sql_types::Text, _>(&**id)
+                    .get_result::<StringRow>(conn)
+                    .context(DatabaseSnafu {
+                        operation: "read saved tool arguments",
+                    })?;
+                    let value: mf_runtime::ValueRef =
+                        serde_json::from_str(&row.value).context(JsonSnafu)?;
+                    serde_json::to_string_pretty(&value).context(JsonSnafu)
+                } else {
+                    Ok(diesel::sql_query(
+                        "SELECT payload ->> '$.content' AS value FROM messages WHERE id = ?",
+                    )
+                    .bind::<sql_types::Text, _>(&**id)
+                    .get_result::<StringRow>(conn)
+                    .context(DatabaseSnafu {
+                        operation: "read saved message content",
+                    })?
+                    .value)
+                }
+            }
         }
-    }
-}
-
-fn load_message_text(
-    reader: &Reader,
-    table: &str,
-    id: &Arc<str>,
-    argument: Option<usize>,
-) -> Result<String, ChatError> {
-    let conn = &mut *reader.0.lock().unwrap();
-    if let Some(index) = argument {
-        // The JSON operator retains JSON strings, booleans and null as JSON.
-        let query = format!("SELECT payload -> ? AS value FROM {table} WHERE id = ?");
-        let row = diesel::sql_query(query)
-            .bind::<sql_types::Text, _>(format!("$.tool_calls[{index}].arguments"))
-            .bind::<sql_types::Text, _>(&**id)
-            .get_result::<StringRow>(conn)
-            .context(DatabaseSnafu {
-                operation: "read saved tool arguments",
-            })?;
-        let value: mf_runtime::ValueRef = serde_json::from_str(&row.value).context(JsonSnafu)?;
-        serde_json::to_string_pretty(&value).context(JsonSnafu)
-    } else {
-        let query = format!("SELECT payload ->> '$.content' AS value FROM {table} WHERE id = ?");
-        Ok(diesel::sql_query(query)
-            .bind::<sql_types::Text, _>(&**id)
-            .get_result::<StringRow>(conn)
-            .context(DatabaseSnafu {
-                operation: "read saved message content",
-            })?
-            .value)
     }
 }
 
