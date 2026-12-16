@@ -181,6 +181,10 @@ pub struct InputBinding {
     pub default: Option<Value>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub secret: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<Value>,
 }
 
 fn present_default<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
@@ -193,15 +197,38 @@ fn is_false(value: &bool) -> bool {
 
 impl InputBinding {
     pub fn is_empty(&self) -> bool {
-        self.env.is_none() && self.default.is_none() && !self.secret
+        self.env.is_none()
+            && self.default.is_none()
+            && !self.secret
+            && self.description.is_none()
+            && self.schema.is_none()
+    }
+
+    /// Builds the effective JSON Schema for this input by merging the native type schema
+    /// with any declared `description` and extra `schema` constraints.
+    pub fn parameter_schema(&self, value_type: &ValueType) -> Value {
+        let mut merged = match crate::flow_properties::value_schema(value_type) {
+            Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        if let Some(description) = &self.description {
+            merged.insert("description".into(), Value::String(description.clone()));
+        }
+        if let Some(Value::Object(extra)) = &self.schema {
+            for (key, value) in extra {
+                merged.insert(key.clone(), value.clone());
+            }
+        }
+        Value::Object(merged)
     }
 
     pub fn validate(&self, name: &str, value_type: &ValueType) -> Result<(), WorkflowInputError> {
         ensure!(
-            !value_type.is_runtime_only() || (self.env.is_none() && self.default.is_none()),
+            !value_type.is_runtime_only()
+                || (self.env.is_none() && self.default.is_none() && self.schema.is_none()),
             InvalidSnafu {
                 path: pointer("", name),
-                message: "runtime-only Flow inputs cannot use environment bindings or JSON defaults",
+                message: "runtime-only Flow inputs cannot use environment bindings, JSON defaults, or JSON schemas",
             }
         );
         if let Some(env) = &self.env
@@ -212,12 +239,37 @@ impl InputBinding {
                 "invalid environment variable name",
             ));
         }
+        if let Some(schema) = &self.schema {
+            ensure!(
+                schema.is_object(),
+                InvalidSnafu {
+                    path: pointer("", name),
+                    message: "parameter `schema` must be a JSON object",
+                }
+            );
+            crate::json_schema::validate_schema(schema)
+                .map_err(|error| invalid(pointer("", name), error.to_string()))?;
+            let merged = self.parameter_schema(value_type);
+            crate::json_schema::validate_schema(&merged)
+                .map_err(|error| invalid(pointer("", name), error.to_string()))?;
+        }
         if let Some(value) = &self.default {
             value_type
                 .validate_shared(&value.clone().into())
                 .context(TypeMismatchSnafu {
                     path: pointer("", name),
                 })?;
+            if self.schema.is_some() {
+                let merged = self.parameter_schema(value_type);
+                let errors = crate::json_schema::validate_instance(&merged, value)
+                    .map_err(|error| invalid(pointer("", name), error.to_string()))?;
+                if !errors.is_empty() {
+                    return Err(invalid(
+                        pointer("", name),
+                        crate::json_schema::format_errors(&errors),
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -411,7 +463,17 @@ impl WorkflowInputSchema {
             input
                 .value_type
                 .validate_shared(value)
-                .context(TypeMismatchSnafu { path })?;
+                .context(TypeMismatchSnafu { path: path.clone() })?;
+            if input.binding.schema.is_some() {
+                let schema = input.binding.parameter_schema(&input.value_type);
+                let json_value = serde_json::to_value(value)
+                    .map_err(|error| invalid(path.clone(), error.to_string()))?;
+                let errors = crate::json_schema::validate_instance(&schema, &json_value)
+                    .map_err(|error| invalid(path.clone(), error.to_string()))?;
+                if !errors.is_empty() {
+                    return Err(invalid(path, crate::json_schema::format_errors(&errors)));
+                }
+            }
         }
         Ok(())
     }

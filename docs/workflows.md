@@ -581,14 +581,15 @@ only declared inputs are documented, and no public input
 is runtime-only. Dispatch consumes original calls and the same properties map. It tags each `progress`
 update with the model call ID, tool call ID, and tool name before forwarding it as `tool_output`.
 
-`mf-chat.tool-uses` is an ordinary composed Flow. Per call it classifies the request with CEL, validates
-the arguments against the tool's projected JSON Schema via `chat.validate_json_schema` (including any
-JSON Schema constraints merged from `tool_properties.<name>.parameters`), and activates an explicitly
-authored `builtin.router` only when validation succeeds.
+`mf-chat.tool-uses` is an ordinary composed Flow. Per call it classifies the request and validates
+the arguments against the tool's projected JSON Schema with CEL (`json.validate`, including any
+JSON Schema constraints declared on `builtin.parameters` or merged from `tool_properties.<name>.parameters`),
+then activates an explicitly authored `builtin.router` only when validation succeeds.
 The router owns the caller's statically bound tool branches and selects one enabled child at runtime,
 reusing Call's invocation implementation rather than generating Call nodes. An `exclusive` input joins the selected result for
-`llm.tool_result`. Unknown tools, non-object arguments, unknown or secret argument names, missing
-required arguments, and JSON Schema violations become tool-result content without invoking the tool body. Argument names travel flat and are qualified to
+`llm.tool_result`. Unknown tools, non-object or syntactically invalid JSON arguments surfaced by
+`builtin.llm`, unknown or secret argument names, missing required arguments, and JSON Schema
+violations become tool-result content without invoking the tool body. Argument names travel flat and are qualified to
 `node.port` when they identify a single startup port; an ambiguous flat name is rejected. Child input
 validation failures are caller-data failures and become business results, while blank call IDs,
 cancellation and infrastructure failures still fail execution.
@@ -686,20 +687,24 @@ tools in `params.terminal_tools: Map(Object)`.
 Each entry in `params.terminal_tools` (one or more named tools per agent) uses either mode:
 
 - **Schema mode:** declare `description` and an object `input_schema` (`type: "object"`). The tool name
-  must not appear in `params.tools` or `params.tool_properties`. When called alone, `chat.validate_json_schema`
-  validates `call.arguments` and, on success, terminates the loop with `terminal_tool = <name>` and
+  must not appear in `params.tool_properties`. When called alone, `json.validate` in CEL validates
+  `call.arguments` and, on success, terminates the loop with `terminal_tool = <name>` and
   `payload = call.arguments`.
-- **Flow mode:** declare `description`, `interface` (from a `builtin.constant` Flow's `properties`), and
-  optional `parameters` documentation/constraints, and supply the matching Flow value in `params.tools`
-  (omitting it from ordinary `params.tool_properties`). When called alone, arguments are validated against
-  the projected JSON Schema first and then dispatched through `builtin.router`. If the router returns
-  `{"error": ...}` or the Flow outputs a non-empty string `error` field, the error is fed back to the
-  model for self-correction; otherwise the loop terminates with `terminal_tool = <name>` and
+- **Flow mode:** declare `description`, `interface` (from a `builtin.constant` Flow's `properties`, which
+  natively includes `input_schema` and any parameter `description`/`schema` declared on
+  `builtin.parameters`), and optional `parameters` documentation/constraints, and supply the matching Flow
+  value in `params.tools` (omitting it from ordinary `params.tool_properties`). When called alone,
+  arguments are validated against the projected JSON Schema first and then dispatched through
+  `builtin.router` (which also enforces `builtin.parameters` JSON Schema constraints natively). If the
+  router returns `{"error": ...}` or the Flow outputs a non-empty string `error` field, the error is fed
+  back to the model for self-correction; otherwise the loop terminates with `terminal_tool = <name>` and
   `payload = outputs`.
 
 Ordinary tools in `params.tools` / `params.tool_properties` can coexist with terminal tools and still
-run through `mf-chat.tool-uses` with default JSON Schema validation. Corrective retries handle common
-model failure modes up to `params.max_retries` (default `3`) and `params.max_iterations` (default `16`):
+run through `mf-chat.tool-uses` with default JSON Schema validation. `builtin.llm` surfaces syntactically
+invalid JSON tool call arguments as non-object strings so the outer agent loop can feed the error back
+and remain observable in both Chat TUI and Graph TUI. Corrective retries handle common model failure
+modes up to `params.max_retries` (default `3`) and `params.max_iterations` (default `16`):
 
 - Plain-text replies without a tool call append a corrective `user` reminder (customizable via
   `params.reminder_prompt`) and continue the loop.

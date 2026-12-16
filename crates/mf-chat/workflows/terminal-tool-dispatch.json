@@ -63,7 +63,6 @@
       "config": {
         "language": "cel",
         "inputs": {
-          "model_call_id": "string",
           "calls": {
             "list": "object"
           },
@@ -75,18 +74,13 @@
           "ordinary_calls": "calls.filter(c, !(c.name in terminal_specs))",
           "single_call": "size(calls) == 1 && calls[0].name in terminal_specs ? calls[0] : dyn({})",
           "single_name": "size(calls) == 1 && calls[0].name in terminal_specs ? calls[0].name : ''",
-          "single_args_ok": "size(calls) == 1 && calls[0].name in terminal_specs && type(calls[0].arguments) == map",
           "single_args": "size(calls) == 1 && calls[0].name in terminal_specs && type(calls[0].arguments) == map ? calls[0].arguments : dyn({})",
-          "single_schema": "size(calls) == 1 && calls[0].name in terminal_specs ? terminal_specs[calls[0].name].input_schema : dyn({'type': 'object'})",
-          "single_mode": "size(calls) == 1 && calls[0].name in terminal_specs ? string(terminal_specs[calls[0].name].mode) : 'schema'",
           "single_plain": "size(calls) == 1 && calls[0].name in terminal_specs ? bool(terminal_specs[calls[0].name].plain) : false",
-          "single_stream_context": "size(calls) == 1 && calls[0].name in terminal_specs ? {'model_call_id': model_call_id, 'tool_call_id': calls[0].id, 'name': calls[0].name} : dyn({})"
+          "single_error": "size(calls) == 1 && calls[0].name in terminal_specs ? (type(calls[0].arguments) != map ? 'arguments must be a JSON object' : json.validate(calls[0].arguments, terminal_specs[calls[0].name].input_schema)) : ''",
+          "single_action": "size(calls) == 1 && calls[0].name in terminal_specs ? (type(calls[0].arguments) != map || json.validate(calls[0].arguments, terminal_specs[calls[0].name].input_schema) != '' ? 'reject' : string(terminal_specs[calls[0].name].mode)) : 'ordinary'"
         }
       },
       "inputs": {
-        "model_call_id": {
-          "$ref": "params.model_call_id"
-        },
         "calls": {
           "$ref": "params.calls"
         },
@@ -116,14 +110,36 @@
       "config": {
         "branches": [
           {
-            "id": "single_terminal",
+            "id": "reject",
             "condition": {
               "source": {
-                "output": "classify_batch.is_single_terminal",
+                "output": "classify_batch.single_action",
                 "path": ""
               },
               "operator": "eq",
-              "value": true
+              "value": "reject"
+            }
+          },
+          {
+            "id": "schema",
+            "condition": {
+              "source": {
+                "output": "classify_batch.single_action",
+                "path": ""
+              },
+              "operator": "eq",
+              "value": "schema"
+            }
+          },
+          {
+            "id": "flow",
+            "condition": {
+              "source": {
+                "output": "classify_batch.single_action",
+                "path": ""
+              },
+              "operator": "eq",
+              "value": "flow"
             }
           }
         ]
@@ -193,81 +209,7 @@
       }
     },
     {
-      "id": "args_gate",
-      "kind": "builtin.if_else",
-      "config": {
-        "branches": [
-          {
-            "id": "ok",
-            "condition": {
-              "source": {
-                "output": "classify_batch.single_args_ok",
-                "path": ""
-              },
-              "operator": "eq",
-              "value": true
-            }
-          }
-        ]
-      }
-    },
-    {
-      "id": "args_fail",
-      "kind": "builtin.code",
-      "config": {
-        "language": "cel",
-        "inputs": {
-          "call": "object"
-        },
-        "code": {
-          "results": "[dyn({'tool_call_id': call.id, 'content': json.encode({'error': 'arguments must be a JSON object'})})]",
-          "accepted": "false",
-          "is_retry": "true",
-          "retry_reason": "'arguments must be a JSON object'",
-          "terminal_tool": "''",
-          "payload": "dyn({})",
-          "tool_call": "dyn({})"
-        }
-      },
-      "inputs": {
-        "call": {
-          "$ref": "classify_batch.single_call"
-        }
-      }
-    },
-    {
-      "id": "validate_terminal",
-      "kind": "chat.validate_json_schema",
-      "inputs": {
-        "schema": {
-          "$ref": "classify_batch.single_schema"
-        },
-        "value": {
-          "$ref": "classify_batch.single_args"
-        }
-      }
-    },
-    {
-      "id": "terminal_schema_gate",
-      "kind": "builtin.if_else",
-      "config": {
-        "branches": [
-          {
-            "id": "ok",
-            "condition": {
-              "source": {
-                "output": "validate_terminal.valid",
-                "path": ""
-              },
-              "operator": "eq",
-              "value": true
-            }
-          }
-        ]
-      }
-    },
-    {
-      "id": "schema_reject",
+      "id": "terminal_reject",
       "kind": "builtin.code",
       "config": {
         "language": "cel",
@@ -290,27 +232,8 @@
           "$ref": "classify_batch.single_call"
         },
         "error": {
-          "$ref": "validate_terminal.error"
+          "$ref": "classify_batch.single_error"
         }
-      }
-    },
-    {
-      "id": "mode_route",
-      "kind": "builtin.if_else",
-      "config": {
-        "branches": [
-          {
-            "id": "flow",
-            "condition": {
-              "source": {
-                "output": "classify_batch.single_mode",
-                "path": ""
-              },
-              "operator": "eq",
-              "value": "flow"
-            }
-          }
-        ]
       }
     },
     {
@@ -487,10 +410,7 @@
               "$ref": "non_terminal_outcome.results"
             },
             {
-              "$ref": "args_fail.results"
-            },
-            {
-              "$ref": "schema_reject.results"
+              "$ref": "terminal_reject.results"
             },
             {
               "$ref": "schema_accept.results"
@@ -506,10 +426,7 @@
               "$ref": "non_terminal_outcome.accepted"
             },
             {
-              "$ref": "args_fail.accepted"
-            },
-            {
-              "$ref": "schema_reject.accepted"
+              "$ref": "terminal_reject.accepted"
             },
             {
               "$ref": "schema_accept.accepted"
@@ -525,10 +442,7 @@
               "$ref": "non_terminal_outcome.is_retry"
             },
             {
-              "$ref": "args_fail.is_retry"
-            },
-            {
-              "$ref": "schema_reject.is_retry"
+              "$ref": "terminal_reject.is_retry"
             },
             {
               "$ref": "schema_accept.is_retry"
@@ -544,10 +458,7 @@
               "$ref": "non_terminal_outcome.retry_reason"
             },
             {
-              "$ref": "args_fail.retry_reason"
-            },
-            {
-              "$ref": "schema_reject.retry_reason"
+              "$ref": "terminal_reject.retry_reason"
             },
             {
               "$ref": "schema_accept.retry_reason"
@@ -563,10 +474,7 @@
               "$ref": "non_terminal_outcome.terminal_tool"
             },
             {
-              "$ref": "args_fail.terminal_tool"
-            },
-            {
-              "$ref": "schema_reject.terminal_tool"
+              "$ref": "terminal_reject.terminal_tool"
             },
             {
               "$ref": "schema_accept.terminal_tool"
@@ -582,10 +490,7 @@
               "$ref": "non_terminal_outcome.payload"
             },
             {
-              "$ref": "args_fail.payload"
-            },
-            {
-              "$ref": "schema_reject.payload"
+              "$ref": "terminal_reject.payload"
             },
             {
               "$ref": "schema_accept.payload"
@@ -601,10 +506,7 @@
               "$ref": "non_terminal_outcome.tool_call"
             },
             {
-              "$ref": "args_fail.tool_call"
-            },
-            {
-              "$ref": "schema_reject.tool_call"
+              "$ref": "terminal_reject.tool_call"
             },
             {
               "$ref": "schema_accept.tool_call"
@@ -633,40 +535,16 @@
     },
     {
       "from_node": "batch_route",
-      "from_output": "single_terminal",
-      "to_node": "args_gate"
+      "from_output": "reject",
+      "to_node": "terminal_reject"
     },
     {
-      "from_node": "args_gate",
-      "from_output": "else",
-      "to_node": "args_fail"
-    },
-    {
-      "from_node": "args_gate",
-      "from_output": "ok",
-      "to_node": "validate_terminal"
-    },
-    {
-      "from_node": "validate_terminal",
-      "to_node": "terminal_schema_gate"
-    },
-    {
-      "from_node": "terminal_schema_gate",
-      "from_output": "else",
-      "to_node": "schema_reject"
-    },
-    {
-      "from_node": "terminal_schema_gate",
-      "from_output": "ok",
-      "to_node": "mode_route"
-    },
-    {
-      "from_node": "mode_route",
-      "from_output": "else",
+      "from_node": "batch_route",
+      "from_output": "schema",
       "to_node": "schema_accept"
     },
     {
-      "from_node": "mode_route",
+      "from_node": "batch_route",
       "from_output": "flow",
       "to_node": "execute_terminal"
     }
@@ -674,7 +552,7 @@
   "clusters": [
     {
       "label": "Classify batch",
-      "annotation": "Validate call shapes and separate a single terminal tool call from ordinary or mixed batches.",
+      "annotation": "Validate call shapes, check terminal JSON Schema arguments, and route ordinary, schema, or flow execution.",
       "collapsed": true,
       "nodes": [
         "params",
@@ -684,24 +562,12 @@
       ]
     },
     {
-      "label": "Validate terminal call",
-      "annotation": "Check terminal tool arguments against JSON Schema and branch between schema and flow modes.",
-      "collapsed": true,
-      "nodes": [
-        "args_gate",
-        "validate_terminal",
-        "terminal_schema_gate",
-        "mode_route"
-      ]
-    },
-    {
       "label": "Build dispatch outcome",
       "annotation": "Merge ordinary, schema, and flow outcomes into ordered tool results and termination status.",
       "collapsed": true,
       "nodes": [
         "non_terminal_outcome",
-        "args_fail",
-        "schema_reject",
+        "terminal_reject",
         "schema_accept",
         "flow_inspect",
         "encode_flow_terminal",

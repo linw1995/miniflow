@@ -19,6 +19,7 @@ mod flow_value;
 mod future_execution;
 pub mod generated;
 mod iteration;
+pub mod json_schema;
 mod loop_node;
 mod node;
 mod node_target;

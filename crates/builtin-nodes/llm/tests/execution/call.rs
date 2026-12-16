@@ -370,24 +370,41 @@ fn unsolicited_tool_streams_retain_the_text_only_failure_contract() {
 
 #[test]
 fn invalid_or_truncated_tool_streams_do_not_publish_completed_calls() {
-    for (finish, expected) in [("tool_calls", "failed"), ("length", "truncated")] {
-        let server = Server::start(vec![streamed_tool(r#"{"key":"#, finish)]);
-        let output = invoke(
-            &server,
-            json!({"messages": [user("Look up a")], "tools":[tool()]}),
-            true,
-            json!({"capture_errors":true}),
-        );
-        let result = &output["results"][0];
-        assert_eq!(result["ok"], true, "{output}");
-        assert_eq!(result["outputs"]["outcome"], expected);
-        assert_eq!(result["outputs"]["tool_calls"], json!([]));
-        assert!(result["outputs"].get("message").is_none());
-        let deltas = result["deltas"].as_array().unwrap();
-        assert_eq!(deltas.len(), 1);
-        assert_eq!(deltas[0]["tool_call_delta"]["arguments"], r#"{"key":"#);
-        assert!(deltas[0].get("tool_call").is_none(), "{output}");
-    }
+    let truncated_server = Server::start(vec![streamed_tool(r#"{"key":"#, "length")]);
+    let truncated = invoke(
+        &truncated_server,
+        json!({"messages": [user("Look up a")], "tools":[tool()]}),
+        true,
+        json!({"capture_errors":true}),
+    );
+    let result = &truncated["results"][0];
+    assert_eq!(result["ok"], true, "{truncated}");
+    assert_eq!(result["outputs"]["outcome"], "truncated");
+    assert_eq!(result["outputs"]["tool_calls"], json!([]));
+    assert!(result["outputs"].get("message").is_none());
+    let deltas = result["deltas"].as_array().unwrap();
+    assert_eq!(deltas.len(), 1);
+    assert_eq!(deltas[0]["tool_call_delta"]["arguments"], r#"{"key":"#);
+    assert!(deltas[0].get("tool_call").is_none(), "{truncated}");
+
+    let invalid_server = Server::start(vec![streamed_tool(r#"{"key":"#, "tool_calls")]);
+    let invalid = invoke(
+        &invalid_server,
+        json!({"messages": [user("Look up a")], "tools":[tool()]}),
+        true,
+        json!({"capture_errors":true}),
+    );
+    let result = &invalid["results"][0];
+    assert_eq!(result["ok"], true, "{invalid}");
+    assert_eq!(result["outputs"]["outcome"], "tool_calls");
+    assert_eq!(
+        result["outputs"]["tool_calls"],
+        json!([{"id":"one", "name":"lookup", "arguments":"{\"key\":"}])
+    );
+    let deltas = result["deltas"].as_array().unwrap();
+    assert_eq!(deltas.len(), 1);
+    assert_eq!(deltas[0]["tool_call_delta"]["arguments"], r#"{"key":"#);
+    assert!(deltas[0].get("tool_call").is_none(), "{invalid}");
 }
 
 #[test]
@@ -509,7 +526,7 @@ fn captured_provider_failures_publish_no_message_or_transcript() {
 }
 
 #[test]
-fn malformed_tool_arguments_fail_instead_of_publishing_executable_calls() {
+fn malformed_tool_arguments_surface_raw_string_arguments_for_loop_recovery() {
     let mut invalid = call("one", "a");
     invalid["function"]["arguments"] = json!("{broken");
     let server = Server::start(vec![reply(None, "tool_calls", vec![invalid])]);
@@ -520,8 +537,11 @@ fn malformed_tool_arguments_fail_instead_of_publishing_executable_calls() {
         json!({"capture_errors":true}),
     );
     assert_eq!(output["results"][0]["ok"], true, "{output}");
-    assert_eq!(output["results"][0]["outputs"]["outcome"], "failed");
-    assert_eq!(output["results"][0]["outputs"]["tool_calls"], json!([]));
+    assert_eq!(output["results"][0]["outputs"]["outcome"], "tool_calls");
+    assert_eq!(
+        output["results"][0]["outputs"]["tool_calls"],
+        json!([{"id":"one", "name":"lookup", "arguments":"{broken"}])
+    );
 }
 
 #[test]

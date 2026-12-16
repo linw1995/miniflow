@@ -897,20 +897,145 @@ mod tests {
 
     #[test]
     fn rejects_malformed_schemas_upfront() {
+        let mut deeply_nested = json!({"type": "string"});
+        for _ in 0..=MAX_DEPTH {
+            deeply_nested = json!({"type": "array", "items": deeply_nested});
+        }
         for invalid in [
-            json!({"type": "bogus"}),
-            json!({"type": []}),
-            json!({"required": "name"}),
-            json!({"required": [1]}),
-            json!({"pattern": "[unclosed"}),
-            json!({"multipleOf": 0}),
-            json!({"minLength": -1}),
+            json!(123),
+            json!({"$defs": []}),
+            json!({"$ref": 42}),
+            json!({"$ref": "#not-a-pointer"}),
             json!({"$ref": "https://example.invalid/schema.json"}),
             json!({"$ref": "#/$defs/missing"}),
-            json!({"anyOf": []}),
+            json!({"type": "bogus"}),
+            json!({"type": []}),
+            json!({"type": [1]}),
+            json!({"type": ["bogus"]}),
+            json!({"type": 42}),
+            json!({"nullable": "yes"}),
+            json!({"enum": "not-array"}),
             json!({"enum": []}),
+            json!({"properties": []}),
+            json!({"required": "name"}),
+            json!({"required": [1]}),
+            json!({"uniqueItems": "yes"}),
+            json!({"minLength": -1}),
+            json!({"minimum": "zero"}),
+            json!({"multipleOf": 0}),
+            json!({"pattern": 123}),
+            json!({"pattern": "[unclosed"}),
+            json!({"anyOf": "bad"}),
+            json!({"anyOf": []}),
+            json!({"not": 123}),
+            deeply_nested,
         ] {
             assert!(validate_schema(&invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn covers_boolean_schemas_bounds_allof_type_unions_and_error_truncation() {
+        assert!(
+            validate_instance(&json!(true), &json!("anything"))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !validate_instance(&json!(false), &json!("anything"))
+                .unwrap()
+                .is_empty()
+        );
+
+        let union = json!({
+            "type": ["string", "null"],
+            "maxLength": 3
+        });
+        assert!(validate_instance(&union, &json!(null)).unwrap().is_empty());
+        assert!(validate_instance(&union, &json!("ok")).unwrap().is_empty());
+        assert!(
+            format_errors(&validate_instance(&union, &json!("toolong")).unwrap())
+                .contains("maxLength")
+        );
+        assert!(
+            format_errors(&validate_instance(&union, &json!(true)).unwrap())
+                .contains("string or null")
+        );
+
+        let bounds = json!({
+            "type": "object",
+            "minProperties": 1,
+            "maxProperties": 2,
+            "properties": {
+                "a/b~c": {"type": "number", "minimum": 1, "maximum": 10, "exclusiveMinimum": 0, "exclusiveMaximum": 11, "multipleOf": 2},
+                "list": {"type": "array", "minItems": 1, "maxItems": 2, "items": {"type": "boolean"}}
+            },
+            "additionalProperties": {"type": "string"},
+            "allOf": [{"required": ["a/b~c"]}]
+        });
+        assert!(
+            validate_instance(&bounds, &json!({"a/b~c": 4, "list": [true]}))
+                .unwrap()
+                .is_empty()
+        );
+        let errs = validate_instance(&bounds, &json!({})).unwrap();
+        let text = format_errors(&errs);
+        assert!(text.contains("minProperties"), "{text}");
+        assert!(text.contains("/a~1b~0c"), "{text}");
+
+        let errs = validate_instance(
+            &bounds,
+            &json!({"a/b~c": 12, "list": [true, false, true], "extra": 99}),
+        )
+        .unwrap();
+        let text = format_errors(&errs);
+        assert!(text.contains("maxProperties"), "{text}");
+        assert!(text.contains("maximum"), "{text}");
+        assert!(text.contains("maxItems"), "{text}");
+        assert!(text.contains("/extra"), "{text}");
+
+        let errs = validate_instance(&bounds, &json!({"a/b~c": 3, "list": []})).unwrap();
+        let text = format_errors(&errs);
+        assert!(text.contains("multiple of"), "{text}");
+        assert!(text.contains("minItems"), "{text}");
+
+        let ex_min = json!({"type": "number", "exclusiveMinimum": 5});
+        assert!(
+            format_errors(&validate_instance(&ex_min, &json!(5)).unwrap()).contains("greater than")
+        );
+        let any_of = json!({"anyOf": [{"type": "string"}, {"type": "boolean"}]});
+        assert!(format_errors(&validate_instance(&any_of, &json!(42)).unwrap()).contains("anyOf"));
+
+        // Local root `$ref` (`#`) and structured equality in `enum`.
+        let root_ref = json!({
+            "type": "object",
+            "properties": {"self": {"$ref": "#"}},
+            "additionalProperties": false
+        });
+        assert!(
+            validate_instance(&root_ref, &json!({"self": {}}))
+                .unwrap()
+                .is_empty()
+        );
+
+        let enum_complex = json!({"enum": [{"k": [1, 2]}, [3.0, 4.0]]});
+        assert!(
+            validate_instance(&enum_complex, &json!({"k": [1, 2]}))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            validate_instance(&enum_complex, &json!([3.0, 4.0]))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Truncate formatting above MAX_ERRORS.
+        let many: Vec<String> = (0..=(MAX_ERRORS + 2))
+            .map(|i| format!("/item/{i}: invalid"))
+            .collect();
+        let truncated = format_errors(&many);
+        assert!(truncated.contains("more validation errors"), "{truncated}");
+        assert_eq!(format_errors(&[]), "");
     }
 }

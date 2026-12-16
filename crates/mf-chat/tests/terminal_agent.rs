@@ -954,3 +954,97 @@ fn terminal_agent_structured_example_resolves_compiles_and_executes() {
         json!({"result": 42, "explanation": "6 * 7 = 42"})
     );
 }
+
+#[test]
+fn malformed_json_terminal_tool_arguments_recover_and_native_parameter_schema_validates() {
+    let native_schema_flow = WorkflowDefinition::from_json(
+        &json!({
+            "version": "2026-11-28",
+            "dependencies": {},
+            "nodes": [{
+                "id": "params",
+                "kind": "builtin.parameters",
+                "config": {
+                    "parameters": {
+                        "ticket": {
+                            "type": "string",
+                            "secret": false,
+                            "description": "Incident ticket identifier",
+                            "schema": {"pattern": "^INC-[0-9]+$"}
+                        }
+                    }
+                }
+            }],
+            "outputs": [
+                {"name": "ticket", "node": "params", "port": "ticket"}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let workflow = build_terminal_agent_workflow(TerminalAgentSpec {
+        ordinary_flows: BTreeMap::new(),
+        schema_terminals: BTreeMap::new(),
+        flow_terminals: BTreeMap::from([(
+            "submit_ticket".into(),
+            (
+                native_schema_flow,
+                "Submit an incident ticket ID.".into(),
+                json!({}),
+            ),
+        )]),
+    });
+
+    let server = Server::start(vec![
+        // Turn 1: syntactically broken JSON arguments surfaced by builtin.llm.
+        tool_reply(
+            json!([{"id": "bad_json", "type": "function", "function": {"name": "submit_ticket", "arguments": "{\"ticket\":"}}]),
+            false,
+        ),
+        // Turn 2: valid JSON object, but violates native `builtin.parameters` regex schema.
+        tool_reply(
+            json!([call(
+                "bad_pattern",
+                "submit_ticket",
+                json!({"ticket": "WRONG"})
+            )]),
+            false,
+        ),
+        // Turn 3: valid payload matching native parameter schema.
+        tool_reply(
+            json!([call(
+                "good_ticket",
+                "submit_ticket",
+                json!({"ticket": "INC-9001"})
+            )]),
+            false,
+        ),
+    ]);
+
+    let output = run_sync(workflow, base_inputs(&server, "File incident 9001"));
+    assert_eq!(output["status"], json!("succeeded"));
+    assert_eq!(output["terminal_tool"], json!("submit_ticket"));
+    assert_eq!(output["payload"], json!({"ticket": "INC-9001"}));
+    assert_complete_transcript(&output);
+
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 3);
+    // Native `builtin.parameters` description & schema projected into advertised tool definition.
+    let advertised = &reqs[0].body["tools"][0]["function"]["parameters"]["properties"]["ticket"];
+    assert_eq!(
+        advertised["description"],
+        json!("Incident ticket identifier")
+    );
+    assert_eq!(advertised["pattern"], json!("^INC-[0-9]+$"));
+    // Turn 1 error fed back as tool result.
+    let err1 = reqs[1].body["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(err1.contains("arguments must be a JSON object"), "{err1}");
+    // Turn 2 error caught by JSON Schema pattern constraint.
+    let err2 = reqs[2].body["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(err2.contains("pattern"), "{err2}");
+}

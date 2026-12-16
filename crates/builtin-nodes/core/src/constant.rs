@@ -264,7 +264,9 @@ mod tests {
             first.outputs["properties"],
             json!({
                 "callable": false, "startup": null,
-                "parameters": [], "allowed": {}, "required": [], "plain": false,
+                "parameters": [], "allowed": {}, "required": [],
+                "input_schema": {"type": "object", "properties": {}, "required": [], "additionalProperties": false},
+                "plain": false,
                 "outputs": [], "streams": [], "stdin": {},
             })
         );

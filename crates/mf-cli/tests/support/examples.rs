@@ -13,7 +13,9 @@ pub fn stage_example(root: &std::path::Path, name: &str) -> std::path::PathBuf {
     let staged = root.join("examples");
     symlink(crates, root.join("crates")).unwrap();
     let children: &[&str] = match name {
-        "chat-calculator-flow.json" => &["agent-calculator/calculator.json"],
+        "chat-calculator-flow.json" | "terminal-agent-structured.json" => {
+            &["agent-calculator/calculator.json"]
+        }
         "chat-context-flow.json" => &[
             "chat-calculator-flow.json",
             "agent-calculator/calculator.json",

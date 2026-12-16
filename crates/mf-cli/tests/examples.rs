@@ -142,7 +142,44 @@ fn subagent_messages() -> Value {
     ])
 }
 
-fn examples() -> [(&'static str, Option<&'static str>, Value); 28] {
+fn terminal_agent_structured_result() -> Value {
+    json!({
+        "status": "succeeded",
+        "terminal_tool": "submit_answer",
+        "payload": {"result": 42, "explanation": "6 * 7 = 42"},
+        "tool_call": {
+            "id": "call_submit",
+            "name": "submit_answer",
+            "arguments": {"result": 42, "explanation": "6 * 7 = 42"}
+        },
+        "messages": [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_calc",
+                    "name": "calculator",
+                    "arguments": {"operation": "multiply", "left": 6.0, "right": 7.0}
+                }]
+            },
+            {"role": "tool", "tool_call_id": "call_calc", "content": "42.0"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_submit",
+                    "name": "submit_answer",
+                    "arguments": {"result": 42, "explanation": "6 * 7 = 42"}
+                }]
+            },
+            {"role": "tool", "tool_call_id": "call_submit", "content": "{\"status\":\"accepted\"}"}
+        ],
+        "usages": [agent_usage(0), agent_usage(1)],
+        "error": ""
+    })
+}
+
+fn examples() -> [(&'static str, Option<&'static str>, Value); 29] {
     [
         (
             "deepseek-fetch.json",
@@ -272,6 +309,11 @@ fn examples() -> [(&'static str, Option<&'static str>, Value); 28] {
             }]}),
         ),
         ("stream-batch.json", Some("1\n"), json!({"batch": [1]})),
+        (
+            "terminal-agent-structured.json",
+            None,
+            terminal_agent_structured_result(),
+        ),
     ]
 }
 
@@ -405,8 +447,46 @@ fn documented_examples_compile_and_produce_expected_outputs() {
     for (name, input, expected) in examples() {
         let sources = tempfile::tempdir_in(temporary.path()).unwrap();
         let definition = example_support::stage_example(sources.path(), name);
-        let server = (name.starts_with("llm-") || name.starts_with("chat-")).then(|| {
-            llm_support::Server::start(if name == "chat-calculator-flow.json" {
+        let server = (name.starts_with("llm-")
+            || name.starts_with("chat-")
+            || name == "terminal-agent-structured.json")
+            .then(|| {
+                llm_support::Server::start(if name == "terminal-agent-structured.json" {
+                    let json_call = |id: &str, tool: &str, args: &str| {
+                        llm_support::Reply::json(json!({
+                            "id": format!("resp-{id}"),
+                            "object": "chat.completion",
+                            "created": 0,
+                            "model": "example-model",
+                            "choices": [{
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "tool_calls": [{
+                                        "id": id,
+                                        "type": "function",
+                                        "function": {"name": tool, "arguments": args}
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }],
+                            "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}
+                        }))
+                    };
+                    vec![
+                        json_call(
+                            "call_calc",
+                            "calculator",
+                            "{\"operation\":\"multiply\",\"left\":6.0,\"right\":7.0}",
+                        ),
+                        json_call(
+                            "call_submit",
+                            "submit_answer",
+                            "{\"result\":42,\"explanation\":\"6 * 7 = 42\"}",
+                        ),
+                    ]
+                } else if name == "chat-calculator-flow.json" {
                 vec![
                     streamed_calculator_calls(),
                     llm_support::Reply::stream_text(CALCULATOR_ANSWER),
@@ -496,6 +576,7 @@ fn documented_examples_compile_and_produce_expected_outputs() {
             });
         if let Some(server) = &server
             && !name.starts_with("chat-")
+            && name != "terminal-agent-structured.json"
         {
             let mut value: Value = serde_json::from_slice(&fs::read(&definition).unwrap()).unwrap();
             let config = if name == "llm-loop.json" {
@@ -659,7 +740,7 @@ fn documented_examples_compile_and_produce_expected_outputs() {
                     "params.deepseek_base_url":deepseek_server.as_ref().unwrap().base_url,
                     "params.deepseek_api_key":"synthetic-deepseek-key"
                 })
-            } else if name.starts_with("chat-") {
+            } else if name.starts_with("chat-") || name == "terminal-agent-structured.json" {
                 let mut inputs = json!({"params.messages":[{"role":"user","content":"Hello"}], "params.model":"example-model", "params.base_url":server.base_url});
                 if name == CODING_AGENT {
                     let root = temporary.path().join("chat-workspace");
@@ -789,11 +870,14 @@ fn documented_examples_compile_and_produce_expected_outputs() {
                 )
             })
         };
-        if name.starts_with("chat-") || name == "llm-tools.json" {
+        if name.starts_with("chat-")
+            || name == "llm-tools.json"
+            || name == "terminal-agent-structured.json"
+        {
             let mut identities = std::collections::BTreeSet::new();
             let usages = if name == "chat-context-flow.json" {
                 &mut actual["replace_context"]["usages"]
-            } else if name.starts_with("chat-") {
+            } else if name.starts_with("chat-") || name == "terminal-agent-structured.json" {
                 &mut actual["append"]["usages"]
             } else {
                 &mut actual["usages"]

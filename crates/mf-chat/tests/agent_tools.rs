@@ -1400,7 +1400,6 @@ fn malformed_provider_calls_fail_without_tool_dispatch_or_retry() {
             json!({"operation":"add", "left":2.0, "right":3.0})
         )]),
         json!([call("blank-name", " ", json!({}))]),
-        json!([{"id":"invalid-json", "type":"function", "function":{"name":"calculator", "arguments":"{"}}]),
     ] {
         let server = Server::start(vec![tool_reply(calls, false)]);
         let (output, recording) = memory(configured_agent(calculator_tools()), inputs(&server));
@@ -1414,6 +1413,37 @@ fn malformed_provider_calls_fail_without_tool_dispatch_or_retry() {
                 .all(|entry| entry.node.as_ref() != "calculate")
         );
     }
+
+    // Broken JSON tool arguments surface as a non-object argument string so the
+    // agent loop feeds back a structured error and can self-correct without running the tool.
+    let server = Server::start(vec![
+        tool_reply(
+            json!([{"id":"invalid-json", "type":"function", "function":{"name":"calculator", "arguments":"{"}}]),
+            false,
+        ),
+        Reply::text("Recovered after invalid JSON"),
+    ]);
+    let (output, recording) = memory(configured_agent(calculator_tools()), inputs(&server));
+    assert_success(&output, "Recovered after invalid JSON", 2);
+    assert!(
+        recording
+            .iter()
+            .all(|entry| entry.node.as_ref() != "calculate")
+    );
+    let requests = server.requests();
+    let last_tool = requests[1].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert_eq!(last_tool["role"], "tool");
+    assert_eq!(last_tool["tool_call_id"], "invalid-json");
+    assert!(
+        last_tool["content"]
+            .as_str()
+            .unwrap()
+            .contains("arguments must be a JSON object")
+    );
 }
 
 #[test]

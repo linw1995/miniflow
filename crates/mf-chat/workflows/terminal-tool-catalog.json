@@ -4,8 +4,16 @@
     "core": {
       "package": "mfn-core"
     },
+    "code": {
+      "package": "mfn-code"
+    },
     "chat": {
       "package": "mf-chat"
+    }
+  },
+  "flows": {
+    "tool-catalog": {
+      "builtin": "mf-chat.tool-catalog"
     }
   },
   "nodes": [
@@ -26,61 +34,291 @@
             },
             "default": {},
             "secret": false
-          },
-          "tools": {
-            "type": {
-              "map": "flow"
-            },
-            "secret": false
           }
         }
       }
     },
     {
-      "id": "prepare",
-      "kind": "chat.prepare_terminal_tools",
+      "id": "check_terminal_map",
+      "kind": "builtin.code",
+      "config": {
+        "language": "cel",
+        "inputs": {
+          "terminal_tools": "object",
+          "tool_properties": "object"
+        },
+        "code": {
+          "non_empty": "size(terminal_tools) > 0",
+          "no_collisions": "terminal_tools.all(k, !(k in tool_properties))"
+        }
+      },
       "inputs": {
         "terminal_tools": {
           "$ref": "params.terminal_tools"
         },
         "tool_properties": {
           "$ref": "params.tool_properties"
+        }
+      }
+    },
+    {
+      "id": "require_non_empty",
+      "kind": "builtin.assert",
+      "config": {
+        "message": "Terminal agent requires at least one entry in `terminal_tools`",
+        "condition": {
+          "source": {
+            "output": "check_terminal_map.non_empty",
+            "path": ""
+          },
+          "operator": "eq",
+          "value": true
+        }
+      }
+    },
+    {
+      "id": "require_no_collisions",
+      "kind": "builtin.assert",
+      "config": {
+        "message": "Terminal tool names must not collide with ordinary `tool_properties`",
+        "condition": {
+          "source": {
+            "output": "check_terminal_map.no_collisions",
+            "path": ""
+          },
+          "operator": "eq",
+          "value": true
+        }
+      }
+    },
+    {
+      "id": "validated_terminals",
+      "kind": "builtin.identity",
+      "inputs": {
+        "input": {
+          "$ref": "params.terminal_tools"
+        }
+      }
+    },
+    {
+      "id": "ordinary",
+      "kind": "workflow.call",
+      "config": {
+        "flow": "tool-catalog"
+      },
+      "inputs": {
+        "params.properties": {
+          "$ref": "params.tool_properties"
+        }
+      }
+    },
+    {
+      "id": "project_terminals",
+      "kind": "builtin.iteration",
+      "config": {
+        "mode": "parallel",
+        "body": {
+          "version": "2026-11-28",
+          "nodes": [
+            {
+              "id": "inspect",
+              "kind": "builtin.code",
+              "config": {
+                "language": "cel",
+                "inputs": {
+                  "item": "object",
+                  "name": "string"
+                },
+                "code": {
+                  "shape_ok": "name.matches(r'^[A-Za-z0-9_-]{1,64}$') && item.all(k, k in ['description', 'input_schema', 'interface', 'parameters']) && 'description' in item && type(item.description) == string && item.description.trim() != '' && (('input_schema' in item) != ('interface' in item)) && (!('input_schema' in item) || !('parameters' in item))",
+                  "flow_ok": "!('interface' in item) || (type(item.interface) == map && item.interface.callable && item.interface.streams.all(s, s.name == 'progress' && s.type == 'string') && cel.bind(docs, ('parameters' in item ? item.parameters : {}), type(docs) == map && docs.all(k, type(docs[k]) == map && item.interface.parameters.exists(p, p.name == k && !p.secret))) && item.interface.parameters.all(p, p.secret || ('configured' in p && p.configured) || !p.runtime_only))",
+                  "schema_ok": "'input_schema' in item ? (type(item.input_schema) == map && 'type' in item.input_schema && item.input_schema.type == 'object' && json.validate_schema(item.input_schema) == '') : ('interface' in item && type(item.interface) == map ? cel.bind(docs, ('parameters' in item && type(item.parameters) == map ? item.parameters : {}), json.validate_schema({'type': 'object', 'properties': item.interface.allowed.transformMap(k, v, true, k in docs ? v + docs[k] : v), 'required': item.interface.required, 'additionalProperties': false}) == '') : false)",
+                  "entry": "cel.bind(is_schema, 'input_schema' in item, cel.bind(schema, is_schema ? item.input_schema : cel.bind(docs, ('parameters' in item ? item.parameters : {}), {'type': 'object', 'properties': item.interface.allowed.transformMap(k, v, true, k in docs ? v + docs[k] : v), 'required': item.interface.required, 'additionalProperties': false}), {'name': name, 'definition': {'name': name, 'description': item.description, 'input_schema': schema}, 'spec': is_schema ? dyn({'mode': 'schema', 'input_schema': schema, 'plain': false}) : dyn({'mode': 'flow', 'input_schema': schema, 'interface': item.interface, 'plain': item.interface.plain})}))"
+                }
+              },
+              "inputs": {
+                "item": {
+                  "$ref": "%iteration.item"
+                },
+                "name": {
+                  "$ref": "%iteration.key"
+                }
+              }
+            },
+            {
+              "id": "require_shape",
+              "kind": "builtin.assert",
+              "config": {
+                "message": "Each terminal tool requires a valid name, nonblank description, and exactly one of `input_schema` or `interface`",
+                "condition": {
+                  "source": {
+                    "output": "inspect.shape_ok",
+                    "path": ""
+                  },
+                  "operator": "eq",
+                  "value": true
+                }
+              }
+            },
+            {
+              "id": "require_flow",
+              "kind": "builtin.assert",
+              "config": {
+                "message": "Flow-mode terminal tools require a callable interface, declared public parameter docs, and no runtime-only public inputs",
+                "condition": {
+                  "source": {
+                    "output": "inspect.flow_ok",
+                    "path": ""
+                  },
+                  "operator": "eq",
+                  "value": true
+                }
+              }
+            },
+            {
+              "id": "require_schema",
+              "kind": "builtin.assert",
+              "config": {
+                "message": "Terminal tool requires a valid JSON Schema object with `type: \"object\"`",
+                "condition": {
+                  "source": {
+                    "output": "inspect.schema_ok",
+                    "path": ""
+                  },
+                  "operator": "eq",
+                  "value": true
+                }
+              }
+            }
+          ],
+          "edges": [
+            {
+              "from_node": "inspect",
+              "to_node": "require_shape"
+            },
+            {
+              "from_node": "inspect",
+              "to_node": "require_flow"
+            },
+            {
+              "from_node": "inspect",
+              "to_node": "require_schema"
+            }
+          ],
+          "clusters": [
+            {
+              "label": "Validate terminal tool",
+              "annotation": "Check terminal tool shape, callable interface rules, and JSON Schema validity.",
+              "collapsed": true,
+              "nodes": [
+                "require_shape",
+                "require_flow",
+                "require_schema"
+              ]
+            }
+          ],
+          "outputs": [
+            {
+              "name": "result",
+              "node": "inspect",
+              "port": "entry"
+            }
+          ]
+        }
+      },
+      "inputs": {
+        "items": {
+          "$ref": "validated_terminals.value"
+        }
+      }
+    },
+    {
+      "id": "combine",
+      "kind": "builtin.code",
+      "config": {
+        "language": "cel",
+        "inputs": {
+          "ordinary_tools": {
+            "list": "object"
+          },
+          "terminal_entries": {
+            "list": "object"
+          },
+          "terminal_tools": {
+            "map": "object"
+          }
         },
-        "tools": {
-          "$ref": "params.tools"
+        "code": {
+          "tools": "ordinary_tools + terminal_entries.map(e, e.definition)",
+          "terminal_specs": "terminal_tools.transformMap(name, item, true, cel.bind(is_schema, 'input_schema' in item, cel.bind(schema, is_schema ? item.input_schema : cel.bind(docs, ('parameters' in item ? item.parameters : {}), {'type': 'object', 'properties': item.interface.allowed.transformMap(k, v, true, k in docs ? v + docs[k] : v), 'required': item.interface.required, 'additionalProperties': false}), is_schema ? dyn({'mode': 'schema', 'input_schema': schema, 'plain': false}) : dyn({'mode': 'flow', 'input_schema': schema, 'interface': item.interface, 'plain': item.interface.plain}))))",
+          "terminal_names": "terminal_entries.map(e, string(e.name))",
+          "default_reminder": "size(terminal_entries) == 1 ? 'You must finish by calling the `' + string(terminal_entries[0].name) + '` tool with valid JSON arguments matching its schema. Do not reply with plain text.' : 'You must finish by calling one of the terminal tools (' + json.encode(terminal_entries.map(e, string(e.name))) + ') with valid JSON arguments matching its schema. Do not reply with plain text.'"
+        }
+      },
+      "inputs": {
+        "ordinary_tools": {
+          "$ref": "ordinary.tools"
+        },
+        "terminal_entries": {
+          "$ref": "project_terminals.results"
+        },
+        "terminal_tools": {
+          "$ref": "validated_terminals.value"
         }
       }
     }
   ],
+  "edges": [
+    {
+      "from_node": "check_terminal_map",
+      "to_node": "require_non_empty"
+    },
+    {
+      "from_node": "check_terminal_map",
+      "to_node": "require_no_collisions"
+    },
+    {
+      "from_node": "require_non_empty",
+      "to_node": "validated_terminals"
+    },
+    {
+      "from_node": "require_no_collisions",
+      "to_node": "validated_terminals"
+    }
+  ],
   "clusters": [
     {
-      "label": "Prepare catalog",
-      "annotation": "Validate ordinary and terminal tool declarations and project model tool definitions.",
+      "label": "Check catalog inputs",
+      "annotation": "Ensure at least one terminal tool is declared without colliding with ordinary tools.",
+      "collapsed": true,
       "nodes": [
         "params",
-        "prepare"
+        "check_terminal_map",
+        "require_non_empty",
+        "require_no_collisions",
+        "validated_terminals"
       ]
     }
   ],
   "outputs": [
     {
       "name": "tools",
-      "node": "prepare",
+      "node": "combine",
       "port": "tools"
     },
     {
       "name": "terminal_specs",
-      "node": "prepare",
+      "node": "combine",
       "port": "terminal_specs"
     },
     {
       "name": "terminal_names",
-      "node": "prepare",
+      "node": "combine",
       "port": "terminal_names"
     },
     {
       "name": "default_reminder",
-      "node": "prepare",
+      "node": "combine",
       "port": "default_reminder"
     }
   ]

@@ -27,6 +27,10 @@ struct Parameter {
     default: Option<Value>,
     #[serde(default = "default_secret")]
     secret: bool,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    schema: Option<Value>,
 }
 
 fn default_secret() -> bool {
@@ -103,6 +107,8 @@ fn factory(config: Value) -> Result<PreparedNode, NodeBuildError> {
             env: parameter.env,
             default: parameter.default,
             secret: parameter.secret,
+            description: parameter.description,
+            schema: parameter.schema,
         };
         binding
             .validate(&name, &parameter.value_type)

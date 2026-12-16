@@ -25,7 +25,6 @@ fs2.workspace = true
 tempfile.workspace = true
 
 # Typed values and diagnostics.
-regex.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 snafu.workspace = true

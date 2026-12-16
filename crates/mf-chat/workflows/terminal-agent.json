@@ -131,9 +131,6 @@
         },
         "params.tool_properties": {
           "$ref": "params.tool_properties"
-        },
-        "params.tools": {
-          "$ref": "params.tools"
         }
       }
     },
