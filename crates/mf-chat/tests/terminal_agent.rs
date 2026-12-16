@@ -263,7 +263,7 @@ fn build_terminal_agent_workflow(spec: TerminalAgentSpec) -> WorkflowDefinition 
                     "base_url": {"type": "string", "default": "https://api.openai.com/v1", "secret": false},
                     "api_key": {"type": "string", "env": "OPENAI_API_KEY"},
                     "timeout_ms": {"type": "uint", "default": 300000, "secret": false},
-                    "max_iterations": {"type": "uint", "default": 16, "secret": false},
+                    "max_iterations": {"type": "uint", "default": 0, "secret": false},
                     "max_retries": {"type": "uint", "default": 3, "secret": false},
                     "reminder_prompt": {"type": "string", "default": "", "secret": false}
                 }
@@ -437,7 +437,7 @@ fn schema_mode_terminal_tool_retries_plain_text_and_invalid_schema_until_valid()
     let tool_err = req3_msgs.last().unwrap()["content"].as_str().unwrap();
     assert!(tool_err.contains("/answer"), "{tool_err}");
     assert!(tool_err.contains("/confidence"), "{tool_err}");
-    assert!(tool_err.contains("/extra"), "{tool_err}");
+    assert!(tool_err.contains("extra"), "{tool_err}");
 }
 
 #[test]
@@ -576,7 +576,8 @@ fn multiple_terminal_tools_mix_schema_and_flow_modes_with_ordinary_tool_schema_v
         .unwrap()["content"]
         .as_str()
         .unwrap();
-    assert!(schema_err.contains("minLength"), "{schema_err}");
+    assert!(schema_err.contains("/reason"), "{schema_err}");
+    assert!(schema_err.contains("shorter than 5"), "{schema_err}");
     let flow_err = reqs2[2].body["messages"]
         .as_array()
         .unwrap()
@@ -1046,5 +1047,80 @@ fn malformed_json_terminal_tool_arguments_recover_and_native_parameter_schema_va
     let err2 = reqs[2].body["messages"].as_array().unwrap().last().unwrap()["content"]
         .as_str()
         .unwrap();
-    assert!(err2.contains("pattern"), "{err2}");
+    assert!(err2.contains("pattern") || err2.contains("INC-"), "{err2}");
+}
+
+#[test]
+fn consecutive_retries_reset_after_successful_ordinary_tool_call_and_bound_stuck_loops() {
+    let make_workflow = || {
+        build_terminal_agent_workflow(TerminalAgentSpec {
+            ordinary_flows: BTreeMap::from([(
+                "calculator".into(),
+                (calculator_body(), "Calculate.".into(), json!({})),
+            )]),
+            schema_terminals: BTreeMap::from([(
+                "submit_answer".into(),
+                (
+                    "Submit integer answer.".into(),
+                    json!({
+                        "type": "object",
+                        "properties": {"n": {"type": "integer"}},
+                        "required": ["n"],
+                        "additionalProperties": false
+                    }),
+                ),
+            )]),
+            flow_terminals: BTreeMap::new(),
+        })
+    };
+
+    // With max_retries = 1 and unlimited max_iterations (default 0):
+    // Turn 1: plain text (retries: 0 -> 1)
+    // Turn 2: valid ordinary tool succeeds (resets retries: 1 -> 0!)
+    // Turn 3: invalid terminal tool (retries: 0 -> 1, allowed because Turn 2 reset retries!)
+    // Turn 4: valid terminal tool -> succeeds!
+    let server_reset = Server::start(vec![
+        Reply::text("thinking out loud"),
+        tool_reply(
+            json!([call(
+                "c1",
+                "calculator",
+                json!({"operation": "add", "left": 20, "right": 22})
+            )]),
+            false,
+        ),
+        tool_reply(
+            json!([call("t_bad", "submit_answer", json!({"n": "bad"}))]),
+            false,
+        ),
+        tool_reply(
+            json!([call("t_ok", "submit_answer", json!({"n": 42}))]),
+            false,
+        ),
+    ]);
+    let mut inputs_reset = base_inputs(&server_reset, "Add 20 and 22");
+    inputs_reset["params.max_retries"] = json!(1);
+    let out_reset = run_sync(make_workflow(), inputs_reset);
+    assert_eq!(out_reset["status"], json!("succeeded"), "{out_reset}");
+    assert_eq!(out_reset["terminal_tool"], json!("submit_answer"));
+    assert_eq!(out_reset["payload"], json!({"n": 42}));
+    assert_eq!(server_reset.requests().len(), 4);
+
+    // Consecutive all-failed ordinary tool turns do NOT reset retries and fail fast
+    // even when max_iterations is 0 (unlimited).
+    let server_stuck = Server::start(vec![
+        tool_reply(json!([call("u1", "unknown_tool", json!({}))]), false),
+        tool_reply(json!([call("u2", "unknown_tool", json!({}))]), false),
+    ]);
+    let mut inputs_stuck = base_inputs(&server_stuck, "Call a tool");
+    inputs_stuck["params.max_retries"] = json!(1);
+    let out_stuck = run_sync(make_workflow(), inputs_stuck);
+    assert_eq!(out_stuck["status"], json!("failed"), "{out_stuck}");
+    assert!(
+        out_stuck["error"]
+            .as_str()
+            .unwrap()
+            .contains("retries exhausted")
+    );
+    assert_eq!(server_stuck.requests().len(), 2);
 }

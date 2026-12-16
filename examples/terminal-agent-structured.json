@@ -55,7 +55,7 @@
           },
           "max_iterations": {
             "type": "uint",
-            "default": 16,
+            "default": 0,
             "secret": false
           },
           "max_retries": {

@@ -23,8 +23,8 @@ rpds.workspace = true
 
 # Runner argument parsing, runtime values, and error reporting.
 clap = { workspace = true, features = ["string"] }
+jsonschema.workspace = true
 mf-runtime-derive.workspace = true
-regex.workspace = true
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json.workspace = true
 snafu.workspace = true

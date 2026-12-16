@@ -186,8 +186,8 @@
         "code": {
           "results": "cel.bind(has_ord, size(ordinary_calls) > 0, calls.map(c, !(c.name in terminal_specs) ? ordinary_results.filter(r, r.tool_call_id == c.id)[0] : dyn({'tool_call_id': c.id, 'content': json.encode({'error': has_ord ? 'Cannot call terminal tool `' + c.name + '` together with other tools. Inspect the tool results and then call one terminal tool alone to finish.' : 'Call exactly one terminal tool alone to finish (received multiple terminal tool calls in one turn).'})})))",
           "accepted": "false",
-          "is_retry": "size(ordinary_calls) < size(calls)",
-          "retry_reason": "size(ordinary_calls) == size(calls) ? '' : (size(ordinary_calls) > 0 ? 'Cannot call a terminal tool together with other tools.' : 'Multiple terminal tool calls in one turn.')",
+          "is_retry": "size(ordinary_calls) < size(calls) || (size(ordinary_results) > 0 && ordinary_results.all(r, string(r.content).startsWith('{\"error\":')))",
+          "retry_reason": "size(ordinary_calls) < size(calls) ? (size(ordinary_calls) > 0 ? 'Cannot call a terminal tool together with other tools.' : 'Multiple terminal tool calls in one turn.') : (size(ordinary_results) > 0 && ordinary_results.all(r, string(r.content).startsWith('{\"error\":')) ? 'All tool calls in the turn failed: ' + string(ordinary_results[0].content) : '')",
           "terminal_tool": "''",
           "payload": "dyn({})",
           "tool_call": "dyn({})"

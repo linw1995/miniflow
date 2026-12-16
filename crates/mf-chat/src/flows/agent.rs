@@ -206,7 +206,7 @@ mod tests {
         );
         assert_eq!(
             params.config["parameters"]["max_iterations"]["default"],
-            json!(16)
+            json!(0)
         );
         assert_eq!(
             params.config["parameters"]["max_retries"]["default"],

@@ -703,16 +703,18 @@ Each entry in `params.terminal_tools` (one or more named tools per agent) uses e
 Ordinary tools in `params.tools` / `params.tool_properties` can coexist with terminal tools and still
 run through `mf-chat.tool-uses` with default JSON Schema validation. `builtin.llm` surfaces syntactically
 invalid JSON tool call arguments as non-object strings so the outer agent loop can feed the error back
-and remain observable in both Chat TUI and Graph TUI. Corrective retries handle common model failure
-modes up to `params.max_retries` (default `3`) and `params.max_iterations` (default `16`):
+and remain observable in both Chat TUI and Graph TUI. `params.max_iterations` defaults to `0`
+(unlimited, matching `mf-chat.agent`), while `params.max_retries` (default `3`) bounds **consecutive**
+error/non-progress turns to prevent infinite loops—resetting to `0` whenever an ordinary-only tool turn
+produces at least one successful tool result:
 
 - Plain-text replies without a tool call append a corrective `user` reminder (customizable via
-  `params.reminder_prompt`) and continue the loop.
-- Invalid terminal tool arguments or Flow rejections return `{"error": ...}` tool results so the model
-  can self-correct.
+  `params.reminder_prompt`) and increment consecutive retries.
+- Invalid terminal tool arguments, Flow rejections, or ordinary-only turns where every call errors
+  return `{"error": ...}` tool results and increment consecutive retries so the model can self-correct.
 - Mixing ordinary tools with a terminal tool, or calling multiple terminal tools in one turn, executes
-  any ordinary calls and returns explicit error tool results for the premature/duplicate terminal calls
-  so every `tool_call_id` remains balanced in the transcript.
+  any ordinary calls, returns explicit error tool results for the premature/duplicate terminal calls
+  so every `tool_call_id` remains balanced in the transcript, and increments consecutive retries.
 
 On success, `mf-chat.terminal-agent` publishes `status: "succeeded"` together with optional
 `terminal_tool`, `payload`, and `tool_call`, alongside the standard `text`, `messages`, `usages`,

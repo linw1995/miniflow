@@ -70,7 +70,7 @@
           },
           "max_iterations": {
             "type": "uint",
-            "default": 16,
+            "default": 0,
             "secret": false
           },
           "max_retries": {
@@ -83,39 +83,6 @@
             "default": "",
             "secret": false
           }
-        }
-      }
-    },
-    {
-      "id": "budget_check",
-      "kind": "builtin.code",
-      "config": {
-        "language": "cel",
-        "inputs": {
-          "max_iterations": "uint"
-        },
-        "code": {
-          "valid": "max_iterations >= 1u"
-        }
-      },
-      "inputs": {
-        "max_iterations": {
-          "$ref": "params.max_iterations"
-        }
-      }
-    },
-    {
-      "id": "require_budget",
-      "kind": "builtin.assert",
-      "config": {
-        "message": "Terminal agent `max_iterations` must be at least 1",
-        "condition": {
-          "source": {
-            "output": "budget_check.valid",
-            "path": ""
-          },
-          "operator": "eq",
-          "value": true
         }
       }
     },
@@ -500,10 +467,10 @@
                 },
                 "code": {
                   "value": "previous || compacted",
-                  "next_retries": "is_retry ? retries + 1u : retries",
-                  "outcome": "blocking_error != '' ? 'context_overflow' : accepted ? 'completed' : is_retry && (retries + 1u) > max_retries ? 'max_retries' : iterations >= max_iterations ? 'max_iterations' : 'continue'",
-                  "error": "blocking_error != '' ? blocking_error : accepted ? '' : is_retry && (retries + 1u) > max_retries ? 'Terminal tool retries exhausted (' + string(max_retries) + '): ' + retry_reason : iterations >= max_iterations ? 'Reached maximum iterations (' + string(max_iterations) + ') without a valid terminal tool call.' + (retry_reason != '' ? ' Last error: ' + retry_reason : '') : ''",
-                  "can_steer": "blocking_error == '' && !accepted && !(is_retry && (retries + 1u) > max_retries) && iterations < max_iterations"
+                  "next_retries": "is_retry ? retries + 1u : 0u",
+                  "outcome": "blocking_error != '' ? 'context_overflow' : accepted ? 'completed' : is_retry && (retries + 1u) > max_retries ? 'max_retries' : max_iterations > 0u && iterations >= max_iterations ? 'max_iterations' : 'continue'",
+                  "error": "blocking_error != '' ? blocking_error : accepted ? '' : is_retry && (retries + 1u) > max_retries ? 'Terminal tool retries exhausted (' + string(max_retries) + '): ' + retry_reason : max_iterations > 0u && iterations >= max_iterations ? 'Reached maximum iterations (' + string(max_iterations) + ') without a valid terminal tool call.' + (retry_reason != '' ? ' Last error: ' + retry_reason : '') : ''",
+                  "can_steer": "blocking_error == '' && !accepted && !(is_retry && (retries + 1u) > max_retries) && (max_iterations == 0u || iterations < max_iterations)"
                 }
               },
               "inputs": {
@@ -564,9 +531,9 @@
                 },
                 "code": {
                   "next_retries": "turn_outcome == 'completed' ? retries + 1u : retries",
-                  "outcome": "turn_outcome != 'completed' ? turn_outcome : (retries + 1u) > max_retries ? 'max_retries' : iterations >= max_iterations ? 'max_iterations' : 'continue'",
-                  "messages": "turn_outcome == 'completed' && (retries + 1u) <= max_retries && iterations < max_iterations ? turn_messages + [dyn({'role': 'user', 'content': reminder_text})] : turn_messages",
-                  "error": "turn_outcome != 'completed' ? '' : (retries + 1u) > max_retries ? 'Terminal tool retries exhausted (' + string(max_retries) + '): model replied with plain text without calling a terminal tool.' : iterations >= max_iterations ? 'Reached maximum iterations (' + string(max_iterations) + ') without calling a terminal tool.' : ''",
+                  "outcome": "turn_outcome != 'completed' ? turn_outcome : (retries + 1u) > max_retries ? 'max_retries' : max_iterations > 0u && iterations >= max_iterations ? 'max_iterations' : 'continue'",
+                  "messages": "turn_outcome == 'completed' && (retries + 1u) <= max_retries && (max_iterations == 0u || iterations < max_iterations) ? turn_messages + [dyn({'role': 'user', 'content': reminder_text})] : turn_messages",
+                  "error": "turn_outcome != 'completed' ? '' : (retries + 1u) > max_retries ? 'Terminal tool retries exhausted (' + string(max_retries) + '): model replied with plain text without calling a terminal tool.' : max_iterations > 0u && iterations >= max_iterations ? 'Reached maximum iterations (' + string(max_iterations) + ') without calling a terminal tool.' : ''",
                   "can_steer": "false",
                   "terminal_tool": "''",
                   "payload": "dyn({})",
@@ -1395,14 +1362,6 @@
   ],
   "edges": [
     {
-      "from_node": "budget_check",
-      "to_node": "require_budget"
-    },
-    {
-      "from_node": "require_budget",
-      "to_node": "catalog"
-    },
-    {
       "from_node": "result",
       "to_node": "result_route"
     },
@@ -1439,12 +1398,10 @@
   "clusters": [
     {
       "label": "Prepare agent",
-      "annotation": "Validate budgets and build the combined ordinary and terminal tool catalog once.",
+      "annotation": "Read parameters and build the combined ordinary and terminal tool catalog once.",
       "collapsed": true,
       "nodes": [
         "params",
-        "budget_check",
-        "require_budget",
         "catalog"
       ]
     },
