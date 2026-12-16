@@ -484,6 +484,7 @@
     {
       "label": "Select cut point",
       "annotation": "Reject an indivisible trailing tool batch that cannot fit before selecting a cut for older history.",
+      "collapsed": true,
       "nodes": [
         "retention_budget",
         "check_batch",
@@ -496,6 +497,7 @@
     {
       "label": "Extract context and files",
       "annotation": "Recover any previous compaction summary and compute cumulative modified and read-only file lists.",
+      "collapsed": true,
       "nodes": [
         "previous_summary",
         "modified_files",
@@ -505,6 +507,7 @@
     {
       "label": "Build requests",
       "annotation": "Serialize summarized segments with 2,000-character tool output truncation and assemble provider requests.",
+      "collapsed": true,
       "nodes": [
         "format_transcripts",
         "build_requests"

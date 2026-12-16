@@ -162,12 +162,20 @@
   ],
   "clusters": [
     {
-      "label": "Measure working context",
-      "annotation": "Measure the working context using the last conversation usage, and price the trailing tool batch independently of that usage.",
+      "label": "Find anchor",
+      "annotation": "Locate prior compaction boundaries, the last valid conversation usage, and its anchor assistant message.",
+      "collapsed": true,
       "nodes": [
         "params",
         "boundaries",
-        "anchor",
+        "anchor"
+      ]
+    },
+    {
+      "label": "Estimate tokens",
+      "annotation": "Estimate uncounted message tokens after the anchor and price any trailing tool batch.",
+      "collapsed": true,
+      "nodes": [
         "message_costs",
         "estimate_tokens"
       ]

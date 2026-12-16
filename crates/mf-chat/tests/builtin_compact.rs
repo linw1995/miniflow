@@ -1115,6 +1115,159 @@ fn compact_and_helper_flows_declare_annotated_clusters_covering_all_nodes() {
     }
 }
 
+#[test]
+fn all_mf_chat_builtin_flows_use_acyclic_collapsed_clusters_for_nontrivial_scopes() {
+    use mf_telemetry::description::{ClusterDescription, ControlEdge, DataEdge, NodeDescription};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn assert_scope(
+        label: &str,
+        nodes: &[NodeDescription],
+        data_edges: &[DataEdge],
+        control_edges: &[ControlEdge],
+        order_edges: &[mf_telemetry::description::OrderEdge],
+        clusters: &[ClusterDescription],
+    ) {
+        let authored_nodes = nodes
+            .iter()
+            .filter(|node| !node.id.starts_with('%'))
+            .count();
+        if authored_nodes > 2 {
+            assert!(
+                !clusters.is_empty(),
+                "{label} has {authored_nodes} authored nodes and should declare annotated clusters",
+            );
+            assert!(
+                clusters.iter().any(|cluster| cluster.collapsed),
+                "{label} should collapse at least one supporting cluster by default"
+            );
+        }
+
+        let mut display_of: BTreeMap<&str, String> = nodes
+            .iter()
+            .map(|node| (node.id.as_str(), node.id.clone()))
+            .collect();
+        let mut seen = BTreeSet::new();
+        for cluster in clusters {
+            assert!(
+                !cluster.label.trim().is_empty(),
+                "{label} cluster must carry a non-empty label"
+            );
+            assert!(
+                !cluster.annotation.trim().is_empty(),
+                "{label} cluster `{}` must carry a non-empty annotation",
+                cluster.label
+            );
+            for member in &cluster.nodes {
+                assert!(
+                    display_of.contains_key(member.as_str()),
+                    "{label} cluster `{}` references unknown node `{member}`",
+                    cluster.label
+                );
+                assert!(
+                    seen.insert(member.as_str()),
+                    "{label} assigns node `{member}` to multiple clusters"
+                );
+                if cluster.collapsed {
+                    display_of.insert(member.as_str(), format!("[{}]", cluster.label));
+                }
+            }
+        }
+
+        let vertices: BTreeSet<String> = display_of.values().cloned().collect();
+        let authored_vertices = vertices
+            .iter()
+            .filter(|vertex| !vertex.starts_with('%'))
+            .count();
+        assert!(
+            authored_vertices <= 6,
+            "{label} default collapsed view has {authored_vertices} authored vertices ({vertices:?}), expected <= 6",
+        );
+
+        let mut adjacency: BTreeMap<String, BTreeSet<String>> = vertices
+            .iter()
+            .map(|vertex| (vertex.clone(), BTreeSet::new()))
+            .collect();
+        let mut add_edge = |from: &str, to: &str| {
+            if let (Some(u), Some(v)) = (display_of.get(from), display_of.get(to))
+                && u != v
+            {
+                adjacency.get_mut(u).unwrap().insert(v.clone());
+            }
+        };
+        for edge in data_edges {
+            add_edge(&edge.from_node, &edge.to_node);
+        }
+        for edge in control_edges {
+            add_edge(&edge.from_node, &edge.to_node);
+        }
+        for edge in order_edges {
+            add_edge(&edge.from_node, &edge.to_node);
+        }
+
+        let mut indegree: BTreeMap<String, usize> =
+            vertices.iter().map(|vertex| (vertex.clone(), 0)).collect();
+        for targets in adjacency.values() {
+            for target in targets {
+                *indegree.get_mut(target).unwrap() += 1;
+            }
+        }
+        let mut ready: Vec<String> = indegree
+            .iter()
+            .filter(|(_, deg)| **deg == 0)
+            .map(|(vertex, _)| vertex.clone())
+            .collect();
+        let mut visited = 0usize;
+        while let Some(vertex) = ready.pop() {
+            visited += 1;
+            for target in &adjacency[&vertex] {
+                let deg = indegree.get_mut(target).unwrap();
+                *deg -= 1;
+                if *deg == 0 {
+                    ready.push(target.clone());
+                }
+            }
+        }
+        assert_eq!(
+            visited,
+            vertices.len(),
+            "{label} default collapsed clusters introduce a display cycle: {adjacency:?}"
+        );
+    }
+
+    let registry = mf_runtime::BuiltinFlowRegistry::from_inventory().unwrap();
+    let mf_chat_flows: Vec<_> = registry
+        .iter()
+        .filter(|(name, _)| name.starts_with("mf-chat."))
+        .collect();
+    assert_eq!(mf_chat_flows.len(), 12);
+    for (flow_name, registration) in mf_chat_flows {
+        let definition = (registration.definition)().unwrap();
+        let resolved = mf_compiler::resolve_flows(&definition, None).unwrap();
+        let plan = mf_compiler::plan_resolved_workflow(&resolved).unwrap();
+        let description = mf_compiler::describe_compiled(&plan).unwrap();
+        assert_scope(
+            flow_name,
+            &description.nodes,
+            &description.data_edges,
+            &description.control_edges,
+            &description.order_edges,
+            &description.clusters,
+        );
+        for body in &description.loop_bodies {
+            let scope_label = format!("{flow_name}::{}", body.path.join("."));
+            assert_scope(
+                &scope_label,
+                &body.nodes,
+                &body.data_edges,
+                &body.control_edges,
+                &body.order_edges,
+                &body.clusters,
+            );
+        }
+    }
+}
+
 fn plain_chat_host(
     directory: &std::path::Path,
     server: &Server,

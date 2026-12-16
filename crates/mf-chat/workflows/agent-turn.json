@@ -117,6 +117,24 @@
       "to_node": "model"
     }
   ],
+  "clusters": [
+    {
+      "label": "Prepare request",
+      "annotation": "Read conversation parameters and resolve the optional User-Agent portal.",
+      "collapsed": true,
+      "nodes": [
+        "params",
+        "user_agent_portal"
+      ]
+    },
+    {
+      "label": "Run model",
+      "annotation": "Call the LLM with conversation attribution and stream answer and tool-call deltas.",
+      "nodes": [
+        "model"
+      ]
+    }
+  ],
   "outputs": [
     {
       "name": "tool_call_delta",

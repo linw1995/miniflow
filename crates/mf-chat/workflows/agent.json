@@ -847,12 +847,11 @@
           "clusters": [
             {
               "label": "Handle reply",
-              "annotation": "Route tool batches and keep their ordered exchange independent of the model context.",
+              "annotation": "Route tool-call replies to tool dispatch and prepare fallback outputs for direct replies or errors.",
               "collapsed": true,
               "nodes": [
                 "reply",
                 "route",
-                "tool_exchange",
                 "no_summary_usages",
                 "without_tools",
                 "model_error",
@@ -861,11 +860,19 @@
               ]
             },
             {
-              "label": "Prepare continuation",
-              "annotation": "Wait for the working context before collecting steering. Keep original additions and account for every model call.",
+              "label": "Prepare compaction",
+              "annotation": "Bundle the assistant and tool messages and resolve the optional compaction policy portal.",
               "collapsed": true,
               "nodes": [
-                "compaction_policy",
+                "tool_exchange",
+                "compaction_policy"
+              ]
+            },
+            {
+              "label": "Prepare continuation",
+              "annotation": "Merge tool and non-tool branches, collect optional steering, and update loop state and usages.",
+              "collapsed": true,
+              "nodes": [
                 "checkpoint",
                 "boundary",
                 "final_after_turn",
@@ -1113,9 +1120,10 @@
     },
     {
       "label": "Publish transcript",
-      "annotation": "Return a replacement only after successful compaction and a completed answer.",
+      "annotation": "Classify the loop outcome and return a replacement only after successful compaction and a completed answer.",
       "collapsed": true,
       "nodes": [
+        "result",
         "result_route",
         "append",
         "replace"

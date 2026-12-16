@@ -434,5 +434,38 @@
       "from_output": "else",
       "to_node": "unchanged_context"
     }
+  ],
+  "clusters": [
+    {
+      "label": "Generate title",
+      "annotation": "Generate a conversation title after a successful reply when none exists yet, or emit empty defaults.",
+      "collapsed": true,
+      "nodes": [
+        "prepare_title",
+        "title_route",
+        "title",
+        "title_available",
+        "selected_title",
+        "missing_title",
+        "no_title",
+        "no_title_usages",
+        "resolved_title_usages"
+      ]
+    },
+    {
+      "label": "Compact context",
+      "annotation": "Compact conversation history after title settlement when automatic compaction is enabled, or keep context unchanged.",
+      "collapsed": true,
+      "nodes": [
+        "compact_gate",
+        "compact_route",
+        "compact",
+        "compact_applied",
+        "compacted_messages",
+        "unchanged_context",
+        "no_compact_messages",
+        "no_compact_usages"
+      ]
+    }
   ]
 }
