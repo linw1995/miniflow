@@ -19,6 +19,9 @@ fn lists_linked_builtin_flows_in_sorted_order() {
         "agent",
         "agent-request",
         "agent-turn",
+        "terminal-agent",
+        "terminal-tool-catalog",
+        "terminal-tool-dispatch",
         "tool-catalog",
         "tool-uses",
     ] {
@@ -55,6 +58,7 @@ fn describes_a_builtin_flow_before_requiring_a_terminal() {
     for name in [
         "mf-chat.agent",
         "mf-chat.agent-turn",
+        "mf-chat.terminal-agent",
         "mf-chat.chat-title",
         "mf-chat.conversation",
     ] {

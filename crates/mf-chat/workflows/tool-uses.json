@@ -9,6 +9,9 @@
     },
     "llm": {
       "package": "mfn-llm"
+    },
+    "chat": {
+      "package": "mf-chat"
     }
   },
   "nodes": [
@@ -127,6 +130,7 @@
                   "ok": "call.name in tools && type(call.arguments) == map && size(call.arguments) == size(call.arguments.transformMap(k, v, k in tools[call.name].interface.allowed, v)) && tools[call.name].interface.required.all(r, r in call.arguments)",
                   "arguments": "call.name in tools && type(call.arguments) == map ? call.arguments.transformMap(k, v, k in tools[call.name].interface.allowed, v) : {}",
                   "error": "cel.bind(missing, (call.name in tools ? tools[call.name].interface.required.filter(r, !(r in (type(call.arguments) == map ? call.arguments : {}))) : []), {'error': !(call.name in tools) ? 'unknown tool' : type(call.arguments) != map ? 'arguments must be a JSON object' : size(call.arguments) != size(call.arguments.transformMap(k, v, k in tools[call.name].interface.allowed, v)) ? 'unknown, secret, or configured argument' : size(missing) > 0 ? 'missing required argument `' + missing[0] + '`' : ''})",
+                  "schema": "call.name in tools ? cel.bind(item, tools[call.name], cel.bind(docs, ('parameters' in item ? item.parameters : {}), {'type': 'object', 'properties': item.interface.allowed.transformMap(k, v, true, k in docs ? v + docs[k] : v), 'required': item.interface.required, 'additionalProperties': false})) : {'type': 'object'}",
                   "plain": "call.name in tools && tools[call.name].interface.plain"
                 }
               },
@@ -152,6 +156,37 @@
                     "condition": {
                       "source": {
                         "output": "classify.ok",
+                        "path": ""
+                      },
+                      "operator": "eq",
+                      "value": true
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "validate_schema",
+              "kind": "chat.validate_json_schema",
+              "inputs": {
+                "schema": {
+                  "$ref": "classify.schema"
+                },
+                "value": {
+                  "$ref": "classify.arguments"
+                }
+              }
+            },
+            {
+              "id": "schema_gate",
+              "kind": "builtin.if_else",
+              "config": {
+                "branches": [
+                  {
+                    "id": "ok",
+                    "condition": {
+                      "source": {
+                        "output": "validate_schema.valid",
                         "path": ""
                       },
                       "operator": "eq",
@@ -202,6 +237,24 @@
               }
             },
             {
+              "id": "schema_fail",
+              "kind": "builtin.code",
+              "config": {
+                "language": "cel",
+                "inputs": {
+                  "error": "string"
+                },
+                "code": {
+                  "value": "{'error': error}"
+                }
+              },
+              "inputs": {
+                "error": {
+                  "$ref": "validate_schema.error"
+                }
+              }
+            },
+            {
               "id": "encode",
               "kind": "llm.tool_result",
               "inputs": {
@@ -215,6 +268,9 @@
                   "exclusive": [
                     {
                       "$ref": "fail.value"
+                    },
+                    {
+                      "$ref": "schema_fail.value"
                     },
                     {
                       "$ref": "execute.result"
@@ -237,25 +293,42 @@
             {
               "from_node": "gate",
               "from_output": "ok",
+              "to_node": "validate_schema"
+            },
+            {
+              "from_node": "validate_schema",
+              "to_node": "schema_gate"
+            },
+            {
+              "from_node": "schema_gate",
+              "from_output": "ok",
               "to_node": "execute"
+            },
+            {
+              "from_node": "schema_gate",
+              "from_output": "else",
+              "to_node": "schema_fail"
             }
           ],
           "clusters": [
             {
               "label": "Check arguments",
-              "annotation": "Select the tool and check its public arguments.",
+              "annotation": "Select the tool, verify its public keys, and validate arguments against its JSON Schema.",
               "collapsed": true,
               "nodes": [
                 "classify",
-                "gate"
+                "gate",
+                "validate_schema",
+                "schema_gate"
               ]
             },
             {
               "label": "Encode result",
-              "annotation": "Keep the call ID with the tool content or error.",
+              "annotation": "Keep the call ID with the tool content or validation error.",
               "collapsed": true,
               "nodes": [
                 "fail",
+                "schema_fail",
                 "encode"
               ]
             }

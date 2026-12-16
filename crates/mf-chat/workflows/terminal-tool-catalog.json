@@ -1,0 +1,87 @@
+{
+  "version": "2026-11-28",
+  "dependencies": {
+    "core": {
+      "package": "mfn-core"
+    },
+    "chat": {
+      "package": "mf-chat"
+    }
+  },
+  "nodes": [
+    {
+      "id": "params",
+      "kind": "builtin.parameters",
+      "config": {
+        "parameters": {
+          "terminal_tools": {
+            "type": {
+              "map": "object"
+            },
+            "secret": false
+          },
+          "tool_properties": {
+            "type": {
+              "map": "object"
+            },
+            "default": {},
+            "secret": false
+          },
+          "tools": {
+            "type": {
+              "map": "flow"
+            },
+            "secret": false
+          }
+        }
+      }
+    },
+    {
+      "id": "prepare",
+      "kind": "chat.prepare_terminal_tools",
+      "inputs": {
+        "terminal_tools": {
+          "$ref": "params.terminal_tools"
+        },
+        "tool_properties": {
+          "$ref": "params.tool_properties"
+        },
+        "tools": {
+          "$ref": "params.tools"
+        }
+      }
+    }
+  ],
+  "clusters": [
+    {
+      "label": "Prepare catalog",
+      "annotation": "Validate ordinary and terminal tool declarations and project model tool definitions.",
+      "nodes": [
+        "params",
+        "prepare"
+      ]
+    }
+  ],
+  "outputs": [
+    {
+      "name": "tools",
+      "node": "prepare",
+      "port": "tools"
+    },
+    {
+      "name": "terminal_specs",
+      "node": "prepare",
+      "port": "terminal_specs"
+    },
+    {
+      "name": "terminal_names",
+      "node": "prepare",
+      "port": "terminal_names"
+    },
+    {
+      "name": "default_reminder",
+      "node": "prepare",
+      "port": "default_reminder"
+    }
+  ]
+}

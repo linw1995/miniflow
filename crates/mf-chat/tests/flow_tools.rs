@@ -205,6 +205,9 @@ fn catalog_and_parallel_dispatch_use_actual_children_and_one_shared_chain() {
             "execute",
             "fail",
             "gate",
+            "schema_fail",
+            "schema_gate",
+            "validate_schema",
         ]),
     );
     assert_eq!(
@@ -214,7 +217,7 @@ fn catalog_and_parallel_dispatch_use_actual_children_and_one_shared_chain() {
             .iter()
             .filter(|node| node.kind == "builtin.code")
             .count(),
-        2
+        3
     );
     assert_eq!(
         dispatch

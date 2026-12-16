@@ -1,0 +1,756 @@
+{
+  "version": "2026-11-28",
+  "dependencies": {
+    "core": {
+      "package": "mfn-core"
+    },
+    "code": {
+      "package": "mfn-code"
+    },
+    "llm": {
+      "package": "mfn-llm"
+    },
+    "chat": {
+      "package": "mf-chat"
+    }
+  },
+  "flows": {
+    "tool-uses": {
+      "builtin": "mf-chat.tool-uses"
+    }
+  },
+  "nodes": [
+    {
+      "id": "params",
+      "kind": "builtin.parameters",
+      "config": {
+        "parameters": {
+          "model_call_id": {
+            "type": "string",
+            "default": "",
+            "secret": false
+          },
+          "calls": {
+            "type": {
+              "list": "object"
+            },
+            "secret": false
+          },
+          "tools": {
+            "type": {
+              "map": "flow"
+            },
+            "secret": false
+          },
+          "tool_properties": {
+            "type": {
+              "map": "object"
+            },
+            "secret": false
+          },
+          "terminal_specs": {
+            "type": {
+              "map": "object"
+            },
+            "secret": false
+          }
+        }
+      }
+    },
+    {
+      "id": "classify_batch",
+      "kind": "builtin.code",
+      "config": {
+        "language": "cel",
+        "inputs": {
+          "model_call_id": "string",
+          "calls": {
+            "list": "object"
+          },
+          "terminal_specs": "object"
+        },
+        "code": {
+          "valid_calls": "calls.all(c, size(c) == 3 && 'id' in c && type(c.id) == string && c.id.matches(r'\\S') && 'name' in c && type(c.name) == string && 'arguments' in c)",
+          "is_single_terminal": "size(calls) == 1 && calls[0].name in terminal_specs",
+          "ordinary_calls": "calls.filter(c, !(c.name in terminal_specs))",
+          "single_call": "size(calls) == 1 && calls[0].name in terminal_specs ? calls[0] : dyn({})",
+          "single_name": "size(calls) == 1 && calls[0].name in terminal_specs ? calls[0].name : ''",
+          "single_args_ok": "size(calls) == 1 && calls[0].name in terminal_specs && type(calls[0].arguments) == map",
+          "single_args": "size(calls) == 1 && calls[0].name in terminal_specs && type(calls[0].arguments) == map ? calls[0].arguments : dyn({})",
+          "single_schema": "size(calls) == 1 && calls[0].name in terminal_specs ? terminal_specs[calls[0].name].input_schema : dyn({'type': 'object'})",
+          "single_mode": "size(calls) == 1 && calls[0].name in terminal_specs ? string(terminal_specs[calls[0].name].mode) : 'schema'",
+          "single_plain": "size(calls) == 1 && calls[0].name in terminal_specs ? bool(terminal_specs[calls[0].name].plain) : false",
+          "single_stream_context": "size(calls) == 1 && calls[0].name in terminal_specs ? {'model_call_id': model_call_id, 'tool_call_id': calls[0].id, 'name': calls[0].name} : dyn({})"
+        }
+      },
+      "inputs": {
+        "model_call_id": {
+          "$ref": "params.model_call_id"
+        },
+        "calls": {
+          "$ref": "params.calls"
+        },
+        "terminal_specs": {
+          "$ref": "params.terminal_specs"
+        }
+      }
+    },
+    {
+      "id": "require_calls",
+      "kind": "builtin.assert",
+      "config": {
+        "message": "Tool calls must contain exactly a nonblank string id, a string name, and arguments",
+        "condition": {
+          "source": {
+            "output": "classify_batch.valid_calls",
+            "path": ""
+          },
+          "operator": "eq",
+          "value": true
+        }
+      }
+    },
+    {
+      "id": "batch_route",
+      "kind": "builtin.if_else",
+      "config": {
+        "branches": [
+          {
+            "id": "single_terminal",
+            "condition": {
+              "source": {
+                "output": "classify_batch.is_single_terminal",
+                "path": ""
+              },
+              "operator": "eq",
+              "value": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "dispatch_ordinary",
+      "kind": "workflow.call",
+      "config": {
+        "flow": "tool-uses"
+      },
+      "inputs": {
+        "params.model_call_id": {
+          "$ref": "params.model_call_id"
+        },
+        "params.calls": {
+          "$ref": "classify_batch.ordinary_calls"
+        },
+        "params.tools": {
+          "$ref": "params.tools"
+        },
+        "params.tool_properties": {
+          "$ref": "params.tool_properties"
+        }
+      }
+    },
+    {
+      "id": "non_terminal_outcome",
+      "kind": "builtin.code",
+      "config": {
+        "language": "cel",
+        "inputs": {
+          "calls": {
+            "list": "object"
+          },
+          "ordinary_calls": {
+            "list": "object"
+          },
+          "ordinary_results": {
+            "list": "object"
+          },
+          "terminal_specs": "object"
+        },
+        "code": {
+          "results": "cel.bind(has_ord, size(ordinary_calls) > 0, calls.map(c, !(c.name in terminal_specs) ? ordinary_results.filter(r, r.tool_call_id == c.id)[0] : dyn({'tool_call_id': c.id, 'content': json.encode({'error': has_ord ? 'Cannot call terminal tool `' + c.name + '` together with other tools. Inspect the tool results and then call one terminal tool alone to finish.' : 'Call exactly one terminal tool alone to finish (received multiple terminal tool calls in one turn).'})})))",
+          "accepted": "false",
+          "is_retry": "size(ordinary_calls) < size(calls)",
+          "retry_reason": "size(ordinary_calls) == size(calls) ? '' : (size(ordinary_calls) > 0 ? 'Cannot call a terminal tool together with other tools.' : 'Multiple terminal tool calls in one turn.')",
+          "terminal_tool": "''",
+          "payload": "dyn({})",
+          "tool_call": "dyn({})"
+        }
+      },
+      "inputs": {
+        "calls": {
+          "$ref": "params.calls"
+        },
+        "ordinary_calls": {
+          "$ref": "classify_batch.ordinary_calls"
+        },
+        "ordinary_results": {
+          "$ref": "dispatch_ordinary.results"
+        },
+        "terminal_specs": {
+          "$ref": "params.terminal_specs"
+        }
+      }
+    },
+    {
+      "id": "args_gate",
+      "kind": "builtin.if_else",
+      "config": {
+        "branches": [
+          {
+            "id": "ok",
+            "condition": {
+              "source": {
+                "output": "classify_batch.single_args_ok",
+                "path": ""
+              },
+              "operator": "eq",
+              "value": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "args_fail",
+      "kind": "builtin.code",
+      "config": {
+        "language": "cel",
+        "inputs": {
+          "call": "object"
+        },
+        "code": {
+          "results": "[dyn({'tool_call_id': call.id, 'content': json.encode({'error': 'arguments must be a JSON object'})})]",
+          "accepted": "false",
+          "is_retry": "true",
+          "retry_reason": "'arguments must be a JSON object'",
+          "terminal_tool": "''",
+          "payload": "dyn({})",
+          "tool_call": "dyn({})"
+        }
+      },
+      "inputs": {
+        "call": {
+          "$ref": "classify_batch.single_call"
+        }
+      }
+    },
+    {
+      "id": "validate_terminal",
+      "kind": "chat.validate_json_schema",
+      "inputs": {
+        "schema": {
+          "$ref": "classify_batch.single_schema"
+        },
+        "value": {
+          "$ref": "classify_batch.single_args"
+        }
+      }
+    },
+    {
+      "id": "terminal_schema_gate",
+      "kind": "builtin.if_else",
+      "config": {
+        "branches": [
+          {
+            "id": "ok",
+            "condition": {
+              "source": {
+                "output": "validate_terminal.valid",
+                "path": ""
+              },
+              "operator": "eq",
+              "value": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "schema_reject",
+      "kind": "builtin.code",
+      "config": {
+        "language": "cel",
+        "inputs": {
+          "call": "object",
+          "error": "string"
+        },
+        "code": {
+          "results": "[dyn({'tool_call_id': call.id, 'content': json.encode({'error': error})})]",
+          "accepted": "false",
+          "is_retry": "true",
+          "retry_reason": "error",
+          "terminal_tool": "''",
+          "payload": "dyn({})",
+          "tool_call": "dyn({})"
+        }
+      },
+      "inputs": {
+        "call": {
+          "$ref": "classify_batch.single_call"
+        },
+        "error": {
+          "$ref": "validate_terminal.error"
+        }
+      }
+    },
+    {
+      "id": "mode_route",
+      "kind": "builtin.if_else",
+      "config": {
+        "branches": [
+          {
+            "id": "flow",
+            "condition": {
+              "source": {
+                "output": "classify_batch.single_mode",
+                "path": ""
+              },
+              "operator": "eq",
+              "value": "flow"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "schema_accept",
+      "kind": "builtin.code",
+      "config": {
+        "language": "cel",
+        "inputs": {
+          "call": "object",
+          "args": "object",
+          "name": "string"
+        },
+        "code": {
+          "results": "[dyn({'tool_call_id': call.id, 'content': json.encode({'status': 'accepted'})})]",
+          "accepted": "true",
+          "is_retry": "false",
+          "retry_reason": "''",
+          "terminal_tool": "name",
+          "payload": "args",
+          "tool_call": "call"
+        }
+      },
+      "inputs": {
+        "call": {
+          "$ref": "classify_batch.single_call"
+        },
+        "args": {
+          "$ref": "classify_batch.single_args"
+        },
+        "name": {
+          "$ref": "classify_batch.single_name"
+        }
+      }
+    },
+    {
+      "id": "execute_terminal",
+      "kind": "builtin.router",
+      "config": {
+        "routes": []
+      },
+      "inputs": {
+        "flows": {
+          "$ref": "params.tools"
+        },
+        "route": {
+          "$ref": "classify_batch.single_name"
+        },
+        "arguments": {
+          "$ref": "classify_batch.single_args"
+        }
+      }
+    },
+    {
+      "id": "flow_inspect",
+      "kind": "builtin.code",
+      "config": {
+        "language": "cel",
+        "inputs": {
+          "result": "object"
+        },
+        "code": {
+          "error": "'error' in result ? string(result.error) : ('outputs' in result && type(result.outputs) == map && 'error' in result.outputs && type(result.outputs.error) == string && result.outputs.error != '' ? result.outputs.error : '')",
+          "accepted": "!('error' in result) && !('outputs' in result && type(result.outputs) == map && 'error' in result.outputs && type(result.outputs.error) == string && result.outputs.error != '')",
+          "payload": "!('error' in result) && 'outputs' in result && type(result.outputs) == map ? result.outputs : dyn({})",
+          "encode_input": "'error' in result ? result : ('outputs' in result && type(result.outputs) == map && 'error' in result.outputs && type(result.outputs.error) == string && result.outputs.error != '' ? dyn({'error': result.outputs.error}) : result)"
+        }
+      },
+      "inputs": {
+        "result": {
+          "$ref": "execute_terminal.result"
+        }
+      }
+    },
+    {
+      "id": "encode_flow_terminal",
+      "kind": "llm.tool_result",
+      "inputs": {
+        "call": {
+          "$ref": "classify_batch.single_call"
+        },
+        "plain_content": {
+          "$ref": "classify_batch.single_plain"
+        },
+        "result": {
+          "$ref": "flow_inspect.encode_input"
+        }
+      }
+    },
+    {
+      "id": "flow_outcome",
+      "kind": "builtin.code",
+      "config": {
+        "language": "cel",
+        "inputs": {
+          "encoded": "object",
+          "accepted": "bool",
+          "error": "string",
+          "payload": "object",
+          "call": "object",
+          "name": "string"
+        },
+        "code": {
+          "results": "[encoded]",
+          "accepted": "accepted",
+          "is_retry": "!accepted",
+          "retry_reason": "error",
+          "terminal_tool": "accepted ? name : ''",
+          "payload": "accepted ? payload : dyn({})",
+          "tool_call": "accepted ? call : dyn({})"
+        }
+      },
+      "inputs": {
+        "encoded": {
+          "$ref": "encode_flow_terminal.result"
+        },
+        "accepted": {
+          "$ref": "flow_inspect.accepted"
+        },
+        "error": {
+          "$ref": "flow_inspect.error"
+        },
+        "payload": {
+          "$ref": "flow_inspect.payload"
+        },
+        "call": {
+          "$ref": "classify_batch.single_call"
+        },
+        "name": {
+          "$ref": "classify_batch.single_name"
+        }
+      }
+    },
+    {
+      "id": "outcome",
+      "kind": "builtin.parameters",
+      "config": {
+        "parameters": {
+          "results": {
+            "type": {
+              "list": "object"
+            },
+            "secret": false
+          },
+          "accepted": {
+            "type": "bool",
+            "secret": false
+          },
+          "is_retry": {
+            "type": "bool",
+            "secret": false
+          },
+          "retry_reason": {
+            "type": "string",
+            "secret": false
+          },
+          "terminal_tool": {
+            "type": "string",
+            "secret": false
+          },
+          "payload": {
+            "type": "object",
+            "secret": false
+          },
+          "tool_call": {
+            "type": "object",
+            "secret": false
+          }
+        }
+      },
+      "inputs": {
+        "results": {
+          "exclusive": [
+            {
+              "$ref": "non_terminal_outcome.results"
+            },
+            {
+              "$ref": "args_fail.results"
+            },
+            {
+              "$ref": "schema_reject.results"
+            },
+            {
+              "$ref": "schema_accept.results"
+            },
+            {
+              "$ref": "flow_outcome.results"
+            }
+          ]
+        },
+        "accepted": {
+          "exclusive": [
+            {
+              "$ref": "non_terminal_outcome.accepted"
+            },
+            {
+              "$ref": "args_fail.accepted"
+            },
+            {
+              "$ref": "schema_reject.accepted"
+            },
+            {
+              "$ref": "schema_accept.accepted"
+            },
+            {
+              "$ref": "flow_outcome.accepted"
+            }
+          ]
+        },
+        "is_retry": {
+          "exclusive": [
+            {
+              "$ref": "non_terminal_outcome.is_retry"
+            },
+            {
+              "$ref": "args_fail.is_retry"
+            },
+            {
+              "$ref": "schema_reject.is_retry"
+            },
+            {
+              "$ref": "schema_accept.is_retry"
+            },
+            {
+              "$ref": "flow_outcome.is_retry"
+            }
+          ]
+        },
+        "retry_reason": {
+          "exclusive": [
+            {
+              "$ref": "non_terminal_outcome.retry_reason"
+            },
+            {
+              "$ref": "args_fail.retry_reason"
+            },
+            {
+              "$ref": "schema_reject.retry_reason"
+            },
+            {
+              "$ref": "schema_accept.retry_reason"
+            },
+            {
+              "$ref": "flow_outcome.retry_reason"
+            }
+          ]
+        },
+        "terminal_tool": {
+          "exclusive": [
+            {
+              "$ref": "non_terminal_outcome.terminal_tool"
+            },
+            {
+              "$ref": "args_fail.terminal_tool"
+            },
+            {
+              "$ref": "schema_reject.terminal_tool"
+            },
+            {
+              "$ref": "schema_accept.terminal_tool"
+            },
+            {
+              "$ref": "flow_outcome.terminal_tool"
+            }
+          ]
+        },
+        "payload": {
+          "exclusive": [
+            {
+              "$ref": "non_terminal_outcome.payload"
+            },
+            {
+              "$ref": "args_fail.payload"
+            },
+            {
+              "$ref": "schema_reject.payload"
+            },
+            {
+              "$ref": "schema_accept.payload"
+            },
+            {
+              "$ref": "flow_outcome.payload"
+            }
+          ]
+        },
+        "tool_call": {
+          "exclusive": [
+            {
+              "$ref": "non_terminal_outcome.tool_call"
+            },
+            {
+              "$ref": "args_fail.tool_call"
+            },
+            {
+              "$ref": "schema_reject.tool_call"
+            },
+            {
+              "$ref": "schema_accept.tool_call"
+            },
+            {
+              "$ref": "flow_outcome.tool_call"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from_node": "classify_batch",
+      "to_node": "require_calls"
+    },
+    {
+      "from_node": "require_calls",
+      "to_node": "batch_route"
+    },
+    {
+      "from_node": "batch_route",
+      "from_output": "else",
+      "to_node": "dispatch_ordinary"
+    },
+    {
+      "from_node": "batch_route",
+      "from_output": "single_terminal",
+      "to_node": "args_gate"
+    },
+    {
+      "from_node": "args_gate",
+      "from_output": "else",
+      "to_node": "args_fail"
+    },
+    {
+      "from_node": "args_gate",
+      "from_output": "ok",
+      "to_node": "validate_terminal"
+    },
+    {
+      "from_node": "validate_terminal",
+      "to_node": "terminal_schema_gate"
+    },
+    {
+      "from_node": "terminal_schema_gate",
+      "from_output": "else",
+      "to_node": "schema_reject"
+    },
+    {
+      "from_node": "terminal_schema_gate",
+      "from_output": "ok",
+      "to_node": "mode_route"
+    },
+    {
+      "from_node": "mode_route",
+      "from_output": "else",
+      "to_node": "schema_accept"
+    },
+    {
+      "from_node": "mode_route",
+      "from_output": "flow",
+      "to_node": "execute_terminal"
+    }
+  ],
+  "clusters": [
+    {
+      "label": "Classify batch",
+      "annotation": "Validate call shapes and separate a single terminal tool call from ordinary or mixed batches.",
+      "collapsed": true,
+      "nodes": [
+        "params",
+        "classify_batch",
+        "require_calls",
+        "batch_route"
+      ]
+    },
+    {
+      "label": "Validate terminal call",
+      "annotation": "Check terminal tool arguments against JSON Schema and branch between schema and flow modes.",
+      "collapsed": true,
+      "nodes": [
+        "args_gate",
+        "validate_terminal",
+        "terminal_schema_gate",
+        "mode_route"
+      ]
+    },
+    {
+      "label": "Build dispatch outcome",
+      "annotation": "Merge ordinary, schema, and flow outcomes into ordered tool results and termination status.",
+      "collapsed": true,
+      "nodes": [
+        "non_terminal_outcome",
+        "args_fail",
+        "schema_reject",
+        "schema_accept",
+        "flow_inspect",
+        "encode_flow_terminal",
+        "flow_outcome",
+        "outcome"
+      ]
+    }
+  ],
+  "outputs": [
+    {
+      "name": "tool_output",
+      "node": "dispatch_ordinary",
+      "port": "tool_output",
+      "optional": true
+    },
+    {
+      "name": "results",
+      "node": "outcome",
+      "port": "results"
+    },
+    {
+      "name": "accepted",
+      "node": "outcome",
+      "port": "accepted"
+    },
+    {
+      "name": "is_retry",
+      "node": "outcome",
+      "port": "is_retry"
+    },
+    {
+      "name": "retry_reason",
+      "node": "outcome",
+      "port": "retry_reason"
+    },
+    {
+      "name": "terminal_tool",
+      "node": "outcome",
+      "port": "terminal_tool"
+    },
+    {
+      "name": "payload",
+      "node": "outcome",
+      "port": "payload"
+    },
+    {
+      "name": "tool_call",
+      "node": "outcome",
+      "port": "tool_call"
+    }
+  ]
+}

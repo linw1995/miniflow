@@ -32,11 +32,38 @@ pub fn agent_definition() -> Result<WorkflowDefinition, DefinitionParseError> {
     WorkflowDefinition::from_json(include_str!(concat!(env!("OUT_DIR"), "/agent.json")))
 }
 
+/// Validate ordinary and terminal tool declarations and project combined model definitions.
+pub fn terminal_tool_catalog_definition() -> Result<WorkflowDefinition, DefinitionParseError> {
+    WorkflowDefinition::from_json(include_str!(concat!(
+        env!("OUT_DIR"),
+        "/terminal-tool-catalog.json"
+    )))
+}
+
+/// Dispatch one tool-call batch, validating or executing a single terminal tool call.
+pub fn terminal_tool_dispatch_definition() -> Result<WorkflowDefinition, DefinitionParseError> {
+    WorkflowDefinition::from_json(include_str!(concat!(
+        env!("OUT_DIR"),
+        "/terminal-tool-dispatch.json"
+    )))
+}
+
+/// Run an agentic loop that terminates only when one of the declared terminal tools succeeds.
+pub fn terminal_agent_definition() -> Result<WorkflowDefinition, DefinitionParseError> {
+    WorkflowDefinition::from_json(include_str!(concat!(
+        env!("OUT_DIR"),
+        "/terminal-agent.json"
+    )))
+}
+
 mf_runtime::register_builtin_flow!("tool-catalog", tool_catalog_definition);
 mf_runtime::register_builtin_flow!("tool-uses", tool_uses_definition);
 mf_runtime::register_builtin_flow!("agent-request", agent_request_definition);
 mf_runtime::register_builtin_flow!("agent-turn", agent_turn_definition);
 mf_runtime::register_builtin_flow!("agent", agent_definition);
+mf_runtime::register_builtin_flow!("terminal-tool-catalog", terminal_tool_catalog_definition);
+mf_runtime::register_builtin_flow!("terminal-tool-dispatch", terminal_tool_dispatch_definition);
+mf_runtime::register_builtin_flow!("terminal-agent", terminal_agent_definition);
 
 #[cfg(test)]
 mod tests {
@@ -155,5 +182,55 @@ mod tests {
                 .iter()
                 .any(|output| output.name == "answer" && output.port == "delta" && output.optional)
         );
+    }
+
+    #[test]
+    fn terminal_agent_exposes_fixed_multi_terminal_contract() {
+        let definition = terminal_agent_definition().unwrap();
+        let params = definition
+            .nodes
+            .iter()
+            .find(|node| node.id.as_str() == "params")
+            .unwrap();
+        assert_eq!(
+            params.config["parameters"]["terminal_tools"]["type"],
+            json!({"map": "object"})
+        );
+        assert_eq!(
+            params.config["parameters"]["tools"]["type"],
+            json!({"map": "flow"})
+        );
+        assert_eq!(
+            params.config["parameters"]["tool_properties"]["default"],
+            json!({})
+        );
+        assert_eq!(
+            params.config["parameters"]["max_iterations"]["default"],
+            json!(16)
+        );
+        assert_eq!(
+            params.config["parameters"]["max_retries"]["default"],
+            json!(3)
+        );
+        for optional_output in [
+            "terminal_tool",
+            "payload",
+            "tool_call",
+            "append",
+            "replace_context",
+            "tool_output",
+            "tool_call_delta",
+            "answer",
+        ] {
+            assert!(
+                definition
+                    .outputs
+                    .iter()
+                    .any(|output| output.name == optional_output && output.optional),
+                "missing optional output `{optional_output}`"
+            );
+        }
+        assert!(terminal_tool_catalog_definition().is_ok());
+        assert!(terminal_tool_dispatch_definition().is_ok());
     }
 }
