@@ -102,14 +102,11 @@ fn try_osc52_stderr(text: &str) -> Result<bool, ClipboardError> {
     if !stderr.is_terminal() {
         return Ok(false);
     }
-    write_osc52(
-        &mut stderr,
-        text,
-        detect_multiplexer_from(
-            env::var_os("TMUX").as_deref(),
-            env::var_os("STY").as_deref(),
-        ),
-    )?;
+    let mux = detect_multiplexer_from(
+        env::var_os("TMUX").as_deref(),
+        env::var_os("STY").as_deref(),
+    );
+    write_osc52(&mut stderr, text, mux)?;
     Ok(true)
 }
 
@@ -175,40 +172,38 @@ fn run_clipboard_command(program: &str, args: &[&str], text: &str) -> bool {
         .stdin
         .take()
         .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
-    if !wrote {
-        let _ = child.kill();
-        let _ = child.wait();
-        return false;
-    }
-    child.wait().is_ok_and(|status| status.success())
+    let status = child.wait().ok();
+    wrote && status.is_some_and(|status| status.success())
 }
 
-#[cfg(target_os = "macos")]
+fn unix_native_commands(
+    macos: bool,
+    wayland_display: Option<&OsStr>,
+    x_display: Option<&OsStr>,
+) -> Vec<(&'static str, &'static [&'static str])> {
+    if macos {
+        return vec![("pbcopy", &[])];
+    }
+    let mut commands: Vec<(&'static str, &'static [&'static str])> = Vec::new();
+    if wayland_display.is_some_and(|value| !value.is_empty()) {
+        commands.push(("wl-copy", &[]));
+    }
+    if x_display.is_some_and(|value| !value.is_empty()) {
+        commands.push(("xclip", &["-selection", "clipboard"]));
+        commands.push(("xsel", &["--clipboard", "--input"]));
+    }
+    commands
+}
+
 fn try_native_clipboard(text: &str) -> bool {
-    run_clipboard_command("pbcopy", &[], text)
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn try_native_clipboard(text: &str) -> bool {
-    if env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty())
-        && run_clipboard_command("wl-copy", &[], text)
-    {
-        return true;
-    }
-    if env::var_os("DISPLAY").is_some_and(|value| !value.is_empty()) {
-        if run_clipboard_command("xclip", &["-selection", "clipboard"], text) {
-            return true;
-        }
-        if run_clipboard_command("xsel", &["--clipboard", "--input"], text) {
-            return true;
-        }
-    }
-    false
-}
-
-#[cfg(not(unix))]
-fn try_native_clipboard(_text: &str) -> bool {
-    false
+    let commands = unix_native_commands(
+        cfg!(target_os = "macos"),
+        env::var_os("WAYLAND_DISPLAY").as_deref(),
+        env::var_os("DISPLAY").as_deref(),
+    );
+    commands
+        .into_iter()
+        .any(|(program, args)| run_clipboard_command(program, args, text))
 }
 
 #[cfg(test)]
@@ -248,7 +243,7 @@ mod tests {
     }
 
     #[test]
-    fn environment_helpers_detect_multiplexers_and_ssh() {
+    fn environment_helpers_detect_multiplexers_ssh_and_native_candidates() {
         assert_eq!(detect_multiplexer_from(None, None), Multiplexer::None);
         assert_eq!(
             detect_multiplexer_from(Some(OsStr::new("")), Some(OsStr::new(""))),
@@ -266,6 +261,23 @@ mod tests {
         assert!(!is_remote_from(Some(OsStr::new("")), Some(OsStr::new(""))));
         assert!(is_remote_from(Some(OsStr::new("/dev/pts/0")), None));
         assert!(is_remote_from(None, Some(OsStr::new("1.2.3.4 22"))));
+
+        assert_eq!(
+            unix_native_commands(true, None, None),
+            vec![("pbcopy", &[][..])]
+        );
+        assert!(unix_native_commands(false, None, None).is_empty());
+        assert_eq!(
+            unix_native_commands(false, Some(OsStr::new("wayland-0")), None),
+            vec![("wl-copy", &[][..])]
+        );
+        assert_eq!(
+            unix_native_commands(false, None, Some(OsStr::new(":0"))),
+            vec![
+                ("xclip", &["-selection", "clipboard"][..]),
+                ("xsel", &["--clipboard", "--input"][..]),
+            ]
+        );
     }
 
     #[test]
@@ -282,11 +294,14 @@ mod tests {
         let error = write_osc52(&mut out, &oversized, Multiplexer::None).unwrap_err();
         assert!(matches!(error, ClipboardError::TooLargeForOsc52 { .. }));
         assert!(out.is_empty());
+
+        if !io::stderr().is_terminal() {
+            assert!(!try_osc52_stderr("non-tty").unwrap());
+        }
     }
 
     #[test]
     fn copy_with_selects_native_and_osc52_fallbacks_for_local_and_remote() {
-        // Local: prefers native, falls back to OSC 52, errors if neither works.
         assert!(copy_with("a", false, |_| true, |_| unreachable!()).is_ok());
         assert!(copy_with("a", false, |_| false, |_| Ok(true)).is_ok());
         assert!(matches!(
@@ -303,7 +318,6 @@ mod tests {
             Err(ClipboardError::TooLargeForOsc52 { .. })
         ));
 
-        // Remote: prefers OSC 52, falls back to native on Ok(false) or Err, propagates error if native also fails.
         assert!(copy_with("a", true, |_| unreachable!(), |_| Ok(true)).is_ok());
         assert!(copy_with("a", true, |_| true, |_| Ok(false)).is_ok());
         assert!(
