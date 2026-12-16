@@ -729,6 +729,7 @@
     {
       "label": "Plan compaction",
       "annotation": "Select the cut point, extract cumulative files, and skip cleanly when nothing lies before the cut.",
+      "collapsed": true,
       "nodes": [
         "params",
         "plan",
@@ -741,6 +742,7 @@
     {
       "label": "Summarize",
       "annotation": "Summarize complete prior history and any split-turn prefix through the shared summarization Flow.",
+      "collapsed": true,
       "nodes": [
         "history_error_prefix",
         "turn_prefix_error_prefix",
@@ -753,6 +755,7 @@
     {
       "label": "Assemble result",
       "annotation": "Compose the compacted summary message and metadata on success, or preserve original messages on failure.",
+      "collapsed": true,
       "nodes": [
         "assemble_route",
         "compose_body",

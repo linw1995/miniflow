@@ -306,9 +306,9 @@ fn assert_agent_layouts(executable: &Path, routes: &[&str], nested_subagents: bo
         .description()
         .unwrap();
     let scopes: &[(&[&str], usize, &[&str])] = &[
-        (&["agent"], 4, &["repeat", "result"]),
+        (&["agent"], 3, &["repeat"]),
         (&["agent", "catalog", "project"], 2, &["definition"]),
-        (&["agent", "repeat"], 5, &["turn", "dispatch", "compact"]),
+        (&["agent", "repeat"], 6, &["turn", "dispatch", "compact"]),
         (&["agent", "repeat", "dispatch"], 2, &["dispatch"]),
         (
             &["agent", "repeat", "dispatch", "dispatch"],

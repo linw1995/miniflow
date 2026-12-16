@@ -724,6 +724,7 @@
     {
       "label": "Gate and measure context",
       "annotation": "Short-circuit when disabled, locate prior compaction boundaries, and check token usage against the compaction threshold.",
+      "collapsed": true,
       "nodes": [
         "enabled_check",
         "enabled_route",
