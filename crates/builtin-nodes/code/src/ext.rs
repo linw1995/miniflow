@@ -19,6 +19,36 @@ fn cel_arg_to_serde_json(arg: &Value) -> Result<serde_json::Value, EvalError> {
     serde_json::to_value(&value).map_err(|error| EvalError::invalid_argument(error.to_string()))
 }
 
+fn eval_json_validate_schema(args: &[Value]) -> Result<Value, EvalError> {
+    let schema = cel_arg_to_serde_json(&args[0])?;
+    Ok(match mf_runtime::json_schema::validate_schema(&schema) {
+        Ok(()) => Value::String(Arc::from("")),
+        Err(error) => Value::String(Arc::from(error.to_string())),
+    })
+}
+
+fn eval_json_validate(args: &[Value]) -> Result<Value, EvalError> {
+    let value = cel_arg_to_serde_json(&args[0])?;
+    let schema = cel_arg_to_serde_json(&args[1])?;
+    let errors = mf_runtime::json_schema::validate_instance(&schema, &value)
+        .map_err(|error| EvalError::invalid_argument(error.to_string()))?;
+    Ok(Value::String(Arc::from(
+        mf_runtime::json_schema::format_errors(&errors),
+    )))
+}
+
+fn eval_json_schema_errors(args: &[Value]) -> Result<Value, EvalError> {
+    let value = cel_arg_to_serde_json(&args[0])?;
+    let schema = cel_arg_to_serde_json(&args[1])?;
+    let errors = mf_runtime::json_schema::validate_instance(&schema, &value)
+        .map_err(|error| EvalError::invalid_argument(error.to_string()))?;
+    Ok(Value::list(
+        errors
+            .into_iter()
+            .map(|error| Value::String(Arc::from(error))),
+    ))
+}
+
 pub fn json_extension() -> Vec<FunctionDecl> {
     vec![
         FunctionDecl::new("json.encode").with_overload(
@@ -34,13 +64,7 @@ pub fn json_extension() -> Vec<FunctionDecl> {
         ),
         FunctionDecl::new("json.validate_schema").with_overload(
             OverloadDecl::function("json_validate_schema", vec![CelType::Dyn], CelType::String)
-                .with_impl(|args| match cel_arg_to_serde_json(&args[0]) {
-                    Ok(schema) => match mf_runtime::json_schema::validate_schema(&schema) {
-                        Ok(()) => Value::String(Arc::from("")),
-                        Err(error) => Value::String(Arc::from(error.to_string())),
-                    },
-                    Err(error) => Value::error(error),
-                }),
+                .with_impl(|args| eval_json_validate_schema(args).unwrap_or_else(Value::error)),
         ),
         FunctionDecl::new("json.validate").with_overload(
             OverloadDecl::function(
@@ -48,22 +72,7 @@ pub fn json_extension() -> Vec<FunctionDecl> {
                 vec![CelType::Dyn, CelType::Dyn],
                 CelType::String,
             )
-            .with_impl(|args| {
-                let value = match cel_arg_to_serde_json(&args[0]) {
-                    Ok(value) => value,
-                    Err(error) => return Value::error(error),
-                };
-                let schema = match cel_arg_to_serde_json(&args[1]) {
-                    Ok(schema) => schema,
-                    Err(error) => return Value::error(error),
-                };
-                match mf_runtime::json_schema::validate_instance(&schema, &value) {
-                    Ok(errors) => {
-                        Value::String(Arc::from(mf_runtime::json_schema::format_errors(&errors)))
-                    }
-                    Err(error) => Value::error(EvalError::invalid_argument(error.to_string())),
-                }
-            }),
+            .with_impl(|args| eval_json_validate(args).unwrap_or_else(Value::error)),
         ),
         FunctionDecl::new("json.schema_errors").with_overload(
             OverloadDecl::function(
@@ -71,24 +80,7 @@ pub fn json_extension() -> Vec<FunctionDecl> {
                 vec![CelType::Dyn, CelType::Dyn],
                 CelType::list(CelType::String),
             )
-            .with_impl(|args| {
-                let value = match cel_arg_to_serde_json(&args[0]) {
-                    Ok(value) => value,
-                    Err(error) => return Value::error(error),
-                };
-                let schema = match cel_arg_to_serde_json(&args[1]) {
-                    Ok(schema) => schema,
-                    Err(error) => return Value::error(error),
-                };
-                match mf_runtime::json_schema::validate_instance(&schema, &value) {
-                    Ok(errors) => Value::list(
-                        errors
-                            .into_iter()
-                            .map(|error| Value::String(Arc::from(error))),
-                    ),
-                    Err(error) => Value::error(EvalError::invalid_argument(error.to_string())),
-                }
-            }),
+            .with_impl(|args| eval_json_schema_errors(args).unwrap_or_else(Value::error)),
         ),
     ]
 }

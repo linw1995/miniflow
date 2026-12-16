@@ -877,7 +877,7 @@ fn documented_examples_compile_and_produce_expected_outputs() {
             let mut identities = std::collections::BTreeSet::new();
             let usages = if name == "chat-context-flow.json" {
                 &mut actual["replace_context"]["usages"]
-            } else if name.starts_with("chat-") || name == "terminal-agent-structured.json" {
+            } else if name.starts_with("chat-") {
                 &mut actual["append"]["usages"]
             } else {
                 &mut actual["usages"]
