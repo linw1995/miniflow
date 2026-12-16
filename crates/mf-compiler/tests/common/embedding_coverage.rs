@@ -86,28 +86,69 @@ pub fn preserve(
         .unwrap();
     assert_success(&output);
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let sources: Vec<&str> = report["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|data| data["files"].as_array().unwrap())
-        .filter_map(|file| file["filename"].as_str())
+    let source = select_build_script_source(
+        report["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|data| data["files"].as_array().unwrap())
+            .filter_map(|file| file["filename"].as_str()),
+        &build_script,
+    );
+    mappings.insert(source.to_owned(), format!("{source_directory}/build.rs"));
+    fs::write(
+        coverage.join(format!("{name}.paths.json")),
+        serde_json::to_vec(&mappings).unwrap(),
+    )
+    .unwrap();
+}
+
+/// Select the host package's `build.rs` from `llvm-cov` coverage file paths.
+///
+/// Exact matches handle fresh builds; for cached scripts reused from an earlier
+/// temporary directory, library modules such as `referencing`'s
+/// `src/registry/build.rs` live under a `src` directory below the shared prefix
+/// and are excluded.
+pub fn select_build_script_source<'a>(
+    filenames: impl IntoIterator<Item = &'a str>,
+    build_script: &Path,
+) -> &'a str {
+    let candidates: Vec<&'a str> = filenames
+        .into_iter()
         .filter(|source| {
             Path::new(source)
                 .file_name()
                 .is_some_and(|name| name == "build.rs")
         })
         .collect();
-    assert_eq!(sources.len(), 1, "ambiguous build-script coverage source");
-    mappings.insert(
-        sources[0].to_owned(),
-        format!("{source_directory}/build.rs"),
+    if let Some(exact) = candidates
+        .iter()
+        .copied()
+        .find(|source| Path::new(source) == build_script)
+    {
+        return exact;
+    }
+    let build_components: Vec<_> = build_script.components().collect();
+    let sources: Vec<&'a str> = candidates
+        .into_iter()
+        .filter(|source| {
+            let source_components: Vec<_> = Path::new(source).components().collect();
+            let shared = build_components
+                .iter()
+                .zip(&source_components)
+                .take_while(|(left, right)| left == right)
+                .count();
+            !source_components[shared..]
+                .iter()
+                .any(|component| component.as_os_str() == "src")
+        })
+        .collect();
+    assert_eq!(
+        sources.len(),
+        1,
+        "ambiguous build-script coverage source: {sources:?}"
     );
-    fs::write(
-        coverage.join(format!("{name}.paths.json")),
-        serde_json::to_vec(&mappings).unwrap(),
-    )
-    .unwrap();
+    sources[0]
 }
 
 /// Alias only byte-identical copied sources to their checkout-relative paths.
