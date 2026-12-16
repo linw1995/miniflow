@@ -1,4 +1,8 @@
-use super::{transcript::Format, *};
+use super::{
+    clipboard::{Clipboard, SystemClipboard},
+    transcript::Format,
+    *,
+};
 use crate::run::{ObservationView, SignalGuard, TerminalGuard, terminal_area};
 use crossterm::{
     event::{
@@ -117,10 +121,12 @@ fn render_assistant<'a>(
     expanded: &BTreeSet<String>,
     focused: Option<&str>,
 ) {
-    transcript.plain(
-        format!("{key}:label"),
-        vec![role_label("Assistant", Color::Cyan, indicator)],
-    );
+    let label_key = format!("{key}:label");
+    let mut header = role_label("Assistant", Color::Cyan, indicator);
+    if focused == Some(label_key.as_str()) {
+        header = header.style(Style::default().add_modifier(Modifier::REVERSED));
+    }
+    transcript.plain(label_key, vec![header]);
     if let Some(text) = text.filter(|text| !text.is_empty()) {
         transcript.deferred(format!("{key}:body"), text, Format::Markdown);
     }
@@ -192,10 +198,12 @@ fn render_message_group(
             return;
         }
     };
-    transcript.plain(
-        format!("{key}:label"),
-        vec![role_label(label, Color::Cyan, None)],
-    );
+    let label_key = format!("{key}:label");
+    let mut header = role_label(label, Color::Cyan, None);
+    if focused == Some(label_key.as_str()) {
+        header = header.style(Style::default().add_modifier(Modifier::REVERSED));
+    }
+    transcript.plain(label_key, vec![header]);
     transcript.deferred(format!("{key}:body"), content, Format::Literal);
 }
 
@@ -1373,6 +1381,7 @@ enum Action {
     New,
     Switch,
     SelectModel,
+    CopyLastReply,
     Retry,
     Save,
     Discard,
@@ -1380,6 +1389,113 @@ enum Action {
     Latest,
     ToggleExecution,
     Quit,
+}
+
+enum CopySource {
+    Text(Text),
+    Owned(String),
+}
+
+impl CopySource {
+    fn load(&self) -> Result<String, mf_chat::ChatError> {
+        match self {
+            Self::Text(text) => text.load(),
+            Self::Owned(text) => Ok(text.clone()),
+        }
+    }
+}
+
+struct CopyTarget {
+    label_key: String,
+    role: &'static str,
+    is_assistant: bool,
+    source: CopySource,
+}
+
+fn push_message_group_copy_target(
+    targets: &mut Vec<CopyTarget>,
+    key: &str,
+    message: &DisplayMessage,
+) {
+    match message {
+        DisplayMessage::User { content, placement } if !content.is_empty() => {
+            targets.push(CopyTarget {
+                label_key: format!("{key}:label"),
+                role: user_label(*placement),
+                is_assistant: false,
+                source: CopySource::Text(content.clone()),
+            });
+        }
+        DisplayMessage::System(content) if !content.is_empty() => {
+            targets.push(CopyTarget {
+                label_key: format!("{key}:label"),
+                role: "System",
+                is_assistant: false,
+                source: CopySource::Text(content.clone()),
+            });
+        }
+        DisplayMessage::Assistant { content, .. } if !content.is_empty() => {
+            targets.push(CopyTarget {
+                label_key: format!("{key}:label"),
+                role: "Assistant",
+                is_assistant: true,
+                source: CopySource::Text(content.clone()),
+            });
+        }
+        _ => {}
+    }
+}
+
+fn format_copied_notice(label: &str, text: &str) -> String {
+    let chars = text.chars().count();
+    let unit = if chars == 1 { "char" } else { "chars" };
+    format!("Copied {label} ({chars} {unit})")
+}
+
+fn tool_copy_source_from_group(
+    group: &MessageGroup<'_>,
+    scope: &str,
+    key: &str,
+) -> Option<(&'static str, CopySource)> {
+    match group.message {
+        DisplayMessage::Assistant { tools, .. } => {
+            let call = tools.iter().find(|call| tool_key(scope, &call.id) == key)?;
+            if let Some((content, _)) = group.results.get(call.id.as_str()) {
+                Some(("Tool result", CopySource::Text((*content).clone())))
+            } else {
+                Some(("Tool arguments", CopySource::Text(call.arguments.clone())))
+            }
+        }
+        DisplayMessage::ToolResult { id, content, .. } if tool_key(scope, id) == key => {
+            Some(("Tool result", CopySource::Text(content.clone())))
+        }
+        _ => None,
+    }
+}
+
+fn tool_copy_source_from_live(
+    tool: &ToolGroup<'_>,
+    key: &str,
+) -> Option<(&'static str, CopySource)> {
+    if tool.key != key {
+        return None;
+    }
+    if let Some((content, _)) = tool.result {
+        Some(("Tool result", CopySource::Text(content.clone())))
+    } else if let Some(output) = tool.output {
+        Some(("Tool output", CopySource::Text(output.clone())))
+    } else {
+        tool.arguments
+            .map(|args| ("Tool arguments", CopySource::Text(args.clone())))
+    }
+}
+
+fn next_focus_index(targets: &[CopyTarget], current: Option<&str>, previous: bool) -> usize {
+    match current.and_then(|key| targets.iter().position(|target| target.label_key == key)) {
+        Some(index) if previous => (index + targets.len() - 1) % targets.len(),
+        Some(index) => (index + 1) % targets.len(),
+        None => targets.len() - 1,
+    }
 }
 
 fn compaction_label(status: display::CompactionStatus) -> String {
@@ -1587,6 +1703,7 @@ struct ChatView {
     subagent_stack: Vec<SubAgentFocus>,
     subagent_expanded: BTreeSet<String>,
     subagent_focused: Option<String>,
+    subagent_focused_message: Option<String>,
     subagent_scroll: Cell<usize>,
     subagent_transcript: RefCell<super::transcript::Transcript>,
     editor: Editor,
@@ -1615,6 +1732,8 @@ struct ChatView {
     preview: LivePreview,
     expanded_tools: BTreeSet<String>,
     focused_tool: Option<String>,
+    focused_message: Option<String>,
+    clipboard: Box<dyn Clipboard>,
     latest_invocation: Option<Invocation>,
     observation: Option<LocalObservation>,
     show_execution: bool,
@@ -1693,6 +1812,7 @@ impl ChatView {
             subagent_stack: Vec::new(),
             subagent_expanded: BTreeSet::new(),
             subagent_focused: None,
+            subagent_focused_message: None,
             subagent_scroll: Cell::new(0),
             subagent_transcript: RefCell::default(),
             editor: Editor::default(),
@@ -1719,6 +1839,8 @@ impl ChatView {
             preview: LivePreview::default(),
             expanded_tools: BTreeSet::new(),
             focused_tool: None,
+            focused_message: None,
+            clipboard: Box::new(SystemClipboard),
             latest_invocation: None,
             observation: None,
             show_execution: true,
@@ -1776,6 +1898,7 @@ impl ChatView {
         self.subagent_stack.clear();
         self.subagent_expanded.clear();
         self.subagent_focused = None;
+        self.subagent_focused_message = None;
         self.subagent_scroll.set(0);
         self.active = None;
         self.running = false;
@@ -1783,6 +1906,7 @@ impl ChatView {
         self.preview = LivePreview::default();
         self.expanded_tools.clear();
         self.focused_tool = None;
+        self.focused_message = None;
         self.reply = None;
         self.retained = false;
         self.latest_invocation = None;
@@ -2135,6 +2259,9 @@ impl ChatView {
         if self.scroll.get() != 0 {
             actions.push((Action::Latest, "Jump to the latest messages"));
         }
+        if !self.copyable_messages().is_empty() {
+            actions.push((Action::CopyLastReply, "Copy last reply (Ctrl+Y)"));
+        }
         if self.supports_model_selection {
             actions.push((Action::SelectModel, "Select model (Ctrl+L)"));
         }
@@ -2185,6 +2312,7 @@ impl ChatView {
                     self.mode = Mode::Models;
                 }
             }
+            Action::CopyLastReply => self.copy_last_reply(),
             Action::Retry => {
                 if let Some(turn_id) = self.retry_turn()
                     && self.send(controller, ChatCommand::Retry { turn_id })
@@ -2555,6 +2683,7 @@ impl ChatView {
         self.subagent_stack.clear();
         self.subagent_stack.push(target);
         self.subagent_focused = None;
+        self.subagent_focused_message = None;
         self.subagent_scroll.set(0);
         self.subagent_transcript.get_mut().clear();
         self.mode = Mode::SubAgent;
@@ -2592,6 +2721,7 @@ impl ChatView {
     }
 
     fn focus_subagent_tool(&mut self, previous: bool) {
+        self.subagent_focused_message = None;
         let keys = self.subagent_tool_keys();
         if keys.is_empty() {
             self.subagent_focused = None;
@@ -2672,6 +2802,7 @@ impl ChatView {
         }
         self.subagent_stack.push(target);
         self.subagent_focused = None;
+        self.subagent_focused_message = None;
         self.subagent_scroll.set(0);
         self.subagent_transcript.get_mut().clear();
         true
@@ -2680,6 +2811,7 @@ impl ChatView {
     fn pop_subagent(&mut self) {
         self.subagent_stack.pop();
         self.subagent_focused = None;
+        self.subagent_focused_message = None;
         self.subagent_scroll.set(0);
         self.subagent_transcript.get_mut().clear();
         if self.subagent_stack.is_empty() {
@@ -2724,6 +2856,7 @@ impl ChatView {
     }
 
     fn focus_tool(&mut self, previous: bool) {
+        self.focused_message = None;
         let keys = self.tool_keys();
         if keys.is_empty() {
             self.focused_tool = None;
@@ -2763,6 +2896,332 @@ impl ChatView {
         }
     }
 
+    fn copyable_messages(&self) -> Vec<CopyTarget> {
+        let mut targets = Vec::new();
+        let no_executions = BTreeMap::new();
+        let no_live = BTreeMap::new();
+        for turn in self.history.pages().iter().flat_map(display::Page::turns) {
+            for group in message_groups(turn.records.iter().map(|record| &record.message)) {
+                let key = format!("message:{}", turn.records[group.index].id);
+                push_message_group_copy_target(&mut targets, &key, group.message);
+            }
+            if turn.ends_turn && !turn.unfinished.is_empty() {
+                for message in live_messages(
+                    turn.id,
+                    turn.unfinished,
+                    &no_executions,
+                    &no_live,
+                    &[],
+                    turn.subagents,
+                    &self.subagent_cache,
+                )
+                .messages
+                {
+                    if let Some(text) = message.text.filter(|text| !text.is_empty()) {
+                        let key = format!("turn:{}:unfinished:{}", turn.id, message.model_call_id);
+                        targets.push(CopyTarget {
+                            label_key: format!("{key}:label"),
+                            role: "Assistant",
+                            is_assistant: true,
+                            source: CopySource::Text(text.clone()),
+                        });
+                    }
+                }
+            }
+        }
+        let turn = self
+            .latest_invocation
+            .as_ref()
+            .map_or("", |invocation| invocation.turn_id.as_str());
+        if let Some(prompt) = &self.active
+            && !self.history.pages().iter().any(|page| {
+                page.messages
+                    .iter()
+                    .any(|record| record.turn_id == prompt.invocation.turn_id)
+            })
+            && !prompt.text.is_empty()
+        {
+            targets.push(CopyTarget {
+                label_key: format!("turn:{turn}:you:label"),
+                role: user_label(prompt.placement),
+                is_assistant: false,
+                source: CopySource::Owned(prompt.text.clone()),
+            });
+        }
+        if let Some(reply) = &self.reply {
+            for group in message_groups(reply.messages.iter()) {
+                let key = format!("turn:{turn}:display:{}", group.index);
+                push_message_group_copy_target(&mut targets, &key, group.message);
+            }
+        }
+        if self.shows_previews() {
+            let executions = if self.running {
+                self.tool_executions()
+            } else {
+                BTreeMap::new()
+            };
+            for message in live_messages(
+                turn,
+                &self.preview.segments,
+                &executions,
+                &self.preview.subagents,
+                &self.preview.subagent_order,
+                &[],
+                &self.subagent_cache,
+            )
+            .messages
+            {
+                if let Some(text) = message.text.filter(|text| !text.is_empty()) {
+                    let model = message.model_call_id;
+                    let key = format!("turn:{turn}:preview:{}:{model}", model.len());
+                    targets.push(CopyTarget {
+                        label_key: format!("{key}:label"),
+                        role: "Assistant",
+                        is_assistant: true,
+                        source: CopySource::Text(text.clone()),
+                    });
+                }
+            }
+        }
+        targets
+    }
+
+    fn copyable_tool_text(&self, key: &str) -> Option<(&'static str, CopySource)> {
+        let no_executions = BTreeMap::new();
+        let no_live = BTreeMap::new();
+        for turn in self.history.pages().iter().flat_map(display::Page::turns) {
+            if let Some(found) = message_groups(turn.records.iter().map(|record| &record.message))
+                .find_map(|group| tool_copy_source_from_group(&group, turn.id, key))
+            {
+                return Some(found);
+            }
+            if !turn.unfinished.is_empty()
+                && let Some(found) = live_messages(
+                    turn.id,
+                    turn.unfinished,
+                    &no_executions,
+                    &no_live,
+                    &[],
+                    turn.subagents,
+                    &self.subagent_cache,
+                )
+                .messages
+                .iter()
+                .flat_map(|message| message.tools.iter())
+                .find_map(|tool| tool_copy_source_from_live(tool, key))
+            {
+                return Some(found);
+            }
+        }
+        let turn = self
+            .latest_invocation
+            .as_ref()
+            .map_or("", |invocation| invocation.turn_id.as_str());
+        if let Some(reply) = &self.reply
+            && let Some(found) = message_groups(reply.messages.iter())
+                .find_map(|group| tool_copy_source_from_group(&group, turn, key))
+        {
+            return Some(found);
+        }
+        if self.shows_previews() {
+            let executions = if self.running {
+                self.tool_executions()
+            } else {
+                BTreeMap::new()
+            };
+            let LiveMessages {
+                messages,
+                unmatched,
+            } = live_messages(
+                turn,
+                &self.preview.segments,
+                &executions,
+                &self.preview.subagents,
+                &self.preview.subagent_order,
+                &[],
+                &self.subagent_cache,
+            );
+            return messages
+                .iter()
+                .flat_map(|message| message.tools.iter())
+                .chain(unmatched.iter())
+                .find_map(|tool| tool_copy_source_from_live(tool, key));
+        }
+        None
+    }
+
+    fn subagent_copyable_messages(&self) -> Vec<CopyTarget> {
+        let mut targets = Vec::new();
+        match self.subagent_stack.last() {
+            Some(SubAgentFocus::Live { call_path_key, .. }) => {
+                if let Some(run) = self.preview.subagents.get(call_path_key) {
+                    let (staged, _) = display::stage(run.messages.clone());
+                    for group in message_groups(staged.iter()) {
+                        let key = format!("sub:live:{call_path_key}:{}", group.index);
+                        push_message_group_copy_target(&mut targets, &key, group.message);
+                    }
+                    if !run.active_text.trim().is_empty() {
+                        targets.push(CopyTarget {
+                            label_key: "sub:live:streaming:label".into(),
+                            role: "Assistant",
+                            is_assistant: true,
+                            source: CopySource::Owned(run.active_text.clone()),
+                        });
+                    }
+                }
+            }
+            Some(SubAgentFocus::Persisted { run_id, .. }) => {
+                if let Some(page) = self.subagent_cache.get(run_id) {
+                    for group in message_groups(page.messages.iter().map(|record| &record.message))
+                    {
+                        let key = format!("sub:saved:{run_id}:{}", page.messages[group.index].id);
+                        push_message_group_copy_target(&mut targets, &key, group.message);
+                    }
+                }
+            }
+            None => {}
+        }
+        targets
+    }
+
+    fn subagent_copyable_tool_text(&self, key: &str) -> Option<(&'static str, CopySource)> {
+        match self.subagent_stack.last()? {
+            SubAgentFocus::Live { call_path_key, .. } => {
+                let run = self.preview.subagents.get(call_path_key)?;
+                let (staged, _) = display::stage(run.messages.clone());
+                message_groups(staged.iter())
+                    .find_map(|group| tool_copy_source_from_group(&group, call_path_key, key))
+            }
+            SubAgentFocus::Persisted { run_id, .. } => {
+                let page = self.subagent_cache.get(run_id)?;
+                message_groups(page.messages.iter().map(|record| &record.message))
+                    .find_map(|group| tool_copy_source_from_group(&group, run_id, key))
+            }
+        }
+    }
+
+    fn copy_source(&mut self, label: &str, source: &CopySource) {
+        let text = match source.load() {
+            Ok(text) => text,
+            Err(error) => {
+                self.notice = format!("Could not read {label}: {error}");
+                return;
+            }
+        };
+        if text.is_empty() {
+            self.notice = format!("{label} is empty");
+            return;
+        }
+        match self.clipboard.copy(&text) {
+            Ok(()) => self.notice = format_copied_notice(label, &text),
+            Err(error) => self.notice = format!("Could not copy {label}: {error}"),
+        }
+    }
+
+    fn copy_target(&mut self, target: &CopyTarget) {
+        let label = format!("{} message", target.role);
+        self.copy_source(&label, &target.source);
+    }
+
+    fn copy_latest_from(&mut self, targets: &[CopyTarget]) {
+        let target = targets
+            .iter()
+            .rfind(|target| target.is_assistant)
+            .or_else(|| targets.last());
+        if let Some(target) = target {
+            self.copy_target(target);
+        } else {
+            self.notice = "No message to copy".into();
+        }
+    }
+
+    fn copy_last_reply(&mut self) {
+        let targets = self.copyable_messages();
+        self.copy_latest_from(&targets);
+    }
+
+    fn copy_focused_or_latest(&mut self) {
+        let targets = self.copyable_messages();
+        if let Some(focused) = self.focused_message.as_deref()
+            && let Some(target) = targets.iter().find(|target| target.label_key == focused)
+        {
+            self.copy_target(target);
+            return;
+        }
+        if let Some(focused_tool) = self.focused_tool.as_deref()
+            && let Some((label, source)) = self.copyable_tool_text(focused_tool)
+        {
+            self.copy_source(label, &source);
+            return;
+        }
+        self.copy_latest_from(&targets);
+    }
+
+    fn copy_message_by_key(&mut self, key: &str) -> bool {
+        let targets = self.copyable_messages();
+        let Some(target) = targets.iter().find(|target| target.label_key == key) else {
+            return false;
+        };
+        self.copy_target(target);
+        true
+    }
+
+    fn copy_subagent_focused_or_latest(&mut self) {
+        let targets = self.subagent_copyable_messages();
+        if let Some(focused) = self.subagent_focused_message.as_deref()
+            && let Some(target) = targets.iter().find(|target| target.label_key == focused)
+        {
+            self.copy_target(target);
+            return;
+        }
+        if let Some(focused_tool) = self.subagent_focused.as_deref()
+            && let Some((label, source)) = self.subagent_copyable_tool_text(focused_tool)
+        {
+            self.copy_source(label, &source);
+            return;
+        }
+        self.copy_latest_from(&targets);
+    }
+
+    fn copy_subagent_message_by_key(&mut self, key: &str) -> bool {
+        let targets = self.subagent_copyable_messages();
+        let Some(target) = targets.iter().find(|target| target.label_key == key) else {
+            return false;
+        };
+        self.copy_target(target);
+        true
+    }
+
+    fn focus_message(&mut self, previous: bool) {
+        self.focused_tool = None;
+        let targets = self.copyable_messages();
+        if targets.is_empty() {
+            self.focused_message = None;
+            return;
+        }
+        let index = next_focus_index(&targets, self.focused_message.as_deref(), previous);
+        let key = targets[index].label_key.clone();
+        if self.transcript.get_mut().focus(&key) {
+            self.scroll.set(1);
+        }
+        self.focused_message = Some(key);
+    }
+
+    fn focus_subagent_message(&mut self, previous: bool) {
+        self.subagent_focused = None;
+        let targets = self.subagent_copyable_messages();
+        if targets.is_empty() {
+            self.subagent_focused_message = None;
+            return;
+        }
+        let index = next_focus_index(&targets, self.subagent_focused_message.as_deref(), previous);
+        let key = targets[index].label_key.clone();
+        if self.subagent_transcript.get_mut().focus(&key) {
+            self.subagent_scroll.set(1);
+        }
+        self.subagent_focused_message = Some(key);
+    }
+
     fn scroll_to_latest(&mut self) {
         self.history.retry_on_scroll();
         self.scroll.set(0);
@@ -2778,6 +3237,7 @@ impl ChatView {
     }
 
     fn toggle_tool_at(&mut self, key: String, position: crate::markdown::Position, inset: usize) {
+        self.focused_message = None;
         self.focused_tool = Some(key.clone());
         let expanded = if self.expanded_tools.remove(&key) {
             false
@@ -2834,27 +3294,31 @@ impl ChatView {
                     .get_mut()
                     .row_at(position.x, position.y)
                     .map(|(key, pos, inset)| (key.to_owned(), pos, inset));
-                if let Some((key, pos, inset)) = hit
-                    && self
+                if let Some((key, pos, inset)) = hit {
+                    if self
                         .subagent_tool_keys()
                         .iter()
                         .any(|candidate| candidate == &key)
-                {
-                    self.subagent_focused = Some(key.clone());
-                    let expanded = if self.subagent_expanded.remove(&key) {
-                        false
-                    } else {
-                        self.subagent_expanded.insert(key.clone());
-                        true
-                    };
-                    if self.subagent_scroll.get() == 0
-                        && expanded
-                        && self
-                            .subagent_transcript
-                            .get_mut()
-                            .anchor_row(&key, pos, inset)
                     {
-                        self.subagent_scroll.set(1);
+                        self.subagent_focused_message = None;
+                        self.subagent_focused = Some(key.clone());
+                        let expanded = if self.subagent_expanded.remove(&key) {
+                            false
+                        } else {
+                            self.subagent_expanded.insert(key.clone());
+                            true
+                        };
+                        if self.subagent_scroll.get() == 0
+                            && expanded
+                            && self
+                                .subagent_transcript
+                                .get_mut()
+                                .anchor_row(&key, pos, inset)
+                        {
+                            self.subagent_scroll.set(1);
+                        }
+                    } else {
+                        self.copy_subagent_message_by_key(&key);
                     }
                 }
             }
@@ -2941,10 +3405,12 @@ impl ChatView {
                         .get_mut()
                         .row_at(position.x, position.y)
                         .map(|(key, pos, inset)| (key.to_owned(), pos, inset));
-                    if let Some((key, pos, inset)) = hit
-                        && self.tool_keys().iter().any(|candidate| candidate == &key)
-                    {
-                        self.toggle_tool_at(key, pos, inset);
+                    if let Some((key, pos, inset)) = hit {
+                        if self.tool_keys().iter().any(|candidate| candidate == &key) {
+                            self.toggle_tool_at(key, pos, inset);
+                        } else {
+                            self.copy_message_by_key(&key);
+                        }
                     }
                 }
                 _ => {}
@@ -2986,6 +3452,18 @@ impl ChatView {
                 }
                 KeyCode::Char('t') if self.mode == Mode::SubAgent => {
                     self.toggle_subagent_tool();
+                    return false;
+                }
+                KeyCode::Char('y') if self.mode == Mode::Input => {
+                    self.copy_last_reply();
+                    return false;
+                }
+                KeyCode::Char('y') if self.mode == Mode::Browse => {
+                    self.copy_focused_or_latest();
+                    return false;
+                }
+                KeyCode::Char('y') if self.mode == Mode::SubAgent => {
+                    self.copy_subagent_focused_or_latest();
                     return false;
                 }
                 KeyCode::Char('u') if self.mode == Mode::Input => {
@@ -3091,6 +3569,9 @@ impl ChatView {
             Mode::Browse => match key.code {
                 KeyCode::Tab | KeyCode::Char('j') => self.focus_tool(false),
                 KeyCode::BackTab | KeyCode::Char('k') => self.focus_tool(true),
+                KeyCode::Char('[') => self.focus_message(true),
+                KeyCode::Char(']') => self.focus_message(false),
+                KeyCode::Char('y') => self.copy_focused_or_latest(),
                 KeyCode::Char(' ') => self.toggle_tool(),
                 KeyCode::Char('o') => {
                     self.open_focused_subagent(controller);
@@ -3112,6 +3593,9 @@ impl ChatView {
                 KeyCode::Esc | KeyCode::Backspace => self.pop_subagent(),
                 KeyCode::Tab | KeyCode::Char('j') => self.focus_subagent_tool(false),
                 KeyCode::BackTab | KeyCode::Char('k') => self.focus_subagent_tool(true),
+                KeyCode::Char('[') => self.focus_subagent_message(true),
+                KeyCode::Char(']') => self.focus_subagent_message(false),
+                KeyCode::Char('y') => self.copy_subagent_focused_or_latest(),
                 KeyCode::Char(' ') => self.toggle_subagent_tool(),
                 KeyCode::Enter | KeyCode::Char('o') => {
                     self.open_nested_subagent(controller);
@@ -3387,6 +3871,10 @@ impl ChatView {
         let executions = self.tool_executions();
         let no_executions = BTreeMap::new();
         let no_live_subagents = BTreeMap::new();
+        let focused_item = self
+            .focused_message
+            .as_deref()
+            .or(self.focused_tool.as_deref());
         let mut end = 0;
         for page in self.history.pages() {
             if end < page.range.start {
@@ -3412,7 +3900,7 @@ impl ChatView {
                         slice.subagents,
                         &self.subagent_cache,
                         &self.expanded_tools,
-                        self.focused_tool.as_deref(),
+                        focused_item,
                     );
                 }
                 if !slice.ends_turn {
@@ -3440,7 +3928,7 @@ impl ChatView {
                             message.tools,
                             None,
                             &self.expanded_tools,
-                            self.focused_tool.as_deref(),
+                            focused_item,
                         );
                     }
                     metadata.push(Line::styled(
@@ -3485,10 +3973,12 @@ impl ChatView {
                     .any(|record| record.turn_id == prompt.invocation.turn_id)
             })
         {
-            transcript.plain(
-                format!("turn:{turn}:you:label"),
-                vec![role_label(user_label(prompt.placement), Color::Cyan, None)],
-            );
+            let label_key = format!("turn:{turn}:you:label");
+            let mut header = role_label(user_label(prompt.placement), Color::Cyan, None);
+            if focused_item == Some(label_key.as_str()) {
+                header = header.style(Style::default().add_modifier(Modifier::REVERSED));
+            }
+            transcript.plain(label_key, vec![header]);
             transcript.literal(
                 format!("turn:{turn}:you:body"),
                 &prompt.text,
@@ -3517,7 +4007,7 @@ impl ChatView {
                     &[],
                     &self.subagent_cache,
                     &self.expanded_tools,
-                    self.focused_tool.as_deref(),
+                    focused_item,
                 );
             }
             let calls = crate::performance::conversation_calls(&reply.usages);
@@ -3580,7 +4070,7 @@ impl ChatView {
                     message.tools,
                     assistant_indicator.filter(|_| index + 1 == count),
                     &self.expanded_tools,
-                    self.focused_tool.as_deref(),
+                    focused_item,
                 );
             }
             if !unmatched.is_empty() {
@@ -3595,7 +4085,7 @@ impl ChatView {
                     &key,
                     unmatched,
                     &self.expanded_tools,
-                    self.focused_tool.as_deref(),
+                    focused_item,
                 );
             }
             let mut status = vec![];
@@ -3645,7 +4135,7 @@ impl ChatView {
                 " Alt+Enter queue | Enter newline "
             }
             Mode::Input => " Alt+Enter send | Enter newline | Esc browse ",
-            Mode::Browse => " Enter send | i edit | j/k tool | Space fold | arrows scroll ",
+            Mode::Browse => " Enter send | i edit | j/k tool | [/] msg | y copy | Space fold ",
             _ => "",
         };
         let editor = Paragraph::new(input).wrap(Wrap { trim: false });
@@ -3780,6 +4270,10 @@ impl ChatView {
         let mut transcript = self.subagent_transcript.borrow_mut();
         transcript.begin(body.width);
         let no_executions = BTreeMap::new();
+        let subagent_focused = self
+            .subagent_focused_message
+            .as_deref()
+            .or(self.subagent_focused.as_deref());
         let mut header_meta = String::new();
 
         match self.subagent_stack.last() {
@@ -3838,7 +4332,7 @@ impl ChatView {
                                     tool_groups,
                                     None,
                                     &self.subagent_expanded,
-                                    self.subagent_focused.as_deref(),
+                                    subagent_focused,
                                 );
                             }
                             _ => {
@@ -3851,17 +4345,20 @@ impl ChatView {
                                     &[],
                                     &self.subagent_cache,
                                     &self.subagent_expanded,
-                                    self.subagent_focused.as_deref(),
+                                    subagent_focused,
                                 );
                             }
                         }
                     }
                     if !run.active_text.trim().is_empty() {
                         group_gap(&mut transcript, "sub:live:streaming");
-                        transcript.plain(
-                            "sub:live:streaming:label".into(),
-                            vec![role_label("Assistant (streaming)", Color::Cyan, None)],
-                        );
+                        let label_key = "sub:live:streaming:label".to_owned();
+                        let mut header = role_label("Assistant (streaming)", Color::Cyan, None);
+                        if subagent_focused == Some(label_key.as_str()) {
+                            header =
+                                header.style(Style::default().add_modifier(Modifier::REVERSED));
+                        }
+                        transcript.plain(label_key, vec![header]);
                         transcript.literal(
                             "sub:live:streaming:body".into(),
                             &run.active_text,
@@ -3951,7 +4448,7 @@ impl ChatView {
                                     tool_groups,
                                     None,
                                     &self.subagent_expanded,
-                                    self.subagent_focused.as_deref(),
+                                    subagent_focused,
                                 );
                             }
                             _ => {
@@ -3964,7 +4461,7 @@ impl ChatView {
                                     &page.children,
                                     &self.subagent_cache,
                                     &self.subagent_expanded,
-                                    self.subagent_focused.as_deref(),
+                                    subagent_focused,
                                 );
                             }
                         }
@@ -4032,11 +4529,17 @@ impl ChatView {
             true,
         ));
         drop(transcript);
-        frame.render_widget(
-            Paragraph::new(
-                "Esc/Backspace back | j/k tool | Space fold | Enter/o open child | arrows scroll",
+        let subagent_footer = if self.notice.is_empty() {
+            "Esc/Backspace back | j/k tool | [/] msg | y copy | Space fold | Enter/o open child"
+                .to_owned()
+        } else {
+            format!(
+                "{}  ·  Esc back | [/] msg | y copy",
+                safe(&self.notice).replace('\n', " ")
             )
-            .style(Style::default().fg(Color::DarkGray)),
+        };
+        frame.render_widget(
+            Paragraph::new(subagent_footer).style(Style::default().fg(Color::DarkGray)),
             footer,
         );
         self.mouse_layout.set(MouseLayout::default());
@@ -9335,6 +9838,828 @@ mod tests {
             err_drill.contains("Could not load sub-agent transcript"),
             "{err_drill}"
         );
+        controller.close().unwrap();
+    }
+
+    struct RecordingClipboard {
+        copied: Arc<Mutex<Vec<String>>>,
+        fail: bool,
+    }
+
+    impl RecordingClipboard {
+        fn new() -> (Self, Arc<Mutex<Vec<String>>>) {
+            let copied = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    copied: Arc::clone(&copied),
+                    fail: false,
+                },
+                copied,
+            )
+        }
+
+        fn failing() -> Self {
+            Self {
+                copied: Arc::new(Mutex::new(Vec::new())),
+                fail: true,
+            }
+        }
+    }
+
+    impl Clipboard for RecordingClipboard {
+        fn copy(&mut self, text: &str) -> Result<(), super::super::clipboard::ClipboardError> {
+            if self.fail {
+                return Err(super::super::clipboard::ClipboardError::Unavailable);
+            }
+            self.copied.lock().unwrap().push(text.to_owned());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn copy_shortcuts_commands_message_focus_tools_and_mouse_headers_copy_verbatim() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = super::super::tests::launch(root.path());
+        let mut view = ChatView::new(launch.runner.description()).unwrap();
+        view.show_execution = false;
+        let (clipboard, copied) = RecordingClipboard::new();
+        view.clipboard = Box::new(clipboard);
+        let controller = ChatController::open(launch).unwrap();
+
+        // Empty session: Ctrl+Y reports no message and command palette omits CopyLastReply.
+        assert!(
+            !view
+                .actions()
+                .iter()
+                .any(|(action, _)| *action == Action::CopyLastReply)
+        );
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            &controller,
+        );
+        assert_eq!(view.notice, "No message to copy");
+        assert!(copied.lock().unwrap().is_empty());
+        // Empty Browse mode: '[' clears focus and Ctrl+Y reports no message.
+        view.mode = Mode::Browse;
+        view.key(
+            KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE),
+            &controller,
+        );
+        assert!(view.focused_message.is_none());
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            &controller,
+        );
+        assert_eq!(view.notice, "No message to copy");
+        view.copy_source("Empty message", &CopySource::Owned(String::new()));
+        assert_eq!(view.notice, "Empty message is empty");
+        view.mode = Mode::Input;
+
+        // Populate a saved conversation with user prompt, tool call/result, and a long reply.
+        let long_reply = "First paragraph with a very long line that would wrap across multiple terminal columns without injecting hard newlines: 0123456789abcdefghijklmnopqrstuvwxyz0123456789\n\n```rust\nfn main() {}\n```";
+        let session = controller
+            ._database
+            .create_session("default", None, Some("Copy test".into()))
+            .unwrap();
+        let started = controller
+            ._database
+            .begin_turn(
+                &session.id,
+                "Please inspect main.rs",
+                mf_chat::ModelIdentity {
+                    profile: "default".into(),
+                    model: None,
+                },
+                None,
+            )
+            .unwrap();
+        controller
+            ._database
+            .complete_turn(
+                started.invocation,
+                mf_chat::ConversationResult {
+                    status: "succeeded".into(),
+                    update: mf_chat::MessageUpdate::Append {
+                        messages: vec![
+                            serde_json::from_value(serde_json::json!({
+                                "role": "assistant",
+                                "content": "Reading the file now.",
+                                "tool_calls": [{
+                                    "id": "call-1",
+                                    "name": "read",
+                                    "arguments": {"path": "src/main.rs"}
+                                }]
+                            }))
+                            .unwrap(),
+                            mf_chat::ChatMessage::ToolResult {
+                                tool_call_id: "call-1".into(),
+                                content: "fn main() { println!(\"hi\"); }".into(),
+                                metadata: None,
+                            },
+                            mf_chat::ChatMessage::Assistant {
+                                content: long_reply.into(),
+                                tool_calls: None,
+                                metadata: None,
+                            },
+                        ],
+                    },
+                    usages: Vec::new(),
+                    error: None,
+                    title: None,
+                },
+            )
+            .unwrap();
+
+        view.switch(Some(session));
+        view.load_latest(&controller);
+        pump(&mut view, &controller, |v| !v.history.pages().is_empty());
+
+        // Ctrl+Y in Input mode copies the latest Assistant reply verbatim (unwrapped).
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            &controller,
+        );
+        assert_eq!(
+            copied.lock().unwrap().last().map(String::as_str),
+            Some(long_reply)
+        );
+        assert!(
+            view.notice.starts_with("Copied Assistant message ("),
+            "{}",
+            view.notice
+        );
+
+        // Command palette exposes CopyLastReply and triggers the same copy.
+        assert!(
+            view.actions()
+                .iter()
+                .any(|(action, _)| *action == Action::CopyLastReply)
+        );
+        view.act(Action::CopyLastReply, &controller);
+        assert_eq!(copied.lock().unwrap().len(), 2);
+        assert_eq!(copied.lock().unwrap()[1], long_reply);
+
+        // Browse mode: '[' focuses latest message, '[' steps back to earlier Assistant and User.
+        let _ = render(&view, 80, 24);
+        view.mode = Mode::Browse;
+        view.key(
+            KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE),
+            &controller,
+        );
+        let focused_last = view.focused_message.clone().unwrap();
+        assert!(view.focused_tool.is_none());
+
+        // Highlighted message header renders with REVERSED style.
+        let mut backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| view.render(frame, &PendingInputs::default()))
+            .unwrap();
+        backend = terminal.backend().clone();
+        let has_reversed_header = (0..24).any(|y| {
+            let cell = backend.buffer().cell((0, y)).unwrap();
+            cell.modifier.contains(Modifier::REVERSED) && cell.symbol() == "A"
+        });
+        assert!(
+            has_reversed_header,
+            "focused message header should be reversed"
+        );
+
+        // Step back twice to focus the User prompt ("Please inspect main.rs") and copy via Ctrl+Y.
+        view.key(
+            KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_ne!(view.focused_message.as_deref(), Some(focused_last.as_str()));
+        view.key(
+            KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE),
+            &controller,
+        );
+        let _ = render(&view, 80, 24);
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            &controller,
+        );
+        assert_eq!(
+            copied.lock().unwrap().last().map(String::as_str),
+            Some("Please inspect main.rs")
+        );
+        assert!(
+            view.notice.starts_with("Copied You message ("),
+            "{}",
+            view.notice
+        );
+
+        // Step forward with ']' to the first Assistant message and yank.
+        view.key(
+            KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE),
+            &controller,
+        );
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(
+            copied.lock().unwrap().last().map(String::as_str),
+            Some("Reading the file now.")
+        );
+
+        // Focusing a tool with 'j' clears message focus, and 'y' copies the tool result.
+        view.key(
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert!(view.focused_message.is_none());
+        assert!(view.focused_tool.is_some());
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(
+            copied.lock().unwrap().last().map(String::as_str),
+            Some("fn main() { println!(\"hi\"); }")
+        );
+        assert!(
+            view.notice.starts_with("Copied Tool result ("),
+            "{}",
+            view.notice
+        );
+
+        // Mouse left-click on the "You" header copies that message without changing mode or scroll.
+        view.mode = Mode::Input;
+        view.scroll.set(0);
+        let screen = render(&view, 80, 24);
+        let you_row = screen
+            .lines()
+            .position(|line| line.trim_end() == "You")
+            .unwrap() as u16;
+        let body_row = you_row + 1;
+        let before_count = copied.lock().unwrap().len();
+        // Clicking the body does not trigger an unintended copy.
+        view.mouse(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), 2, body_row),
+            &controller,
+        );
+        assert_eq!(copied.lock().unwrap().len(), before_count);
+        // Clicking the role header copies the message verbatim.
+        view.mouse(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), 0, you_row),
+            &controller,
+        );
+        assert_eq!(copied.lock().unwrap().len(), before_count + 1);
+        assert_eq!(
+            copied.lock().unwrap().last().map(String::as_str),
+            Some("Please inspect main.rs")
+        );
+        assert_eq!(view.mode, Mode::Input);
+        assert_eq!(view.scroll.get(), 0);
+
+        // Clipboard failure surfaces cleanly in the notice without panicking.
+        view.clipboard = Box::new(RecordingClipboard::failing());
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            &controller,
+        );
+        assert!(
+            view.notice.contains("Could not copy Assistant message"),
+            "{}",
+            view.notice
+        );
+
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn subagent_view_supports_keyboard_and_mouse_message_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = super::super::tests::launch(root.path());
+        let mut view = ChatView::new(launch.runner.description()).unwrap();
+        let (clipboard, copied) = RecordingClipboard::new();
+        view.clipboard = Box::new(clipboard);
+        let controller = ChatController::open(launch).unwrap();
+
+        view.preview.subagent_order.push("sub-1".into());
+        view.preview.subagents.insert(
+            "sub-1".into(),
+            preview::LiveSubAgentRun {
+                call_path: vec![mf_chat::AgentCallFrame {
+                    model_call_id: "root-m1".into(),
+                    tool_call_id: "call-sub".into(),
+                    name: "researcher".into(),
+                }],
+                call_path_key: "sub-1".into(),
+                parent_call_path_key: None,
+                parent_tool_call_id: "call-sub".into(),
+                agent_name: "researcher".into(),
+                state: "running".into(),
+                model: Some("fixture-model".into()),
+                started_at: Some(1_000),
+                finished_at: None,
+                input_tokens: 60,
+                output_tokens: 40,
+                total_tokens: 100,
+                duration_ms: Some(250),
+                assistant_rounds: 1,
+                tool_call_count: 1,
+                llm_calls: 1,
+                messages: vec![
+                    mf_chat::ChatMessage::User {
+                        content: "Investigate bug".into(),
+                        metadata: None,
+                    },
+                    mf_chat::ChatMessage::Assistant {
+                        content: "Found root cause in parser.".into(),
+                        tool_calls: None,
+                        metadata: None,
+                    },
+                ],
+                active_text: "Writing summary now".into(),
+                active_tool_name: None,
+                active_tool_output: None,
+                error: None,
+            },
+        );
+        view.subagent_stack = vec![SubAgentFocus::Live {
+            call_path_key: "sub-1".into(),
+            label: "researcher".into(),
+        }];
+        view.mode = Mode::SubAgent;
+
+        let initial = render(&view, 100, 24);
+        assert!(initial.contains("y copy"), "{initial}");
+
+        // Ctrl+Y in SubAgent mode copies the latest Assistant message (streaming text).
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            &controller,
+        );
+        assert_eq!(
+            copied.lock().unwrap().last().map(String::as_str),
+            Some("Writing summary now")
+        );
+        let after_copy = render(&view, 100, 24);
+        assert!(
+            after_copy.contains("Copied Assistant message"),
+            "{after_copy}"
+        );
+
+        // '[' focuses latest (streaming), render reversed header, '[' focuses earlier, ']' wraps back.
+        view.key(
+            KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE),
+            &controller,
+        );
+        let _ = render(&view, 100, 24);
+        view.key(
+            KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE),
+            &controller,
+        );
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(
+            copied.lock().unwrap().last().map(String::as_str),
+            Some("Found root cause in parser.")
+        );
+        view.key(
+            KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE),
+            &controller,
+        );
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(
+            copied.lock().unwrap().last().map(String::as_str),
+            Some("Writing summary now")
+        );
+
+        // Mouse left-click on "You" header inside SubAgent view copies the user prompt.
+        let screen = render(&view, 100, 24);
+        let you_row = screen
+            .lines()
+            .position(|line| line.trim_end() == "You")
+            .unwrap() as u16;
+        view.mouse(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), 0, you_row),
+            &controller,
+        );
+        assert_eq!(
+            copied.lock().unwrap().last().map(String::as_str),
+            Some("Investigate bug")
+        );
+
+        // Live sub-agent tool copy (arguments when no result yet) and persisted sub-agent copy.
+        view.preview
+            .subagents
+            .get_mut("sub-1")
+            .unwrap()
+            .messages
+            .push(
+                serde_json::from_value(serde_json::json!({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "sub-call-1",
+                        "name": "grep",
+                        "arguments": {"pattern": "parse"}
+                    }]
+                }))
+                .unwrap(),
+            );
+        view.key(
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert!(view.subagent_focused_message.is_none());
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert!(copied.lock().unwrap().last().unwrap().contains("parse"));
+        assert!(view.notice.starts_with("Copied Tool arguments ("));
+
+        // Persisted sub-agent messages and tools copy cleanly too.
+        let session = controller
+            ._database
+            .create_session("default", None, Some("Persisted subagent copy".into()))
+            .unwrap();
+        let started = controller
+            ._database
+            .begin_turn(
+                &session.id,
+                "delegate",
+                mf_chat::ModelIdentity {
+                    profile: "default".into(),
+                    model: None,
+                },
+                None,
+            )
+            .unwrap();
+        let frame = mf_chat::AgentCallFrame {
+            model_call_id: "root-m1".into(),
+            tool_call_id: "parent-tc".into(),
+            name: "reviewer".into(),
+        };
+        let path = vec![frame];
+        for event in [
+            mf_chat::SubAgentEvent::Message {
+                data: mf_chat::SubAgentMessageCommitted {
+                    message: mf_chat::ChatMessage::User {
+                        content: "Review patch".into(),
+                        metadata: None,
+                    },
+                },
+            },
+            mf_chat::SubAgentEvent::Message {
+                data: mf_chat::SubAgentMessageCommitted {
+                    message: serde_json::from_value(serde_json::json!({
+                        "role": "assistant",
+                        "content": "Looks solid overall.",
+                        "tool_calls": [{
+                            "id": "rev-tc-1",
+                            "name": "read",
+                            "arguments": {"path": "lib.rs"}
+                        }]
+                    }))
+                    .unwrap(),
+                },
+            },
+            mf_chat::SubAgentEvent::Message {
+                data: mf_chat::SubAgentMessageCommitted {
+                    message: mf_chat::ChatMessage::ToolResult {
+                        tool_call_id: "rev-tc-1".into(),
+                        content: "pub fn ok() {}".into(),
+                        metadata: None,
+                    },
+                },
+            },
+            mf_chat::SubAgentEvent::RunFinished {
+                data: mf_chat::SubAgentRunFinished {
+                    status: "succeeded".into(),
+                    error: None,
+                    finished_at: Some(2_000),
+                    duration_ms: Some(120),
+                },
+            },
+        ] {
+            controller
+                ._database
+                .record_subagent_event(
+                    &started.invocation,
+                    &mf_chat::SubAgentEventEnvelope {
+                        call_path: path.clone(),
+                        event,
+                    },
+                )
+                .unwrap();
+        }
+        let runs = controller
+            ._database
+            .agent_run_tree(&started.invocation.turn_id)
+            .unwrap();
+        let run_id = runs[0].id.clone();
+        view.subagent_cache
+            .request(&controller._database, &run_id)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while view.subagent_cache.get(&run_id).is_none() {
+            view.subagent_cache.poll().unwrap();
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        view.subagent_stack = vec![SubAgentFocus::Persisted {
+            run_id,
+            turn_id: started.invocation.turn_id,
+            label: "reviewer".into(),
+        }];
+        view.subagent_focused = None;
+        view.subagent_focused_message = None;
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(
+            copied.lock().unwrap().last().map(String::as_str),
+            Some("Looks solid overall.")
+        );
+        view.key(
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+            &controller,
+        );
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(
+            copied.lock().unwrap().last().map(String::as_str),
+            Some("pub fn ok() {}")
+        );
+
+        // Empty sub-agent stack reports no message to copy.
+        view.subagent_stack.clear();
+        view.subagent_focused = None;
+        view.subagent_focused_message = None;
+        view.key(
+            KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE),
+            &controller,
+        );
+        assert!(view.subagent_focused_message.is_none());
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.notice, "No message to copy");
+
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn copy_handles_live_previews_active_prompts_uncommitted_replies_and_system_messages() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = super::super::tests::launch(root.path());
+        let mut view = ChatView::new(launch.runner.description()).unwrap();
+        view.show_execution = false;
+        let (clipboard, copied) = RecordingClipboard::new();
+        view.clipboard = Box::new(clipboard);
+        let controller = ChatController::open(launch).unwrap();
+
+        let (_dir, db, invocation) = preview_turn();
+        view.latest_invocation = Some(invocation.clone());
+        view.active = Some(ActivePrompt {
+            invocation: invocation.clone(),
+            text: "Active unsaved question".into(),
+            placement: UserPlacement::Prompt,
+        });
+        view.running = true;
+
+        // With only an active prompt, focus and render it, then Ctrl+Y copies it.
+        view.mode = Mode::Browse;
+        view.key(
+            KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE),
+            &controller,
+        );
+        let _ = render(&view, 80, 24);
+        view.mode = Mode::Input;
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            &controller,
+        );
+        assert_eq!(
+            copied.lock().unwrap().last().map(String::as_str),
+            Some("Active unsaved question")
+        );
+
+        // Live streaming preview with assistant text + tool output + arguments-only tool call.
+        let mut preview = capture(&db, &invocation);
+        for delta in [
+            mf_chat::PreviewDelta::Text {
+                delta: mf_chat::TextDelta {
+                    model_call_id: "m1".into(),
+                    text: "Streaming answer...".into(),
+                },
+            },
+            mf_chat::PreviewDelta::ToolOutput {
+                delta: mf_chat::ToolOutputUpdate {
+                    context: mf_chat::ToolOutputContext {
+                        model_call_id: "m1".into(),
+                        tool_call_id: "tc-out".into(),
+                        name: "bash".into(),
+                    },
+                    value: "cargo test ok".into(),
+                },
+            },
+            mf_chat::PreviewDelta::ToolCall {
+                delta: mf_chat::ToolCallDelta {
+                    model_call_id: "m1".into(),
+                    index: 1,
+                    id: Some("tc-args".into()),
+                    name: Some("read".into()),
+                    arguments: "{\"path\":\"Cargo.toml\"}".into(),
+                },
+            },
+        ] {
+            preview
+                .apply(mf_chat::PreviewEvent {
+                    invocation: invocation.clone(),
+                    delta,
+                })
+                .unwrap();
+        }
+        view.preview = preview.frame;
+
+        // Ctrl+Y now prefers the streaming Assistant preview.
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            &controller,
+        );
+        assert_eq!(
+            copied.lock().unwrap().last().map(String::as_str),
+            Some("Streaming answer...")
+        );
+
+        // Focusing live tools copies streaming output or arguments.
+        view.mode = Mode::Browse;
+        view.key(
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+            &controller,
+        );
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(
+            copied.lock().unwrap().last().map(String::as_str),
+            Some("{\"path\":\"Cargo.toml\"}")
+        );
+        assert!(view.notice.starts_with("Copied Tool arguments ("));
+        view.key(
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE),
+            &controller,
+        );
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(
+            copied.lock().unwrap().last().map(String::as_str),
+            Some("cargo test ok")
+        );
+        assert!(view.notice.starts_with("Copied Tool output ("));
+
+        // Uncommitted reply with System, standalone ToolResult, and Assistant messages.
+        view.running = false;
+        let (staged, _) = display::stage(vec![
+            mf_chat::ChatMessage::System {
+                content: "System instruction".into(),
+                metadata: None,
+            },
+            mf_chat::ChatMessage::ToolResult {
+                tool_call_id: "standalone-tc".into(),
+                content: "standalone tool output".into(),
+                metadata: None,
+            },
+            mf_chat::ChatMessage::Assistant {
+                content: "Uncommitted answer".into(),
+                tool_calls: None,
+                metadata: None,
+            },
+        ]);
+        view.reply = Some(PresentedResult {
+            messages: staged,
+            usages: Vec::new(),
+            status: Some("[not saved]".into()),
+        });
+        view.focused_tool = Some(tool_key(&invocation.turn_id, "standalone-tc"));
+        view.focused_message = None;
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(
+            copied.lock().unwrap().last().map(String::as_str),
+            Some("standalone tool output")
+        );
+        view.focused_tool = None;
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(
+            copied.lock().unwrap().last().map(String::as_str),
+            Some("Uncommitted answer")
+        );
+        // '[' selects latest (Uncommitted answer), '[' again selects System instruction.
+        view.key(
+            KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE),
+            &controller,
+        );
+        view.key(
+            KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE),
+            &controller,
+        );
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(
+            copied.lock().unwrap().last().map(String::as_str),
+            Some("System instruction")
+        );
+        assert!(view.notice.starts_with("Copied System message ("));
+
+        // Persisted unfinished turn drafts (text + tool output) are also copyable.
+        let unfinished_session = controller
+            ._database
+            .create_session("default", None, Some("Unfinished copy".into()))
+            .unwrap();
+        let started = controller
+            ._database
+            .begin_turn(
+                &unfinished_session.id,
+                "Interrupted prompt",
+                mf_chat::ModelIdentity {
+                    profile: "default".into(),
+                    model: None,
+                },
+                None,
+            )
+            .unwrap();
+        let mut unfinished_capture = capture(&controller._database, &started.invocation);
+        for delta in [
+            mf_chat::PreviewDelta::Text {
+                delta: mf_chat::TextDelta {
+                    model_call_id: "m-unfinished".into(),
+                    text: "Partial interrupted reply".into(),
+                },
+            },
+            mf_chat::PreviewDelta::ToolOutput {
+                delta: mf_chat::ToolOutputUpdate {
+                    context: mf_chat::ToolOutputContext {
+                        model_call_id: "m-unfinished".into(),
+                        tool_call_id: "tc-unfinished".into(),
+                        name: "bash".into(),
+                    },
+                    value: "partial tool output".into(),
+                },
+            },
+        ] {
+            unfinished_capture
+                .apply(mf_chat::PreviewEvent {
+                    invocation: started.invocation.clone(),
+                    delta,
+                })
+                .unwrap();
+        }
+        controller
+            ._database
+            .fail_turn(started.invocation, "interrupted", "interrupted")
+            .unwrap();
+        view.switch(Some(unfinished_session));
+        view.load_latest(&controller);
+        pump(&mut view, &controller, |v| !v.history.pages().is_empty());
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            &controller,
+        );
+        assert_eq!(
+            copied.lock().unwrap().last().map(String::as_str),
+            Some("Partial interrupted reply")
+        );
+        view.mode = Mode::Browse;
+        view.key(
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+            &controller,
+        );
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(
+            copied.lock().unwrap().last().map(String::as_str),
+            Some("partial tool output")
+        );
+
         controller.close().unwrap();
     }
 }

@@ -858,6 +858,8 @@ resources on session change, eviction, or exit.
 | Select model (when exposed by chatflow) | Ctrl+L |
 | Toggle execution panel | Ctrl+E |
 | Select next / previous tool group while browsing | j / k, or Tab / Shift+Tab |
+| Select previous / next message while browsing | `[` / `]` |
+| Copy focused message / tool, or latest reply | Ctrl+Y, `y` while browsing, Ctrl+P **Copy last reply**, or left-click a message header |
 | Manually expand / collapse selected tool group | Space while browsing, Ctrl+T, or left-click a tool header |
 | New chat / switch saved chat | Ctrl+N / Ctrl+S |
 | Cancel current execution | Ctrl+C |
@@ -865,8 +867,12 @@ resources on session change, eviction, or exit.
 
 Pickers use arrows and Enter; Esc closes them. Mouse wheel scrolls the transcript viewport,
 left-click on a visible tool header focuses and expands or collapses that tool group in place
-without jumping the viewport, and left-click inside the editor while browsing returns to input
-mode. In the Commands, Switch chat, and Select model popups, mouse wheel moves the selection,
+without jumping the viewport, left-click on a message role header (`You`, `Assistant`, `System`)
+copies that message's verbatim text to the clipboard without changing scroll or mode, and
+left-click inside the editor while browsing returns to input
+mode. Clipboard copying uses the native OS clipboard locally (`pbcopy`, `wl-copy`, `xclip`, or
+`xsel`) with an OSC 52 fallback (and prefers OSC 52 over SSH, wrapping tmux/screen passthrough
+automatically). In the Commands, Switch chat, and Select model popups, mouse wheel moves the selection,
 left-click on an item row activates it, and left-click outside the popup dismisses it without
 affecting the transcript or editor behind it; popup borders, blank rows, placeholder status rows,
 headers, footers, pending queue strips, the compact read-only Flow execution overview, and
