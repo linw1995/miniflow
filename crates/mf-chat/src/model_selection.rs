@@ -1540,6 +1540,44 @@ mod tests {
         assert_eq!(reloaded.display_model().as_deref(), Some("chosen-model"));
         assert_eq!(reloaded.cached_context_window("chosen-model"), None);
 
+        // Reloading without explicit base_url resolves base_url from saved preferences and
+        // preserves the session-selected model.
+        let reloaded_saved = reloaded
+            .reload(&contract, &WorkflowArguments::default())
+            .unwrap();
+        assert_eq!(
+            reloaded_saved.display_model().as_deref(),
+            Some("chosen-model")
+        );
+
+        // Reloading when neither explicit nor saved preferences provide base_url falls back to
+        // the schema/environment default base_url.
+        let mut default_base_contract = contract.clone();
+        default_base_contract
+            .parameters
+            .inputs
+            .get_mut("params")
+            .unwrap()
+            .get_mut("base_url")
+            .unwrap()
+            .binding
+            .default = Some(json!("http://127.0.0.1:8080/v1"));
+        std::fs::remove_file(preferences_path(&db_path)).unwrap();
+        let reloaded_default = reloaded
+            .reload(&default_base_contract, &WorkflowArguments::default())
+            .unwrap();
+        assert_eq!(
+            reloaded_default.display_model().as_deref(),
+            Some("chosen-model")
+        );
+
+        // Invalid explicit arguments fail reload validation without mutating the current state.
+        let invalid_explicit = WorkflowArguments(BTreeMap::from([(
+            "params.model".into(),
+            ValueRef::from(123_i64),
+        )]));
+        assert!(reloaded.reload(&contract, &invalid_explicit).is_err());
+
         // Switching base_url without an explicit model drops the old endpoint's model selection.
         let switched_base = WorkflowArguments(BTreeMap::from([(
             "params.base_url".into(),

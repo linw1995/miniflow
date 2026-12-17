@@ -1472,10 +1472,38 @@ assert json.loads(wire.readline()) == {{'flushed': True}}\n"
     crate::test_support::write_runner(&v2_path, &manifest_v2, &script_for("v2"));
     symlink(&v1_path, &link_path).unwrap();
 
+    let model_reply = json!({
+        "data": [
+            {"id": "initial-model", "context_window": 32_768},
+            {"id": "chosen-model", "context_window": 131_072}
+        ]
+    })
+    .to_string();
+    let server = MockModelsServer::start(vec![
+        (200, model_reply.clone()),
+        (200, model_reply.clone()),
+        (200, model_reply.clone()),
+        (200, model_reply.clone()),
+        (200, model_reply.clone()),
+        (200, model_reply),
+    ]);
+    let discovered_server = MockModelsServer::start(vec![
+        (
+            200,
+            json!({"data": [{"id": "discovered-after-reload", "context_window": 65_536}]})
+                .to_string(),
+        ),
+        (
+            200,
+            json!({"data": [{"id": "discovered-after-reload", "context_window": 65_536}]})
+                .to_string(),
+        ),
+    ]);
+
     fs::write(
         &inputs_path,
         json!({
-            "params.base_url": "http://127.0.0.1:1/v1",
+            "params.base_url": server.base_url,
             "params.model": "initial-model"
         })
         .to_string(),
@@ -1492,6 +1520,13 @@ assert json.loads(wire.readline()) == {{'flushed': True}}\n"
     assert!(!controller.supports_steering());
     assert!(controller.supports_model_selection());
     assert_eq!(controller.initial_model(), Some("initial-model"));
+    assert!(matches!(
+        next(&controller),
+        ChatEvent::ContextWindow {
+            ref model,
+            context_window: Some(32_768),
+        } if model == "initial-model"
+    ));
 
     // Select model B during the session.
     controller
@@ -1505,6 +1540,13 @@ assert json.loads(wire.readline()) == {{'flushed': True}}\n"
             model: Some(ref m),
             ..
         } if m == "chosen-model"
+    ));
+    assert!(matches!(
+        next(&controller),
+        ChatEvent::ContextWindow {
+            ref model,
+            context_window: Some(131_072),
+        } if model == "chosen-model"
     ));
 
     // Turn 1 runs v1 with chosen-model.
@@ -1559,6 +1601,14 @@ assert json.loads(wire.readline()) == {{'flushed': True}}\n"
         ),
     }
     assert!(controller.supports_model_selection());
+    // Reload clears cached context windows and re-probes the active model.
+    assert!(matches!(
+        next(&controller),
+        ChatEvent::ContextWindow {
+            ref model,
+            context_window: Some(131_072),
+        } if model == "chosen-model"
+    ));
 
     // Turn 2 runs v2 in the same session and preserves chosen-model (B).
     controller
@@ -1614,6 +1664,34 @@ assert json.loads(wire.readline()) == {{'flushed': True}}\n"
         }
     };
     assert_eq!(reply3, "v2:chosen-model");
+
+    // Switching base_url in inputs_file without a model triggers default model discovery on reload.
+    fs::write(
+        &inputs_path,
+        json!({
+            "params.base_url": discovered_server.base_url
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(controller.reload().unwrap(), ReloadDisposition::Started);
+    assert!(matches!(
+        next(&controller),
+        ChatEvent::Reloaded {
+            model: None,
+            loading_default_model: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        next(&controller),
+        ChatEvent::ModelSelected {
+            model: Some(ref discovered),
+            context_window: Some(65_536),
+            automatic: true,
+            ..
+        } if discovered == "discovered-after-reload"
+    ));
 
     // Reloading into a plain workflow without provider ports disables model selection cleanly.
     let v3_path = root.path().join("worker-v3");
@@ -1751,6 +1829,10 @@ fn controller_queues_reload_in_fifo_order_and_stops_following_prompts_on_reload_
     controller
         .queue_next(&session_id, "must not run on stale".into())
         .unwrap();
+    assert!(matches!(
+        controller.reload().unwrap(),
+        ReloadDisposition::Queued(Some(_))
+    ));
     fs::write(&gate2, "").unwrap();
 
     let mut saw_error = false;

@@ -10867,7 +10867,41 @@ mod tests {
             .create_session("default", None, Some("Keep me".into()))
             .unwrap();
         view.switch(Some(session.clone()));
+        view.mode = Mode::Inspect;
         crate::test_support::write_runner(&worker_path, &manifest_v2, &script);
+        view.event(
+            ChatEvent::Reloaded {
+                description: Box::new(manifest_v2.descriptor.description.clone()),
+                supports_steering: false,
+                supports_model_selection: false,
+                model: None,
+                context_window: None,
+                loading_default_model: false,
+                workflow_name: String::new(),
+                warning: Some("read-only".into()),
+            },
+            &controller,
+        );
+        assert_eq!(view.mode, Mode::Input);
+        assert_eq!(
+            view.notice,
+            "Reloaded workflow (preferences not saved: read-only)"
+        );
+        view.mode = Mode::Models;
+        view.event(
+            ChatEvent::Reloaded {
+                description: Box::new(manifest_v2.descriptor.description.clone()),
+                supports_steering: false,
+                supports_model_selection: false,
+                model: None,
+                context_window: None,
+                loading_default_model: false,
+                workflow_name: "worker".into(),
+                warning: None,
+            },
+            &controller,
+        );
+        assert_eq!(view.mode, Mode::Input);
         view.editor.insert("/reload");
         view.key(
             KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
@@ -10875,9 +10909,8 @@ mod tests {
         );
         assert!(view.editor.text.is_empty());
         assert_eq!(view.notice, "Reloading workflow...");
-        pump(&mut view, &controller, |v| {
-            v.notice.starts_with("Reloaded ")
-        });
+        pump(&mut view, &controller, |v| v.notice == "Reloaded worker");
+        assert_eq!(view.mode, Mode::Input);
         assert_eq!(view.notice, "Reloaded worker");
         assert_eq!(
             view.session.as_ref().map(|s| s.id.as_str()),
@@ -10931,6 +10964,29 @@ mod tests {
             !v.running && v.notice == "Reloaded worker"
         });
         assert!(view.observation.is_none());
+
+        // Reloading while a running turn is cancelled surfaces the error cleanly.
+        let cancelled_root = tempfile::tempdir().unwrap();
+        let cancelled_controller =
+            ChatController::open(super::super::tests::launch(cancelled_root.path())).unwrap();
+        cancelled_controller
+            .send(ChatCommand::Submit {
+                session_id: None,
+                prompt: "cancelled".into(),
+            })
+            .unwrap();
+        loop {
+            if matches!(
+                super::super::tests::next(&cancelled_controller),
+                ChatEvent::Submitted { .. }
+            ) {
+                break;
+            }
+        }
+        cancelled_controller.cancel();
+        assert!(!view.trigger_reload(&cancelled_controller));
+        assert!(!view.notice.is_empty());
+        cancelled_controller.close().unwrap();
 
         controller.close().unwrap();
     }

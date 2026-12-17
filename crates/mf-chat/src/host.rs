@@ -1001,6 +1001,11 @@ mod tests {
         invalid.max_active = 0;
         assert!(host.reload_config(invalid).is_err());
 
+        // Blank profile name is rejected by replace_profile.
+        let mut blank = static_profile("default", "blank", false, None, None);
+        blank.name = "   ".into();
+        assert!(host.replace_profile(blank).is_err());
+
         release.wait();
         let first_done = first.join().unwrap();
         assert_eq!(first_done.result.final_text(), Some("from-v1"));
@@ -1010,12 +1015,38 @@ mod tests {
         let second_done = second.join().unwrap();
         assert_eq!(second_done.result.final_text(), Some("from-v2"));
 
-        // Removing the session's profile via reload_config fails future turns cleanly with ProfileMissing.
+        // Removing the session's profile while a turn is active fails its queued turn cleanly
+        // with NextTurnAdmission(ProfileMissing) and also fails future direct submissions.
+        let entered2 = Arc::new(Barrier::new(2));
+        let release2 = Arc::new(Barrier::new(2));
+        host.replace_profile(static_profile(
+            "default",
+            "from-v2-gated",
+            false,
+            Some(Arc::clone(&entered2)),
+            Some(Arc::clone(&release2)),
+        ))
+        .unwrap();
+        let third = host.submit(&session.id, "turn 3").unwrap();
+        entered2.wait();
+        let queued_missing = host.queue_next(&session.id, "turn 4 missing").unwrap();
         let mut other = HostConfig::new(static_profile("other", "from-other", false, None, None));
         other.automatic_titles = false;
         host.reload_config(other).unwrap();
+        release2.wait();
+        assert_eq!(
+            third.join().unwrap().result.final_text(),
+            Some("from-v2-gated")
+        );
+        let missing_job = queued_missing.wait().unwrap();
         assert!(matches!(
-            host.submit(&session.id, "turn 3"),
+            missing_job.join(),
+            Err(ChatError::NextTurnAdmission { ref prompt, ref source })
+                if prompt == "turn 4 missing"
+                    && matches!(source.as_ref(), ChatError::ProfileMissing { name } if name == "default")
+        ));
+        assert!(matches!(
+            host.submit(&session.id, "turn 5"),
             Err(ChatError::ProfileMissing { ref name }) if name == "default"
         ));
 
