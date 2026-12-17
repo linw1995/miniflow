@@ -87,6 +87,14 @@ impl ModelContextWindowCache {
         }
     }
 
+    /// Clears all cached context window lookups so future turns or probes re-query providers.
+    pub fn clear(&self) {
+        self.entries
+            .lock()
+            .expect("context window cache was not poisoned")
+            .clear();
+    }
+
     fn resolve(
         &self,
         config: &crate::CompactionConfig,

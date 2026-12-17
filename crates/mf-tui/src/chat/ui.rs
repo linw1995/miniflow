@@ -1388,7 +1388,30 @@ enum Action {
     Inspect,
     Latest,
     ToggleExecution,
+    Reload,
     Quit,
+}
+
+enum SlashCommand {
+    Reload,
+    Invalid(&'static str),
+}
+
+fn parse_slash_command(input: &str) -> Option<SlashCommand> {
+    let trimmed = input.trim();
+    if trimmed.contains('\n') {
+        return None;
+    }
+    if trimmed == "/reload" {
+        return Some(SlashCommand::Reload);
+    }
+    if trimmed
+        .strip_prefix("/reload")
+        .is_some_and(|rest| rest.chars().next().is_some_and(char::is_whitespace))
+    {
+        return Some(SlashCommand::Invalid("/reload does not take arguments"));
+    }
+    None
 }
 
 enum CopySource {
@@ -2215,6 +2238,52 @@ impl ChatView {
                 }
                 self.notice = detail;
             }
+            ChatEvent::Reloaded {
+                description,
+                supports_steering,
+                supports_model_selection,
+                model,
+                context_window,
+                loading_default_model,
+                workflow_name,
+                warning,
+            } => {
+                match ObservationView::new(&description) {
+                    Ok(inspector) => self.inspector = inspector,
+                    Err(error) => {
+                        self.notice = error.to_string();
+                        return;
+                    }
+                }
+                self.observation = None;
+                if self.mode == Mode::Inspect {
+                    self.mode = Mode::Input;
+                }
+                self.supports_steering = supports_steering;
+                self.supports_model_selection = supports_model_selection;
+                self.active_model = model;
+                self.active_context_window = context_window.filter(|&value| value > 0);
+                self.loading_default_model = loading_default_model;
+                self.models = None;
+                self.models_error = None;
+                self.model_filter.clear();
+                if self.mode == Mode::Models {
+                    self.mode = Mode::Input;
+                }
+                let label = if workflow_name.is_empty() {
+                    "workflow".to_string()
+                } else {
+                    safe(&workflow_name).replace('\n', " ")
+                };
+                self.notice = if let Some(warning) = warning {
+                    format!(
+                        "Reloaded {label} (preferences not saved: {})",
+                        safe(&warning).replace('\n', " ")
+                    )
+                } else {
+                    format!("Reloaded {label}")
+                };
+            }
         }
         if self.mode == Mode::Commands {
             self.selected = selected_action
@@ -2273,8 +2342,36 @@ impl ChatView {
                 "Show execution panel (Ctrl+E)"
             },
         ));
+        actions.push((
+            Action::Reload,
+            if self.running || self.pending.is_some() {
+                "Queue workflow reload (/reload)"
+            } else {
+                "Reload workflow (/reload)"
+            },
+        ));
         actions.push((Action::Quit, "Quit"));
         actions
+    }
+    fn trigger_reload(&mut self, controller: &ChatController) -> bool {
+        if self.retained {
+            self.notice = "Save or discard the retained reply before reloading".into();
+            return false;
+        }
+        match controller.reload() {
+            Ok(ReloadDisposition::Started) => {
+                self.notice = "Reloading workflow...".into();
+                true
+            }
+            Ok(ReloadDisposition::Queued(_)) => {
+                self.notice = "Queued workflow reload".into();
+                true
+            }
+            Err(error) => {
+                self.notice = error.to_string();
+                false
+            }
+        }
     }
     fn act(&mut self, action: Action, controller: &ChatController) -> bool {
         self.mode = Mode::Input;
@@ -2336,6 +2433,9 @@ impl ChatView {
             }
             Action::Latest => self.scroll_to_latest(),
             Action::ToggleExecution => self.show_execution = !self.show_execution,
+            Action::Reload => {
+                self.trigger_reload(controller);
+            }
             Action::Quit => return true,
         }
         false
@@ -2408,6 +2508,20 @@ impl ChatView {
 
     fn submit(&mut self, controller: &ChatController) {
         if self.editor.text.trim().is_empty() {
+            return;
+        }
+        if let Some(command) = parse_slash_command(&self.editor.text) {
+            match command {
+                SlashCommand::Reload => {
+                    if self.trigger_reload(controller) {
+                        self.editor = Editor::default();
+                        self.mode = Mode::Input;
+                    }
+                }
+                SlashCommand::Invalid(message) => {
+                    self.notice = message.into();
+                }
+            }
             return;
         }
         if matches!(self.pending, Some(Admission::Queued(_))) {
@@ -10659,6 +10773,164 @@ mod tests {
             copied.lock().unwrap().last().map(String::as_str),
             Some("partial tool output")
         );
+
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn slash_reload_and_command_palette_reload_when_idle_and_queue_while_running() {
+        assert!(matches!(
+            parse_slash_command("/reload"),
+            Some(SlashCommand::Reload)
+        ));
+        assert!(matches!(
+            parse_slash_command("  /reload  "),
+            Some(SlashCommand::Reload)
+        ));
+        assert!(matches!(
+            parse_slash_command("/reload extra"),
+            Some(SlashCommand::Invalid(_))
+        ));
+        assert!(parse_slash_command("/etc/hosts").is_none());
+        assert!(parse_slash_command("/reload\nsecond line").is_none());
+
+        let root = tempfile::tempdir().unwrap();
+        let worker_path = root.path().join("worker");
+        let gate = root.path().join("gate");
+        let mut manifest_v1 = crate::test_support::sample_manifest();
+        manifest_v1.definition = serde_json::from_value(serde_json::json!({
+            "version": "2026-10-03",
+            "dependencies": {},
+            "nodes": [{"id": "start", "kind": "builtin.llm", "config": {"model": "fixture"}}],
+            "outputs": [{"name": "append", "node": "start", "port": "append"}]
+        }))
+        .unwrap();
+        manifest_v1.descriptor.input_schema = serde_json::from_value(serde_json::json!({
+            "inputs": {
+                "start": {
+                    "messages": {
+                        "type": mf_runtime::ValueType::List(Box::new(mf_runtime::ValueType::Object)),
+                        "required": true
+                    }
+                }
+            },
+            "stdin": {}
+        }))
+        .unwrap();
+        manifest_v1.descriptor.description =
+            mf_runtime::describe_graph(&mf_runtime::CompiledGraph {
+                definition: manifest_v1.definition.clone(),
+                execution_order: vec!["start".into()],
+                relations: Default::default(),
+                children: Default::default(),
+            })
+            .unwrap();
+        manifest_v1.descriptor.description.workflow_id =
+            mf_telemetry::identity::WorkflowId::from_definition(&"ui-v1", &[]).unwrap();
+
+        let mut manifest_v2 = manifest_v1.clone();
+        manifest_v2.descriptor.description.workflow_id =
+            mf_telemetry::identity::WorkflowId::from_definition(&"ui-v2", &[]).unwrap();
+
+        let script = format!(
+            "{}\nwhile not Path({gate:?}).exists(): time.sleep(0.02)\nemit({{'append':{{'status':'succeeded','messages':[{{'role':'assistant','content':'done'}}],'usages':[]}}}})\nfinish()",
+            super::super::tests::HOSTED_RUNNER
+        );
+        crate::test_support::write_runner(&worker_path, &manifest_v1, &script);
+        let launch = ChatLaunch::prepare(
+            &worker_path,
+            ChatOptions {
+                database_path: root.path().join("chat.sqlite"),
+                profile: "default".into(),
+                run: Default::default(),
+            },
+        )
+        .unwrap();
+        let mut view = ChatView::new(launch.runner.description()).unwrap();
+        let controller = ChatController::open(launch).unwrap();
+        view.apply_controller_state(&controller);
+
+        // /reload with extra args is rejected locally without clearing the editor.
+        view.editor.insert("/reload extra");
+        view.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            &controller,
+        );
+        assert_eq!(view.notice, "/reload does not take arguments");
+        assert_eq!(view.editor.text, "/reload extra");
+        assert!(!controller.busy());
+
+        // Idle /reload via Alt+Enter reloads the executable, clears old observation/inspect mode,
+        // and preserves the current session.
+        let session = controller
+            ._database
+            .create_session("default", None, Some("Keep me".into()))
+            .unwrap();
+        view.switch(Some(session.clone()));
+        crate::test_support::write_runner(&worker_path, &manifest_v2, &script);
+        view.editor.insert("/reload");
+        view.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            &controller,
+        );
+        assert!(view.editor.text.is_empty());
+        assert_eq!(view.notice, "Reloading workflow...");
+        pump(&mut view, &controller, |v| {
+            v.notice.starts_with("Reloaded ")
+        });
+        assert_eq!(view.notice, "Reloaded worker");
+        assert_eq!(
+            view.session.as_ref().map(|s| s.id.as_str()),
+            Some(session.id.as_str())
+        );
+
+        // While retained reply exists, Action::Reload is refused cleanly.
+        view.retained = true;
+        assert!(!view.act(Action::Reload, &controller));
+        assert_eq!(
+            view.notice,
+            "Save or discard the retained reply before reloading"
+        );
+        view.retained = false;
+
+        // Start a running turn, queue /reload via editor, verify pending strip & Alt+Up withdraw,
+        // then re-queue via Ctrl+P Action::Reload and release the turn.
+        view.editor.insert("running turn");
+        view.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            &controller,
+        );
+        pump(&mut view, &controller, |v| v.running);
+        assert!(
+            view.actions()
+                .iter()
+                .any(|(action, label)| *action == Action::Reload && label.contains("Queue"))
+        );
+
+        view.editor.insert("/reload");
+        view.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            &controller,
+        );
+        assert!(view.editor.text.is_empty());
+        assert_eq!(view.notice, "Queued workflow reload");
+        let pending = view.pending_inputs(&controller);
+        let screen = render_with_pending(&view, 80, 24, &pending);
+        assert!(screen.contains("Follow-up: /reload"), "{screen}");
+
+        // Alt+Up withdraws queued /reload back into the editor.
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), &controller);
+        assert_eq!(view.editor.text, "/reload");
+
+        // Re-queue via Action::Reload, release gate, and observe Reloaded after Finished.
+        view.editor = Editor::default();
+        assert!(!view.act(Action::Reload, &controller));
+        assert_eq!(view.notice, "Queued workflow reload");
+        std::fs::write(&gate, "").unwrap();
+        pump(&mut view, &controller, |v| {
+            !v.running && v.notice == "Reloaded worker"
+        });
+        assert!(view.observation.is_none());
 
         controller.close().unwrap();
     }

@@ -13,7 +13,7 @@ use std::{
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         mpsc::{self, Receiver, Sender, TryRecvError},
     },
     thread::{self, JoinHandle},
@@ -179,7 +179,7 @@ struct Workers {
 
 struct Inner {
     database: ChatDatabase,
-    config: HostConfig,
+    config: RwLock<HostConfig>,
     workers: Mutex<Workers>,
     context_windows: crate::ModelContextWindowCache,
 }
@@ -292,11 +292,58 @@ impl ChatHost {
         Self {
             inner: Arc::new(Inner {
                 database,
-                config,
+                config: RwLock::new(config),
                 workers: Mutex::new(Workers::default()),
                 context_windows: crate::ModelContextWindowCache::default(),
             }),
         }
+    }
+
+    /// Replaces the host's workflow profiles and runtime policies for future turns without
+    /// interrupting in-flight turns or closing the database.
+    pub fn reload_config(&self, config: HostConfig) -> Result<(), ChatError> {
+        config.validate()?;
+        let workers = self
+            .inner
+            .workers
+            .lock()
+            .expect("worker state was not poisoned");
+        ensure!(!workers.closed, ClosedSnafu);
+        *self
+            .inner
+            .config
+            .write()
+            .expect("host config was not poisoned") = config;
+        drop(workers);
+        self.inner.context_windows.clear();
+        Ok(())
+    }
+
+    /// Inserts or replaces a single workflow profile for future turns without interrupting
+    /// in-flight turns or closing the database.
+    pub fn replace_profile(&self, profile: crate::WorkflowProfile) -> Result<(), ChatError> {
+        ensure!(
+            !profile.name.trim().is_empty(),
+            InvalidSnafu {
+                field: "profile",
+                reason: "must be nonblank"
+            }
+        );
+        let workers = self
+            .inner
+            .workers
+            .lock()
+            .expect("worker state was not poisoned");
+        ensure!(!workers.closed, ClosedSnafu);
+        self.inner
+            .config
+            .write()
+            .expect("host config was not poisoned")
+            .profiles
+            .insert(profile.name.clone(), profile);
+        drop(workers);
+        self.inner.context_windows.clear();
+        Ok(())
     }
 
     pub fn database(&self) -> &ChatDatabase {
@@ -458,15 +505,6 @@ impl ChatHost {
         );
         let session = self.database().session(session_id)?;
         ensure!(!session.archived, SessionArchivedSnafu { id: session_id });
-        let profile = self
-            .inner
-            .config
-            .profiles
-            .get(&session.profile)
-            .context(ProfileMissingSnafu {
-                name: &session.profile,
-            })?
-            .clone();
         let mut workers = self
             .inner
             .workers
@@ -476,11 +514,24 @@ impl ChatHost {
         if let Some(active) = workers.active.get_mut(session_id) {
             return when_busy(active);
         }
+        let (profile, max_active) = {
+            let config = self
+                .inner
+                .config
+                .read()
+                .expect("host config was not poisoned");
+            let profile = config
+                .profiles
+                .get(&session.profile)
+                .context(ProfileMissingSnafu {
+                    name: &session.profile,
+                })?
+                .clone();
+            (profile, config.max_active)
+        };
         ensure!(
-            workers.active.len() < self.inner.config.max_active,
-            CapacitySnafu {
-                limit: self.inner.config.max_active
-            }
+            workers.active.len() < max_active,
+            CapacitySnafu { limit: max_active }
         );
         for handle in workers
             .handles
@@ -618,7 +669,7 @@ impl Inner {
     fn run_session(
         &self,
         mut request: BeginTurnInputs,
-        profile: crate::WorkflowProfile,
+        mut profile: crate::WorkflowProfile,
         mut control: JobControl,
         mut sender: Sender<JobResult>,
         mut preview: Option<crate::PreviewConsumer>,
@@ -660,6 +711,32 @@ impl Inner {
                 workers.active.remove(&request.session_id);
                 return;
             };
+            let next_profile = self
+                .config
+                .read()
+                .expect("host config was not poisoned")
+                .profiles
+                .get(&request.model.profile)
+                .cloned();
+            let Some(next_profile) = next_profile else {
+                let invocation = next.invocation;
+                let entry = next.message;
+                let missing = ProfileMissingSnafu {
+                    name: &request.model.profile,
+                }
+                .build();
+                let control = JobControl::new(invocation, false);
+                control.completed.store(true, Ordering::Release);
+                let (next_sender, receiver) = mpsc::channel();
+                let _ = next_sender.send(Err(NextTurnAdmissionSnafu {
+                    prompt: entry.prompt,
+                }
+                .into_error(missing)));
+                let _ = entry.started.send((control, receiver));
+                workers.active.remove(&request.session_id);
+                return;
+            };
+            profile = next_profile;
             let invocation = next.invocation;
             let entry = next.message;
             queued = true;
@@ -668,7 +745,7 @@ impl Inner {
             request.prompt = entry.prompt;
             request.retry_of = None;
             preview = entry.preview;
-            control = JobControl::new(invocation, control.steering.is_some());
+            control = JobControl::new(invocation, profile.backend().supports_steering());
             active.control = control.clone();
             let receiver;
             (sender, receiver) = mpsc::channel();
@@ -739,14 +816,22 @@ impl Inner {
             turn_id: request.turn_id.clone(),
             call_id: request.call_id.clone(),
         };
+        let (automatic_titles, automatic_compaction, observer) = {
+            let config = self.config.read().expect("host config was not poisoned");
+            (
+                config.automatic_titles,
+                config.automatic_compaction.clone(),
+                config.observer.clone(),
+            )
+        };
         let resolution = crate::workflow::run_observed_conversation(
             &self.database,
             request,
             profile.backend(),
             cancellation,
-            self.config.automatic_titles,
-            &self.config.automatic_compaction,
-            self.config.observer.as_ref(),
+            automatic_titles,
+            &automatic_compaction,
+            observer.as_ref(),
             presentation,
         )?;
         match resolution.state {
@@ -801,5 +886,139 @@ impl Inner {
             }
             .fail(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ConversationBackend, ConversationInputs, ConversationResult, WorkflowProfile};
+    use mf_runtime::ExecutionContext;
+    use std::sync::Barrier;
+
+    struct StaticBackend {
+        reply: String,
+        steering: bool,
+        entered: Option<Arc<Barrier>>,
+        release: Option<Arc<Barrier>>,
+    }
+
+    impl ConversationBackend for StaticBackend {
+        fn supports_steering(&self) -> bool {
+            self.steering
+        }
+
+        fn invoke_with_callbacks(
+            &self,
+            invocation: &Invocation,
+            request: ConversationInputs,
+            context: &mut ExecutionContext,
+            preview: Option<&mut dyn FnMut(crate::PreviewDelta) -> Result<(), ChatError>>,
+            observer: Option<&Observer>,
+            _callbacks: mf_runtime::callback::HostCallbacks,
+        ) -> Result<ConversationResult, ChatError> {
+            self.invoke(invocation, request, context, preview, observer)
+        }
+
+        fn invoke(
+            &self,
+            _invocation: &Invocation,
+            _request: ConversationInputs,
+            _context: &mut ExecutionContext,
+            _preview: Option<&mut dyn FnMut(crate::PreviewDelta) -> Result<(), ChatError>>,
+            _observer: Option<&Observer>,
+        ) -> Result<ConversationResult, ChatError> {
+            if let Some(entered) = &self.entered {
+                entered.wait();
+            }
+            if let Some(release) = &self.release {
+                release.wait();
+            }
+            Ok(ConversationResult::assistant(self.reply.clone()))
+        }
+    }
+
+    fn static_profile(
+        name: &str,
+        reply: &str,
+        steering: bool,
+        entered: Option<Arc<Barrier>>,
+        release: Option<Arc<Barrier>>,
+    ) -> WorkflowProfile {
+        WorkflowProfile::with_backend(
+            name,
+            Arc::new(StaticBackend {
+                reply: reply.into(),
+                steering,
+                entered,
+                release,
+            }),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn chat_host_hot_reloads_profiles_and_config_between_turns_and_in_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let v1 = static_profile(
+            "default",
+            "from-v1",
+            false,
+            Some(Arc::clone(&entered)),
+            Some(Arc::clone(&release)),
+        );
+        let mut config = HostConfig::new(v1);
+        config.automatic_titles = false;
+        let host = ChatHost::open(dir.path().join("chat.sqlite"), config).unwrap();
+        let session = host
+            .database()
+            .create_session("default", Some("reload".into()), None)
+            .unwrap();
+
+        host.inner
+            .context_windows
+            .record("http://example.test/v1", "m1", Some(32_768));
+
+        let first = host.submit(&session.id, "turn 1").unwrap();
+        assert!(first.steering().is_none());
+        entered.wait();
+
+        // While turn 1 is in flight on v1, queue turn 2 and hot-reload profile "default" to v2.
+        let queued = host.queue_next(&session.id, "turn 2").unwrap();
+        let v2 = static_profile("default", "from-v2", true, None, None);
+        host.replace_profile(v2).unwrap();
+        assert_eq!(
+            host.inner
+                .context_windows
+                .get("http://example.test/v1", "m1"),
+            None
+        );
+
+        // Invalid config replacement is rejected without disturbing v2.
+        let mut invalid = HostConfig::new(static_profile("default", "bad", false, None, None));
+        invalid.max_active = 0;
+        assert!(host.reload_config(invalid).is_err());
+
+        release.wait();
+        let first_done = first.join().unwrap();
+        assert_eq!(first_done.result.final_text(), Some("from-v1"));
+
+        let second = queued.wait().unwrap();
+        assert!(second.steering().is_some());
+        let second_done = second.join().unwrap();
+        assert_eq!(second_done.result.final_text(), Some("from-v2"));
+
+        // Removing the session's profile via reload_config fails future turns cleanly with ProfileMissing.
+        let mut other = HostConfig::new(static_profile("other", "from-other", false, None, None));
+        other.automatic_titles = false;
+        host.reload_config(other).unwrap();
+        assert!(matches!(
+            host.submit(&session.id, "turn 3"),
+            Err(ChatError::ProfileMissing { ref name }) if name == "default"
+        ));
+
+        host.close().unwrap();
     }
 }

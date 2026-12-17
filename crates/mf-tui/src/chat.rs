@@ -83,6 +83,7 @@ pub struct ChatOptions {
 }
 
 pub struct ChatLaunch {
+    pub executable: PathBuf,
     pub runner: PreparedRunner,
     pub contract: ChatContract,
     pub options: ChatOptions,
@@ -109,11 +110,38 @@ impl ChatLaunch {
             &parameters,
         )?;
         Ok(Self {
+            executable: executable.to_path_buf(),
             runner,
             contract,
             options,
             parameters,
         })
+    }
+
+    fn reload_with_selection(
+        &self,
+        current: &ModelSelection,
+    ) -> Result<(Self, ModelSelection), ChatRunError> {
+        let runner = PreparedRunner::load(
+            &self.executable,
+            mf_chat::contract::MAX_RECOVERY_BYTES as u64,
+        )?;
+        let contract = ChatContract::from_manifest(runner.manifest())?;
+        let parameters = self
+            .options
+            .run
+            .parsed_workflow_arguments(&contract.parameters)?;
+        let selection = current.reload(&contract, &parameters)?;
+        Ok((
+            Self {
+                executable: self.executable.clone(),
+                runner,
+                contract,
+                options: self.options.clone(),
+                parameters,
+            },
+            selection,
+        ))
     }
 
     fn open_database(&self) -> Result<(ChatDatabase, ModelSelection), ChatRunError> {
@@ -176,6 +204,53 @@ pub enum ChatCommand {
     },
     Save,
     Abandon,
+    Reload,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReloadDisposition {
+    Started,
+    Queued(Option<PendingMessageId>),
+}
+
+#[derive(Clone, Debug)]
+enum QueuedItem {
+    Prompt(Arc<str>),
+    Reload,
+}
+
+enum QueueStep {
+    Reload,
+    Prompt(mf_chat::ClaimedTurn<QueuedItem>),
+    Stop(Vec<String>),
+}
+
+impl QueuedItem {
+    fn display_text(&self) -> Arc<str> {
+        match self {
+            Self::Prompt(text) => Arc::clone(text),
+            Self::Reload => Arc::from("/reload"),
+        }
+    }
+}
+
+impl AsRef<str> for QueuedItem {
+    fn as_ref(&self) -> &str {
+        match self {
+            Self::Prompt(text) => text,
+            Self::Reload => "/reload",
+        }
+    }
+}
+
+fn queued_prompts(items: Vec<QueuedItem>) -> Vec<String> {
+    items
+        .into_iter()
+        .filter_map(|item| match item {
+            QueuedItem::Prompt(text) => Some(text.to_string()),
+            QueuedItem::Reload => None,
+        })
+        .collect()
 }
 
 pub enum ChatEvent {
@@ -234,16 +309,26 @@ pub enum ChatEvent {
         admission: bool,
         source: ChatRunError,
     },
+    Reloaded {
+        description: Box<mf_telemetry::description::WorkflowDescription>,
+        supports_steering: bool,
+        supports_model_selection: bool,
+        model: Option<String>,
+        context_window: Option<u64>,
+        loading_default_model: bool,
+        workflow_name: String,
+        warning: Option<String>,
+    },
 }
 
 type ActiveCompaction = Arc<Mutex<Option<(Invocation, mf_chat::CompactionActivity)>>>;
 type ActiveSteering = Arc<Mutex<Option<mf_chat::SteeringInbox>>>;
-type ActiveNextTurns = Arc<Mutex<Option<NextTurnQueue<Arc<str>>>>>;
+type ActiveNextTurns = Arc<Mutex<Option<NextTurnQueue<QueuedItem>>>>;
 
 pub struct ChatController {
     next_turns: ActiveNextTurns,
     steering: ActiveSteering,
-    supports_steering: bool,
+    supports_steering: Arc<AtomicBool>,
     _database: Arc<ChatDatabase>,
     commands: SyncSender<ChatCommand>,
     events: Receiver<ChatEvent>,
@@ -253,7 +338,7 @@ pub struct ChatController {
     compacting: ActiveCompaction,
     presented_compacting: AtomicBool,
     presented_invocation: Mutex<Option<Invocation>>,
-    supports_model_selection: bool,
+    supports_model_selection: Arc<AtomicBool>,
     initial_model: Option<String>,
     loading_default_model: bool,
     model_selection_cancel: ModelSelectionCancellation,
@@ -266,7 +351,8 @@ impl ChatController {
     pub fn open(launch: ChatLaunch) -> Result<Self, ChatRunError> {
         let (database, model_selection) = launch.open_database()?;
         let database = Arc::new(database);
-        let supports_model_selection = model_selection.supports_model_selection();
+        let supports_model_selection =
+            Arc::new(AtomicBool::new(model_selection.supports_model_selection()));
         let loading_default_model = model_selection.needs_default_model();
         let initial_model = if loading_default_model {
             None
@@ -282,11 +368,13 @@ impl ChatController {
         let preview = Arc::new(Mutex::new(Capture::default()));
         let compacting = ActiveCompaction::default();
         let steering = ActiveSteering::default();
-        let supports_steering = launch.contract.supports_steering;
+        let supports_steering = Arc::new(AtomicBool::new(launch.contract.supports_steering));
         let next_turns = ActiveNextTurns::default();
         let controller = Controller {
             next_turns: next_turns.clone(),
             steering: steering.clone(),
+            supports_steering: Arc::clone(&supports_steering),
+            supports_model_selection: Arc::clone(&supports_model_selection),
             launch: Arc::new(launch),
             model_selection,
             database: Arc::clone(&database),
@@ -341,7 +429,26 @@ impl ChatController {
             .as_mut()
             .filter(|q| q.session_id() == session_id)
             .context(NextTurnClosedSnafu)?
-            .enqueue(text.into())?)
+            .enqueue(QueuedItem::Prompt(text.into()))?)
+    }
+    /// Reloads the workflow immediately when idle, or queues the reload behind the active turn
+    /// in FIFO order with queued follow-up prompts.
+    pub fn reload(&self) -> Result<ReloadDisposition, ChatRunError> {
+        let mut next = self.next_turns.lock().unwrap();
+        ensure!(!self.closed.load(Ordering::Acquire), ClosedSnafu);
+        if let Some(queue) = next.as_mut() {
+            ensure!(!self.cancel.load(Ordering::Acquire), CancelledSnafu);
+            let id = queue.enqueue(QueuedItem::Reload)?;
+            return Ok(ReloadDisposition::Queued(Some(id)));
+        }
+        let queued = self.busy.load(Ordering::Acquire);
+        drop(next);
+        self.send(ChatCommand::Reload)?;
+        Ok(if queued {
+            ReloadDisposition::Queued(None)
+        } else {
+            ReloadDisposition::Started
+        })
     }
     fn pending_next(&self, session_id: &str) -> Vec<(PendingMessageId, Arc<str>)> {
         self.next_turns
@@ -349,7 +456,11 @@ impl ChatController {
             .unwrap()
             .as_ref()
             .filter(|q| q.session_id() == session_id)
-            .map_or_else(Vec::new, |q| q.pending().cloned().collect())
+            .map_or_else(Vec::new, |q| {
+                q.pending()
+                    .map(|(id, item)| (*id, item.display_text()))
+                    .collect()
+            })
     }
     pub fn withdraw_next(&self, session_id: &str, id: PendingMessageId) -> Option<String> {
         self.next_turns
@@ -358,7 +469,7 @@ impl ChatController {
             .as_mut()
             .filter(|q| q.session_id() == session_id)?
             .withdraw(id)
-            .map(|s| s.to_string())
+            .map(|item| item.as_ref().to_owned())
     }
     pub fn withdraw_last_next(&self, session_id: &str) -> Option<String> {
         self.next_turns
@@ -367,10 +478,10 @@ impl ChatController {
             .as_mut()
             .filter(|q| q.session_id() == session_id)?
             .withdraw_last()
-            .map(|s| s.to_string())
+            .map(|item| item.as_ref().to_owned())
     }
     pub fn supports_steering(&self) -> bool {
-        self.supports_steering
+        self.supports_steering.load(Ordering::Acquire)
     }
     /// Never route live input through the command queue blocked by the current invocation.
     pub fn steer(
@@ -394,7 +505,7 @@ impl ChatController {
             .cloned()
     }
     pub fn supports_model_selection(&self) -> bool {
-        self.supports_model_selection
+        self.supports_model_selection.load(Ordering::Acquire)
     }
     pub fn initial_model(&self) -> Option<&str> {
         self.initial_model.as_deref()
@@ -547,6 +658,8 @@ struct Retained {
 struct Controller {
     next_turns: ActiveNextTurns,
     steering: ActiveSteering,
+    supports_steering: Arc<AtomicBool>,
+    supports_model_selection: Arc<AtomicBool>,
     launch: Arc<ChatLaunch>,
     model_selection: ModelSelection,
     database: Arc<ChatDatabase>,
@@ -706,8 +819,106 @@ impl Controller {
             }
             ChatCommand::Save => self.recover(false)?,
             ChatCommand::Abandon => self.recover(true)?,
+            ChatCommand::Reload => self.reload()?,
         }
         Ok(())
+    }
+    fn reload(&mut self) -> Result<(), ChatRunError> {
+        ensure!(self.retained.is_none(), BusySnafu);
+        self.model_selection.cancellation().cancel_active();
+        let (launch, mut model_selection) =
+            self.launch.reload_with_selection(&self.model_selection)?;
+        crate::run::ObservationView::new(launch.runner.description())?;
+        let warning = model_selection
+            .commit_startup_preferences()
+            .err()
+            .map(|error| error.to_string());
+        let supports_steering = launch.contract.supports_steering;
+        let supports_model_selection = model_selection.supports_model_selection();
+        let loading_default_model = model_selection.needs_default_model();
+        let model = if loading_default_model {
+            None
+        } else {
+            model_selection.display_model()
+        };
+        let context_window = model
+            .as_deref()
+            .and_then(|active| model_selection.cached_context_window(active).flatten());
+        let workflow_name = launch
+            .executable
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let description = Box::new(launch.runner.description().clone());
+        self.supports_steering
+            .store(supports_steering, Ordering::Release);
+        self.supports_model_selection
+            .store(supports_model_selection, Ordering::Release);
+        self.launch = Arc::new(launch);
+        self.model_selection = model_selection;
+        self.emit(ChatEvent::Reloaded {
+            description,
+            supports_steering,
+            supports_model_selection,
+            model: model.clone(),
+            context_window,
+            loading_default_model,
+            workflow_name,
+            warning,
+        });
+        if self.model_selection.needs_default_model() && !self.closed.load(Ordering::Acquire) {
+            self.discover_default_model();
+        } else if !self.closed.load(Ordering::Acquire)
+            && let Some(active) = model
+            && let Some(window) = self.model_selection.probe_context_window(&active)
+            && !self.closed.load(Ordering::Acquire)
+        {
+            self.emit(ChatEvent::ContextWindow {
+                model: active,
+                context_window: Some(window),
+            });
+        }
+        Ok(())
+    }
+    fn flush_final_preview(&self, invocation: &Invocation) {
+        let preview = self.preview.lock().unwrap().frame.clone();
+        if !preview.segments.is_empty() || preview.warning.is_some() {
+            let _ = self.output.try_send(ChatEvent::Preview {
+                invocation: invocation.clone(),
+                preview,
+            });
+        }
+    }
+    fn next_queue_step(
+        &self,
+        committed: Option<&mf_chat::Completion>,
+        allow_continue: bool,
+    ) -> QueueStep {
+        let mut active = self.next_turns.lock().unwrap();
+        let queue = active.as_mut().expect("worker owns the session queue");
+        let may_continue = allow_continue
+            && !self.cancel.load(Ordering::Acquire)
+            && !self.closed.load(Ordering::Acquire);
+        let may_reload = may_continue && self.retained.is_none();
+        if may_reload {
+            let mut took_reload = false;
+            while queue
+                .take_front_if(|item| matches!(item, QueuedItem::Reload))
+                .is_some()
+            {
+                took_reload = true;
+            }
+            if took_reload {
+                return QueueStep::Reload;
+            }
+        }
+        if let Some(next) = queue.advance(committed.filter(|_| may_continue)) {
+            return QueueStep::Prompt(next);
+        }
+        let unsent = queued_prompts(queue.stop());
+        *active = None;
+        QueueStep::Stop(unsent)
     }
     fn present_page(&self, session: &Session, before: Option<i64>) -> Result<(), ChatRunError> {
         let end = before.unwrap_or(session.next_sequence);
@@ -762,54 +973,97 @@ impl Controller {
                             ..
                         }),
                     ..
-                }) => Some(saved),
+                }) => Some(saved.clone()),
                 _ => None,
             };
-            let mut unsent = Vec::new();
-            let next = {
-                let mut active = self.next_turns.lock().unwrap();
-                let queue = active.as_mut().expect("worker owns the session queue");
-                let may_continue =
-                    !self.cancel.load(Ordering::Acquire) && !self.closed.load(Ordering::Acquire);
-                let next = queue.advance(committed.filter(|_| may_continue));
-                if next.is_none() {
+            let finished = match result {
+                Ok(finished) => finished,
+                Err(source) => {
+                    let mut unsent = Vec::new();
                     if queued && !admitted.load(Ordering::Acquire) {
                         unsent.push(std::mem::take(&mut prompt));
                     }
-                    unsent.extend(queue.stop().into_iter().map(|s| s.to_string()));
-                    *active = None;
+                    {
+                        let mut active = self.next_turns.lock().unwrap();
+                        if let Some(queue) = active.as_mut() {
+                            unsent.extend(queued_prompts(queue.stop()));
+                        }
+                        *active = None;
+                    }
+                    if !unsent.is_empty() {
+                        self.emit(ChatEvent::UnsentNextTurns {
+                            session_id: session.id.clone(),
+                            prompts: unsent,
+                        });
+                    }
+                    return Err(source);
                 }
-                next
             };
-            if !unsent.is_empty() {
-                self.emit(ChatEvent::UnsentNextTurns {
-                    session_id: session.id.clone(),
-                    prompts: unsent,
-                });
-            }
-            let finished = result?;
-            if let Some(next) = &next {
-                self.emit(ChatEvent::NextTurnClaimed {
-                    id: next.id,
-                    invocation: next.invocation.clone(),
-                });
-                // Preserve the final frame before the next invocation replaces the live capture.
-                let preview = self.preview.lock().unwrap().frame.clone();
-                if !preview.segments.is_empty() || preview.warning.is_some() {
-                    let _ = self.output.try_send(ChatEvent::Preview {
-                        invocation: invocation.clone(),
-                        preview,
-                    });
+            let next = match self.next_queue_step(committed.as_ref(), true) {
+                QueueStep::Reload => {
+                    self.flush_final_preview(&invocation);
+                    self.emit(finished);
+                    let mut reload_failed = false;
+                    loop {
+                        if let Err(source) = self.reload() {
+                            self.emit(ChatEvent::Error {
+                                admission: false,
+                                source,
+                            });
+                            reload_failed = true;
+                        }
+                        match self.next_queue_step(committed.as_ref(), !reload_failed) {
+                            QueueStep::Reload => continue,
+                            QueueStep::Prompt(next) => {
+                                self.emit(ChatEvent::NextTurnClaimed {
+                                    id: next.id,
+                                    invocation: next.invocation.clone(),
+                                });
+                                break Some(next);
+                            }
+                            QueueStep::Stop(unsent) => {
+                                if !unsent.is_empty() {
+                                    self.emit(ChatEvent::UnsentNextTurns {
+                                        session_id: session.id.clone(),
+                                        prompts: unsent,
+                                    });
+                                }
+                                self.busy.store(self.retained.is_some(), Ordering::Release);
+                                break None;
+                            }
+                        }
+                    }
                 }
-            } else {
-                self.busy.store(self.retained.is_some(), Ordering::Release);
-            }
-            self.emit(finished);
+                QueueStep::Prompt(next) => {
+                    self.emit(ChatEvent::NextTurnClaimed {
+                        id: next.id,
+                        invocation: next.invocation.clone(),
+                    });
+                    // Preserve the final frame before the next invocation replaces the live capture.
+                    self.flush_final_preview(&invocation);
+                    self.emit(finished);
+                    Some(next)
+                }
+                QueueStep::Stop(unsent) => {
+                    if !unsent.is_empty() {
+                        self.emit(ChatEvent::UnsentNextTurns {
+                            session_id: session.id.clone(),
+                            prompts: unsent,
+                        });
+                    }
+                    self.busy.store(self.retained.is_some(), Ordering::Release);
+                    self.emit(finished);
+                    None
+                }
+            };
             let Some(next) = next else {
                 return Ok(());
             };
             invocation = next.invocation;
-            prompt = next.message.to_string();
+            prompt = match next.message {
+                QueuedItem::Prompt(text) => text.to_string(),
+                QueuedItem::Reload => unreachable!("front reloads are drained before advance"),
+            };
             queued = true;
         }
     }
