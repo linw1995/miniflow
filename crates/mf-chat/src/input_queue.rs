@@ -106,6 +106,26 @@ impl<T: AsRef<str>> NextTurnQueue<T> {
         self.pending.pop_back()
     }
 
+    /// Remove the front entry without advancing the current invocation when `predicate` holds.
+    pub fn take_front_if(
+        &mut self,
+        predicate: impl FnOnce(&T) -> bool,
+    ) -> Option<(PendingMessageId, T)> {
+        if self.closed {
+            return None;
+        }
+        if self
+            .pending
+            .0
+            .front()
+            .is_some_and(|(_, item)| predicate(item))
+        {
+            self.pending.0.pop_front()
+        } else {
+            None
+        }
+    }
+
     /// Claim at most one prompt, only against the exact successful predecessor. Closing an
     /// empty queue here makes an enqueue racing with the last commit either run or fail visibly.
     pub fn advance(&mut self, committed: Option<&Completion>) -> Option<ClaimedTurn<T>> {
@@ -192,5 +212,23 @@ mod tests {
         assert!(queue.enqueue("late").is_err());
         assert_eq!(queue.stop(), ["three"]);
         assert!(queue.stop().is_empty());
+    }
+
+    #[test]
+    fn take_front_if_removes_matching_entry_without_advancing_current_turn() {
+        let saved = Completion {
+            invocation: Invocation::new("s"),
+            result: ConversationResult::assistant("first reply"),
+        };
+        let mut queue = NextTurnQueue::new(saved.invocation.clone());
+        let reload_id = queue.enqueue("/reload").unwrap();
+        queue.enqueue("follow-up").unwrap();
+        assert!(queue.take_front_if(|item| *item == "follow-up").is_none());
+        let (popped_id, popped) = queue.take_front_if(|item| *item == "/reload").unwrap();
+        assert_eq!(popped_id, reload_id);
+        assert_eq!(popped, "/reload");
+        assert_eq!(queue.advance(Some(&saved)).unwrap().message, "follow-up");
+        queue.stop();
+        assert!(queue.take_front_if(|_| true).is_none());
     }
 }

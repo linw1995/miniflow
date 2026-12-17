@@ -147,6 +147,7 @@ pub struct ModelSelection {
     model_info_node: Option<PreparedNode>,
     context_windows: crate::ModelContextWindowCache,
     cancellation: ModelSelectionCancellation,
+    selected_model: Option<String>,
 }
 
 impl ModelSelection {
@@ -191,6 +192,99 @@ impl ModelSelection {
             model_info_node,
             context_windows: crate::ModelContextWindowCache::default(),
             cancellation: ModelSelectionCancellation::new(),
+            selected_model: None,
+        })
+    }
+
+    /// Rebuilds model selection for a reloaded workflow contract while keeping this instance's
+    /// database preferences path, profile, and cancellation handle intact.
+    ///
+    /// If the user explicitly selected a model during this session (`select_model`), that choice
+    /// is preserved over startup explicit model arguments as long as the reloaded workflow still
+    /// exposes compatible provider ports targeting the same `base_url`.
+    ///
+    /// Does not mutate `self` or write preferences to disk; call [`Self::commit_startup_preferences`]
+    /// once the caller commits the reload.
+    pub fn reload(
+        &self,
+        contract: &ChatContract,
+        explicit: &WorkflowArguments,
+    ) -> Result<Self, ChatError> {
+        let provider_ports = contract.provider_parameter_ports();
+        let saved_store = load_store(&self.preferences_path)?;
+        let saved = saved_store
+            .profiles
+            .get(&self.profile)
+            .cloned()
+            .unwrap_or_default();
+        let mut preserved_model = None;
+        let effective_explicit = if let (Some(selected), Some(ports)) =
+            (self.selected_model.as_deref(), provider_ports.as_ref())
+        {
+            let previous_base = self
+                .resolved_endpoint()
+                .map(|endpoint| endpoint.base_url.trim_end_matches('/').to_owned());
+            let next_base =
+                resolve_reload_base_url(&contract.parameters, ports, &saved, explicit, |name| {
+                    std::env::var_os(name)
+                })
+                .map(|url| url.trim_end_matches('/').to_owned());
+            let model_compatible =
+                contract
+                    .parameters
+                    .parameter(&ports.model)
+                    .is_some_and(|input| {
+                        input
+                            .value_type
+                            .validate_shared(&ValueRef::from(selected))
+                            .is_ok()
+                    });
+            if previous_base.is_some() && previous_base == next_base && model_compatible {
+                preserved_model = Some(selected.to_owned());
+                let mut overridden = explicit.clone();
+                overridden
+                    .0
+                    .insert(ports.model.clone(), ValueRef::from(selected));
+                overridden
+            } else {
+                explicit.clone()
+            }
+        } else {
+            explicit.clone()
+        };
+        let merged = merge_parameters(
+            &contract.parameters,
+            provider_ports.as_ref(),
+            &saved,
+            &effective_explicit,
+            |name| std::env::var_os(name),
+        )?;
+        validate_launch_parameters(
+            &contract.parameters,
+            provider_ports.as_ref(),
+            &merged.effective,
+        )?;
+        let list_models_node = provider_ports
+            .is_some()
+            .then(prepare_list_models_node)
+            .transpose()?;
+        let model_info_node = provider_ports
+            .is_some()
+            .then(prepare_model_info_node)
+            .transpose()?;
+        Ok(Self {
+            preferences_path: self.preferences_path.clone(),
+            profile: self.profile.clone(),
+            schema: contract.parameters.clone(),
+            provider_ports,
+            effective: merged.effective,
+            pending_profile: merged.preferences_changed.then_some(merged.updated_profile),
+            needs_default_model: merged.needs_default_model,
+            list_models_node,
+            model_info_node,
+            context_windows: crate::ModelContextWindowCache::default(),
+            cancellation: self.cancellation.clone(),
+            selected_model: preserved_model,
         })
     }
 
@@ -371,6 +465,7 @@ impl ModelSelection {
             .0
             .insert(model_port.clone(), ValueRef::from(model));
         self.needs_default_model = false;
+        self.selected_model = Some(model.to_owned());
         let warning = persist_selected_model(
             &self.preferences_path,
             &self.profile,
@@ -724,6 +819,41 @@ fn resolve_launch_preferences(
     })?;
     validate_launch_parameters(schema, provider_ports, &merged.effective)?;
     Ok(merged)
+}
+
+fn resolve_reload_base_url(
+    schema: &WorkflowInputSchema,
+    provider_ports: &ProviderParameterPorts,
+    saved: &ProfilePreferences,
+    explicit: &WorkflowArguments,
+    mut environment: impl FnMut(&str) -> Option<OsString>,
+) -> Option<String> {
+    if let Some(value) = explicit
+        .0
+        .get(&provider_ports.base_url)
+        .and_then(ValueRef::as_str)
+    {
+        return Some(value.to_owned());
+    }
+    if let Some(input) = schema.parameter(&provider_ports.base_url)
+        && !input.binding.secret
+        && !input.value_type.is_runtime_only()
+        && let Some(value) = saved.parameters.get(&provider_ports.base_url)
+    {
+        let value_ref: ValueRef = value.clone().into();
+        if input.value_type.validate_shared(&value_ref).is_ok()
+            && let Some(text) = value_ref.as_str()
+        {
+            return Some(text.to_owned());
+        }
+    }
+    resolve_string_parameter(
+        schema,
+        &WorkflowArguments::default(),
+        &provider_ports.base_url,
+        &mut environment,
+    )
+    .filter(|value| !value.trim().is_empty())
 }
 
 fn resolve_string_parameter(
@@ -1372,5 +1502,103 @@ mod tests {
         std::fs::remove_dir(&prefs).unwrap();
         selection.commit_startup_preferences().unwrap();
         assert!(prefs.is_file());
+    }
+
+    #[test]
+    fn model_selection_reload_preserves_session_selected_model_and_clears_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("chat.sqlite");
+        let contract = model_selectable_contract();
+        let explicit = WorkflowArguments(BTreeMap::from([
+            (
+                "params.base_url".into(),
+                ValueRef::from("http://127.0.0.1:8080/v1"),
+            ),
+            ("params.model".into(), ValueRef::from("initial-model")),
+        ]));
+        let mut selection =
+            ModelSelection::prepare(&db_path, "default", &contract, &explicit).unwrap();
+        selection.commit_startup_preferences().unwrap();
+        assert_eq!(selection.display_model().as_deref(), Some("initial-model"));
+
+        selection.select_model("chosen-model").unwrap();
+        selection.context_windows().record(
+            "http://127.0.0.1:8080/v1",
+            "chosen-model",
+            Some(65_536),
+        );
+        assert_eq!(
+            selection.cached_context_window("chosen-model"),
+            Some(Some(65_536))
+        );
+
+        // Reloading with the same startup explicit arguments keeps the user's selected model B
+        // instead of reverting to startup model A, clears cached context windows, and shares
+        // the cancellation handle.
+        let mut reloaded = selection.reload(&contract, &explicit).unwrap();
+        reloaded.commit_startup_preferences().unwrap();
+        assert_eq!(reloaded.display_model().as_deref(), Some("chosen-model"));
+        assert_eq!(reloaded.cached_context_window("chosen-model"), None);
+
+        // Reloading without explicit base_url resolves base_url from saved preferences and
+        // preserves the session-selected model.
+        let reloaded_saved = reloaded
+            .reload(&contract, &WorkflowArguments::default())
+            .unwrap();
+        assert_eq!(
+            reloaded_saved.display_model().as_deref(),
+            Some("chosen-model")
+        );
+
+        // Reloading when neither explicit nor saved preferences provide base_url falls back to
+        // the schema/environment default base_url.
+        let mut default_base_contract = contract.clone();
+        default_base_contract
+            .parameters
+            .inputs
+            .get_mut("params")
+            .unwrap()
+            .get_mut("base_url")
+            .unwrap()
+            .binding
+            .default = Some(json!("http://127.0.0.1:8080/v1"));
+        std::fs::remove_file(preferences_path(&db_path)).unwrap();
+        let reloaded_default = reloaded
+            .reload(&default_base_contract, &WorkflowArguments::default())
+            .unwrap();
+        assert_eq!(
+            reloaded_default.display_model().as_deref(),
+            Some("chosen-model")
+        );
+
+        // Invalid explicit arguments fail reload validation without mutating the current state.
+        let invalid_explicit = WorkflowArguments(BTreeMap::from([(
+            "params.model".into(),
+            ValueRef::from(123_i64),
+        )]));
+        assert!(reloaded.reload(&contract, &invalid_explicit).is_err());
+
+        // Switching base_url without an explicit model drops the old endpoint's model selection.
+        let switched_base = WorkflowArguments(BTreeMap::from([(
+            "params.base_url".into(),
+            ValueRef::from("http://127.0.0.1:9090/v1"),
+        )]));
+        let switched = reloaded.reload(&contract, &switched_base).unwrap();
+        assert!(switched.needs_default_model());
+
+        // Reloading into a workflow without provider ports disables model selection cleanly.
+        let mut plain_contract = contract.clone();
+        plain_contract.parameters = WorkflowInputSchema::default();
+        let plain = reloaded
+            .reload(&plain_contract, &WorkflowArguments::default())
+            .unwrap();
+        assert!(!plain.supports_model_selection());
+        assert_eq!(plain.display_model(), None);
+
+        // Cancellation handle remains shared across reloads.
+        let cancel = selection.cancellation();
+        cancel.cancel();
+        assert!(reloaded.cancellation().is_cancelled());
+        assert!(plain.cancellation().is_cancelled());
     }
 }

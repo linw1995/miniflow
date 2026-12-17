@@ -856,6 +856,7 @@ resources on session change, eviction, or exit.
 | Jump to the latest messages | End while browsing, or Ctrl+P **Jump to the latest messages** |
 | Open commands | Ctrl+P |
 | Select model (when exposed by chatflow) | Ctrl+L |
+| Reload workflow (now if idle, otherwise queued in FIFO order) | `/reload` (Alt+Enter / Esc then Enter), or Ctrl+P **Reload workflow (/reload)** |
 | Toggle execution panel | Ctrl+E |
 | Select next / previous tool group while browsing | j / k, or Tab / Shift+Tab |
 | Select previous / next message while browsing | `[` / `]` |
@@ -895,6 +896,14 @@ including failed results with tool records or no assistant answer. Saving a fail
 not publish its snapshot. A retry action starts a fresh execution and may repeat tool effects.
 
 Session switching waits for active or retained work to be resolved. Pending input never owns a turn slot.
+`/reload` (or Ctrl+P **Reload workflow (/reload)**) reloads the executable manifest, Flow graph inspector,
+chat contract, and `--inputs-file` parameters without releasing database ownership or leaving the active session.
+If the user selected a model during the session with `Ctrl+L`, `/reload` keeps that model instead of reverting
+to startup CLI arguments as long as the reloaded schema stays compatible and `base_url` is unchanged.
+While a turn is running, `/reload` queues in FIFO order alongside follow-up prompts (and can be withdrawn with `Alt+Up`);
+if a queued reload fails, subsequent queued prompts are returned to the editor instead of running against the previous executable,
+and failed reloads always leave the last valid runner intact. Programmatic `ChatHost` callers can hot-reload profiles and host policy
+between turns (including queued turns) via `ChatHost::replace_profile` and `ChatHost::reload_config`.
 The controller reports `NextTurnClaimed` with the entry ID and new invocation when the predecessor
 commits; `Submitted` follows only if durable admission succeeds.
 Drafts survive idle switches. History opens at the latest stored records, and scrolling up loads

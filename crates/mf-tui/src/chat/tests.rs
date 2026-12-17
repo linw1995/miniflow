@@ -56,6 +56,7 @@ fn launch_runner(
     let executable = directory.join("worker");
     crate::test_support::write_runner(&executable, manifest, script);
     ChatLaunch {
+        executable: executable.clone(),
         runner: PreparedRunner::load(&executable, mf_chat::contract::MAX_RECOVERY_BYTES as u64)
             .unwrap(),
         contract,
@@ -1410,4 +1411,447 @@ fn controller_model_selection_handles_missing_ports_missing_base_url_and_provide
     err_controller.send(ChatCommand::ListModels).unwrap();
     assert!(matches!(next(&err_controller), ChatEvent::Models(Err(_))));
     err_controller.close().unwrap();
+}
+
+#[test]
+fn controller_reloads_replaced_executable_symlink_inputs_file_and_rolls_back_on_error() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let v1_path = root.path().join("worker-v1");
+    let v2_path = root.path().join("worker-v2");
+    let link_path = root.path().join("current-worker");
+    let inputs_path = root.path().join("inputs.json");
+
+    let manifest_v1 = model_selectable_manifest();
+    let v1_id = manifest_v1.descriptor.description.workflow_id.clone();
+
+    let mut manifest_v2 = model_selectable_manifest();
+    manifest_v2.definition = serde_json::from_value(json!({
+        "version":"2026-10-03", "dependencies":{},
+        "nodes":[
+            {"id":"params","kind":"builtin.identity","config":{}},
+            {"id":"check","kind":"builtin.identity","config":{}},
+            {"id":"start","kind":"builtin.llm","config":{"model":"fixture-model"}}
+        ],
+        "edges":[{"from_node":"params","from_output":"value","to_node":"check"}],
+        "outputs":[
+            {"name":"append","node":"start","port":"append"}
+        ]
+    }))
+    .unwrap();
+    manifest_v2.descriptor.description = mf_runtime::describe_graph(&mf_runtime::CompiledGraph {
+        definition: manifest_v2.definition.clone(),
+        execution_order: vec!["params".into(), "check".into(), "start".into()],
+        relations: Default::default(),
+        children: Default::default(),
+    })
+    .unwrap();
+    let v2_id = manifest_v2.descriptor.description.workflow_id.clone();
+    assert_ne!(v1_id, v2_id);
+
+    let script_for = |tag: &str| {
+        format!(
+            "#!/usr/bin/env python3\n\
+import json, os, socket\n\
+grant = json.loads(os.environ['MF_RUNNER_RPC_V1'])\n\
+sock = socket.socket(socket.AF_UNIX)\n\
+sock.connect(grant['socket'])\n\
+wire = sock.makefile('rb')\n\
+def send(frame): sock.sendall(json.dumps(frame).encode() + b'\\n')\n\
+send({{'get_inputs': {{}}}})\n\
+values = json.loads(wire.readline())['inputs']['values']\n\
+model = values.get('params.model', '')\n\
+send({{'output': {{'append': {{'status': 'succeeded', 'messages': [{{'role': 'assistant', 'content': f'{tag}:{{model}}'}}], 'usages': []}}}}}})\n\
+send({{'flush': {{}}}})\n\
+assert json.loads(wire.readline()) == {{'flushed': True}}\n"
+        )
+    };
+
+    crate::test_support::write_runner(&v1_path, &manifest_v1, &script_for("v1"));
+    crate::test_support::write_runner(&v2_path, &manifest_v2, &script_for("v2"));
+    symlink(&v1_path, &link_path).unwrap();
+
+    let model_reply = json!({
+        "data": [
+            {"id": "initial-model", "context_window": 32_768},
+            {"id": "chosen-model", "context_window": 131_072}
+        ]
+    })
+    .to_string();
+    let server = MockModelsServer::start(vec![
+        (200, model_reply.clone()),
+        (200, model_reply.clone()),
+        (200, model_reply.clone()),
+        (200, model_reply.clone()),
+        (200, model_reply.clone()),
+        (200, model_reply),
+    ]);
+    let discovered_server = MockModelsServer::start(vec![
+        (
+            200,
+            json!({"data": [{"id": "discovered-after-reload", "context_window": 65_536}]})
+                .to_string(),
+        ),
+        (
+            200,
+            json!({"data": [{"id": "discovered-after-reload", "context_window": 65_536}]})
+                .to_string(),
+        ),
+    ]);
+
+    fs::write(
+        &inputs_path,
+        json!({
+            "params.base_url": server.base_url,
+            "params.model": "initial-model"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut options = chat_options(root.path());
+    options.run = RunOptions {
+        inputs_file: Some(inputs_path.clone()),
+        ..Default::default()
+    };
+    let prepared = ChatLaunch::prepare(&link_path, options).unwrap();
+    let controller = ChatController::open(prepared).unwrap();
+    assert!(!controller.supports_steering());
+    assert!(controller.supports_model_selection());
+    assert_eq!(controller.initial_model(), Some("initial-model"));
+    assert!(matches!(
+        next(&controller),
+        ChatEvent::ContextWindow {
+            ref model,
+            context_window: Some(32_768),
+        } if model == "initial-model"
+    ));
+
+    // Select model B during the session.
+    controller
+        .send(ChatCommand::SelectModel {
+            model: "chosen-model".into(),
+        })
+        .unwrap();
+    assert!(matches!(
+        next(&controller),
+        ChatEvent::ModelSelected {
+            model: Some(ref m),
+            ..
+        } if m == "chosen-model"
+    ));
+    assert!(matches!(
+        next(&controller),
+        ChatEvent::ContextWindow {
+            ref model,
+            context_window: Some(131_072),
+        } if model == "chosen-model"
+    ));
+
+    // Turn 1 runs v1 with chosen-model.
+    controller
+        .send(ChatCommand::Submit {
+            session_id: None,
+            prompt: "hello v1".into(),
+        })
+        .unwrap();
+    let session_id = loop {
+        if let ChatEvent::Submitted { session, .. } = next(&controller) {
+            break session.id;
+        }
+    };
+    let reply1 = loop {
+        if let ChatEvent::Finished {
+            resolution:
+                Ok(ReconciledCompletion {
+                    state: CompletionState::Committed(saved),
+                    ..
+                }),
+            ..
+        } = next(&controller)
+        {
+            break saved.result.final_text().unwrap().to_owned();
+        }
+    };
+    assert_eq!(reply1, "v1:chosen-model");
+
+    // Repoint symlink to v2 while inputs_file still specifies initial-model.
+    fs::remove_file(&link_path).unwrap();
+    symlink(&v2_path, &link_path).unwrap();
+    assert_eq!(controller.reload().unwrap(), ReloadDisposition::Started);
+    match next(&controller) {
+        ChatEvent::Reloaded {
+            description,
+            supports_steering,
+            supports_model_selection,
+            model,
+            workflow_name,
+            ..
+        } => {
+            assert_eq!(description.workflow_id, v2_id);
+            assert!(!supports_steering);
+            assert!(supports_model_selection);
+            assert_eq!(model.as_deref(), Some("chosen-model"));
+            assert_eq!(workflow_name, "current-worker");
+        }
+        other => panic!(
+            "expected Reloaded, got {}",
+            std::any::type_name_of_val(&other)
+        ),
+    }
+    assert!(controller.supports_model_selection());
+    // Reload clears cached context windows and re-probes the active model.
+    assert!(matches!(
+        next(&controller),
+        ChatEvent::ContextWindow {
+            ref model,
+            context_window: Some(131_072),
+        } if model == "chosen-model"
+    ));
+
+    // Turn 2 runs v2 in the same session and preserves chosen-model (B).
+    controller
+        .send(ChatCommand::Submit {
+            session_id: Some(session_id.clone()),
+            prompt: "hello v2".into(),
+        })
+        .unwrap();
+    let reply2 = loop {
+        if let ChatEvent::Finished {
+            resolution:
+                Ok(ReconciledCompletion {
+                    state: CompletionState::Committed(saved),
+                    ..
+                }),
+            ..
+        } = next(&controller)
+        {
+            break saved.result.final_text().unwrap().to_owned();
+        }
+    };
+    assert_eq!(reply2, "v2:chosen-model");
+
+    // Corrupting the inputs_file fails reload without breaking the active v2 runner.
+    fs::write(&inputs_path, "{broken-json").unwrap();
+    assert_eq!(controller.reload().unwrap(), ReloadDisposition::Started);
+    assert!(matches!(
+        next(&controller),
+        ChatEvent::Error {
+            admission: false,
+            ..
+        }
+    ));
+    assert!(controller.supports_model_selection());
+
+    controller
+        .send(ChatCommand::Submit {
+            session_id: Some(session_id.clone()),
+            prompt: "still works".into(),
+        })
+        .unwrap();
+    let reply3 = loop {
+        if let ChatEvent::Finished {
+            resolution:
+                Ok(ReconciledCompletion {
+                    state: CompletionState::Committed(saved),
+                    ..
+                }),
+            ..
+        } = next(&controller)
+        {
+            break saved.result.final_text().unwrap().to_owned();
+        }
+    };
+    assert_eq!(reply3, "v2:chosen-model");
+
+    // Switching base_url in inputs_file without a model triggers default model discovery on reload.
+    fs::write(
+        &inputs_path,
+        json!({
+            "params.base_url": discovered_server.base_url
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(controller.reload().unwrap(), ReloadDisposition::Started);
+    assert!(matches!(
+        next(&controller),
+        ChatEvent::Reloaded {
+            model: None,
+            loading_default_model: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        next(&controller),
+        ChatEvent::ModelSelected {
+            model: Some(ref discovered),
+            context_window: Some(65_536),
+            automatic: true,
+            ..
+        } if discovered == "discovered-after-reload"
+    ));
+
+    // Reloading into a plain workflow without provider ports disables model selection cleanly.
+    let v3_path = root.path().join("worker-v3");
+    let manifest_v3 = chat_manifest();
+    crate::test_support::write_runner(&v3_path, &manifest_v3, &script_for("v3"));
+    fs::write(&inputs_path, "{}").unwrap();
+    fs::remove_file(&link_path).unwrap();
+    symlink(&v3_path, &link_path).unwrap();
+    assert_eq!(controller.reload().unwrap(), ReloadDisposition::Started);
+    match next(&controller) {
+        ChatEvent::Reloaded {
+            supports_model_selection,
+            model,
+            ..
+        } => {
+            assert!(!supports_model_selection);
+            assert_eq!(model, None);
+        }
+        other => panic!(
+            "expected Reloaded, got {}",
+            std::any::type_name_of_val(&other)
+        ),
+    }
+    assert!(!controller.supports_model_selection());
+    controller.close().unwrap();
+}
+
+#[test]
+fn controller_queues_reload_in_fifo_order_and_stops_following_prompts_on_reload_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let worker_path = root.path().join("worker");
+    let v2_staged_path = root.path().join("worker-v2");
+    let gate1 = root.path().join("gate1");
+    let gate2 = root.path().join("gate2");
+
+    let mut manifest_v1 = chat_manifest();
+    manifest_v1.descriptor.description.workflow_id =
+        mf_telemetry::identity::WorkflowId::from_definition(&"queued-v1", &[]).unwrap();
+    let mut manifest_v2 = chat_manifest();
+    let queued_v2_id =
+        mf_telemetry::identity::WorkflowId::from_definition(&"queued-v2", &[]).unwrap();
+    manifest_v2.descriptor.description.workflow_id = queued_v2_id.clone();
+
+    let v1_script = format!(
+        "{HOSTED_RUNNER}\nwhile not Path({gate1:?}).exists(): time.sleep(0.02)\nemit({{'append':{{'status':'succeeded','messages':[{{'role':'assistant','content':'reply-v1'}}],'usages':[]}}}})\nfinish()"
+    );
+    let v2_script = format!(
+        "{HOSTED_RUNNER}\nif len(messages) >= 5:\n    while not Path({gate2:?}).exists(): time.sleep(0.02)\nemit({{'append':{{'status':'succeeded','messages':[{{'role':'assistant','content':'reply-v2'}}],'usages':[]}}}})\nfinish()"
+    );
+
+    // Stage v2 at a separate path so replacing worker is an atomic rename (preserving v1's script).
+    crate::test_support::write_runner(&v2_staged_path, &manifest_v2, &v2_script);
+
+    let controller =
+        ChatController::open(launch_runner(root.path(), &manifest_v1, &v1_script)).unwrap();
+    controller
+        .send(ChatCommand::Submit {
+            session_id: None,
+            prompt: "turn 1".into(),
+        })
+        .unwrap();
+    let session_id = loop {
+        if let ChatEvent::Submitted { session, .. } = next(&controller) {
+            break session.id;
+        }
+    };
+    assert!(matches!(next(&controller), ChatEvent::Observing(_)));
+
+    // Atomically replace binary on disk, queue /reload, then queue a follow-up prompt behind it.
+    fs::rename(&v2_staged_path, &worker_path).unwrap();
+    assert!(matches!(
+        controller.reload().unwrap(),
+        ReloadDisposition::Queued(Some(_))
+    ));
+    controller
+        .queue_next(&session_id, "turn 2 after reload".into())
+        .unwrap();
+    let pending: Vec<_> = controller
+        .pending_next(&session_id)
+        .into_iter()
+        .map(|(_, text)| text.to_string())
+        .collect();
+    assert_eq!(pending, vec!["/reload", "turn 2 after reload"]);
+
+    fs::write(&gate1, "").unwrap();
+    let mut saw_reloaded = false;
+    let mut replies = Vec::new();
+    while replies.len() < 2 {
+        match next(&controller) {
+            ChatEvent::Reloaded { description, .. } => {
+                assert_eq!(description.workflow_id, queued_v2_id);
+                assert_eq!(replies, vec!["reply-v1"]);
+                saw_reloaded = true;
+            }
+            ChatEvent::Finished {
+                resolution:
+                    Ok(ReconciledCompletion {
+                        state: CompletionState::Committed(saved),
+                        ..
+                    }),
+                ..
+            } => {
+                replies.push(saved.result.final_text().unwrap().to_owned());
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_reloaded);
+    assert_eq!(replies, vec!["reply-v1", "reply-v2"]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while controller.busy() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // Start turn 3, replace worker with invalid file, queue /reload + prompt -> reload fails
+    // and following prompt is returned via UnsentNextTurns instead of running on stale v2.
+    controller
+        .send(ChatCommand::Submit {
+            session_id: Some(session_id.clone()),
+            prompt: "turn 3".into(),
+        })
+        .unwrap();
+    loop {
+        if matches!(next(&controller), ChatEvent::Submitted { .. }) {
+            break;
+        }
+    }
+    assert!(matches!(next(&controller), ChatEvent::Observing(_)));
+    fs::write(&worker_path, b"not an executable").unwrap();
+    assert!(matches!(
+        controller.reload().unwrap(),
+        ReloadDisposition::Queued(Some(_))
+    ));
+    controller
+        .queue_next(&session_id, "must not run on stale".into())
+        .unwrap();
+    assert!(matches!(
+        controller.reload().unwrap(),
+        ReloadDisposition::Queued(Some(_))
+    ));
+    fs::write(&gate2, "").unwrap();
+
+    let mut saw_error = false;
+    let mut unsent_prompts = Vec::new();
+    while !saw_error || unsent_prompts.is_empty() {
+        match next(&controller) {
+            ChatEvent::Error {
+                admission: false, ..
+            } => saw_error = true,
+            ChatEvent::UnsentNextTurns {
+                session_id: sid,
+                prompts,
+            } => {
+                assert_eq!(sid, session_id);
+                unsent_prompts = prompts;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(unsent_prompts, vec!["must not run on stale"]);
+    controller.close().unwrap();
 }
