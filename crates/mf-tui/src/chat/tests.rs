@@ -1821,7 +1821,9 @@ fn controller_queues_reload_in_fifo_order_and_stops_following_prompts_on_reload_
         }
     }
     assert!(matches!(next(&controller), ChatEvent::Observing(_)));
-    fs::write(&worker_path, b"not an executable").unwrap();
+    let corrupt_path = root.path().join("worker-corrupt");
+    fs::write(&corrupt_path, b"not an executable").unwrap();
+    fs::rename(&corrupt_path, &worker_path).unwrap();
     assert!(matches!(
         controller.reload().unwrap(),
         ReloadDisposition::Queued(Some(_))
