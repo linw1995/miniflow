@@ -13,18 +13,76 @@ pub fn list_extension() -> Vec<FunctionDecl> {
     ]
 }
 
+fn cel_arg_to_serde_json(arg: &Value) -> Result<serde_json::Value, EvalError> {
+    let value = cel_to_json(arg, &ValueType::Any, "", 1)
+        .map_err(|error| EvalError::invalid_argument(error.to_string()))?;
+    serde_json::to_value(&value).map_err(|error| EvalError::invalid_argument(error.to_string()))
+}
+
+fn eval_json_validate_schema(args: &[Value]) -> Result<Value, EvalError> {
+    let schema = cel_arg_to_serde_json(&args[0])?;
+    Ok(match mf_runtime::json_schema::validate_schema(&schema) {
+        Ok(()) => Value::String(Arc::from("")),
+        Err(error) => Value::String(Arc::from(error.to_string())),
+    })
+}
+
+fn eval_json_validate(args: &[Value]) -> Result<Value, EvalError> {
+    let value = cel_arg_to_serde_json(&args[0])?;
+    let schema = cel_arg_to_serde_json(&args[1])?;
+    let errors = mf_runtime::json_schema::validate_instance(&schema, &value)
+        .map_err(|error| EvalError::invalid_argument(error.to_string()))?;
+    Ok(Value::String(Arc::from(
+        mf_runtime::json_schema::format_errors(&errors),
+    )))
+}
+
+fn eval_json_schema_errors(args: &[Value]) -> Result<Value, EvalError> {
+    let value = cel_arg_to_serde_json(&args[0])?;
+    let schema = cel_arg_to_serde_json(&args[1])?;
+    let errors = mf_runtime::json_schema::validate_instance(&schema, &value)
+        .map_err(|error| EvalError::invalid_argument(error.to_string()))?;
+    Ok(Value::list(
+        errors
+            .into_iter()
+            .map(|error| Value::String(Arc::from(error))),
+    ))
+}
+
 pub fn json_extension() -> Vec<FunctionDecl> {
-    vec![FunctionDecl::new("json.encode").with_overload(
-        OverloadDecl::function("json_encode", vec![CelType::Dyn], CelType::String).with_impl(
-            |args| match cel_to_json(&args[0], &ValueType::Any, "", 1) {
-                Ok(value) => match serde_json::to_string(&value) {
-                    Ok(encoded) => Value::String(Arc::from(encoded)),
+    vec![
+        FunctionDecl::new("json.encode").with_overload(
+            OverloadDecl::function("json_encode", vec![CelType::Dyn], CelType::String).with_impl(
+                |args| match cel_to_json(&args[0], &ValueType::Any, "", 1) {
+                    Ok(value) => match serde_json::to_string(&value) {
+                        Ok(encoded) => Value::String(Arc::from(encoded)),
+                        Err(error) => Value::error(EvalError::invalid_argument(error.to_string())),
+                    },
                     Err(error) => Value::error(EvalError::invalid_argument(error.to_string())),
                 },
-                Err(error) => Value::error(EvalError::invalid_argument(error.to_string())),
-            },
+            ),
         ),
-    )]
+        FunctionDecl::new("json.validate_schema").with_overload(
+            OverloadDecl::function("json_validate_schema", vec![CelType::Dyn], CelType::String)
+                .with_impl(|args| eval_json_validate_schema(args).unwrap_or_else(Value::error)),
+        ),
+        FunctionDecl::new("json.validate").with_overload(
+            OverloadDecl::function(
+                "json_validate",
+                vec![CelType::Dyn, CelType::Dyn],
+                CelType::String,
+            )
+            .with_impl(|args| eval_json_validate(args).unwrap_or_else(Value::error)),
+        ),
+        FunctionDecl::new("json.schema_errors").with_overload(
+            OverloadDecl::function(
+                "json_schema_errors",
+                vec![CelType::Dyn, CelType::Dyn],
+                CelType::list(CelType::String),
+            )
+            .with_impl(|args| eval_json_schema_errors(args).unwrap_or_else(Value::error)),
+        ),
+    ]
 }
 
 fn slice_decl() -> FunctionDecl {
@@ -288,4 +346,53 @@ fn sum_decl() -> FunctionDecl {
             Value::Int(total)
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cel_core::{Env, MapActivation};
+
+    fn eval(expr: &str) -> Value {
+        let mut env = Env::with_standard_library();
+        for decl in json_extension() {
+            env.add_function(decl);
+        }
+        let ast = env.compile(expr).unwrap();
+        let program = env.program(&ast).unwrap();
+        program.eval(&MapActivation::new())
+    }
+
+    #[test]
+    fn json_schema_cel_helpers_validate_schemas_and_values() {
+        assert_eq!(
+            eval(
+                "json.validate_schema({'type': 'object', 'properties': {'a': {'type': 'integer'}}})"
+            ),
+            Value::String(Arc::from(""))
+        );
+        let bad_schema = eval("json.validate_schema({'type': 'bogus'})");
+        assert!(matches!(&bad_schema, Value::String(msg) if !msg.is_empty()));
+
+        assert_eq!(
+            eval(
+                "json.validate({'a': 1}, {'type': 'object', 'properties': {'a': {'type': 'integer'}}, 'required': ['a']})"
+            ),
+            Value::String(Arc::from(""))
+        );
+        let err = eval(
+            "json.validate({'a': 'nope'}, {'type': 'object', 'properties': {'a': {'type': 'integer'}}})",
+        );
+        assert!(matches!(&err, Value::String(msg) if msg.contains("/a")));
+
+        let errors = eval(
+            "json.schema_errors({'a': 'nope'}, {'type': 'object', 'properties': {'a': {'type': 'integer'}}})",
+        );
+        assert!(matches!(&errors, Value::List(items) if items.len() == 1));
+
+        let eval_err = eval("json.validate({}, {'type': 'bogus'})");
+        assert!(matches!(eval_err, Value::Error(_)));
+        let eval_err2 = eval("json.schema_errors({}, {'type': 'bogus'})");
+        assert!(matches!(eval_err2, Value::Error(_)));
+    }
 }

@@ -102,10 +102,11 @@ pub fn interface_properties(
         for (name, input) in &inputs.inputs[startup] {
             let has_env = input.binding.env.is_some();
             let has_default = input.binding.default.is_some();
+            let schema = input.binding.parameter_schema(&input.value_type);
             parameters.push(json!({
                 "name": name,
                 "type": declared_type(&input.value_type),
-                "schema": value_schema(&input.value_type),
+                "schema": schema,
                 "required": input.required,
                 "secret": input.binding.secret,
                 "has_env": has_env,
@@ -118,7 +119,7 @@ pub fn interface_properties(
             if input.binding.secret {
                 continue;
             }
-            allowed.insert(name.clone(), value_schema(&input.value_type));
+            allowed.insert(name.clone(), schema);
             if input.required && !has_env && !has_default {
                 required.push(Value::String(name.clone()));
             }
@@ -126,12 +127,19 @@ pub fn interface_properties(
     }
     let plain = callable
         && matches!(outputs, [output] if output.required && output.value_type == ValueType::String && output.name == "content");
+    let input_schema = json!({
+        "type": "object",
+        "properties": Value::Object(allowed.clone()),
+        "required": required,
+        "additionalProperties": false,
+    });
     json!({
         "callable": callable,
         "startup": callable.then(|| startups[0].to_string()),
         "parameters": parameters,
         "allowed": Value::Object(allowed),
         "required": required,
+        "input_schema": input_schema,
         "plain": plain,
         "outputs": ports(outputs),
         "streams": ports(streams),
@@ -384,5 +392,97 @@ mod tests {
         ] {
             assert_eq!(value_schema(&value_type), expected, "{value_type:?}");
         }
+    }
+
+    #[test]
+    fn parameter_description_and_schema_project_into_input_schema_and_validate_values() {
+        let schema = WorkflowInputSchema {
+            inputs: BTreeMap::from([(
+                "params".into(),
+                BTreeMap::from([(
+                    "code".into(),
+                    WorkflowInput {
+                        value_type: ValueType::String,
+                        required: true,
+                        binding: InputBinding {
+                            description: Some("Ticket ID".into()),
+                            schema: Some(json!({"pattern": "^INC-[0-9]+$"})),
+                            ..InputBinding::default()
+                        },
+                    },
+                )]),
+            )]),
+            stdin: BTreeMap::new(),
+        };
+        let properties = interface_properties(
+            &schema,
+            &[PortSpec::new("code", ValueType::String, true)],
+            &[],
+        );
+        assert_eq!(
+            properties["input_schema"],
+            json!({
+                "type": "object",
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "description": "Ticket ID",
+                        "pattern": "^INC-[0-9]+$"
+                    }
+                },
+                "required": ["code"],
+                "additionalProperties": false
+            })
+        );
+        assert!(
+            schema
+                .validate(
+                    &crate::WorkflowArguments::try_from(json!({"params.code": "INC-42"})).unwrap()
+                )
+                .is_ok()
+        );
+        assert!(
+            schema
+                .validate(
+                    &crate::WorkflowArguments::try_from(json!({"params.code": "BAD"})).unwrap()
+                )
+                .is_err()
+        );
+
+        // Runtime-only inputs reject `schema`, and defaults must satisfy `schema`.
+        assert!(
+            InputBinding {
+                schema: Some(json!({"type": "object"})),
+                ..InputBinding::default()
+            }
+            .validate("params.flow", &ValueType::Flow)
+            .is_err()
+        );
+        assert!(
+            InputBinding {
+                schema: Some(json!("not-an-object")),
+                ..InputBinding::default()
+            }
+            .validate("params.x", &ValueType::String)
+            .is_err()
+        );
+        assert!(
+            InputBinding {
+                default: Some(json!("BAD")),
+                schema: Some(json!({"pattern": "^INC-[0-9]+$"})),
+                ..InputBinding::default()
+            }
+            .validate("params.code", &ValueType::String)
+            .is_err()
+        );
+        assert!(
+            InputBinding {
+                default: Some(json!("INC-1")),
+                schema: Some(json!({"pattern": "^INC-[0-9]+$"})),
+                ..InputBinding::default()
+            }
+            .validate("params.code", &ValueType::String)
+            .is_ok()
+        );
     }
 }

@@ -3916,7 +3916,7 @@ fn mf_chat_builtin_flows_lay_out_compactly_with_default_clusters() {
         .iter()
         .filter(|(name, _)| name.starts_with("mf-chat."))
         .collect();
-    assert_eq!(flows.len(), 12);
+    assert_eq!(flows.len(), 15);
     for (name, registration) in flows {
         let definition = (registration.definition)().unwrap();
         let resolved = mf_compiler::resolve_flows(&definition, None).unwrap();

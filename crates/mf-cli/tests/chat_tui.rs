@@ -1577,3 +1577,116 @@ fn model_selection_defaults_to_first_model_persists_preferences_and_reuses_on_re
     controller3.close().unwrap();
     assert!(placeholder_server.requests().is_empty());
 }
+
+#[test]
+fn terminal_agent_structured_example_runs_in_chat_tui_across_turns() {
+    use mf_chat::contract::CompletionState;
+    use mf_tui::{
+        chat::{ChatCommand, ChatController, ChatEvent, ChatLaunch, ChatOptions},
+        run::RunOptions,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start(vec![
+        // Turn 1: ordinary calculator call -> schema-invalid terminal call -> valid terminal call.
+        calculator_call("call_calc", "multiply", 6.0, 7.0),
+        tool_call(
+            "call_submit_bad",
+            "submit_answer",
+            serde_json::json!({"result": "forty-two"}),
+        ),
+        tool_call(
+            "call_submit_ok",
+            "submit_answer",
+            serde_json::json!({"result": 42, "explanation": "6 * 7 = 42"}),
+        ),
+        // Automatic title generation after Turn 1.
+        Reply::text("Structured calculation"),
+        // Turn 2: plain-text reply triggers internal reminder without forging a display user
+        // message, then the model terminates via the alternate terminal tool.
+        Reply::stream_text("I cannot divide by zero."),
+        tool_call(
+            "call_cannot",
+            "cannot_solve",
+            serde_json::json!({"reason": "Division by zero is undefined"}),
+        ),
+    ]);
+    let binary = compiled(root.path(), &server, "terminal-agent-structured.json");
+    let launch = ChatLaunch::prepare(
+        &binary,
+        ChatOptions {
+            database_path: root.path().join("chat.sqlite"),
+            profile: "terminal-structured".into(),
+            run: RunOptions {
+                arguments: vec![
+                    "--params.model=fixture-model".into(),
+                    "--params.api_key=synthetic-key".into(),
+                ],
+                ..Default::default()
+            },
+        },
+    )
+    .unwrap();
+    assert!(launch.contract.supports_steering);
+    assert!(launch.contract.tool_call_delta_stream);
+    assert!(launch.contract.answer_stream);
+    let controller = ChatController::open(launch).unwrap();
+    let mut session_id = None;
+
+    for (prompt, expected_text, expected_tool, expected_calls) in [
+        (
+            "Multiply 6 by 7",
+            "{\"explanation\":\"6 * 7 = 42\",\"result\":42}",
+            "submit_answer",
+            4,
+        ),
+        (
+            "Divide 1 by 0",
+            "{\"reason\":\"Division by zero is undefined\"}",
+            "cannot_solve",
+            2,
+        ),
+    ] {
+        controller
+            .send(ChatCommand::Submit {
+                session_id: session_id.clone(),
+                prompt: prompt.into(),
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut saw_preview = false;
+        loop {
+            assert!(Instant::now() < deadline, "conversation did not finish");
+            match controller.try_event() {
+                Some(ChatEvent::Submitted { session, .. }) => session_id = Some(session.id),
+                Some(ChatEvent::Preview { .. }) => saw_preview = true,
+                Some(ChatEvent::Observing(_)) | None => thread::sleep(Duration::from_millis(10)),
+                Some(ChatEvent::Finished { resolution, .. }) => {
+                    assert!(saw_preview, "expected streamed tool-call preview");
+                    let resolution = resolution.unwrap();
+                    assert!(
+                        resolution.diagnostics.is_empty(),
+                        "{:?}",
+                        resolution.diagnostics
+                    );
+                    let CompletionState::Committed(completion) = resolution.state else {
+                        panic!("expected committed conversation");
+                    };
+                    assert_eq!(completion.result.final_text(), Some(expected_text));
+                    assert_eq!(completion.result.usages.len(), expected_calls);
+                    let Some(mfn_llm::ChatMessage::Assistant { metadata, .. }) =
+                        completion.result.display_messages().last()
+                    else {
+                        panic!("expected closing assistant message");
+                    };
+                    let metadata = metadata.as_ref().expect("expected terminal tool metadata");
+                    assert_eq!(metadata["terminal_tool"].as_str(), Some(expected_tool));
+                    break;
+                }
+                Some(ChatEvent::Error { source, .. }) => panic!("conversation failed: {source}"),
+                _ => panic!("unexpected controller event"),
+            }
+        }
+    }
+    controller.close().unwrap();
+}

@@ -70,12 +70,7 @@ impl ToolCall {
             None => serde_json::Value::Object(call.function.arguments),
             Some(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
                 Ok(value) => value,
-                Err(_) => {
-                    return crate::InvalidResponseSnafu {
-                        requirement: "valid JSON tool call arguments",
-                    }
-                    .fail();
-                }
+                Err(_) => serde_json::Value::String(raw),
             },
         };
         Ok(Self {

@@ -346,6 +346,20 @@ impl FlowValue {
                 .as_array_mut()
                 .unwrap()
                 .retain(|name| !hidden.contains(name.as_str().unwrap()));
+            if let Some(input_schema) = properties["input_schema"].as_object_mut() {
+                if let Some(props) = input_schema
+                    .get_mut("properties")
+                    .and_then(Value::as_object_mut)
+                {
+                    props.retain(|name, _| !hidden.contains(name));
+                }
+                if let Some(req) = input_schema
+                    .get_mut("required")
+                    .and_then(Value::as_array_mut)
+                {
+                    req.retain(|name| !hidden.contains(name.as_str().unwrap()));
+                }
+            }
         }
         properties
     }

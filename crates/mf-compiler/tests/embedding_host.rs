@@ -184,6 +184,31 @@ fn coverage_command_failures_report_captured_stdout_and_stderr() {
 }
 
 #[test]
+fn build_script_coverage_source_ignores_dependency_modules_named_build_rs() {
+    use common::embedding_coverage::select_build_script_source;
+
+    let dep_module = "/home/runner/.cargo/registry/src/index.crates.io-1/referencing-0.66.1/src/registry/build.rs";
+    let fresh = Path::new("/tmp/src-root/.tmpFresh/build.rs");
+    assert_eq!(
+        select_build_script_source([dep_module, fresh.to_str().unwrap()], fresh),
+        fresh.to_str().unwrap()
+    );
+
+    let cached = "/tmp/src-root/.tmpCached/build.rs";
+    assert_eq!(
+        select_build_script_source([dep_module, cached, "/tmp/src-root/main.rs"], fresh),
+        cached
+    );
+
+    assert!(
+        std::panic::catch_unwind(|| {
+            select_build_script_source(["/tmp/.tmpA/build.rs", "/tmp/.tmpB/build.rs"], fresh)
+        })
+        .is_err()
+    );
+}
+
+#[test]
 fn embedded_host_preserves_execution_and_build_contracts() {
     let root = tempfile::tempdir().unwrap();
     host(root.path());

@@ -581,12 +581,15 @@ only declared inputs are documented, and no public input
 is runtime-only. Dispatch consumes original calls and the same properties map. It tags each `progress`
 update with the model call ID, tool call ID, and tool name before forwarding it as `tool_output`.
 
-`mf-chat.tool-uses` is an ordinary composed Flow. Per call it classifies the request with CEL, then a
-`builtin.if_else` activates an explicitly authored `builtin.router` or a small CEL error producer.
+`mf-chat.tool-uses` is an ordinary composed Flow. Per call it classifies the request and validates
+the arguments against the tool's projected JSON Schema with CEL (`json.validate`, including any
+JSON Schema constraints declared on `builtin.parameters` or merged from `tool_properties.<name>.parameters`),
+then activates an explicitly authored `builtin.router` only when validation succeeds.
 The router owns the caller's statically bound tool branches and selects one enabled child at runtime,
 reusing Call's invocation implementation rather than generating Call nodes. An `exclusive` input joins the selected result for
-`llm.tool_result`. Unknown tools, non-object arguments, unknown or secret argument names, and missing
-required arguments become tool-result content. Argument names travel flat and are qualified to
+`llm.tool_result`. Unknown tools, non-object or syntactically invalid JSON arguments surfaced by
+`builtin.llm`, unknown or secret argument names, missing required arguments, and JSON Schema
+violations become tool-result content without invoking the tool body. Argument names travel flat and are qualified to
 `node.port` when they identify a single startup port; an ambiguous flat name is rejected. Child input
 validation failures are caller-data failures and become business results, while blank call IDs,
 cancellation and infrastructure failures still fail execution.
@@ -671,6 +674,57 @@ Cancellation still applies.
 The same Agent handles empty, single-tool, and multi-tool collections. For no tools, supply empty
 `tools` and `tool_properties` objects with `builtin.object` and `fields: {}`; there is no separate
 empty-Agent definition.
+
+### Structured Agent with Terminal Tool Calls (`mf-chat.terminal-agent`)
+
+When a workflow needs a validated JSON payload from a model—especially weaker models that struggle to
+emit clean raw JSON in plain assistant text—use the built-in `mf-chat.terminal-agent` Flow (backed by
+`mf-chat.terminal-tool-catalog` and `mf-chat.terminal-tool-dispatch`). It shares `mf-chat.agent-turn`,
+`mf-chat.tool-uses`, `%portal.user_agent`, `%portal.compaction`, and `callback:steering` with
+`mf-chat.agent`, while requiring the model to finish by calling one of the caller-declared terminal
+tools in `params.terminal_tools: Map(Object)`.
+
+Each entry in `params.terminal_tools` (one or more named tools per agent) uses either mode:
+
+- **Schema mode:** declare `description` and an object `input_schema` (`type: "object"`). The tool name
+  must not appear in `params.tool_properties`. When called alone, `json.validate` in CEL validates
+  `call.arguments` and, on success, terminates the loop with `terminal_tool = <name>` and
+  `payload = call.arguments`.
+- **Flow mode:** declare `description`, `interface` (from a `builtin.constant` Flow's `properties`, which
+  natively includes `input_schema` and any parameter `description`/`schema` declared on
+  `builtin.parameters`), and optional `parameters` documentation/constraints, and supply the matching Flow
+  value in `params.tools` (omitting it from ordinary `params.tool_properties`). When called alone,
+  arguments are validated against the projected JSON Schema first and then dispatched through
+  `builtin.router` (which also enforces `builtin.parameters` JSON Schema constraints natively). If the
+  router returns `{"error": ...}` or the Flow outputs a non-empty string `error` field, the error is fed
+  back to the model for self-correction; otherwise the loop terminates with `terminal_tool = <name>` and
+  `payload = outputs`.
+
+Ordinary tools in `params.tools` / `params.tool_properties` can coexist with terminal tools and still
+run through `mf-chat.tool-uses` with default JSON Schema validation. `builtin.llm` surfaces syntactically
+invalid JSON tool call arguments as non-object strings so the outer agent loop can feed the error back
+and remain observable in both Chat TUI and Graph TUI. `params.max_iterations` defaults to `0`
+(unlimited, matching `mf-chat.agent`), while `params.max_retries` (default `3`) bounds **consecutive**
+error/non-progress turns to prevent infinite loops—resetting to `0` whenever an ordinary-only tool turn
+produces at least one successful tool result:
+
+- Plain-text replies without a tool call append a corrective `user` reminder (customizable via
+  `params.reminder_prompt`) and increment consecutive retries.
+- Invalid terminal tool arguments, Flow rejections, or ordinary-only turns where every call errors
+  return `{"error": ...}` tool results and increment consecutive retries so the model can self-correct.
+- Mixing ordinary tools with a terminal tool, or calling multiple terminal tools in one turn, executes
+  any ordinary calls, returns explicit error tool results for the premature/duplicate terminal calls
+  so every `tool_call_id` remains balanced in the transcript, and increments consecutive retries.
+
+On success, `mf-chat.terminal-agent` publishes `status: "succeeded"` together with optional
+`terminal_tool`, `payload`, and `tool_call`, alongside the standard `text` (JSON-encoded `payload`),
+`messages` (closed with an `assistant` message carrying the JSON payload and `terminal_tool` /
+`payload` metadata so `--tui --chat` and `--web --chat` validate and render the turn natively),
+`usages`, `error`, `append`, `replace_context`, and streaming `answer` / `tool_call_delta` /
+`tool_output` ports. On failure or budget exhaustion, `terminal_tool`, `payload`, and `tool_call`
+are omitted. See [the structured terminal-agent example](../examples/terminal-agent-structured.json),
+which exposes both the structured outputs and the chat `append` / preview contract for
+`mf run --tui --chat`.
 
 In the TUI, `--tui`, chat Inspect, and the chat Flow execution panel share the same default summary
 view: bodies with statically bound Router routes start at `[~]` showing only their bound tool

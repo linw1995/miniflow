@@ -104,7 +104,9 @@ pub fn input_binding(binding: &InputBinding) -> TokenStream {
     let env = option(binding.env.as_ref(), |name| quote!(#name.into()));
     let default = option(binding.default.as_ref(), json);
     let secret = binding.secret;
-    quote!(mf_runtime::InputBinding { env: #env, default: #default, secret: #secret })
+    let description = option(binding.description.as_ref(), |text| quote!(#text.into()));
+    let schema = option(binding.schema.as_ref(), json);
+    quote!(mf_runtime::InputBinding { env: #env, default: #default, secret: #secret, description: #description, schema: #schema })
 }
 
 pub fn stdin(requirement: &StdinRequirement) -> TokenStream {
@@ -342,6 +344,8 @@ mod tests {
             env: Some("API_KEY".into()),
             default: Some(json!({"null":null, "numbers":[-1, u64::MAX, 1.25], "text":"quoted\""})),
             secret: true,
+            description: Some("API credential".into()),
+            schema: Some(json!({"minLength": 1})),
         };
         syn::parse2::<syn::Expr>(input_binding(&binding)).unwrap();
         syn::parse2::<syn::Expr>(input_schema(&WorkflowInputSchema::default())).unwrap();

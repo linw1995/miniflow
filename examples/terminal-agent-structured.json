@@ -1,0 +1,291 @@
+{
+  "version": "2026-11-28",
+  "dependencies": {
+    "core": {
+      "package": "mfn-core",
+      "path": "../crates/builtin-nodes/core"
+    },
+    "code": {
+      "package": "mfn-code",
+      "path": "../crates/builtin-nodes/code"
+    },
+    "llm": {
+      "package": "mfn-llm",
+      "path": "../crates/builtin-nodes/llm"
+    },
+    "chat": {
+      "package": "mf-chat",
+      "path": "../crates/mf-chat"
+    }
+  },
+  "flows": {
+    "terminal-agent": {
+      "builtin": "mf-chat.terminal-agent"
+    }
+  },
+  "nodes": [
+    {
+      "id": "params",
+      "kind": "builtin.parameters",
+      "config": {
+        "parameters": {
+          "messages": {
+            "type": {
+              "list": "object"
+            }
+          },
+          "model": {
+            "type": "string",
+            "default": "your-model",
+            "secret": false
+          },
+          "base_url": {
+            "type": "string",
+            "default": "https://api.openai.com/v1",
+            "secret": false
+          },
+          "api_key": {
+            "type": "string",
+            "env": "OPENAI_API_KEY"
+          },
+          "timeout_ms": {
+            "type": "uint",
+            "default": 300000,
+            "secret": false
+          },
+          "max_iterations": {
+            "type": "uint",
+            "default": 0,
+            "secret": false
+          },
+          "max_retries": {
+            "type": "uint",
+            "default": 3,
+            "secret": false
+          }
+        }
+      }
+    },
+    {
+      "id": "calculator",
+      "kind": "builtin.constant",
+      "config": {
+        "type": "flow",
+        "value": {
+          "path": "agent-calculator/calculator.json"
+        }
+      }
+    },
+    {
+      "id": "tool_properties",
+      "kind": "builtin.code",
+      "config": {
+        "language": "cel",
+        "inputs": {
+          "calculator_interface": "object"
+        },
+        "code": {
+          "value": "{\n  'calculator': {\n    'description': 'Compute add, subtract, multiply, or divide on left and right.',\n    'parameters': {\n      'operation': {\n        'description': 'Arithmetic operation to evaluate.',\n        'enum': ['add', 'subtract', 'multiply', 'divide']\n      },\n      'left': {'description': 'Left operand.'},\n      'right': {'description': 'Right operand.'}\n    },\n    'interface': calculator_interface\n  }\n}"
+        }
+      },
+      "inputs": {
+        "calculator_interface": {
+          "$ref": "calculator.properties"
+        }
+      }
+    },
+    {
+      "id": "tools",
+      "kind": "builtin.object",
+      "config": {
+        "fields": {
+          "calculator": "flow"
+        }
+      },
+      "inputs": {
+        "calculator": {
+          "$ref": "calculator.value"
+        }
+      }
+    },
+    {
+      "id": "terminal_tools",
+      "kind": "builtin.constant",
+      "config": {
+        "value": {
+          "submit_answer": {
+            "description": "Submit the final structured calculation result.",
+            "input_schema": {
+              "type": "object",
+              "properties": {
+                "result": {
+                  "type": "number",
+                  "description": "Computed numeric answer."
+                },
+                "explanation": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Short explanation of the steps taken."
+                }
+              },
+              "required": [
+                "result",
+                "explanation"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "cannot_solve": {
+            "description": "Terminate and explain why the request cannot be solved.",
+            "input_schema": {
+              "type": "object",
+              "properties": {
+                "reason": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "reason"
+              ],
+              "additionalProperties": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "agent",
+      "kind": "workflow.call",
+      "config": {
+        "flow": "terminal-agent"
+      },
+      "inputs": {
+        "params.messages": {
+          "$ref": "params.messages"
+        },
+        "params.terminal_tools": {
+          "$ref": "terminal_tools.value"
+        },
+        "params.tools": {
+          "$ref": "tools.value"
+        },
+        "params.tool_properties": {
+          "$ref": "tool_properties.value"
+        },
+        "params.model": {
+          "$ref": "params.model"
+        },
+        "params.base_url": {
+          "$ref": "params.base_url"
+        },
+        "params.api_key": {
+          "$ref": "params.api_key"
+        },
+        "params.timeout_ms": {
+          "$ref": "params.timeout_ms"
+        },
+        "params.max_iterations": {
+          "$ref": "params.max_iterations"
+        },
+        "params.max_retries": {
+          "$ref": "params.max_retries"
+        }
+      }
+    },
+    {
+      "id": "result",
+      "kind": "builtin.object",
+      "config": {
+        "fields": {
+          "status": "string",
+          "messages": {
+            "list": "object"
+          },
+          "usages": {
+            "list": "object"
+          },
+          "error": "string"
+        }
+      },
+      "inputs": {
+        "status": {
+          "$ref": "agent.status"
+        },
+        "messages": {
+          "$ref": "agent.messages"
+        },
+        "usages": {
+          "$ref": "agent.usages"
+        },
+        "error": {
+          "$ref": "agent.error"
+        }
+      }
+    }
+  ],
+  "outputs": [
+    {
+      "name": "tool_output",
+      "node": "agent",
+      "port": "tool_output",
+      "optional": true
+    },
+    {
+      "name": "tool_call_delta",
+      "node": "agent",
+      "port": "tool_call_delta",
+      "optional": true
+    },
+    {
+      "name": "answer",
+      "node": "agent",
+      "port": "answer",
+      "optional": true
+    },
+    {
+      "name": "status",
+      "node": "agent",
+      "port": "status"
+    },
+    {
+      "name": "terminal_tool",
+      "node": "agent",
+      "port": "terminal_tool",
+      "optional": true
+    },
+    {
+      "name": "payload",
+      "node": "agent",
+      "port": "payload",
+      "optional": true
+    },
+    {
+      "name": "tool_call",
+      "node": "agent",
+      "port": "tool_call",
+      "optional": true
+    },
+    {
+      "name": "messages",
+      "node": "agent",
+      "port": "messages"
+    },
+    {
+      "name": "usages",
+      "node": "agent",
+      "port": "usages"
+    },
+    {
+      "name": "error",
+      "node": "agent",
+      "port": "error",
+      "optional": true
+    },
+    {
+      "name": "append",
+      "node": "result",
+      "port": "value"
+    }
+  ]
+}
