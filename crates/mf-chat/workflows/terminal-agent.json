@@ -1203,11 +1203,21 @@
           "usages": {
             "list": "object"
           },
-          "checkpointed": "bool"
+          "checkpointed": "bool",
+          "generated": {
+            "list": "object"
+          },
+          "working_messages": {
+            "list": "object"
+          },
+          "terminal_tool": "string",
+          "payload": "any"
         },
         "code": {
           "status": "outcome == 'completed' ? 'succeeded' : 'failed'",
-          "text": "text",
+          "text": "outcome == 'completed' ? json.encode(payload) : text",
+          "messages": "outcome == 'completed' ? generated + [dyn({'role': 'assistant', 'content': json.encode(payload), 'metadata': dyn({'terminal_tool': terminal_tool, 'payload': payload})})] : generated",
+          "context_messages": "outcome == 'completed' ? working_messages + [dyn({'role': 'assistant', 'content': json.encode(payload), 'metadata': dyn({'terminal_tool': terminal_tool, 'payload': payload})})] : working_messages",
           "usages": "usages",
           "error": "error != '' ? error : outcome == 'completed' ? '' : 'Terminal agent stopped with outcome `' + outcome + '`.'",
           "replace": "checkpointed && outcome == 'completed'",
@@ -1229,6 +1239,18 @@
         },
         "checkpointed": {
           "$ref": "repeat.checkpointed"
+        },
+        "generated": {
+          "$ref": "repeat.generated"
+        },
+        "working_messages": {
+          "$ref": "repeat.working_messages"
+        },
+        "terminal_tool": {
+          "$ref": "repeat.terminal_tool"
+        },
+        "payload": {
+          "$ref": "repeat.payload"
         }
       }
     },
@@ -1271,7 +1293,7 @@
           "$ref": "result.status"
         },
         "messages": {
-          "$ref": "repeat.generated"
+          "$ref": "result.messages"
         },
         "usages": {
           "$ref": "result.usages"
@@ -1303,10 +1325,10 @@
           "$ref": "result.status"
         },
         "context_messages": {
-          "$ref": "repeat.working_messages"
+          "$ref": "result.context_messages"
         },
         "display_messages": {
-          "$ref": "repeat.generated"
+          "$ref": "result.messages"
         },
         "usages": {
           "$ref": "result.usages"
@@ -1470,8 +1492,8 @@
     },
     {
       "name": "messages",
-      "node": "repeat",
-      "port": "generated"
+      "node": "result",
+      "port": "messages"
     },
     {
       "name": "usages",

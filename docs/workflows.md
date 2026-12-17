@@ -717,10 +717,14 @@ produces at least one successful tool result:
   so every `tool_call_id` remains balanced in the transcript, and increments consecutive retries.
 
 On success, `mf-chat.terminal-agent` publishes `status: "succeeded"` together with optional
-`terminal_tool`, `payload`, and `tool_call`, alongside the standard `text`, `messages`, `usages`,
-`error`, `append`, `replace_context`, and streaming `answer` / `tool_call_delta` / `tool_output` ports.
-On failure or budget exhaustion, `terminal_tool`, `payload`, and `tool_call` are omitted. See
-[the structured terminal-agent example](../examples/terminal-agent-structured.json).
+`terminal_tool`, `payload`, and `tool_call`, alongside the standard `text` (JSON-encoded `payload`),
+`messages` (closed with an `assistant` message carrying the JSON payload and `terminal_tool` /
+`payload` metadata so `--tui --chat` and `--web --chat` validate and render the turn natively),
+`usages`, `error`, `append`, `replace_context`, and streaming `answer` / `tool_call_delta` /
+`tool_output` ports. On failure or budget exhaustion, `terminal_tool`, `payload`, and `tool_call`
+are omitted. See [the structured terminal-agent example](../examples/terminal-agent-structured.json),
+which exposes both the structured outputs and the chat `append` / preview contract for
+`mf run --tui --chat`.
 
 In the TUI, `--tui`, chat Inspect, and the chat Flow execution panel share the same default summary
 view: bodies with statically bound Router routes start at `[~]` showing only their bound tool

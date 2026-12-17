@@ -192,9 +192,57 @@
           "$ref": "params.max_retries"
         }
       }
+    },
+    {
+      "id": "result",
+      "kind": "builtin.object",
+      "config": {
+        "fields": {
+          "status": "string",
+          "messages": {
+            "list": "object"
+          },
+          "usages": {
+            "list": "object"
+          },
+          "error": "string"
+        }
+      },
+      "inputs": {
+        "status": {
+          "$ref": "agent.status"
+        },
+        "messages": {
+          "$ref": "agent.messages"
+        },
+        "usages": {
+          "$ref": "agent.usages"
+        },
+        "error": {
+          "$ref": "agent.error"
+        }
+      }
     }
   ],
   "outputs": [
+    {
+      "name": "tool_output",
+      "node": "agent",
+      "port": "tool_output",
+      "optional": true
+    },
+    {
+      "name": "tool_call_delta",
+      "node": "agent",
+      "port": "tool_call_delta",
+      "optional": true
+    },
+    {
+      "name": "answer",
+      "node": "agent",
+      "port": "answer",
+      "optional": true
+    },
     {
       "name": "status",
       "node": "agent",
@@ -233,6 +281,11 @@
       "node": "agent",
       "port": "error",
       "optional": true
+    },
+    {
+      "name": "append",
+      "node": "result",
+      "port": "value"
     }
   ]
 }

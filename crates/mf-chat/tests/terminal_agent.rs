@@ -923,7 +923,7 @@ fn terminal_agent_structured_example_resolves_compiles_and_executes() {
         mf_compiler::resolve_flows(&definition, Some(example_path.parent().unwrap())).unwrap();
     let registry = NodeRegistry::from_inventory().unwrap();
     let plan = mf_compiler::plan_resolved_workflow(&resolved).unwrap();
-    let flow = instantiate_compiled(&plan, &registry).unwrap();
+    let prepared = instantiate_stream(&plan, &registry).unwrap();
 
     let server = Server::start(vec![
         tool_reply(
@@ -932,7 +932,7 @@ fn terminal_agent_structured_example_resolves_compiles_and_executes() {
                 "calculator",
                 json!({"operation": "multiply", "left": 6, "right": 7})
             )]),
-            false,
+            true,
         ),
         tool_reply(
             json!([call(
@@ -940,19 +940,46 @@ fn terminal_agent_structured_example_resolves_compiles_and_executes() {
                 "submit_answer",
                 json!({"result": 42, "explanation": "6 * 7 = 42"})
             )]),
-            false,
+            true,
         ),
     ]);
-    let mut context = ExecutionContext::default();
-    context.set_workflow_arguments(
-        WorkflowArguments::try_from(base_inputs(&server, "Multiply 6 by 7")).unwrap(),
+    let instance = FlowRuntime::default()
+        .start_stream(
+            prepared,
+            StreamOptions {
+                arguments: WorkflowArguments::try_from(base_inputs(&server, "Multiply 6 by 7"))
+                    .unwrap(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut deltas = Vec::new();
+    let mut terminal = None;
+    while let Some(emission) = instance.recv().unwrap() {
+        if let Some(delta) = emission.outputs.get("tool_call_delta") {
+            deltas.push(serde_json::to_value(delta).unwrap());
+        }
+        if emission.outputs.contains_key("append") {
+            terminal = Some(emission.outputs);
+        }
+    }
+    assert!(
+        !deltas.is_empty(),
+        "expected streamed tool_call_delta previews"
     );
-    let output = serde_json::to_value(flow.execute_in_context(&mut context).unwrap()).unwrap();
+    let raw = terminal.expect("expected terminal append output");
+    let output = serde_json::to_value(&raw).unwrap();
     assert_eq!(output["status"], json!("succeeded"));
     assert_eq!(output["terminal_tool"], json!("submit_answer"));
     assert_eq!(
         output["payload"],
         json!({"result": 42, "explanation": "6 * 7 = 42"})
+    );
+    let decoded = mf_chat::ConversationResult::decode(raw).unwrap();
+    assert_eq!(decoded.status, "succeeded");
+    assert_eq!(
+        decoded.final_text(),
+        Some("{\"explanation\":\"6 * 7 = 42\",\"result\":42}")
     );
 }
 
