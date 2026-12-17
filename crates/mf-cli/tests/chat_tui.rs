@@ -1602,7 +1602,9 @@ fn terminal_agent_structured_example_runs_in_chat_tui_across_turns() {
         ),
         // Automatic title generation after Turn 1.
         Reply::text("Structured calculation"),
-        // Turn 2: direct termination via the alternate terminal tool.
+        // Turn 2: plain-text reply triggers internal reminder without forging a display user
+        // message, then the model terminates via the alternate terminal tool.
+        Reply::stream_text("I cannot divide by zero."),
         tool_call(
             "call_cannot",
             "cannot_solve",
@@ -1642,7 +1644,7 @@ fn terminal_agent_structured_example_runs_in_chat_tui_across_turns() {
             "Divide 1 by 0",
             "{\"reason\":\"Division by zero is undefined\"}",
             "cannot_solve",
-            1,
+            2,
         ),
     ] {
         controller

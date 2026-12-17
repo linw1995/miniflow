@@ -533,6 +533,7 @@
                   "next_retries": "turn_outcome == 'completed' ? retries + 1u : retries",
                   "outcome": "turn_outcome != 'completed' ? turn_outcome : (retries + 1u) > max_retries ? 'max_retries' : max_iterations > 0u && iterations >= max_iterations ? 'max_iterations' : 'continue'",
                   "messages": "turn_outcome == 'completed' && (retries + 1u) <= max_retries && (max_iterations == 0u || iterations < max_iterations) ? turn_messages + [dyn({'role': 'user', 'content': reminder_text})] : turn_messages",
+                  "exchange": "turn_messages",
                   "error": "turn_outcome != 'completed' ? '' : (retries + 1u) > max_retries ? 'Terminal tool retries exhausted (' + string(max_retries) + '): model replied with plain text without calling a terminal tool.' : max_iterations > 0u && iterations >= max_iterations ? 'Reached maximum iterations (' + string(max_iterations) + ') without calling a terminal tool.' : ''",
                   "can_steer": "false",
                   "terminal_tool": "''",
@@ -702,7 +703,7 @@
                       "$ref": "tool_exchange.messages"
                     },
                     {
-                      "$ref": "without_tools.messages"
+                      "$ref": "without_tools.exchange"
                     }
                   ]
                 },
