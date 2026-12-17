@@ -16,6 +16,12 @@ struct ScrollThrottle {
     last_emitted: Instant,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrainAction {
+    Continue,
+    Stop,
+}
+
 /// Drains immediately available terminal events in bounded batches while dropping inert mouse
 /// events, coalescing consecutive resizes, and throttling high-frequency mouse wheel bursts so
 /// keyboard control and signals are never blocked behind a mouse backlog.
@@ -84,9 +90,10 @@ impl InputBatcher {
             loop {
                 let event = read()?;
                 let timestamp = now();
-                self.accept(event, timestamp, out);
+                let action = self.accept_event(event, timestamp, out);
                 drained += 1;
-                if drained >= self.max_drain_events
+                if action == DrainAction::Stop
+                    || drained >= self.max_drain_events
                     || timestamp.saturating_duration_since(drain_started) >= self.max_drain_time
                 {
                     return Ok(());
@@ -101,15 +108,22 @@ impl InputBatcher {
         }
     }
 
+    #[cfg(test)]
     pub fn accept(&mut self, event: Event, now: Instant, out: &mut Vec<Event>) {
+        let _ = self.accept_event(event, now, out);
+    }
+
+    fn accept_event(&mut self, event: Event, now: Instant, out: &mut Vec<Event>) -> DrainAction {
         match event {
             Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                 self.scroll = None;
                 out.push(Event::Key(key));
+                DrainAction::Stop
             }
             Event::Paste(text) => {
                 self.scroll = None;
                 out.push(Event::Paste(text));
+                DrainAction::Stop
             }
             Event::Resize(width, height) => {
                 self.scroll = None;
@@ -119,11 +133,13 @@ impl InputBatcher {
                 } else {
                     out.push(Event::Resize(width, height));
                 }
+                DrainAction::Continue
             }
             Event::Mouse(mouse) => match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
                     self.scroll = None;
                     out.push(Event::Mouse(mouse));
+                    DrainAction::Stop
                 }
                 MouseEventKind::ScrollUp
                 | MouseEventKind::ScrollDown
@@ -133,19 +149,20 @@ impl InputBatcher {
                         && prev.kind == mouse.kind
                         && now.saturating_duration_since(prev.last_emitted) < self.debounce
                     {
-                        return;
+                        return DrainAction::Continue;
                     }
                     self.scroll = Some(ScrollThrottle {
                         kind: mouse.kind,
                         last_emitted: now,
                     });
                     out.push(Event::Mouse(mouse));
+                    DrainAction::Continue
                 }
                 // Inert mouse motion, drags, releases, and non-left clicks never update TUI state
                 // and must not reset active scroll throttling.
-                _ => {}
+                _ => DrainAction::Continue,
             },
-            _ => {}
+            _ => DrainAction::Continue,
         }
     }
 }
@@ -368,5 +385,44 @@ mod tests {
             .unwrap();
         assert_eq!(reads, 4);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn discrete_control_events_stop_drain_so_mode_transitions_redraw_before_next_key() {
+        let mut batcher = InputBatcher::default();
+        let base = Instant::now();
+        let queue = RefCell::new(VecDeque::from([
+            mouse(MouseEventKind::Moved, 1, 1),
+            key(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            key(KeyCode::Down, KeyModifiers::NONE),
+            key(KeyCode::Enter, KeyModifiers::NONE),
+        ]));
+
+        let mut out = Vec::new();
+        batcher
+            .poll_batch_from(
+                Duration::from_millis(50),
+                || base,
+                |_| Ok::<bool, io::Error>(!queue.borrow().is_empty()),
+                || Ok(queue.borrow_mut().pop_front().expect("queued event")),
+                || false,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(out, vec![key(KeyCode::Char('p'), KeyModifiers::CONTROL)]);
+        assert_eq!(queue.borrow().len(), 2);
+
+        batcher
+            .poll_batch_from(
+                Duration::from_millis(50),
+                || base,
+                |_| Ok::<bool, io::Error>(!queue.borrow().is_empty()),
+                || Ok(queue.borrow_mut().pop_front().expect("queued event")),
+                || false,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(out, vec![key(KeyCode::Down, KeyModifiers::NONE)]);
+        assert_eq!(queue.borrow().len(), 1);
     }
 }
