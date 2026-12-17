@@ -19,9 +19,11 @@ use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 const MIN_WIDTH: u16 = 32;
 const TILE_HEIGHT: u16 = 8;
+const MIN_GRAPH_HEIGHT: u16 = 3;
 pub const LINGER: Duration = Duration::from_millis(600);
 pub const MOTION: Duration = Duration::from_millis(200);
 const FRAME_INTERVAL: Duration = Duration::from_millis(32);
@@ -105,10 +107,16 @@ impl PipGrid {
             .enumerate()
             .map(|(index, ((tile, view), slot))| {
                 if let Some(view) = view {
+                    tile.title.clone_from(&view.title);
                     tile.paint_graph(view, scene, slot);
                 }
                 let rect = tile.occupied_area(slot, now);
-                tile.draw(frame, rect, if index + 1 == count { overflow } else { 0 });
+                tile.draw(
+                    frame,
+                    rect,
+                    slot.height,
+                    if index + 1 == count { overflow } else { 0 },
+                );
                 rect
             })
             .collect()
@@ -195,8 +203,32 @@ impl PipTile {
         Rect::new(slot.x, slot.bottom() - height, slot.width, height)
     }
 
+    fn title_lines(&self, width: u16, full_height: u16) -> Vec<String> {
+        let label = if self.left.is_some() {
+            "Recent"
+        } else {
+            "Running"
+        };
+        let text_width = usize::from(width.saturating_sub(4));
+        let max_extra = usize::from(
+            full_height
+                .saturating_sub(2)
+                .saturating_sub(MIN_GRAPH_HEIGHT),
+        );
+        wrap_pip_title(
+            &format!("{label}: {}", self.title),
+            text_width,
+            1 + max_extra,
+        )
+    }
+
     fn paint_graph(&mut self, view: &ExecutionPip<'_>, scene: PipScene<'_>, slot: Rect) {
-        let area = Rect::new(0, 0, slot.width - 2, slot.height - 2);
+        let header_rows = self
+            .title_lines(slot.width, slot.height)
+            .len()
+            .saturating_sub(1) as u16;
+        let inner_height = slot.height.saturating_sub(2).saturating_sub(header_rows);
+        let area = Rect::new(0, 0, slot.width.saturating_sub(2), inner_height);
         self.graph.resize(area);
         self.graph.reset();
         let node = &scene.layout.nodes()[view.display];
@@ -211,15 +243,17 @@ impl PipTile {
             .render(area, &mut self.graph);
     }
 
-    fn draw(&self, frame: &mut Frame<'_>, rect: Rect, overflow: usize) {
-        let (label, color) = if self.left.is_some() {
-            ("Recent", Color::DarkGray)
+    fn draw(&self, frame: &mut Frame<'_>, rect: Rect, full_height: u16, overflow: usize) {
+        let color = if self.left.is_some() {
+            Color::DarkGray
         } else {
-            ("Running", Color::Yellow)
+            Color::Yellow
         };
-        let mut block = Block::bordered()
-            .title(format!(" {label}: {} ", self.title))
-            .border_style(Style::default().fg(color));
+        let lines = self.title_lines(rect.width, full_height);
+        let mut block = Block::bordered().border_style(Style::default().fg(color));
+        if let Some(first) = lines.first() {
+            block = block.title(format!(" {first} "));
+        }
         if overflow > 0 {
             block = block.title_bottom(format!(" +{overflow} more "));
         }
@@ -227,19 +261,165 @@ impl PipTile {
         frame.render_widget(Clear, rect);
         frame.render_widget(block, rect);
         let buffer = frame.buffer_mut();
+        let title_style = Style::default().fg(color);
+        let max_title_width = usize::from(inner.width.saturating_sub(2));
+        let header_rows = (lines.len().saturating_sub(1) as u16).min(inner.height);
+        for (row, line) in lines
+            .iter()
+            .skip(1)
+            .take(usize::from(header_rows))
+            .enumerate()
+        {
+            if max_title_width > 0 {
+                buffer.set_stringn(
+                    inner.x + 1,
+                    inner.y + row as u16,
+                    line,
+                    max_title_width,
+                    title_style,
+                );
+            }
+        }
+        let graph_y = inner.y + header_rows;
+        let graph_height = inner.height.saturating_sub(header_rows);
         let width = inner.width.min(self.graph.area.width);
-        for y in 0..inner.height.min(self.graph.area.height) {
+        for y in 0..graph_height.min(self.graph.area.height) {
             for x in 0..width {
                 let cell = &self.graph[(x, y)];
                 // Reflow can narrow a retained tile. Do not split a wide glyph at the new edge.
                 if width == self.graph.area.width
                     || Span::raw(cell.symbol()).width() <= usize::from(width - x)
                 {
-                    buffer[(inner.x + x, inner.y + y)].clone_from(cell);
+                    buffer[(inner.x + x, graph_y + y)].clone_from(cell);
                 }
             }
         }
     }
+}
+
+fn display_width(text: &str) -> usize {
+    Span::raw(text).width()
+}
+
+fn sanitize_title(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
+fn append_ellipsis(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if max_width == 1 {
+        return "…".to_owned();
+    }
+    let budget = max_width - 1;
+    let mut out = String::new();
+    let mut used = 0;
+    for grapheme in text.graphemes(true) {
+        let width = display_width(grapheme);
+        if used + width > budget {
+            break;
+        }
+        out.push_str(grapheme);
+        used += width;
+    }
+    while out.ends_with(char::is_whitespace) {
+        out.pop();
+    }
+    out.push('…');
+    out
+}
+
+fn wrap_pip_title(text: &str, max_width: usize, max_lines: usize) -> Vec<String> {
+    if max_width == 0 || max_lines == 0 {
+        return Vec::new();
+    }
+    let clean = sanitize_title(text);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if display_width(trimmed) <= max_width {
+        return vec![trimmed.to_owned()];
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut current_width = 0usize;
+    let mut truncated = false;
+
+    for word in trimmed.split_whitespace() {
+        let word_width = display_width(word);
+        let sep = usize::from(!current.is_empty());
+        if current_width + sep + word_width <= max_width {
+            if sep == 1 {
+                current.push(' ');
+            }
+            current.push_str(word);
+            current_width += sep + word_width;
+            continue;
+        }
+
+        if !current.is_empty() && word_width <= max_width {
+            if lines.len() + 1 == max_lines {
+                truncated = true;
+                break;
+            }
+            lines.push(std::mem::take(&mut current));
+            current.push_str(word);
+            current_width = word_width;
+            continue;
+        }
+
+        let mut iter = word.graphemes(true).peekable();
+        let mut need_sep = !current.is_empty();
+        while let Some(&grapheme) = iter.peek() {
+            let g_width = display_width(grapheme);
+            if need_sep {
+                if current_width + 1 + g_width <= max_width {
+                    current.push(' ');
+                    current_width += 1;
+                    need_sep = false;
+                } else {
+                    if lines.len() + 1 == max_lines {
+                        truncated = true;
+                        break;
+                    }
+                    lines.push(std::mem::take(&mut current));
+                    current_width = 0;
+                    need_sep = false;
+                }
+            }
+            if current_width + g_width <= max_width {
+                current.push_str(grapheme);
+                current_width += g_width;
+                iter.next();
+            } else if current.is_empty() {
+                truncated = true;
+                break;
+            } else {
+                if lines.len() + 1 == max_lines {
+                    truncated = true;
+                    break;
+                }
+                lines.push(std::mem::take(&mut current));
+                current_width = 0;
+            }
+        }
+        if truncated {
+            break;
+        }
+    }
+
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if truncated && let Some(last) = lines.last_mut() {
+        *last = append_ellipsis(last, max_width);
+    }
+    lines
 }
 
 struct PipSlots {
@@ -370,5 +550,122 @@ mod tests {
         assert!(resized.iter().all(Option::is_some));
         assert!(grid.tiles[0].key == views[1].key);
         assert!(grid.tiles[1].key == views[2].key);
+    }
+
+    #[test]
+    fn wrap_pip_title_wraps_long_words_cjk_and_truncates_with_ellipsis() {
+        assert!(wrap_pip_title("Running: task", 0, 4).is_empty());
+        assert!(wrap_pip_title("Running: task", 28, 0).is_empty());
+        assert!(wrap_pip_title(" \n\t ", 28, 4).is_empty());
+        assert_eq!(append_ellipsis("abc", 0), "");
+        assert_eq!(append_ellipsis("abc", 1), "…");
+
+        // Short title stays on one line.
+        assert_eq!(
+            wrap_pip_title("Running: first / source", 28, 4),
+            vec!["Running: first / source"]
+        );
+
+        // Long route title wraps cleanly at word boundaries and sanitizes control chars.
+        let wrapped = wrap_pip_title(
+            "Running: agent · researcher\n→ reviewer → fact_checker",
+            28,
+            4,
+        );
+        assert_eq!(
+            wrapped,
+            vec!["Running: agent · researcher", "→ reviewer → fact_checker"]
+        );
+        assert!(wrapped.iter().all(|line| display_width(line) <= 28));
+
+        // Unbroken identifiers wrap at grapheme boundaries (both mid-line and when current line is full).
+        let unbroken = wrap_pip_title("Running: abcdefghijklmnopqrstuvwxyz0123456789", 20, 4);
+        assert_eq!(
+            unbroken,
+            vec!["Running: abcdefghijk", "lmnopqrstuvwxyz01234", "56789"]
+        );
+        let full_then_long = wrap_pip_title("1234567890 abcdefghijkl", 10, 4);
+        assert_eq!(full_then_long, vec!["1234567890", "abcdefghij", "kl"]);
+        let full_then_long_capped = wrap_pip_title("1234567890 abcdefghijkl", 10, 1);
+        assert_eq!(full_then_long_capped, vec!["123456789…"]);
+
+        // CJK wide characters respect cell width and never split a glyph.
+        let cjk = wrap_pip_title("Running: 中文长标题测试节点名称超宽换行", 16, 4);
+        assert!(cjk.len() >= 2);
+        assert!(cjk.iter().all(|line| display_width(line) <= 16));
+        assert_eq!(
+            cjk.concat().replace(' ', ""),
+            "Running:中文长标题测试节点名称超宽换行"
+        );
+
+        // Exceeding max_lines truncates the final line with an ellipsis within width.
+        let capped_words = wrap_pip_title("one two three four five", 9, 2);
+        assert_eq!(capped_words.len(), 2);
+        assert!(capped_words[1].ends_with('…'));
+        assert!(display_width(&capped_words[1]) <= 9);
+
+        let capped_long_word = wrap_pip_title("abcdefghijklmno", 6, 2);
+        assert_eq!(capped_long_word, vec!["abcdef", "ghijk…"]);
+
+        // A single 2-cell glyph with max_width == 1 terminates cleanly without looping.
+        assert_eq!(wrap_pip_title("中", 1, 2), Vec::<String>::new());
+    }
+
+    #[test]
+    fn wrapped_pip_title_renders_continuation_lines_and_preserves_graph_room() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let start = Instant::now();
+        let long_view = ExecutionPip {
+            key: PipKey::Call(Some(1), Vec::new(), "leaf".into()),
+            display: 0,
+            title: "agent · researcher → reviewer → fact_checker".into(),
+            source: PipSource::Static,
+        };
+        let mut tile = PipTile::new(&long_view, start);
+        // Simulate a 5-row graph painted for a 2-line wrapped title inside a 32x8 tile.
+        let graph_area = Rect::new(0, 0, MIN_WIDTH - 2, TILE_HEIGHT - 3);
+        tile.graph.resize(graph_area);
+        tile.graph.set_string(2, 1, "GRAPH_NODE", Style::default());
+
+        let slot = Rect::new(0, 0, MIN_WIDTH, TILE_HEIGHT);
+        let mut terminal = Terminal::new(TestBackend::new(MIN_WIDTH, TILE_HEIGHT)).unwrap();
+        terminal
+            .draw(|frame| tile.draw(frame, slot, slot.height, 2))
+            .unwrap();
+
+        let rendered: Vec<String> = (0..TILE_HEIGHT)
+            .map(|y| {
+                (0..MIN_WIDTH)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(
+            rendered[0].contains(" Running: agent · researcher "),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered[1].contains("→ reviewer → fact_checker"),
+            "{rendered:?}"
+        );
+        assert_eq!(
+            terminal.backend().buffer()[(2, 1)].fg,
+            Color::Yellow,
+            "continuation title uses Running border color"
+        );
+        // Graph row 1 lands at inner.y (1) + header_rows (1) + 1 = row 3.
+        assert!(rendered[3].contains("GRAPH_NODE"), "{rendered:?}");
+        assert!(rendered[7].contains(" +2 more "), "{rendered:?}");
+
+        // Retained tile renders Recent in DarkGray and survives mid-animation compact heights.
+        tile.left = Some(start);
+        for animated_height in [2_u16, 3, TILE_HEIGHT] {
+            let animated = Rect::new(0, TILE_HEIGHT - animated_height, MIN_WIDTH, animated_height);
+            terminal
+                .draw(|frame| tile.draw(frame, animated, slot.height, 0))
+                .unwrap();
+        }
+        assert_eq!(terminal.backend().buffer()[(2, 1)].fg, Color::DarkGray);
     }
 }
