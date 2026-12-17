@@ -28,7 +28,7 @@ use crate::{
 use crossterm::{
     cursor::{Hide, Show},
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+        DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
         MouseButton, MouseEvent, MouseEventKind,
     },
     execute,
@@ -320,6 +320,19 @@ impl PreviewSession {
         }
         Ok(None)
     }
+
+    fn handle_batch<B: Backend>(
+        &mut self,
+        events: &mut Vec<Event>,
+        terminal: &mut Terminal<B>,
+    ) -> Result<Option<u8>, B::Error> {
+        for event in events.drain(..) {
+            if let Some(code) = self.handle(event, terminal)? {
+                return Ok(Some(code));
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// Inspect an already described workflow graph without launching it.
@@ -342,15 +355,23 @@ pub fn preview_description(description: WorkflowDescription) -> Result<u8, RunEr
     )
     .context(TerminalSnafu)?;
     let result = (|| {
+        let mut input = crate::input::InputBatcher::default();
+        let mut events = Vec::new();
         loop {
             session.draw(&mut terminal).context(TerminalSnafu)?;
             if signal.interrupted.swap(false, Ordering::Relaxed) {
                 return Ok(0);
             }
-            if event::poll(Duration::from_millis(100)).context(TerminalSnafu)?
-                && let Some(code) = session
-                    .handle(event::read().context(TerminalSnafu)?, &mut terminal)
-                    .context(TerminalSnafu)?
+            input
+                .poll_batch(
+                    Duration::from_millis(100),
+                    || signal.interrupted.load(Ordering::Relaxed),
+                    &mut events,
+                )
+                .context(TerminalSnafu)?;
+            if let Some(code) = session
+                .handle_batch(&mut events, &mut terminal)
+                .context(TerminalSnafu)?
             {
                 return Ok(code);
             }
@@ -1558,6 +1579,47 @@ fn quit_requested(view: &ObservationView, key: &crossterm::event::KeyEvent) -> b
                 && !view.state.details_visible))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SuperviseControl {
+    Continue,
+    Cancel,
+    Exit,
+}
+
+fn handle_supervise_events<B: Backend>(
+    events: &mut Vec<Event>,
+    view: &mut ObservationView,
+    reader: &ObservationReader,
+    finished: bool,
+    terminal: &mut Terminal<B>,
+) -> Result<SuperviseControl, B::Error> {
+    let mut cancel = false;
+    for event in events.drain(..) {
+        match event {
+            Event::Key(key) => {
+                if quit_requested(view, &key) && finished {
+                    return Ok(SuperviseControl::Exit);
+                }
+                if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                    cancel = true;
+                } else {
+                    view.handle_key(key.code, reader);
+                }
+            }
+            Event::Mouse(mouse) => view.handle_mouse(mouse),
+            Event::Resize(width, height) => {
+                terminal.resize(Rect::new(0, 0, width, height))?;
+            }
+            _ => {}
+        }
+    }
+    Ok(if cancel {
+        SuperviseControl::Cancel
+    } else {
+        SuperviseControl::Continue
+    })
+}
+
 fn supervise(
     run: &mut LocalRun,
     view: &mut ObservationView,
@@ -1566,6 +1628,8 @@ fn supervise(
 ) -> Result<LocalOutcome, RunError> {
     let mut outcome = None;
     let observation = run.observation();
+    let mut input = crate::input::InputBatcher::default();
+    let mut events = Vec::new();
     loop {
         if outcome.is_none() {
             outcome = run.poll()?;
@@ -1577,32 +1641,25 @@ fn supervise(
             run.cancel();
         }
         view.draw(terminal, &observation)?;
-        if event::poll(view.frame_wait(Duration::from_millis(100))).context(TerminalSnafu)? {
-            match event::read().context(TerminalSnafu)? {
-                Event::Key(key)
-                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
-                {
-                    if quit_requested(view, &key)
-                        && let Some(outcome) = outcome.take()
-                    {
-                        return Ok(outcome);
-                    }
-                    if key.code == KeyCode::Char('c')
-                        && key.modifiers.contains(KeyModifiers::CONTROL)
-                    {
-                        run.cancel();
-                    } else {
-                        view.handle_key(key.code, &observation.reader);
-                    }
-                }
-                Event::Mouse(mouse) => view.handle_mouse(mouse),
-                Event::Resize(width, height) => {
-                    terminal
-                        .resize(Rect::new(0, 0, width, height))
-                        .context(TerminalSnafu)?;
-                }
-                _ => {}
-            }
+        input
+            .poll_batch(
+                view.frame_wait(Duration::from_millis(100)),
+                || signal.interrupted.load(Ordering::Relaxed),
+                &mut events,
+            )
+            .context(TerminalSnafu)?;
+        match handle_supervise_events(
+            &mut events,
+            view,
+            &observation.reader,
+            outcome.is_some(),
+            terminal,
+        )
+        .context(TerminalSnafu)?
+        {
+            SuperviseControl::Continue => {}
+            SuperviseControl::Cancel => run.cancel(),
+            SuperviseControl::Exit => return Ok(outcome.expect("finished run has outcome")),
         }
     }
 }
@@ -8293,5 +8350,70 @@ assert not reply.readline()
             "agent"
         );
         assert_eq!(format_scope_segment("plain"), "plain");
+    }
+
+    #[test]
+    fn batched_preview_and_supervise_events_handle_mouse_scroll_resize_cancel_and_exit() {
+        let description = scope_fixture();
+        let mut session = PreviewSession::new(description.clone()).unwrap();
+        let mut terminal = preview_session_terminal();
+        session.draw(&mut terminal).unwrap();
+
+        let mut batcher = crate::input::InputBatcher::default();
+        let base = Instant::now();
+        let mut batch = Vec::new();
+        for _ in 0..50 {
+            batcher.accept(
+                Event::Mouse(mouse(MouseEventKind::ScrollDown, 4, 6)),
+                base,
+                &mut batch,
+            );
+            batcher.accept(
+                Event::Mouse(mouse(MouseEventKind::Moved, 4, 6)),
+                base,
+                &mut batch,
+            );
+        }
+        batcher.accept(Event::Resize(90, 20), base, &mut batch);
+        assert_eq!(
+            session.handle_batch(&mut batch, &mut terminal).unwrap(),
+            None
+        );
+        assert_eq!(session.view.state.offset.1, 2);
+
+        batcher.accept(key(KeyCode::Char('q')), base, &mut batch);
+        assert_eq!(
+            session.handle_batch(&mut batch, &mut terminal).unwrap(),
+            Some(0)
+        );
+
+        let mut view = ObservationView::new(&description).unwrap();
+        let reader = ObservationReader::detached(description, RunId::new()).unwrap();
+        let mut events = vec![
+            Event::Mouse(mouse(MouseEventKind::ScrollDown, 4, 6)),
+            Event::Resize(88, 22),
+            key(KeyCode::Char('j')),
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            )),
+        ];
+        assert_eq!(
+            handle_supervise_events(&mut events, &mut view, &reader, false, &mut terminal).unwrap(),
+            SuperviseControl::Cancel
+        );
+        assert_eq!(terminal.current_buffer_mut().area, Rect::new(0, 0, 88, 22));
+
+        let mut exit_events = vec![key(KeyCode::Char('q'))];
+        assert_eq!(
+            handle_supervise_events(&mut exit_events, &mut view, &reader, true, &mut terminal)
+                .unwrap(),
+            SuperviseControl::Exit
+        );
+        let mut empty = Vec::new();
+        assert_eq!(
+            handle_supervise_events(&mut empty, &mut view, &reader, false, &mut terminal).unwrap(),
+            SuperviseControl::Continue
+        );
     }
 }

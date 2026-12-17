@@ -6,8 +6,8 @@ use super::{
 use crate::run::{ObservationView, SignalGuard, TerminalGuard, terminal_area};
 use crossterm::{
     event::{
-        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyModifiers,
+        MouseButton, MouseEvent, MouseEventKind,
     },
     execute,
 };
@@ -1199,6 +1199,8 @@ pub fn run_chat(path: &Path, options: ChatOptions) -> Result<u8, ChatRunError> {
         execute!(io::stderr(), EnableBracketedPaste).context(IoSnafu {
             operation: "enable paste",
         })?;
+        let mut input = crate::input::InputBatcher::default();
+        let mut events = Vec::new();
         loop {
             for _ in 0..16 {
                 let Some(event) = controller.try_event() else {
@@ -1210,37 +1212,22 @@ pub fn run_chat(path: &Path, options: ChatOptions) -> Result<u8, ChatRunError> {
                 controller.cancel();
             }
             view.draw(&mut terminal, &controller)?;
-            if !event::poll(view.inspector.frame_wait(Duration::from_millis(50))).context(
-                IoSnafu {
-                    operation: "poll terminal",
-                },
-            )? {
-                continue;
-            }
-            match event::read().context(IoSnafu {
-                operation: "read terminal",
-            })? {
-                Event::Resize(width, height) => {
-                    view.transcript
-                        .borrow_mut()
-                        .update_image_picker(crate::images::terminal_picker());
-                    terminal
-                        .resize(Rect::new(0, 0, width, height))
-                        .context(IoSnafu {
-                            operation: "resize terminal",
-                        })?;
-                }
-                Event::Mouse(mouse) if view.mouse(mouse, &controller) => break,
-                Event::Paste(text) if view.mode == Mode::Input => view
-                    .editor
-                    .insert(&text.replace("\r\n", "\n").replace('\r', "\n")),
-                Event::Key(key)
-                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
-                        && view.key(key, &controller) =>
-                {
-                    break;
-                }
-                _ => {}
+            input
+                .poll_batch(
+                    view.inspector.frame_wait(Duration::from_millis(50)),
+                    || signal.interrupted.load(Ordering::Relaxed),
+                    &mut events,
+                )
+                .context(IoSnafu {
+                    operation: "read terminal",
+                })?;
+            if view
+                .handle_terminal_events(&mut events, &mut terminal, &controller)
+                .context(IoSnafu {
+                    operation: "resize terminal",
+                })?
+            {
+                break;
             }
         }
         Ok::<(), ChatRunError>(())
@@ -3365,6 +3352,31 @@ impl ChatView {
         {
             self.scroll.set(1);
         }
+    }
+
+    fn handle_terminal_events<B: ratatui::backend::Backend>(
+        &mut self,
+        events: &mut Vec<Event>,
+        terminal: &mut Terminal<B>,
+        controller: &ChatController,
+    ) -> Result<bool, B::Error> {
+        for event in events.drain(..) {
+            match event {
+                Event::Resize(width, height) => {
+                    self.transcript
+                        .borrow_mut()
+                        .update_image_picker(crate::images::terminal_picker());
+                    terminal.resize(Rect::new(0, 0, width, height))?;
+                }
+                Event::Mouse(mouse) if self.mouse(mouse, controller) => return Ok(true),
+                Event::Paste(text) if self.mode == Mode::Input => self
+                    .editor
+                    .insert(&text.replace("\r\n", "\n").replace('\r', "\n")),
+                Event::Key(key) if self.key(key, controller) => return Ok(true),
+                _ => {}
+            }
+        }
+        Ok(false)
     }
 
     fn mouse(&mut self, mouse: MouseEvent, controller: &ChatController) -> bool {
@@ -10988,6 +11000,70 @@ mod tests {
         assert!(!view.notice.is_empty());
         cancelled_controller.close().unwrap();
 
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn batched_chat_terminal_events_process_debounced_scroll_paste_resize_and_quit() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = super::super::tests::launch(root.path());
+        let mut view = ChatView::new(launch.runner.description()).unwrap();
+        let controller = ChatController::open(launch).unwrap();
+        view.apply_controller_state(&controller);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+        let mut batcher = crate::input::InputBatcher::default();
+        let base = Instant::now();
+        let mut events = Vec::new();
+        for _ in 0..50 {
+            batcher.accept(
+                Event::Mouse(mouse_event(MouseEventKind::Moved, 5, 5)),
+                base,
+                &mut events,
+            );
+            batcher.accept(
+                Event::Mouse(mouse_event(MouseEventKind::ScrollUp, 5, 5)),
+                base,
+                &mut events,
+            );
+        }
+        batcher.accept(Event::Resize(70, 20), base, &mut events);
+        batcher.accept(Event::Paste("line1\r\nline2".into()), base, &mut events);
+        assert!(
+            !view
+                .handle_terminal_events(&mut events, &mut terminal, &controller)
+                .unwrap()
+        );
+        assert_eq!(terminal.current_buffer_mut().area, Rect::new(0, 0, 70, 20));
+        assert_eq!(view.editor.text, "line1\nline2");
+
+        // Mouse click on Quit in Commands popup exits via handle_terminal_events too.
+        view.mode = Mode::Commands;
+        let _ = render(&view, 70, 20);
+        let popup = view.mouse_layout.get().popup.expect("commands popup");
+        let quit_index = view
+            .actions()
+            .iter()
+            .position(|(action, _)| *action == Action::Quit)
+            .expect("quit action");
+        let mut click_quit = vec![Event::Mouse(mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            popup.list.x,
+            popup.list.y + quit_index as u16,
+        ))];
+        assert!(
+            view.handle_terminal_events(&mut click_quit, &mut terminal, &controller)
+                .unwrap()
+        );
+
+        let mut quit_events = vec![Event::Key(KeyEvent::new(
+            KeyCode::Char('q'),
+            KeyModifiers::CONTROL,
+        ))];
+        assert!(
+            view.handle_terminal_events(&mut quit_events, &mut terminal, &controller)
+                .unwrap()
+        );
         controller.close().unwrap();
     }
 }

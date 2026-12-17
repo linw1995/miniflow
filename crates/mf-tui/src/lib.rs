@@ -10,6 +10,8 @@ mod duration;
 pub mod graph;
 #[cfg(unix)]
 mod images;
+#[cfg(unix)]
+mod input;
 pub mod logs;
 #[cfg(unix)]
 pub mod manifest;
