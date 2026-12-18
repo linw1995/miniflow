@@ -31,7 +31,6 @@ use std::{
 };
 use tokio::sync::broadcast;
 
-const MAX_REMOTE_OUTPUT_BYTES: usize = 1024 * 1024;
 const LOCAL_SPOOL_LIMIT: u64 = 256 * 1024 * 1024;
 const DEFAULT_MAX_CONCURRENT_RUNS: usize = 4;
 const DEFAULT_MAX_RETAINED_RUNS: usize = 32;
@@ -136,8 +135,6 @@ impl LoadedWorkflow {
 struct RunOutputData {
     stdout: String,
     stderr: String,
-    stdout_truncated: bool,
-    stderr_truncated: bool,
     capture_error: Option<String>,
     full_outcome: Option<LocalOutcome>,
 }
@@ -246,8 +243,6 @@ impl WorkflowHub {
             run_id: run_id.to_owned(),
             stdout: output.stdout.clone(),
             stderr: output.stderr.clone(),
-            stdout_truncated: output.stdout_truncated,
-            stderr_truncated: output.stderr_truncated,
             capture_error: output.capture_error.clone(),
         })
     }
@@ -329,8 +324,6 @@ impl WorkflowHub {
             output: Mutex::new(RunOutputData {
                 stdout: String::new(),
                 stderr: String::new(),
-                stdout_truncated: false,
-                stderr_truncated: false,
                 capture_error: None,
                 full_outcome: None,
             }),
@@ -508,10 +501,8 @@ fn supervise_run(
                     },
                 });
             }
-            let (stdout_text, stdout_truncated) =
-                bounded_lossy_utf8(&outcome.stdout, MAX_REMOTE_OUTPUT_BYTES);
-            let (stderr_text, stderr_truncated) =
-                bounded_str(&outcome.stderr, MAX_REMOTE_OUTPUT_BYTES);
+            let stdout_text = String::from_utf8_lossy(&outcome.stdout).into_owned();
+            let stderr_text = outcome.stderr.clone();
             if !stdout_text.is_empty() {
                 slot.observation
                     .push_output(ObservationStream::Stdout, stdout_text.clone());
@@ -521,8 +512,6 @@ fn supervise_run(
                 let mut out = slot.output.lock().expect("run output lock");
                 out.stdout = stdout_text;
                 out.stderr = stderr_text;
-                out.stdout_truncated = stdout_truncated;
-                out.stderr_truncated = stderr_truncated;
                 out.capture_error = capture_error.clone();
                 if retain_full_outcome {
                     out.full_outcome = Some(outcome);
@@ -645,24 +634,4 @@ fn redacted_ports(
         }
     }
     ports
-}
-
-fn bounded_lossy_utf8(bytes: &[u8], limit: usize) -> (String, bool) {
-    if bytes.len() <= limit {
-        (String::from_utf8_lossy(bytes).into_owned(), false)
-    } else {
-        (String::from_utf8_lossy(&bytes[..limit]).into_owned(), true)
-    }
-}
-
-fn bounded_str(text: &str, limit: usize) -> (String, bool) {
-    if text.len() <= limit {
-        (text.to_owned(), false)
-    } else {
-        let mut end = limit;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        (text[..end].to_owned(), true)
-    }
 }

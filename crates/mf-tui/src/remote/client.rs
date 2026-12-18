@@ -13,11 +13,11 @@ use mf_protocol::{
     BinaryObservationFrame, ErrorCode, ErrorReply, HealthReply, ObservationTarget,
     PROTOCOL_VERSION, ReloadReply, ServerInfo, WsClientMessage, WsServerMessage, WsTicketReply,
     chat::{
-        AgentRunPageReply, CreateSessionRequest, DisplayPageReply, MessageBodyReply,
-        ModelsListReply, QueueInputReply, QueueInputRequest, RecoveryRequest, RetryTurnRequest,
-        SelectModelReply, SelectModelRequest, SessionInfo, SessionListReply, SessionSnapshot,
-        SteerInputReply, SteerInputRequest, SubmitTurnReply, SubmitTurnRequest,
-        UpdateSessionRequest, WithdrawReply, WithdrawRequest,
+        AgentRunPageReply, CreateSessionRequest, DisplayPageReply, ModelsListReply,
+        QueueInputReply, QueueInputRequest, RecoveryRequest, RetryTurnRequest, SelectModelReply,
+        SelectModelRequest, SessionInfo, SessionListReply, SessionSnapshot, SteerInputReply,
+        SteerInputRequest, SubmitTurnReply, SubmitTurnRequest, UpdateSessionRequest, WithdrawReply,
+        WithdrawRequest,
     },
     decode_observation_frame,
     workflow::{RunOutputReply, RunSummary, RunsListReply, StartRunReply, StartRunRequest},
@@ -34,7 +34,6 @@ use tokio::{net::UnixStream, sync::mpsc as tokio_mpsc};
 use tokio_tungstenite::tungstenite::{self, Message as WsMessage, client::IntoClientRequest};
 use url::Url;
 
-const MAX_HTTP_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const WS_RECONNECT_INITIAL: Duration = Duration::from_millis(100);
 const WS_RECONNECT_MAX: Duration = Duration::from_secs(5);
 
@@ -284,12 +283,6 @@ impl HttpClient {
                     .build()
                 })?;
                 let bytes = collected.to_bytes();
-                ensure!(
-                    bytes.len() <= MAX_HTTP_RESPONSE_BYTES,
-                    HttpSnafu {
-                        message: "server response exceeded size limit",
-                    }
-                );
                 (status, bytes.to_vec())
             }
         };
@@ -439,19 +432,6 @@ impl HttpClient {
             None,
         )
         .await
-    }
-
-    pub async fn message_body(
-        &self,
-        session_id: &str,
-        message_id: &str,
-        argument: Option<usize>,
-    ) -> Result<MessageBodyReply, RemoteError> {
-        let mut path = format!("/api/v1/sessions/{session_id}/messages/{message_id}/body");
-        if let Some(index) = argument {
-            path.push_str(&format!("?argument={index}"));
-        }
-        self.request_json::<(), _>(Method::GET, &path, None).await
     }
 
     pub async fn agent_run_page(

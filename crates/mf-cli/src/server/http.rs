@@ -28,11 +28,11 @@ use mf_protocol::{
     ErrorCode, ErrorReply, HealthReply, ObservationStream, ObservationTarget, PROTOCOL_VERSION,
     ServerMode, WsClientMessage, WsServerMessage, WsTicketReply,
     chat::{
-        AgentRunPageReply, CreateSessionRequest, DisplayPageReply, MessageBodyReply,
-        ModelsListReply, QueueInputReply, QueueInputRequest, RecoveryRequest, RetryTurnRequest,
-        SelectModelReply, SelectModelRequest, SessionInfo, SessionListReply, SessionSnapshot,
-        SteerInputReply, SteerInputRequest, SubmitTurnReply, SubmitTurnRequest,
-        UpdateSessionRequest, WithdrawReply, WithdrawRequest,
+        AgentRunPageReply, CreateSessionRequest, DisplayPageReply, ModelsListReply,
+        QueueInputReply, QueueInputRequest, RecoveryRequest, RetryTurnRequest, SelectModelReply,
+        SelectModelRequest, SessionInfo, SessionListReply, SessionSnapshot, SteerInputReply,
+        SteerInputRequest, SubmitTurnReply, SubmitTurnRequest, UpdateSessionRequest, WithdrawReply,
+        WithdrawRequest,
     },
     encode_observation_frame,
     workflow::{RunsListReply, StartRunReply, StartRunRequest},
@@ -171,10 +171,6 @@ pub fn build_router(state: Arc<AppState>, extra: Option<Router>) -> Router {
         )
         .route("/api/v1/sessions/{id}/state", get(session_state))
         .route("/api/v1/sessions/{id}/messages", get(display_page))
-        .route(
-            "/api/v1/sessions/{id}/messages/{msg_id}/body",
-            get(message_body),
-        )
         .route("/api/v1/agent-runs/{run_id}", get(agent_run_page))
         .route("/api/v1/models", get(list_models))
         .route("/api/v1/models/select", post(select_model))
@@ -558,27 +554,6 @@ async fn display_page(
     )
     .await?;
     Ok(Json(page))
-}
-
-#[derive(Deserialize, Default)]
-struct BodyQuery {
-    argument: Option<usize>,
-}
-
-async fn message_body(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Path((id, msg_id)): Path<(String, String)>,
-    Query(q): Query<BodyQuery>,
-) -> Result<Json<MessageBodyReply>, ApiError> {
-    require_auth(&state, &headers)?;
-    let hub = require_chat(&state)?;
-    let reply = run_blocking(
-        move || hub.message_body(&id, &msg_id, q.argument),
-        map_chat_error,
-    )
-    .await?;
-    Ok(Json(reply))
 }
 
 async fn agent_run_page(

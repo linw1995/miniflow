@@ -547,37 +547,6 @@ impl ChatDatabase {
         );
         Ok(records.into_iter().map(|r| r.message).collect())
     }
-
-    /// Read one persisted message body (or formatted tool call argument) scoped to `session_id`.
-    pub fn message_body(
-        &self,
-        session_id: &str,
-        message_id: &str,
-        argument: Option<usize>,
-    ) -> Result<String, ChatError> {
-        let reader = self.history_reader()?;
-        let belongs: Option<String> = {
-            let conn = &mut *reader.0.lock().unwrap();
-            messages::table
-                .filter(messages::id.eq(message_id))
-                .filter(messages::session_id.eq(session_id))
-                .select(messages::id)
-                .first(conn)
-                .optional()
-                .context(DatabaseSnafu {
-                    operation: "verify message ownership",
-                })?
-        };
-        ensure!(
-            belongs.is_some(),
-            InvalidSnafu {
-                field: "message_id",
-                reason: "message not found in session"
-            }
-        );
-        let id: Arc<str> = Arc::from(message_id);
-        reader.message_text(&id, argument).load()
-    }
 }
 
 /// Stage an authoritative reply while its history page is loading, or while save-only

@@ -192,10 +192,7 @@ fn installed_cli_serves_a_source_free_chat_and_releases_its_database_on_ctrl_c()
         .unwrap()
         .json()
         .unwrap();
-    assert_eq!(
-        page["messages"][1]["message"]["content"]["text"],
-        "**A reply**"
-    );
+    assert_eq!(page["messages"][1]["message"]["content"], "**A reply**");
 
     kill(
         Pid::from_raw(server.0.id().try_into().unwrap()),

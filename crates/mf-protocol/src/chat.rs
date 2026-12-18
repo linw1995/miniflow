@@ -228,9 +228,6 @@ pub struct PreviewSegmentDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<ToolCallPreviewDto>,
     pub text: String,
-    #[serde(default)]
-    pub truncated: bool,
-    pub total_bytes: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -285,70 +282,30 @@ pub struct LivePreviewSnapshot {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TextPayload {
-    pub text: String,
-    #[serde(default)]
-    pub truncated: bool,
-    pub total_bytes: usize,
-}
-
-impl TextPayload {
-    pub fn complete(text: String) -> Self {
-        let total_bytes = text.len();
-        Self {
-            text,
-            truncated: false,
-            total_bytes,
-        }
-    }
-
-    pub fn bounded(text: String, max_bytes: usize) -> Self {
-        let total_bytes = text.len();
-        if total_bytes <= max_bytes {
-            Self {
-                text,
-                truncated: false,
-                total_bytes,
-            }
-        } else {
-            let mut cut = max_bytes;
-            while cut > 0 && !text.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            Self {
-                text: text[..cut].to_owned(),
-                truncated: true,
-                total_bytes,
-            }
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayToolDto {
     pub id: String,
     pub name: String,
-    pub arguments: TextPayload,
+    pub arguments: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DisplayMessageDto {
     User {
-        content: TextPayload,
+        content: String,
         placement: UserPlacementDto,
     },
     System {
-        content: TextPayload,
+        content: String,
     },
     Assistant {
-        content: TextPayload,
+        content: String,
         #[serde(default)]
         tools: Vec<DisplayToolDto>,
     },
     ToolResult {
         id: String,
-        content: TextPayload,
+        content: String,
         bytes: usize,
     },
 }
@@ -384,11 +341,6 @@ pub struct DisplayPageReply {
     pub context_tokens: Option<u64>,
     #[serde(default)]
     pub messages: Vec<DisplayRecordDto>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct MessageBodyReply {
-    pub text: String,
 }
 
 /// Summary of an uncommitted terminal reply waiting for Save or Discard.
@@ -685,19 +637,6 @@ pub enum SessionEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn text_payload_bounded_respects_utf8_char_boundaries() {
-        let payload = TextPayload::bounded("你好世界".into(), 5);
-        assert!(payload.truncated);
-        assert_eq!(payload.text, "你");
-        assert_eq!(payload.total_bytes, 12);
-
-        let full = TextPayload::bounded("hello".into(), 5);
-        assert!(!full.truncated);
-        assert_eq!(full.text, "hello");
-        assert_eq!(full.total_bytes, 5);
-    }
 
     #[test]
     fn strict_requests_reject_unknown_fields() {

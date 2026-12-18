@@ -15,8 +15,5 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Maximum UTF-8 prompt or steering payload accepted over the wire.
 pub const MAX_INPUT_BYTES: usize = 256 * 1024;
 
-/// Default maximum inline text length returned in a display page before clients fetch `/body`.
-pub const DEFAULT_INLINE_TEXT_BYTES: usize = 64 * 1024;
-
 /// Maximum binary observation frame payload size (matches OTLP receiver cap).
 pub const MAX_OBSERVATION_FRAME_BYTES: usize = 8 * 1024 * 1024;

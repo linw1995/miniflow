@@ -27,8 +27,7 @@ use mf_protocol::{
         InvocationInfo, LivePreviewSnapshot, LiveSubAgentRunDto, PendingEntry, PreviewSegmentDto,
         QueueInputRequest, RecoveryAction, RecoveryRequest, RetryTurnRequest, ReturnedInput,
         ReturnedInputKind, SelectModelRequest, SessionEvent, SessionInfo, SessionSnapshot,
-        SteerInputRequest, SubmitTurnReply, SubmitTurnRequest, TextPayload, UserPlacementDto,
-        WithdrawRequest,
+        SteerInputRequest, SubmitTurnReply, SubmitTurnRequest, UserPlacementDto, WithdrawRequest,
     },
 };
 use mf_telemetry::{description::WorkflowDescription, identity::RunId};
@@ -1252,10 +1251,7 @@ fn fetch_display_page_with_tokens_sync(
         .block_on(shared.http.display_page(session_id, range.start, range.end))
         .map_err(|error| remote_chat_error(error.to_string()))?;
     let context_tokens = reply.context_tokens;
-    Ok((
-        convert_display_page(shared, session_id, reply)?,
-        context_tokens,
-    ))
+    Ok((convert_display_page(shared, reply)?, context_tokens))
 }
 
 fn fetch_display_page_sync(
@@ -1290,32 +1286,13 @@ fn store_client_text(shared: &RemoteShared, value: String) -> Text {
     Text::inline(value)
 }
 
-fn resolve_text_payload(
-    shared: &RemoteShared,
-    session_id: Option<&str>,
-    message_id: Option<&str>,
-    argument: Option<usize>,
-    payload: TextPayload,
-) -> Text {
-    if payload.truncated
-        && let (Some(sid), Some(mid)) = (session_id, message_id)
-        && let Ok(full) = shared
-            .runtime
-            .block_on(shared.http.message_body(sid, mid, argument))
-    {
-        return store_client_text(shared, full.text);
-    }
-    store_client_text(shared, payload.text)
-}
-
 fn convert_display_page(
     shared: &RemoteShared,
-    session_id: &str,
     reply: DisplayPageReply,
 ) -> Result<display::Page, ChatError> {
     let mut messages = Vec::with_capacity(reply.messages.len());
     for rec in reply.messages {
-        messages.push(convert_display_record(shared, session_id, rec));
+        messages.push(convert_display_record(shared, rec));
     }
     Ok(display::Page {
         range: reply.range_start..reply.range_end,
@@ -1323,13 +1300,8 @@ fn convert_display_page(
     })
 }
 
-fn convert_display_record(
-    shared: &RemoteShared,
-    session_id: &str,
-    rec: DisplayRecordDto,
-) -> display::Record {
-    let msg_id = rec.id.clone();
-    let message = convert_display_message(shared, Some(session_id), Some(&msg_id), rec.message);
+fn convert_display_record(shared: &RemoteShared, rec: DisplayRecordDto) -> display::Record {
+    let message = convert_display_message(shared, rec.message);
     let unfinished = rec
         .unfinished
         .into_iter()
@@ -1358,41 +1330,29 @@ fn convert_display_record(
     }
 }
 
-fn convert_display_message(
-    shared: &RemoteShared,
-    session_id: Option<&str>,
-    message_id: Option<&str>,
-    msg: DisplayMessageDto,
-) -> display::Message {
+fn convert_display_message(shared: &RemoteShared, msg: DisplayMessageDto) -> display::Message {
     match msg {
         DisplayMessageDto::User { content, placement } => display::Message::User {
-            content: resolve_text_payload(shared, session_id, message_id, None, content),
+            content: store_client_text(shared, content),
             placement: from_placement_dto(placement),
         },
-        DisplayMessageDto::System { content } => display::Message::System(resolve_text_payload(
-            shared, session_id, message_id, None, content,
-        )),
+        DisplayMessageDto::System { content } => {
+            display::Message::System(store_client_text(shared, content))
+        }
         DisplayMessageDto::Assistant { content, tools } => display::Message::Assistant {
-            content: resolve_text_payload(shared, session_id, message_id, None, content),
+            content: store_client_text(shared, content),
             tools: tools
                 .into_iter()
-                .enumerate()
-                .map(|(index, tool)| display::Tool {
+                .map(|tool| display::Tool {
                     id: tool.id,
                     name: tool.name,
-                    arguments: resolve_text_payload(
-                        shared,
-                        session_id,
-                        message_id,
-                        Some(index),
-                        tool.arguments,
-                    ),
+                    arguments: store_client_text(shared, tool.arguments),
                 })
                 .collect(),
         },
         DisplayMessageDto::ToolResult { id, content, bytes } => display::Message::ToolResult {
             id,
-            content: resolve_text_payload(shared, session_id, message_id, None, content),
+            content: store_client_text(shared, content),
             bytes,
         },
     }
@@ -1438,7 +1398,7 @@ fn convert_agent_run_page(
             id: Arc::from(m.id),
             run_id: m.run_id,
             sequence: m.sequence,
-            message: convert_display_message(shared, None, None, m.message),
+            message: convert_display_message(shared, m.message),
         })
         .collect();
     let unfinished = reply

@@ -61,22 +61,22 @@ fn row_from_dto(record: DisplayRecordDto) -> Row {
                 UserPlacementDto::Queued => Speaker::Queued,
                 UserPlacementDto::Steering => Speaker::Steering,
             };
-            (speaker, content.text, Vec::new())
+            (speaker, content, Vec::new())
         }
-        DisplayMessageDto::System { content } => (Speaker::System, content.text, Vec::new()),
+        DisplayMessageDto::System { content } => (Speaker::System, content, Vec::new()),
         DisplayMessageDto::Assistant { content, tools } => {
             let calls = tools
                 .into_iter()
                 .map(|t| ToolCall {
                     id: t.id,
                     name: t.name,
-                    arguments: t.arguments.text,
+                    arguments: t.arguments,
                 })
                 .collect();
-            (Speaker::Assistant, content.text, calls)
+            (Speaker::Assistant, content, calls)
         }
         DisplayMessageDto::ToolResult { id, content, .. } => {
-            (Speaker::Tool { id }, content.text, Vec::new())
+            (Speaker::Tool { id }, content, Vec::new())
         }
     };
     Row {

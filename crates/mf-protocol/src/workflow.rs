@@ -85,10 +85,6 @@ pub struct RunOutputReply {
     pub run_id: String,
     pub stdout: String,
     pub stderr: String,
-    #[serde(default)]
-    pub stdout_truncated: bool,
-    #[serde(default)]
-    pub stderr_truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_error: Option<String>,
 }

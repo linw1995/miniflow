@@ -267,10 +267,10 @@ fn preview_from_retained(retained: &RetainedSummary) -> Vec<PreviewBlock> {
     let mut blocks = Vec::new();
     for msg in &retained.messages {
         if let DisplayMessageDto::Assistant { content, tools } = msg {
-            if !content.text.is_empty() {
+            if !content.is_empty() {
                 blocks.push(PreviewBlock::Text {
                     model_call_id: String::new(),
-                    text: content.text.clone(),
+                    text: content.clone(),
                 });
             }
             for (idx, tool) in tools.iter().enumerate() {
@@ -278,7 +278,7 @@ fn preview_from_retained(retained: &RetainedSummary) -> Vec<PreviewBlock> {
                     model_call_id: String::new(),
                     index: idx as u64,
                     name: Some(tool.name.clone()),
-                    arguments: tool.arguments.text.clone(),
+                    arguments: tool.arguments.clone(),
                 });
             }
         }

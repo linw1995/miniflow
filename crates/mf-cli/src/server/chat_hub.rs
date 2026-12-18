@@ -10,21 +10,19 @@ use mf_chat::{
     performance::{CallSummary, FULL_FOOTER_COLUMNS},
 };
 use mf_protocol::{
-    DEFAULT_INLINE_TEXT_BYTES, ErrorCode, ErrorReply, GlobalEvent, MAX_INPUT_BYTES,
-    ObservationStream, ObservationTarget, PROTOCOL_VERSION, ReloadDisposition, ReloadReply,
-    ServerInfo, ServerMode, WsServerMessage,
+    ErrorCode, ErrorReply, GlobalEvent, MAX_INPUT_BYTES, ObservationStream, ObservationTarget,
+    PROTOCOL_VERSION, ReloadDisposition, ReloadReply, ServerInfo, ServerMode, WsServerMessage,
     chat::{
         AgentCallFrameDto, AgentRunMessageDto, AgentRunPageReply, AgentRunSummaryDto,
         ChatServerInfo, CompactionStatusDto, CreateSessionRequest, DisplayMessageDto,
         DisplayPageReply, DisplayRecordDto, DisplayToolDto, InvocationInfo, LivePreviewSnapshot,
-        LiveSubAgentRunDto, MessageBodyReply, ModelInfoDto, ModelsListReply, PendingEntry,
-        PreviewSegmentDto, QueueInputReply, QueueInputRequest, RecoveryAction, RecoveryRequest,
-        RetainedSummary, RetryTurnRequest, ReturnedInput, ReturnedInputKind, SelectModelReply,
-        SelectModelRequest, SessionEvent, SessionEventEnvelope, SessionInfo, SessionListReply,
-        SessionPhase, SessionSnapshot, SteerInputReply, SteerInputRequest, SubmitTurnReply,
-        SubmitTurnRequest, TextPayload, ToolCallPreviewDto, ToolExecutionDto,
-        ToolExecutionPhaseDto, TurnFooter, UpdateSessionRequest, UserPlacementDto, WithdrawReply,
-        WithdrawRequest,
+        LiveSubAgentRunDto, ModelInfoDto, ModelsListReply, PendingEntry, PreviewSegmentDto,
+        QueueInputReply, QueueInputRequest, RecoveryAction, RecoveryRequest, RetainedSummary,
+        RetryTurnRequest, ReturnedInput, ReturnedInputKind, SelectModelReply, SelectModelRequest,
+        SessionEvent, SessionEventEnvelope, SessionInfo, SessionListReply, SessionPhase,
+        SessionSnapshot, SteerInputReply, SteerInputRequest, SubmitTurnReply, SubmitTurnRequest,
+        ToolCallPreviewDto, ToolExecutionDto, ToolExecutionPhaseDto, TurnFooter,
+        UpdateSessionRequest, UserPlacementDto, WithdrawReply, WithdrawRequest,
     },
 };
 use mf_runtime::StreamCancellation;
@@ -221,15 +219,11 @@ impl ServerPreviewState {
                     .find(|s| s.model_call_id == delta.model_call_id && s.tool.is_none())
                 {
                     existing.text.push_str(&delta.text);
-                    existing.total_bytes = existing.text.len();
                 } else {
-                    let len = delta.text.len();
                     self.segments.push(PreviewSegmentDto {
                         model_call_id: delta.model_call_id.clone(),
                         tool: None,
                         text: delta.text.clone(),
-                        truncated: false,
-                        total_bytes: len,
                     });
                 }
             }
@@ -249,9 +243,7 @@ impl ServerPreviewState {
                         }
                     }
                     existing.text.push_str(&delta.arguments);
-                    existing.total_bytes = existing.text.len();
                 } else {
-                    let len = delta.arguments.len();
                     self.segments.push(PreviewSegmentDto {
                         model_call_id: delta.model_call_id.clone(),
                         tool: Some(ToolCallPreviewDto {
@@ -261,13 +253,10 @@ impl ServerPreviewState {
                             output: false,
                         }),
                         text: delta.arguments.clone(),
-                        truncated: false,
-                        total_bytes: len,
                     });
                 }
             }
             PreviewDelta::ToolOutput { delta } => {
-                let len = delta.value.len();
                 if let Some(existing) = self.segments.iter_mut().rev().find(|s| {
                     s.model_call_id == delta.context.model_call_id
                         && s.tool.as_ref().is_some_and(|t| {
@@ -275,7 +264,6 @@ impl ServerPreviewState {
                         })
                 }) {
                     existing.text.clone_from(&delta.value);
-                    existing.total_bytes = len;
                 } else {
                     self.segments.push(PreviewSegmentDto {
                         model_call_id: delta.context.model_call_id.clone(),
@@ -286,8 +274,6 @@ impl ServerPreviewState {
                             output: true,
                         }),
                         text: delta.value.clone(),
-                        truncated: false,
-                        total_bytes: len,
                     });
                 }
             }
@@ -774,18 +760,6 @@ impl ChatHub {
         })
     }
 
-    pub fn message_body(
-        &self,
-        session_id: &str,
-        message_id: &str,
-        argument: Option<usize>,
-    ) -> Result<MessageBodyReply, ChatHubError> {
-        let text = self
-            .database
-            .message_body(session_id, message_id, argument)?;
-        Ok(MessageBodyReply { text })
-    }
-
     pub fn agent_run_page(
         &self,
         run_id: &str,
@@ -816,7 +790,6 @@ impl ChatHub {
             .iter()
             .map(|draft| {
                 let text = draft.text.load()?;
-                let payload = TextPayload::bounded(text, DEFAULT_INLINE_TEXT_BYTES);
                 let tool = if let Some(output) = &draft.output {
                     Some(ToolCallPreviewDto {
                         index: 0,
@@ -835,9 +808,7 @@ impl ChatHub {
                 Ok(PreviewSegmentDto {
                     model_call_id: draft.model_call_id.clone(),
                     tool,
-                    text: payload.text,
-                    truncated: payload.truncated,
-                    total_bytes: payload.total_bytes,
+                    text,
                 })
             })
             .collect::<Result<Vec<_>, ChatHubError>>()?;
@@ -2782,7 +2753,6 @@ fn live_subagent_dto(run: &mf_tui::chat::LiveSubAgentRun) -> LiveSubAgentRunDto 
 
 fn preview_segment_dto(seg: &display::PreviewSegment) -> Result<PreviewSegmentDto, ChatHubError> {
     let text = seg.text.load()?;
-    let payload = TextPayload::bounded(text, DEFAULT_INLINE_TEXT_BYTES);
     let tool = if let Some(output) = &seg.output {
         Some(ToolCallPreviewDto {
             index: 0,
@@ -2801,20 +2771,18 @@ fn preview_segment_dto(seg: &display::PreviewSegment) -> Result<PreviewSegmentDt
     Ok(PreviewSegmentDto {
         model_call_id: seg.model_call_id.clone(),
         tool,
-        text: payload.text,
-        truncated: payload.truncated,
-        total_bytes: payload.total_bytes,
+        text,
     })
 }
 
 fn display_message_dto(msg: &display::Message) -> Result<DisplayMessageDto, ChatHubError> {
     Ok(match msg {
         display::Message::User { content, placement } => DisplayMessageDto::User {
-            content: TextPayload::bounded(content.load()?, DEFAULT_INLINE_TEXT_BYTES),
+            content: content.load()?,
             placement: placement_dto(*placement),
         },
         display::Message::System(content) => DisplayMessageDto::System {
-            content: TextPayload::bounded(content.load()?, DEFAULT_INLINE_TEXT_BYTES),
+            content: content.load()?,
         },
         display::Message::Assistant { content, tools } => {
             let mut out_tools = Vec::with_capacity(tools.len());
@@ -2822,20 +2790,17 @@ fn display_message_dto(msg: &display::Message) -> Result<DisplayMessageDto, Chat
                 out_tools.push(DisplayToolDto {
                     id: tool.id.clone(),
                     name: tool.name.clone(),
-                    arguments: TextPayload::bounded(
-                        tool.arguments.load()?,
-                        DEFAULT_INLINE_TEXT_BYTES,
-                    ),
+                    arguments: tool.arguments.load()?,
                 });
             }
             DisplayMessageDto::Assistant {
-                content: TextPayload::bounded(content.load()?, DEFAULT_INLINE_TEXT_BYTES),
+                content: content.load()?,
                 tools: out_tools,
             }
         }
         display::Message::ToolResult { id, content, bytes } => DisplayMessageDto::ToolResult {
             id: id.clone(),
-            content: TextPayload::bounded(content.load()?, DEFAULT_INLINE_TEXT_BYTES),
+            content: content.load()?,
             bytes: *bytes,
         },
     })

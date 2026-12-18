@@ -418,7 +418,7 @@ async function browseHistory(page, wait, provider, workspace, blocks, sessionId)
     Array.from({ length: tail.range_end - tail.range_start }, (_, i) => tail.range_start + i),
   );
   assert.ok(tail.messages.some(r => r.message.kind === "tool_result"), "A block boundary can split a tool exchange");
-  assert.match(tail.messages.find(r => r.message.kind === "tool_result").message.content.text, /\*\*literal page result \d+\*\*/);
+  assert.match(tail.messages.find(r => r.message.kind === "tool_result").message.content, /\*\*literal page result \d+\*\*/);
   await frames(page);
   const { width } = page.viewportSize();
   const baseCount = blocks.length;
@@ -622,13 +622,13 @@ async function smoke() {
       ["user", "assistant", "queued", "assistant", { tool: { id: "call-1" } }, "assistant"],
     );
     assert.deepEqual(
-      rows.filter(r => r.message.kind !== "tool_result").map(r => r.message.content.text),
+      rows.filter(r => r.message.kind !== "tool_result").map(r => r.message.content),
       [prompt, prefix + suffix, "Continue", answer, lastBody],
     );
-    assert.deepEqual(rows[3].message.tools.map(c => [c.id, c.name, JSON.parse(c.arguments.text)]), [
+    assert.deepEqual(rows[3].message.tools.map(c => [c.id, c.name, JSON.parse(c.arguments)]), [
       ["call-1", "bash", JSON.parse(args)],
     ]);
-    const result = JSON.parse(rows[4].message.content.text);
+    const result = JSON.parse(rows[4].message.content);
     assert.equal(result.stdout, stdout);
     assert.equal(result.stderr, stderr + " / phase two\ndone");
     // Both surfaces read the footer text the native side formats from the same call facts.

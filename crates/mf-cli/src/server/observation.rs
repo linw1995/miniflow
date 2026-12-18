@@ -162,12 +162,8 @@ impl ObservationBuffer {
         let (target, run_id) = {
             let mut inner = self.inner.lock().expect("observation buffer lock");
             match stream {
-                ObservationStream::Stderr => {
-                    append_bounded(&mut inner.stderr_history, &text, 1024 * 1024)
-                }
-                ObservationStream::Stdout => {
-                    append_bounded(&mut inner.stdout_preview, &text, 1024 * 1024)
-                }
+                ObservationStream::Stderr => inner.stderr_history.push_str(&text),
+                ObservationStream::Stdout => inner.stdout_preview.push_str(&text),
             }
             (inner.target.clone(), inner.run_id.clone())
         };
@@ -262,17 +258,6 @@ impl BufferInner {
             truncated: self.truncated,
             last_obs_seq: self.last_obs_seq,
         }
-    }
-}
-
-fn append_bounded(buf: &mut String, chunk: &str, max_bytes: usize) {
-    buf.push_str(chunk);
-    if buf.len() > max_bytes {
-        let mut start = buf.len() - max_bytes;
-        while start < buf.len() && !buf.is_char_boundary(start) {
-            start += 1;
-        }
-        buf.drain(..start);
     }
 }
 
