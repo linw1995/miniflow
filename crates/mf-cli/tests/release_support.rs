@@ -78,7 +78,7 @@ fn checks_owners_and_resolves_exact_workspace_versions() {
         "mfn-coding",
         "mf-chat",
         "mf-tui",
-        "mf-web-protocol",
+        "mf-protocol",
         "mf-web",
     ] {
         assert!(owners.lines().any(|line| line == name), "{name}");

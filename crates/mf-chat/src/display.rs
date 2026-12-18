@@ -7,8 +7,7 @@ pub use drafts::{DraftWriter, PreviewCoverage, PreviewSegment, ToolCallPreview};
 #[cfg(test)]
 mod tests;
 mod text;
-use text::Fragments;
-pub use text::Text;
+pub use text::{Fragments, Text};
 
 use crate::{
     CallUsage, ChatDatabase, ChatError, ChatMessage, Invocation,

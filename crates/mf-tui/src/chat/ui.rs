@@ -1159,6 +1159,34 @@ fn execution_areas(body: Rect) -> (Rect, Rect) {
 
 pub fn run_chat(path: &Path, options: ChatOptions) -> Result<u8, ChatRunError> {
     let launch = ChatLaunch::prepare(path, options)?;
+    let description = launch.runner.description().clone();
+    let controller = ChatController::open(launch)?;
+    run_chat_with_controller(&description, controller, true)
+}
+
+/// Connect the chat TUI to a local embedded or remote `mf` chat server.
+pub fn run_remote_chat(
+    config: crate::remote::RemoteConfig,
+    server: mf_protocol::ServerInfo,
+    mode: crate::remote::AttachMode,
+    initial_session: Option<String>,
+) -> Result<u8, ChatRunError> {
+    let description: mf_telemetry::description::WorkflowDescription =
+        serde_json::from_value(server.description.clone()).map_err(|error| {
+            ChatRunError::Remote {
+                message: format!("invalid workflow description: {error}"),
+            }
+        })?;
+    let controller = ChatController::connect(config, &server, mode, initial_session)?;
+    let enable_local_images = mode == crate::remote::AttachMode::LocalEmbedded;
+    run_chat_with_controller(&description, controller, enable_local_images)
+}
+
+fn run_chat_with_controller(
+    description: &mf_telemetry::description::WorkflowDescription,
+    controller: ChatController,
+    enable_local_images: bool,
+) -> Result<u8, ChatRunError> {
     ensure!(
         io::stdin().is_terminal() && io::stderr().is_terminal(),
         TerminalRequiredSnafu
@@ -1166,8 +1194,7 @@ pub fn run_chat(path: &Path, options: ChatOptions) -> Result<u8, ChatRunError> {
     let area = terminal_area().context(IoSnafu {
         operation: "read terminal size",
     })?;
-    let mut view = ChatView::new(launch.runner.description())?;
-    let controller = ChatController::open(launch)?;
+    let mut view = ChatView::new(description)?;
     view.apply_controller_state(&controller);
     let signal = SignalGuard::register().context(IoSnafu {
         operation: "register interrupt handler",
@@ -1175,17 +1202,19 @@ pub fn run_chat(path: &Path, options: ChatOptions) -> Result<u8, ChatRunError> {
     let guard = TerminalGuard::enter().context(IoSnafu {
         operation: "enter terminal",
     })?;
-    view.transcript
-        .borrow_mut()
-        .enable_images(
-            std::env::current_dir().context(IoSnafu {
-                operation: "resolve image base directory",
-            })?,
-            crate::images::terminal_picker(),
-        )
-        .context(IoSnafu {
-            operation: "start image worker",
-        })?;
+    if enable_local_images {
+        view.transcript
+            .borrow_mut()
+            .enable_images(
+                std::env::current_dir().context(IoSnafu {
+                    operation: "resolve image base directory",
+                })?,
+                crate::images::terminal_picker(),
+            )
+            .context(IoSnafu {
+                operation: "start image worker",
+            })?;
+    }
     let mut terminal = Terminal::with_options(
         CrosstermBackend::new(Box::new(io::stderr()) as Box<dyn Write>),
         TerminalOptions {
@@ -1209,6 +1238,9 @@ pub fn run_chat(path: &Path, options: ChatOptions) -> Result<u8, ChatRunError> {
                 view.event(event, &controller);
             }
             if signal.interrupted.swap(false, Ordering::Relaxed) {
+                if controller.is_remote_attach() && !view.running && !controller.busy() {
+                    break;
+                }
                 controller.cancel();
             }
             view.draw(&mut terminal, &controller)?;
@@ -1588,8 +1620,8 @@ enum InputQueue {
 
 #[derive(Default)]
 struct PendingInputs {
-    steering: Vec<(PendingMessageId, Arc<str>)>,
-    next: Vec<(PendingMessageId, Arc<str>)>,
+    steering: Vec<Arc<str>>,
+    next: Vec<Arc<str>>,
 }
 
 impl PendingInputs {
@@ -1629,7 +1661,7 @@ impl PendingInputs {
                 entries
                     .iter()
                     .take(limit)
-                    .map(|(_, text)| Line::from(pending_line(prefix, text, area.width))),
+                    .map(|text| Line::from(pending_line(prefix, text, area.width))),
             );
         }
         if hint {
@@ -1754,6 +1786,7 @@ struct ChatView {
     notice: String,
     outcome: String,
     animation_started: Instant,
+    remote_badge: Option<(String, crate::remote::ConnectionState)>,
 }
 fn format_token_count(tokens: u64) -> String {
     if tokens >= 10_000 {
@@ -1861,13 +1894,16 @@ impl ChatView {
             notice: "Start a conversation, or Ctrl+S to resume one".into(),
             outcome: String::new(),
             animation_started: Instant::now(),
+            remote_badge: None,
         })
     }
     fn apply_controller_state(&mut self, controller: &ChatController) {
         self.supports_model_selection = controller.supports_model_selection();
         self.supports_steering = controller.supports_steering();
         self.active_model = controller.initial_model().map(str::to_owned);
+        self.active_context_window = controller.initial_context_window();
         self.loading_default_model = controller.loading_default_model();
+        self.remote_badge = controller.remote_badge();
     }
     fn send(&mut self, controller: &ChatController, command: ChatCommand) -> bool {
         match controller.send(command) {
@@ -2068,8 +2104,14 @@ impl ChatView {
                     self.compacting = active;
                 }
             }
-            ChatEvent::NextTurnClaimed { invocation, .. } => {
+            ChatEvent::NextTurnClaimed { invocation, .. }
+            | ChatEvent::RemoteTurnClaimed { invocation } => {
                 self.pending = Some(Admission::Queued(invocation))
+            }
+            ChatEvent::Connection(state) => {
+                if let Some((label, _)) = &self.remote_badge {
+                    self.remote_badge = Some((label.clone(), state));
+                }
             }
             ChatEvent::UnsentNextTurns {
                 session_id,
@@ -2152,16 +2194,16 @@ impl ChatView {
                                 if let Some(error) = &completion.result.error {
                                     details.push(error.clone());
                                 }
-                                let indexed = controller._database.display_reply(
+                                let reply = match controller.display_reply(
                                     &completion.invocation,
                                     completion.result.display_messages().len(),
-                                );
-                                let reply = match indexed {
-                                    Ok(messages) => Some(messages),
-                                    Err(error) => {
+                                ) {
+                                    Some(Ok(messages)) => Some(messages),
+                                    Some(Err(error)) => {
                                         details.push(error.to_string());
                                         None
                                     }
+                                    None => None,
                                 };
                                 self.present_result(completion.result, true, reply);
                             }
@@ -2196,6 +2238,91 @@ impl ChatView {
                         self.notice = "Result needs recovery. Ctrl+P to save or discard it".into();
                         self.outcome.clear();
                         append_diagnostic(&mut self.outcome, &error.to_string());
+                    }
+                }
+                if let Some(error) = capture_error {
+                    append_diagnostic(&mut self.outcome, &error);
+                }
+                if !stderr.is_empty() {
+                    append_diagnostic(&mut self.outcome, &stderr);
+                }
+                if !handing_off {
+                    self.load_latest(controller);
+                }
+            }
+            ChatEvent::RemoteFinished {
+                invocation,
+                phase,
+                detail,
+                notice,
+                diagnostics,
+                result,
+                saved,
+                retained,
+                stderr,
+                capture_error,
+            } => {
+                if self
+                    .latest_invocation
+                    .as_ref()
+                    .is_some_and(|latest| latest != &invocation)
+                {
+                    return;
+                }
+                self.transcript.get_mut().clear_images();
+                self.preview.incomplete = true;
+                if self.running {
+                    let canonical = format!("tool:{}:", invocation.turn_id);
+                    let anonymous = format!("tool-preview:{}:", invocation.turn_id);
+                    self.expanded_tools
+                        .retain(|key| !key.starts_with(&canonical) && !key.starts_with(&anonymous));
+                }
+                self.running = false;
+                self.compacting = false;
+                let handing_off = matches!(self.pending, Some(Admission::Queued(_)));
+                if !handing_off {
+                    self.pending = None;
+                }
+                self.retained = retained;
+                self.reply = None;
+                self.latest_invocation = Some(invocation);
+                self.outcome.clear();
+                if let Some(result) = result {
+                    if saved && result.status != "failed" {
+                        if matches!(result.update, mf_chat::MessageUpdate::ReplaceContext { .. }) {
+                            self.context_tokens = None;
+                        } else if let Some(tokens) = mf_chat::context_tokens(&result.usages) {
+                            self.context_tokens = Some(tokens);
+                        }
+                    }
+                    self.notice = notice.unwrap_or_else(|| {
+                        if saved {
+                            committed_notice(&result)
+                        } else {
+                            "Result not saved. Ctrl+P to save or discard it".into()
+                        }
+                    });
+                    self.present_result(result, saved, None);
+                } else {
+                    self.notice = notice.unwrap_or_else(|| match phase {
+                        mf_protocol::chat::SessionPhase::Succeeded => "Saved".into(),
+                        mf_protocol::chat::SessionPhase::Unsaved => {
+                            "Result not saved. Ctrl+P to save or discard it".into()
+                        }
+                        mf_protocol::chat::SessionPhase::Cancelled
+                        | mf_protocol::chat::SessionPhase::Stopping => {
+                            "Turn cancelled. Ctrl+P for recovery".into()
+                        }
+                        _ => "Turn failed. Ctrl+P for recovery".into(),
+                    });
+                }
+                if diagnostics.is_empty() {
+                    if let Some(detail) = detail {
+                        append_diagnostic(&mut self.outcome, &detail);
+                    }
+                } else {
+                    for line in diagnostics {
+                        append_diagnostic(&mut self.outcome, &line);
                     }
                 }
                 if let Some(error) = capture_error {
@@ -2454,8 +2581,7 @@ impl ChatView {
             InputQueue::Steering => (
                 self.active
                     .as_ref()
-                    .and_then(|p| controller.steering(&p.invocation))
-                    .and_then(|inbox| inbox.withdraw_last()),
+                    .and_then(|p| controller.withdraw_last_steering(&p.invocation)),
                 "steering input",
             ),
         };
@@ -2777,7 +2903,7 @@ impl ChatView {
             return false;
         };
         if let SubAgentFocus::Persisted { run_id, .. } = &target
-            && let Err(error) = self.subagent_cache.request(&controller._database, run_id)
+            && let Err(error) = controller.request_subagent(&mut self.subagent_cache, run_id)
         {
             self.notice = error.to_string();
         }
@@ -2897,7 +3023,7 @@ impl ChatView {
             return false;
         };
         if let SubAgentFocus::Persisted { run_id, .. } = &target
-            && let Err(error) = self.subagent_cache.request(&controller._database, run_id)
+            && let Err(error) = controller.request_subagent(&mut self.subagent_cache, run_id)
         {
             self.notice = error.to_string();
         }
@@ -3854,15 +3980,13 @@ impl ChatView {
     }
     fn pending_inputs(&self, controller: &ChatController) -> PendingInputs {
         PendingInputs {
-            steering: self
-                .active
-                .as_ref()
-                .and_then(|p| controller.steering(&p.invocation))
-                .map_or_else(Vec::new, |inbox| inbox.pending()),
+            steering: self.active.as_ref().map_or_else(Vec::new, |p| {
+                controller.pending_steering_texts(&p.invocation)
+            }),
             next: self
                 .session
                 .as_ref()
-                .map_or_else(Vec::new, |s| controller.pending_next(&s.id)),
+                .map_or_else(Vec::new, |s| controller.pending_next_texts(&s.id)),
         }
     }
     fn draw(
@@ -3905,14 +4029,12 @@ impl ChatView {
         if matches!(self.mode, Mode::Input | Mode::Browse)
             && let Some(session) = &self.session
             && let Some(range) = self.transcript.get_mut().history_demand.take()
-            && let Err(error) = self
-                .history
-                .request(&controller._database, &session.id, range)
+            && let Err(error) = controller.request_history(&mut self.history, &session.id, range)
         {
             self.notice = error.to_string();
         }
         for run_id in self.needed_subagent_runs() {
-            if let Err(error) = self.subagent_cache.request(&controller._database, &run_id) {
+            if let Err(error) = controller.request_subagent(&mut self.subagent_cache, &run_id) {
                 self.notice = error.to_string();
                 break;
             }
@@ -3963,6 +4085,26 @@ impl ChatView {
             let (label, color) = format_context_usage(self.context_tokens, window);
             header_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
             header_spans.push(Span::styled(label, Style::default().fg(color)));
+        }
+        if let Some((endpoint, conn)) = &self.remote_badge {
+            let (dot, color, suffix) = match conn {
+                crate::remote::ConnectionState::Connected => ("●", Color::Green, String::new()),
+                crate::remote::ConnectionState::Connecting => {
+                    ("◌", Color::Yellow, " connecting...".into())
+                }
+                crate::remote::ConnectionState::Reconnecting { attempt, .. } => {
+                    ("◌", Color::Yellow, format!(" reconnecting #{attempt}..."))
+                }
+                crate::remote::ConnectionState::Disconnected { .. } => {
+                    ("✕", Color::Red, " disconnected".into())
+                }
+            };
+            header_spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+            header_spans.push(Span::styled(format!("{dot} "), Style::default().fg(color)));
+            header_spans.push(Span::styled(
+                format!("{endpoint}{suffix}"),
+                Style::default().fg(Color::DarkGray),
+            ));
         }
         frame.render_widget(Paragraph::new(Line::from(header_spans)), header);
         let body = if self.show_execution
@@ -4802,8 +4944,8 @@ mod tests {
         next.enqueue(format!("Separate task {}", "x".repeat(95)).into())
             .unwrap();
         let mut pending = PendingInputs {
-            steering: inbox.pending(),
-            next: next.pending().cloned().collect(),
+            steering: inbox.pending().into_iter().map(|(_, t)| t).collect(),
+            next: next.pending().map(|(_, t)| Arc::clone(t)).collect(),
         };
         let check_rows = |screen: &str| {
             let steer = row_of(screen, " Steering: Consider the boundary");
@@ -4836,12 +4978,16 @@ mod tests {
         for n in 0..6 {
             inbox.submit(format!("Other {n}")).unwrap();
         }
-        pending.steering = inbox.pending();
+        let steering_entries = inbox.pending();
+        pending.steering = steering_entries
+            .iter()
+            .map(|(_, t)| Arc::clone(t))
+            .collect();
         let short = render_with_pending(&view, 72, 12, &pending);
         assert!(short.contains("Steering: Consider") && short.contains("Follow-up: Separate"));
         assert!(short.contains("↳ +6 more") && short.contains("draft"));
         assert_eq!(
-            inbox.withdraw(pending.steering[0].0).as_deref(),
+            inbox.withdraw(steering_entries[0].0).as_deref(),
             Some("Consider the boundary\nnot previewed")
         );
         assert_eq!(pending.height(2), 1);
@@ -5093,11 +5239,11 @@ mod tests {
         view.show_execution = false;
         let controller = ChatController::open(launch).unwrap();
         let session = controller
-            ._database
+            .test_db()
             .create_session("default", None, None)
             .unwrap();
         let begun = controller
-            ._database
+            .test_db()
             .begin_turn(
                 &session.id,
                 "Long arguments",
@@ -5117,7 +5263,7 @@ mod tests {
             &controller,
         );
         let key = tool_key(&begun.invocation.turn_id, "long");
-        let mut preview = capture(&controller._database, &begun.invocation);
+        let mut preview = capture(controller.test_db(), &begun.invocation);
         for (index, arguments) in [
             "{\"query\":\"OLD_PREFIX",
             &"b".repeat(9000),
@@ -5168,7 +5314,7 @@ mod tests {
         );
         result.validate().unwrap();
         let completion = controller
-            ._database
+            .test_db()
             .complete_turn(begun.invocation.clone(), result)
             .unwrap();
         view.event(
@@ -5199,7 +5345,7 @@ mod tests {
         view.switch(Some(session.clone()));
         let controller = ChatController::open(launch).unwrap();
         let page = controller
-            ._database
+            .test_db()
             .display_page(&session.id, 50, None)
             .unwrap();
         let source = page
@@ -5226,7 +5372,7 @@ mod tests {
         assert!(rows.contains("persisted-tail") && !rows.contains("older deltas omitted"));
         view.event(
             ChatEvent::Loaded {
-                session: controller._database.session(&session.id).unwrap(),
+                session: controller.test_db().session(&session.id).unwrap(),
                 page,
                 context_tokens: None,
             },
@@ -5257,11 +5403,11 @@ mod tests {
             view.show_execution = false;
             let controller = ChatController::open(launch).unwrap();
             let session = controller
-                ._database
+                .test_db()
                 .create_session("default", None, None)
                 .unwrap();
             let begun = controller
-                ._database
+                .test_db()
                 .begin_turn(
                     &session.id,
                     "Original question",
@@ -5280,7 +5426,7 @@ mod tests {
                 },
                 &controller,
             );
-            let mut preview = capture(&controller._database, &begun.invocation);
+            let mut preview = capture(controller.test_db(), &begun.invocation);
             preview
                 .apply(mf_chat::PreviewEvent {
                     invocation: begun.invocation.clone(),
@@ -5347,7 +5493,7 @@ mod tests {
                 finish(
                     begun.invocation.clone(),
                     CompletionState::Uncommitted(UncommittedCompletion {
-                        database_path: controller._database.path().to_owned(),
+                        database_path: controller.test_db().path().to_owned(),
                         completion: mf_chat::Completion {
                             invocation: begun.invocation.clone(),
                             result: result.clone(),
@@ -5389,7 +5535,7 @@ mod tests {
             for reload in [false, true] {
                 if reload {
                     let page = controller
-                        ._database
+                        .test_db()
                         .display_page(&session.id, 50, None)
                         .unwrap();
                     view.event(
@@ -5425,7 +5571,7 @@ mod tests {
                 );
                 assert_eq!(
                     controller
-                        ._database
+                        .test_db()
                         .model_context(&session.id)
                         .unwrap()
                         .revision,
@@ -5433,7 +5579,7 @@ mod tests {
                 );
             }
             let completion = controller
-                ._database
+                .test_db()
                 .complete_turn(begun.invocation.clone(), result)
                 .unwrap();
             view.event(
@@ -5447,12 +5593,12 @@ mod tests {
             assert!(!saved.contains("[not saved]"));
             assert!(!saved.contains("PRIVATE_CONTEXT_ONLY"));
             let page = controller
-                ._database
+                .test_db()
                 .display_page(&session.id, 50, None)
                 .unwrap();
             view.event(
                 ChatEvent::Loaded {
-                    session: controller._database.session(&session.id).unwrap(),
+                    session: controller.test_db().session(&session.id).unwrap(),
                     page,
                     context_tokens: None,
                 },
@@ -5467,7 +5613,7 @@ mod tests {
             assert!(view.reply.is_none());
             assert_eq!(
                 controller
-                    ._database
+                    .test_db()
                     .usage(Default::default())
                     .unwrap()
                     .overall
@@ -5486,11 +5632,11 @@ mod tests {
         view.show_execution = false;
         let controller = ChatController::open(launch).unwrap();
         let session = controller
-            ._database
+            .test_db()
             .create_session("default", None, None)
             .unwrap();
         let begun = controller
-            ._database
+            .test_db()
             .begin_turn(
                 &session.id,
                 "Question",
@@ -5514,7 +5660,7 @@ mod tests {
             finish(
                 begun.invocation.clone(),
                 CompletionState::Uncommitted(UncommittedCompletion {
-                    database_path: controller._database.path().to_owned(),
+                    database_path: controller.test_db().path().to_owned(),
                     completion: mf_chat::Completion {
                         invocation: begun.invocation.clone(),
                         result: result.clone(),
@@ -5535,7 +5681,7 @@ mod tests {
         assert!(!screen.contains("replacement pending"));
         assert!(!screen.contains("PRIVATE_CONTEXT_ONLY"));
         let completion = controller
-            ._database
+            .test_db()
             .complete_turn(begun.invocation.clone(), result)
             .unwrap();
         view.event(
@@ -5544,7 +5690,7 @@ mod tests {
         );
         assert!(view.notice.contains("Failed result saved"));
         let page = controller
-            ._database
+            .test_db()
             .display_page(&session.id, 50, None)
             .unwrap();
         view.event(
@@ -5562,7 +5708,7 @@ mod tests {
         assert!(!screen.contains("not saved"));
         assert_eq!(
             controller
-                ._database
+                .test_db()
                 .model_context(&view.session.as_ref().unwrap().id)
                 .unwrap()
                 .revision,
@@ -5579,11 +5725,11 @@ mod tests {
         view.show_execution = false;
         let controller = ChatController::open(launch).unwrap();
         let session = controller
-            ._database
+            .test_db()
             .create_session("default", None, None)
             .unwrap();
         let begun = controller
-            ._database
+            .test_db()
             .begin_turn(
                 &session.id,
                 "Question",
@@ -5595,12 +5741,12 @@ mod tests {
             )
             .unwrap();
         controller
-            ._database
+            .test_db()
             .complete_turn(begun.invocation, tool_result(true, false))
             .unwrap();
         view.switch(Some(session.clone()));
         let page = controller
-            ._database
+            .test_db()
             .display_page(&session.id, 2, Some(1))
             .unwrap();
         let [second, first] = page.messages.as_slice() else {
@@ -5646,7 +5792,7 @@ mod tests {
         // The turn's final record (sequence 4) is still unloaded, so no premature footer appears.
         assert_eq!(screen.matches("FTT").count(), 0);
         let tail = controller
-            ._database
+            .test_db()
             .display_range(&session.id, 4..5)
             .unwrap();
         view.event(
@@ -5661,7 +5807,7 @@ mod tests {
         assert!(screen.contains("[-] Tool result [second]"));
         assert_eq!(screen.matches("FTT").count(), 1);
         let prefix = controller
-            ._database
+            .test_db()
             .display_range(&session.id, 0..2)
             .unwrap();
         view.event(
@@ -5678,7 +5824,7 @@ mod tests {
         assert!(!screen.contains("PRIVATE_CONTEXT_ONLY"));
         view.switch(Some(session.clone()));
         let middle = controller
-            ._database
+            .test_db()
             .display_page(&session.id, 2, Some(0))
             .unwrap();
         view.event(
@@ -5692,7 +5838,7 @@ mod tests {
         let screen = render(&view, 120, 35);
         assert_eq!(screen.matches("FTT").count(), 0);
         let rest = controller
-            ._database
+            .test_db()
             .display_range(&session.id, 3..5)
             .unwrap();
         view.event(
@@ -5708,7 +5854,7 @@ mod tests {
         assert_eq!(screen.matches("FTT").count(), 1);
         assert_eq!(
             controller
-                ._database
+                .test_db()
                 .usage(Default::default())
                 .unwrap()
                 .overall
@@ -5762,11 +5908,11 @@ mod tests {
         view.show_execution = false;
         let controller = ChatController::open(launch).unwrap();
         let session = controller
-            ._database
+            .test_db()
             .create_session("default", None, None)
             .unwrap();
         let begun = controller
-            ._database
+            .test_db()
             .begin_turn(
                 &session.id,
                 "Original question",
@@ -5786,7 +5932,7 @@ mod tests {
             &controller,
         );
         let page = controller
-            ._database
+            .test_db()
             .display_page(&session.id, 50, None)
             .unwrap();
         view.event(
@@ -5797,7 +5943,7 @@ mod tests {
             },
             &controller,
         );
-        let mut preview = capture(&controller._database, &begun.invocation);
+        let mut preview = capture(controller.test_db(), &begun.invocation);
         preview
             .apply(mf_chat::PreviewEvent {
                 invocation: begun.invocation.clone(),
@@ -5840,7 +5986,7 @@ mod tests {
             finish(
                 invocation.clone(),
                 CompletionState::Uncommitted(UncommittedCompletion {
-                    database_path: controller._database.path().to_owned(),
+                    database_path: controller.test_db().path().to_owned(),
                     completion: mf_chat::Completion { invocation, result },
                 }),
             ),
@@ -5862,7 +6008,7 @@ mod tests {
         view.show_execution = false;
         let controller = ChatController::open(launch).unwrap();
         let session = controller
-            ._database
+            .test_db()
             .create_session("default", None, None)
             .unwrap();
         let identity = || mf_chat::ModelIdentity {
@@ -5870,11 +6016,11 @@ mod tests {
             model: None,
         };
         let first = controller
-            ._database
+            .test_db()
             .begin_turn(&session.id, "Previous question", identity(), None)
             .unwrap();
         controller
-            ._database
+            .test_db()
             .complete_turn(
                 first.invocation,
                 mf_chat::ConversationResult::assistant("Previous answer"),
@@ -5882,7 +6028,7 @@ mod tests {
             .unwrap();
         view.switch(Some(session.clone()));
         let page = controller
-            ._database
+            .test_db()
             .display_page(&session.id, 50, None)
             .unwrap();
         view.event(
@@ -5894,7 +6040,7 @@ mod tests {
             &controller,
         );
         let next = controller
-            ._database
+            .test_db()
             .begin_turn(&session.id, "Current question", identity(), None)
             .unwrap();
         view.event(
@@ -5906,7 +6052,7 @@ mod tests {
             &controller,
         );
         let completion = controller
-            ._database
+            .test_db()
             .complete_turn(next.invocation.clone(), tool_result(true, false))
             .unwrap();
         view.event(
@@ -5916,12 +6062,12 @@ mod tests {
         for reload in [false, true] {
             if reload {
                 let page = controller
-                    ._database
+                    .test_db()
                     .display_page(&session.id, 50, None)
                     .unwrap();
                 view.event(
                     ChatEvent::Loaded {
-                        session: controller._database.session(&session.id).unwrap(),
+                        session: controller.test_db().session(&session.id).unwrap(),
                         page,
                         context_tokens: None,
                     },
@@ -5942,7 +6088,7 @@ mod tests {
         }
         assert_eq!(
             controller
-                ._database
+                .test_db()
                 .model_context(&session.id)
                 .unwrap()
                 .messages
@@ -5951,7 +6097,7 @@ mod tests {
         );
         assert_eq!(
             controller
-                ._database
+                .test_db()
                 .usage(Default::default())
                 .unwrap()
                 .overall
@@ -5969,11 +6115,11 @@ mod tests {
         view.show_execution = false;
         let controller = ChatController::open(launch).unwrap();
         let session = controller
-            ._database
+            .test_db()
             .create_session("default", None, None)
             .unwrap();
         let begun = controller
-            ._database
+            .test_db()
             .begin_turn(
                 &session.id,
                 "question",
@@ -6003,7 +6149,7 @@ mod tests {
                             invocation: begun.invocation.clone(),
                             result: response.clone(),
                         },
-                        database_path: controller._database.path().to_owned(),
+                        database_path: controller.test_db().path().to_owned(),
                     }),
                     diagnostics: vec![],
                 }),
@@ -6018,7 +6164,7 @@ mod tests {
         assert!(text.contains("FTT 500ms · Gen 66.7 | E2E 50.0 tok/s"));
         assert!(!text.contains("Avg FTT"));
         let completion = controller
-            ._database
+            .test_db()
             .complete_turn(begun.invocation.clone(), response)
             .unwrap();
         view.event(
@@ -6036,7 +6182,7 @@ mod tests {
         );
         assert!(render(&view, 100, 30).contains("FTT 500ms · Gen 66.7 | E2E 50.0 tok/s"));
         let page = controller
-            ._database
+            .test_db()
             .display_page(&session.id, 50, None)
             .unwrap();
         view.event(
@@ -6453,7 +6599,7 @@ mod tests {
         assert!(view.editor.text.ends_with(" + new draft"));
         let edited = view.editor.text.clone();
         view.submit(&controller);
-        assert_eq!(view.pending_inputs(&controller).next[0].1.as_ref(), edited);
+        assert_eq!(view.pending_inputs(&controller).next[0].as_ref(), edited);
         assert!(view.editor.text.is_empty());
         let session = view.session.as_ref().unwrap().id.clone();
         view.key(
@@ -6645,7 +6791,7 @@ mod tests {
                 .any(|row| row == "No saved chats yet")
         );
         view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
-        let database = &controller._database;
+        let database = controller.test_db();
         let first = database
             .create_session("default", None, Some("History".into()))
             .unwrap();
@@ -6802,7 +6948,7 @@ mod tests {
         });
         assert_eq!(
             controller
-                ._database
+                .test_db()
                 .list_sessions(false, 50, None)
                 .unwrap()
                 .sessions
@@ -6837,7 +6983,7 @@ mod tests {
         }
         view.editor.insert("draft");
         let id = &view.session.as_ref().unwrap().id;
-        controller._database.archive_session(id).unwrap();
+        controller.test_db().archive_session(id).unwrap();
         std::fs::write(gate, "").unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while controller.busy() {
@@ -6958,10 +7104,10 @@ mod tests {
         view.show_execution = false;
         let controller = ChatController::open(launch).unwrap();
         let session = controller
-            ._database
+            .test_db()
             .create_session("default", None, None)
             .unwrap();
-        let invocation = admitted(&controller._database, &session.id, "hello");
+        let invocation = admitted(controller.test_db(), &session.id, "hello");
         view.pending = Some(Admission::Retry);
         assert!(render(&view, 100, 30).contains(LOADING_FRAMES));
         view.event(
@@ -6973,7 +7119,7 @@ mod tests {
             &controller,
         );
         assert!(render(&view, 100, 30).contains(LOADING_FRAMES));
-        let mut preview = capture(&controller._database, &invocation);
+        let mut preview = capture(controller.test_db(), &invocation);
         preview
             .apply(mf_chat::PreviewEvent {
                 invocation: invocation.clone(),
@@ -7072,11 +7218,11 @@ mod tests {
         view.show_execution = false;
         let controller = ChatController::open(launch).unwrap();
         let session = controller
-            ._database
+            .test_db()
             .create_session("default", None, None)
             .unwrap();
         let begun = controller
-            ._database
+            .test_db()
             .begin_turn(
                 &session.id,
                 "question",
@@ -7096,7 +7242,7 @@ mod tests {
             },
             &controller,
         );
-        let mut preview = capture(&controller._database, &invocation);
+        let mut preview = capture(controller.test_db(), &invocation);
         preview
             .apply(mf_chat::PreviewEvent {
                 invocation: invocation.clone(),
@@ -7129,7 +7275,7 @@ mod tests {
         assert_eq!(row_of(&streamed, "streamed answer"), 5);
         assert!(!streamed.contains("FTT"));
         let completion = controller
-            ._database
+            .test_db()
             .complete_turn(
                 invocation.clone(),
                 mf_chat::ConversationResult::assistant("streamed answer"),
@@ -7154,7 +7300,7 @@ mod tests {
         assert!(!finished.contains(LOADING_FRAMES));
         assert!(finished.contains("FTT"));
         let page = controller
-            ._database
+            .test_db()
             .display_page(&session.id, 50, None)
             .unwrap();
         view.event(
@@ -7193,10 +7339,10 @@ mod tests {
         view.show_execution = false;
         let controller = ChatController::open(launch).unwrap();
         let session = controller
-            ._database
+            .test_db()
             .create_session("default", None, None)
             .unwrap();
-        let invocation = admitted(&controller._database, &session.id, "hello");
+        let invocation = admitted(controller.test_db(), &session.id, "hello");
         view.event(
             ChatEvent::Submitted {
                 session,
@@ -7205,7 +7351,7 @@ mod tests {
             },
             &controller,
         );
-        let mut preview = capture(&controller._database, &invocation);
+        let mut preview = capture(controller.test_db(), &invocation);
         preview
             .apply(mf_chat::PreviewEvent {
                 invocation: invocation.clone(),
@@ -7217,7 +7363,7 @@ mod tests {
             })
             .unwrap();
         controller
-            ._database
+            .test_db()
             .fail_turn(invocation.clone(), "cancelled", "stopped")
             .unwrap();
         preview.stage(&[mf_chat::TextDelta {
@@ -7250,7 +7396,7 @@ mod tests {
                 invocation: invocation.clone(),
                 resolution: Ok(ReconciledCompletion {
                     state: CompletionState::Uncommitted(UncommittedCompletion {
-                        database_path: controller._database.path().to_owned(),
+                        database_path: controller.test_db().path().to_owned(),
                         completion: mf_chat::Completion {
                             invocation,
                             result: mf_chat::ConversationResult::assistant(
@@ -7374,11 +7520,11 @@ mod tests {
         view.show_execution = false;
         let controller = ChatController::open(launch).unwrap();
         let session = controller
-            ._database
+            .test_db()
             .create_session("default", None, None)
             .unwrap();
         let begun = controller
-            ._database
+            .test_db()
             .begin_turn(
                 &session.id,
                 "Long conversation turn",
@@ -7398,7 +7544,7 @@ mod tests {
             },
             &controller,
         );
-        let mut preview = capture(&controller._database, &invocation);
+        let mut preview = capture(controller.test_db(), &invocation);
         preview
             .apply(mf_chat::PreviewEvent {
                 invocation: invocation.clone(),
@@ -7470,7 +7616,7 @@ mod tests {
         };
         compacted_result.validate().unwrap();
         let completion = controller
-            ._database
+            .test_db()
             .complete_turn(invocation.clone(), compacted_result)
             .unwrap();
         view.event(
@@ -7491,7 +7637,7 @@ mod tests {
 
         // Persisted history reload preserves a compaction marker on the compacted turn.
         let page = controller
-            ._database
+            .test_db()
             .display_page(&session.id, 50, None)
             .unwrap();
         view.event(
@@ -7518,13 +7664,13 @@ mod tests {
         view.show_execution = false;
         let controller = ChatController::open(launch).unwrap();
         let session = controller
-            ._database
+            .test_db()
             .create_session("default", None, None)
             .unwrap();
 
         // Turn 1: failed compaction preserves primary answer and marks compaction failure.
         let begun_failed = controller
-            ._database
+            .test_db()
             .begin_turn(
                 &session.id,
                 "First question",
@@ -7542,7 +7688,7 @@ mod tests {
         ]))
         .unwrap();
         let completion = controller
-            ._database
+            .test_db()
             .complete_turn(begun_failed.invocation.clone(), failed_compact)
             .unwrap();
         view.event(
@@ -7566,7 +7712,7 @@ mod tests {
 
         // Turn 2: custom compaction without metadata.compaction.tokens_before still reports compacted.
         let begun_custom = controller
-            ._database
+            .test_db()
             .begin_turn(
                 &session.id,
                 "Second question",
@@ -7599,7 +7745,7 @@ mod tests {
             title: None,
         };
         let completion = controller
-            ._database
+            .test_db()
             .complete_turn(begun_custom.invocation.clone(), custom_compact)
             .unwrap();
         view.event(
@@ -7623,7 +7769,7 @@ mod tests {
 
         // Reload both turns from storage and verify persisted compaction badges.
         let page = controller
-            ._database
+            .test_db()
             .display_page(&session.id, 50, None)
             .unwrap();
         view.event(
@@ -8031,11 +8177,11 @@ mod tests {
 
         // Loaded session restores persisted context_tokens.
         let session = controller
-            ._database
+            .test_db()
             .create_session("default", None, Some("Loaded chat".into()))
             .unwrap();
         let page = controller
-            ._database
+            .test_db()
             .display_page(&session.id, 50, None)
             .unwrap();
         view.switch(Some(session.clone()));
@@ -8064,12 +8210,12 @@ mod tests {
         view.show_execution = false;
         let controller = ChatController::open(launch).unwrap();
         let session = controller
-            ._database
+            .test_db()
             .create_session("default", None, Some("Long chat".into()))
             .unwrap();
         for index in 0..60 {
             let started = controller
-                ._database
+                .test_db()
                 .begin_turn(
                     &session.id,
                     &format!("prompt-{index}"),
@@ -8081,14 +8227,14 @@ mod tests {
                 )
                 .unwrap();
             controller
-                ._database
+                .test_db()
                 .complete_turn(
                     started.invocation,
                     mf_chat::ConversationResult::assistant(format!("reply-{index}")),
                 )
                 .unwrap();
         }
-        let session = controller._database.session(&session.id).unwrap();
+        let session = controller.test_db().session(&session.id).unwrap();
         view.switch(Some(session.clone()));
         view.load_latest(&controller);
         pump(&mut view, &controller, |v| !v.history.pages().is_empty());
@@ -8213,12 +8359,12 @@ mod tests {
         view.show_execution = false;
         let controller = ChatController::open(launch).unwrap();
         let session = controller
-            ._database
+            .test_db()
             .create_session("default", None, Some("Failed tail".into()))
             .unwrap();
         for index in 0..10 {
             let started = controller
-                ._database
+                .test_db()
                 .begin_turn(
                     &session.id,
                     &format!("prompt-{index}"),
@@ -8231,12 +8377,12 @@ mod tests {
                 .unwrap();
             if index == 9 {
                 controller
-                    ._database
+                    .test_db()
                     .fail_turn(started.invocation, "failed", "tail failure")
                     .unwrap();
             } else {
                 controller
-                    ._database
+                    .test_db()
                     .complete_turn(
                         started.invocation,
                         mf_chat::ConversationResult::assistant(format!("reply-{index}")),
@@ -8244,7 +8390,7 @@ mod tests {
                     .unwrap();
             }
         }
-        let session = controller._database.session(&session.id).unwrap();
+        let session = controller.test_db().session(&session.id).unwrap();
         view.switch(Some(session));
         view.load_latest(&controller);
         pump(&mut view, &controller, |v| !v.history.pages().is_empty());
@@ -8307,7 +8453,7 @@ mod tests {
         next.enqueue(Arc::from("follow up")).unwrap();
         let pending = PendingInputs {
             steering: Vec::new(),
-            next: next.pending().cloned().collect(),
+            next: next.pending().map(|(_, text)| Arc::clone(text)).collect(),
         };
 
         // Nonzero origin with horizontal Flow split and a pending queue strip.
@@ -8395,11 +8541,11 @@ mod tests {
         view.show_execution = false;
         let controller = ChatController::open(launch).unwrap();
         let session = controller
-            ._database
+            .test_db()
             .create_session("default", None, Some("Tools".into()))
             .unwrap();
         let started = controller
-            ._database
+            .test_db()
             .begin_turn(
                 &session.id,
                 "inspect files",
@@ -8426,13 +8572,13 @@ mod tests {
         .unwrap();
         let turn_id = started.invocation.turn_id.clone();
         controller
-            ._database
+            .test_db()
             .complete_turn(
                 started.invocation,
                 mf_chat::ConversationResult::append(messages),
             )
             .unwrap();
-        let session = controller._database.session(&session.id).unwrap();
+        let session = controller.test_db().session(&session.id).unwrap();
         view.switch(Some(session));
         view.load_latest(&controller);
         pump(&mut view, &controller, |v| !v.history.pages().is_empty());
@@ -8618,15 +8764,15 @@ mod tests {
         view.show_execution = false;
         let controller = ChatController::open(launch).unwrap();
         let first_session = controller
-            ._database
+            .test_db()
             .create_session("default", None, Some("Alpha chat".into()))
             .unwrap();
         let second_session = controller
-            ._database
+            .test_db()
             .create_session("default", None, Some("Beta chat".into()))
             .unwrap();
         let started = controller
-            ._database
+            .test_db()
             .begin_turn(
                 &first_session.id,
                 "prompt",
@@ -8646,13 +8792,13 @@ mod tests {
         ]))
         .unwrap();
         controller
-            ._database
+            .test_db()
             .complete_turn(
                 started.invocation,
                 mf_chat::ConversationResult::append(messages),
             )
             .unwrap();
-        let first_session = controller._database.session(&first_session.id).unwrap();
+        let first_session = controller.test_db().session(&first_session.id).unwrap();
         view.switch(Some(first_session));
         view.load_latest(&controller);
         pump(&mut view, &controller, |v| !v.history.pages().is_empty());
@@ -8942,11 +9088,11 @@ mod tests {
         view.show_execution = false;
         let controller = ChatController::open(launch).unwrap();
         let session = controller
-            ._database
+            .test_db()
             .create_session("default", None, Some("Live multi-agent".into()))
             .unwrap();
         let started = controller
-            ._database
+            .test_db()
             .begin_turn(
                 &session.id,
                 "Draft spec",
@@ -8961,7 +9107,7 @@ mod tests {
         view.latest_invocation = Some(started.invocation.clone());
         view.running = true;
 
-        let mut cap = capture(&controller._database, &started.invocation);
+        let mut cap = capture(controller.test_db(), &started.invocation);
         cap.apply(mf_chat::PreviewEvent {
             invocation: started.invocation.clone(),
             delta: mf_chat::PreviewDelta::ToolCall {
@@ -9117,11 +9263,11 @@ mod tests {
         view.show_execution = false;
         let controller = ChatController::open(launch).unwrap();
         let session = controller
-            ._database
+            .test_db()
             .create_session("default", None, Some("Saved multi-agent".into()))
             .unwrap();
         let started = controller
-            ._database
+            .test_db()
             .begin_turn(
                 &session.id,
                 "Verify rules",
@@ -9242,7 +9388,7 @@ mod tests {
             },
         ] {
             controller
-                ._database
+                .test_db()
                 .record_subagent_event(&started.invocation, &env)
                 .unwrap();
         }
@@ -9271,11 +9417,11 @@ mod tests {
             .unwrap(),
         ];
         controller
-            ._database
+            .test_db()
             .complete_turn(started.invocation.clone(), reply)
             .unwrap();
 
-        let reloaded = controller._database.session(&session.id).unwrap();
+        let reloaded = controller.test_db().session(&session.id).unwrap();
         view.switch(Some(reloaded));
         view.load_latest(&controller);
         pump(&mut view, &controller, |v| !v.history.pages().is_empty());
@@ -9442,11 +9588,11 @@ mod tests {
         view.show_execution = false;
         let controller = ChatController::open(launch).unwrap();
         let session = controller
-            ._database
+            .test_db()
             .create_session("default", None, Some("Live edge cases".into()))
             .unwrap();
         let live_started = controller
-            ._database
+            .test_db()
             .begin_turn(
                 &session.id,
                 "go",
@@ -9461,7 +9607,7 @@ mod tests {
         view.latest_invocation = Some(live_started.invocation.clone());
         view.running = true;
 
-        let mut cap = capture(&controller._database, &live_started.invocation);
+        let mut cap = capture(controller.test_db(), &live_started.invocation);
         cap.apply(mf_chat::PreviewEvent {
             invocation: live_started.invocation.clone(),
             delta: mf_chat::PreviewDelta::ToolCall {
@@ -9711,14 +9857,14 @@ mod tests {
         // 3. Persisted sub-agent with unfinished drafts, user message, >3 assistant messages,
         //    leaf tool result bytes, error, loading state, and cache error state.
         controller
-            ._database
+            .test_db()
             .complete_turn(
                 live_started.invocation,
                 mf_chat::ConversationResult::assistant("done"),
             )
             .unwrap();
         let started = controller
-            ._database
+            .test_db()
             .begin_turn(
                 &session.id,
                 "persisted edge cases",
@@ -9864,12 +10010,12 @@ mod tests {
             },
         ] {
             controller
-                ._database
+                .test_db()
                 .record_subagent_event(&started.invocation, &env)
                 .unwrap();
         }
         let runs = controller
-            ._database
+            .test_db()
             .agent_run_tree(&started.invocation.turn_id)
             .unwrap();
         assert!(format_turn_subagent_footer(&runs, 40).is_some());
@@ -9889,7 +10035,7 @@ mod tests {
 
         // Load persisted page into SubAgentCache and render both inline and drill-down views.
         view.subagent_cache
-            .request(&controller._database, &runs[0].id)
+            .request(controller.test_db(), &runs[0].id)
             .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while view.subagent_cache.get(&runs[0].id).is_none() {
@@ -9932,7 +10078,7 @@ mod tests {
         let mut missing_summary = runs[0].clone();
         missing_summary.id = "missing-run".into();
         view.subagent_cache
-            .request(&controller._database, "missing-run")
+            .request(controller.test_db(), "missing-run")
             .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while view.subagent_cache.error("missing-run").is_none() {
@@ -10044,11 +10190,11 @@ mod tests {
         // Populate a saved conversation with user prompt, tool call/result, and a long reply.
         let long_reply = "First paragraph with a very long line that would wrap across multiple terminal columns without injecting hard newlines: 0123456789abcdefghijklmnopqrstuvwxyz0123456789\n\n```rust\nfn main() {}\n```";
         let session = controller
-            ._database
+            .test_db()
             .create_session("default", None, Some("Copy test".into()))
             .unwrap();
         let started = controller
-            ._database
+            .test_db()
             .begin_turn(
                 &session.id,
                 "Please inspect main.rs",
@@ -10060,7 +10206,7 @@ mod tests {
             )
             .unwrap();
         controller
-            ._database
+            .test_db()
             .complete_turn(
                 started.invocation,
                 mf_chat::ConversationResult {
@@ -10407,11 +10553,11 @@ mod tests {
 
         // Persisted sub-agent messages and tools copy cleanly too.
         let session = controller
-            ._database
+            .test_db()
             .create_session("default", None, Some("Persisted subagent copy".into()))
             .unwrap();
         let started = controller
-            ._database
+            .test_db()
             .begin_turn(
                 &session.id,
                 "delegate",
@@ -10470,7 +10616,7 @@ mod tests {
             },
         ] {
             controller
-                ._database
+                .test_db()
                 .record_subagent_event(
                     &started.invocation,
                     &mf_chat::SubAgentEventEnvelope {
@@ -10481,12 +10627,12 @@ mod tests {
                 .unwrap();
         }
         let runs = controller
-            ._database
+            .test_db()
             .agent_run_tree(&started.invocation.turn_id)
             .unwrap();
         let run_id = runs[0].id.clone();
         view.subagent_cache
-            .request(&controller._database, &run_id)
+            .request(controller.test_db(), &run_id)
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while view.subagent_cache.get(&run_id).is_none() {
@@ -10716,11 +10862,11 @@ mod tests {
 
         // Persisted unfinished turn drafts (text + tool output) are also copyable.
         let unfinished_session = controller
-            ._database
+            .test_db()
             .create_session("default", None, Some("Unfinished copy".into()))
             .unwrap();
         let started = controller
-            ._database
+            .test_db()
             .begin_turn(
                 &unfinished_session.id,
                 "Interrupted prompt",
@@ -10731,7 +10877,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let mut unfinished_capture = capture(&controller._database, &started.invocation);
+        let mut unfinished_capture = capture(controller.test_db(), &started.invocation);
         for delta in [
             mf_chat::PreviewDelta::Text {
                 delta: mf_chat::TextDelta {
@@ -10758,7 +10904,7 @@ mod tests {
                 .unwrap();
         }
         controller
-            ._database
+            .test_db()
             .fail_turn(started.invocation, "interrupted", "interrupted")
             .unwrap();
         view.switch(Some(unfinished_session));
@@ -10875,7 +11021,7 @@ mod tests {
         // Idle /reload via Alt+Enter reloads the executable, clears old observation/inspect mode,
         // and preserves the current session.
         let session = controller
-            ._database
+            .test_db()
             .create_session("default", None, Some("Keep me".into()))
             .unwrap();
         view.switch(Some(session.clone()));
@@ -11065,5 +11211,240 @@ mod tests {
                 .unwrap()
         );
         controller.close().unwrap();
+    }
+
+    #[test]
+    fn remote_badge_updates_and_renders_all_connection_states() {
+        let description = crate::test_support::sample_manifest()
+            .descriptor
+            .description;
+        let mut view = ChatView::new(&description).unwrap();
+        let server = mf_protocol::ServerInfo {
+            protocol_version: mf_protocol::PROTOCOL_VERSION,
+            mode: mf_protocol::ServerMode::Chat,
+            workflow_name: "demo".into(),
+            workflow_id: "wf-demo".into(),
+            description: serde_json::to_value(&description).unwrap(),
+            workflow: None,
+            chat: Some(mf_protocol::chat::ChatServerInfo {
+                profile: "default".into(),
+                supports_steering: true,
+                supports_model_selection: true,
+                active_model: Some("gpt-test".into()),
+                active_context_window: Some(64_000),
+                loading_default_model: false,
+            }),
+        };
+        let config = crate::remote::RemoteConfig {
+            endpoint: crate::remote::RemoteEndpoint::parse("http://127.0.0.1:1").unwrap(),
+            token: None,
+            observe: false,
+        };
+        let controller = ChatController::connect(
+            config,
+            &server,
+            crate::remote::AttachMode::RemoteAttach,
+            None,
+        )
+        .unwrap();
+        view.apply_controller_state(&controller);
+        assert!(view.remote_badge.is_some());
+
+        for (state, needle) in [
+            (
+                crate::remote::ConnectionState::Connecting,
+                "◌ 127.0.0.1:1 connecting...",
+            ),
+            (crate::remote::ConnectionState::Connected, "● 127.0.0.1:1"),
+            (
+                crate::remote::ConnectionState::Reconnecting {
+                    attempt: 3,
+                    detail: "eof".into(),
+                },
+                "◌ 127.0.0.1:1 reconnecting #3...",
+            ),
+            (
+                crate::remote::ConnectionState::Disconnected {
+                    detail: "closed".into(),
+                },
+                "✕ 127.0.0.1:1 disconnected",
+            ),
+        ] {
+            view.event(ChatEvent::Connection(state), &controller);
+            let screen = render(&view, 120, 24);
+            assert!(screen.contains(needle), "missing `{needle}` in:\n{screen}");
+        }
+
+        // Committed Finished against a remote controller takes the display_reply == None branch.
+        let inv = Invocation::new("s-remote");
+        view.latest_invocation = Some(inv.clone());
+        view.event(
+            ChatEvent::Finished {
+                invocation: inv.clone(),
+                resolution: Ok(ReconciledCompletion {
+                    state: CompletionState::Committed(mf_chat::Completion {
+                        invocation: inv,
+                        result: mf_chat::ConversationResult::assistant("done"),
+                    }),
+                    diagnostics: Vec::new(),
+                }),
+                status: None,
+                stderr: String::new(),
+                capture_error: None,
+            },
+            &controller,
+        );
+        assert!(view.reply.is_some());
+
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn remote_finished_handles_stale_invocations_replace_context_phases_and_diagnostics() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = super::super::tests::launch(root.path());
+        let mut view = ChatView::new(launch.runner.description()).unwrap();
+        let controller = ChatController::open(launch).unwrap();
+
+        let active_inv = Invocation::new("s1");
+        let stale_inv = Invocation::new("s1");
+        view.latest_invocation = Some(active_inv.clone());
+        view.notice = "keep-me".into();
+
+        // Stale invocation is ignored without changing view state.
+        view.event(
+            ChatEvent::RemoteFinished {
+                invocation: stale_inv,
+                phase: mf_protocol::chat::SessionPhase::Failed,
+                detail: Some("stale".into()),
+                notice: None,
+                diagnostics: Vec::new(),
+                result: None,
+                saved: false,
+                retained: false,
+                stderr: String::new(),
+                capture_error: None,
+            },
+            &controller,
+        );
+        assert_eq!(view.notice, "keep-me");
+
+        // ReplaceContext result resets context_tokens when saved & succeeded.
+        view.context_tokens = Some(1234);
+        let replace_result = tool_result(true, false);
+        view.event(
+            ChatEvent::RemoteFinished {
+                invocation: active_inv.clone(),
+                phase: mf_protocol::chat::SessionPhase::Succeeded,
+                detail: Some("detail fallback".into()),
+                notice: None,
+                diagnostics: Vec::new(),
+                result: Some(replace_result),
+                saved: true,
+                retained: false,
+                stderr: "stderr output".into(),
+                capture_error: Some("capture problem".into()),
+            },
+            &controller,
+        );
+        assert_eq!(view.context_tokens, None);
+        assert!(view.outcome.contains("detail fallback"));
+        assert!(view.outcome.contains("capture problem"));
+        assert!(view.outcome.contains("stderr output"));
+
+        // Unsaved result with no custom notice uses the default unsaved notice.
+        view.event(
+            ChatEvent::RemoteFinished {
+                invocation: active_inv.clone(),
+                phase: mf_protocol::chat::SessionPhase::Unsaved,
+                detail: None,
+                notice: None,
+                diagnostics: Vec::new(),
+                result: Some(mf_chat::ConversationResult::assistant("unsaved reply")),
+                saved: false,
+                retained: true,
+                stderr: String::new(),
+                capture_error: None,
+            },
+            &controller,
+        );
+        assert_eq!(
+            view.notice,
+            "Result not saved. Ctrl+P to save or discard it"
+        );
+        assert!(view.retained);
+
+        // No result: check fallback notices across Succeeded, Unsaved, Cancelled, Stopping, Failed.
+        for (phase, expected_notice) in [
+            (mf_protocol::chat::SessionPhase::Succeeded, "Saved"),
+            (
+                mf_protocol::chat::SessionPhase::Unsaved,
+                "Result not saved. Ctrl+P to save or discard it",
+            ),
+            (
+                mf_protocol::chat::SessionPhase::Cancelled,
+                "Turn cancelled. Ctrl+P for recovery",
+            ),
+            (
+                mf_protocol::chat::SessionPhase::Stopping,
+                "Turn cancelled. Ctrl+P for recovery",
+            ),
+            (
+                mf_protocol::chat::SessionPhase::Failed,
+                "Turn failed. Ctrl+P for recovery",
+            ),
+        ] {
+            view.event(
+                ChatEvent::RemoteFinished {
+                    invocation: active_inv.clone(),
+                    phase,
+                    detail: None,
+                    notice: None,
+                    diagnostics: Vec::new(),
+                    result: None,
+                    saved: false,
+                    retained: false,
+                    stderr: String::new(),
+                    capture_error: None,
+                },
+                &controller,
+            );
+            assert_eq!(view.notice, expected_notice);
+        }
+
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn run_remote_chat_rejects_invalid_description_and_run_chat_requires_terminal() {
+        let bad_server = mf_protocol::ServerInfo {
+            protocol_version: mf_protocol::PROTOCOL_VERSION,
+            mode: mf_protocol::ServerMode::Chat,
+            workflow_name: "broken".into(),
+            workflow_id: "wf-broken".into(),
+            description: serde_json::json!("not-a-description"),
+            workflow: None,
+            chat: None,
+        };
+        let config = crate::remote::RemoteConfig {
+            endpoint: crate::remote::RemoteEndpoint::parse("http://127.0.0.1:1").unwrap(),
+            token: None,
+            observe: false,
+        };
+        let err = run_remote_chat(
+            config,
+            bad_server,
+            crate::remote::AttachMode::RemoteAttach,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ChatRunError::Remote { .. }));
+
+        if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+            let root = tempfile::tempdir().unwrap();
+            let launch = super::super::tests::launch(root.path());
+            let err = run_chat(&launch.executable, launch.options).unwrap_err();
+            assert!(matches!(err, ChatRunError::TerminalRequired));
+        }
     }
 }

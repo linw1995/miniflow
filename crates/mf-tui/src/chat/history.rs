@@ -82,6 +82,17 @@ impl History {
         session: &str,
         range: Range<i64>,
     ) -> Result<(), ChatRunError> {
+        let database = Arc::clone(db);
+        let session = session.to_owned();
+        let window = range.clone();
+        self.request_with(range, move || database.display_range(&session, window))
+    }
+
+    pub fn request_with(
+        &mut self,
+        range: Range<i64>,
+        fetch: impl FnOnce() -> Result<Page, ChatError> + Send + 'static,
+    ) -> Result<(), ChatRunError> {
         if range.is_empty()
             || self.pending.is_some()
             || self.failed.as_ref() == Some(&range)
@@ -89,13 +100,10 @@ impl History {
         {
             return Ok(());
         }
-        let database = Arc::clone(db);
-        let session = session.to_owned();
-        let window = range.clone();
         // The turn worker can be inside a running command while the reader scrolls.
         let read = thread::Builder::new()
             .name("mf-chat-history".into())
-            .spawn(move || database.display_range(&session, window));
+            .spawn(fetch);
         match read {
             Ok(reader) => {
                 self.pending = Some(Pending {
@@ -175,17 +183,25 @@ impl SubAgentCache {
     }
 
     pub fn request(&mut self, db: &Arc<ChatDatabase>, run_id: &str) -> Result<(), ChatRunError> {
+        let database = Arc::clone(db);
+        let id = run_id.to_owned();
+        self.request_with(run_id, move || database.agent_run_page(&id, 0..1000))
+    }
+
+    pub fn request_with(
+        &mut self,
+        run_id: &str,
+        fetch: impl FnOnce() -> Result<AgentRunPage, ChatError> + Send + 'static,
+    ) -> Result<(), ChatRunError> {
         if self.pages.contains_key(run_id)
             || self.failed.contains_key(run_id)
             || self.pending.is_some()
         {
             return Ok(());
         }
-        let database = Arc::clone(db);
-        let id = run_id.to_owned();
         let read = thread::Builder::new()
             .name("mf-chat-subagent".into())
-            .spawn(move || database.agent_run_page(&id, 0..1000));
+            .spawn(fetch);
         match read {
             Ok(reader) => {
                 self.pending = Some(PendingSubAgent {

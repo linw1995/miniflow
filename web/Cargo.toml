@@ -11,7 +11,9 @@ crate-type = ["cdylib"]
 test = false
 
 [target.wasm32-unknown-unknown.dependencies]
-mf-web-protocol.workspace = true
+mf-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 ely-gpui-component.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
@@ -20,4 +22,4 @@ gloo-net = { workspace = true, features = ["http", "json"] }
 gloo-timers = { workspace = true, features = ["futures"] }
 wasm-bindgen.workspace = true
 js-sys.workspace = true
-web-sys = { workspace = true, features = ["Url", "Window"] }
+web-sys = { workspace = true, features = ["CloseEvent", "ErrorEvent", "Location", "MessageEvent", "Storage", "Url", "WebSocket", "Window"] }

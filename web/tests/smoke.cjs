@@ -10,6 +10,8 @@ const { isDeepStrictEqual } = require("node:util");
 const { chromium } = require("playwright-core");
 const { startProvider } = require("./provider.cjs");
 
+const HISTORY_BLOCK = 40;
+
 const frames = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 
 // InteractiveText only sets PointingHand during paint for the hovered text range.
@@ -160,14 +162,227 @@ async function command(page, name, after) {
   await page.keyboard.press("Enter");
 }
 
+function attachWireObserver(page, origin) {
+  const actions = [];
+  const blocks = [];
+  const waiters = [];
+  const live = {
+    sessionId: null,
+    turn: null,
+    phase: "ready",
+    submission: null,
+    followups: [],
+    preview: [],
+  };
+
+  function notify(kind, payload) {
+    for (let i = waiters.length - 1; i >= 0; i--) {
+      const waiter = waiters[i];
+      if (waiter.kind !== kind) continue;
+      waiter.last = payload;
+      if (waiter.match(payload)) {
+        waiters.splice(i, 1);
+        clearTimeout(waiter.timer);
+        waiter.resolve(payload);
+      }
+    }
+  }
+
+  function snapshotLive() {
+    return {
+      sessionId: live.sessionId,
+      turn: live.turn,
+      phase: live.phase,
+      submission: live.submission,
+      followups: [...live.followups],
+      preview: live.preview.map(b => {
+        if (b.kind === "text") return { kind: "text", text: b.text };
+        if (b.kind === "tool_call") return { kind: "tool_call", name: b.name, arguments: b.arguments };
+        return { kind: "tool_output", name: b.name, output: b.output };
+      }),
+    };
+  }
+
+  function applyPreviewSegments(segments) {
+    live.preview = (segments || []).map(seg => {
+      if (!seg.tool) return { kind: "text", call: seg.model_call_id, text: seg.text };
+      if (seg.tool.output) {
+        return { kind: "tool_output", call: seg.model_call_id, toolId: seg.tool.id || "", name: seg.tool.name, output: seg.text };
+      }
+      return { kind: "tool_call", call: seg.model_call_id, index: seg.tool.index, name: seg.tool.name, arguments: seg.text };
+    });
+  }
+
+  function applyPreviewDelta(delta) {
+    const inner = delta?.delta;
+    if (!inner) return;
+    if (delta.kind === "Text") {
+      const last = live.preview.at(-1);
+      if (last?.kind === "text" && last.call === inner.model_call_id) {
+        last.text += inner.text;
+      } else {
+        live.preview.push({ kind: "text", call: inner.model_call_id, text: inner.text });
+      }
+    } else if (delta.kind === "ToolCall") {
+      const existing = [...live.preview].reverse().find(
+        b => b.kind === "tool_call" && b.call === inner.model_call_id && b.index === inner.index,
+      );
+      if (existing) {
+        if (!existing.name && inner.name) existing.name = inner.name;
+        existing.arguments += inner.arguments || "";
+      } else {
+        live.preview.push({
+          kind: "tool_call",
+          call: inner.model_call_id,
+          index: inner.index ?? 0,
+          name: inner.name,
+          arguments: inner.arguments || "",
+        });
+      }
+    } else if (delta.kind === "ToolOutput") {
+      const ctx = inner.context;
+      if (!ctx) return;
+      const existing = [...live.preview].reverse().find(
+        b => b.kind === "tool_output" && b.call === ctx.model_call_id && b.toolId === ctx.tool_call_id,
+      );
+      if (existing) {
+        existing.output = inner.value || "";
+      } else {
+        live.preview.push({
+          kind: "tool_output",
+          call: ctx.model_call_id,
+          toolId: ctx.tool_call_id,
+          name: ctx.name,
+          output: inner.value || "",
+        });
+      }
+    }
+  }
+
+  function applySnapshot(snap) {
+    const nextTurn = snap.active_invocation?.turn_id || null;
+    const keepPreview = snap.phase === "running"
+      && live.phase === "running"
+      && live.turn
+      && live.turn === nextTurn
+      && (!snap.preview?.segments?.length)
+      && live.preview.length > 0;
+    live.sessionId = snap.session?.id || null;
+    live.turn = nextTurn;
+    live.phase = snap.phase;
+    live.submission = snap.phase === "running" ? snap.active_prompt : null;
+    live.followups = (snap.followups || []).map(f => f.preview);
+    if (!keepPreview) {
+      applyPreviewSegments(snap.preview?.segments);
+    }
+    notify("live", snapshotLive());
+  }
+
+  page.on("request", r => {
+    const reqUrl = new URL(r.url());
+    if (reqUrl.origin !== origin || !reqUrl.pathname.startsWith("/api/v1/")) return;
+    if (r.method() === "POST" && /^\/api\/v1\/sessions\/[^/]+\/turns$/.test(reqUrl.pathname)) {
+      const body = r.postDataJSON();
+      actions.push({ kind: "send", text: body?.prompt });
+    } else if (r.method() === "POST" && /^\/api\/v1\/sessions\/[^/]+\/queue$/.test(reqUrl.pathname)) {
+      const body = r.postDataJSON();
+      actions.push({ kind: "queue", text: body?.text });
+    } else if (r.method() === "GET" && /^\/api\/v1\/sessions\/[^/]+\/messages$/.test(reqUrl.pathname)) {
+      const start = Number(reqUrl.searchParams.get("start") || 0);
+      blocks.push(Math.floor(start / HISTORY_BLOCK));
+    }
+  });
+
+  page.on("response", async r => {
+    const reqUrl = new URL(r.url());
+    if (reqUrl.origin !== origin || !reqUrl.pathname.startsWith("/api/v1/")) return;
+    if (r.status() < 200 || r.status() >= 300) return;
+    let body;
+    try { body = await r.json(); } catch { return; }
+    if (reqUrl.pathname === "/api/v1/server") {
+      notify("server", body);
+    } else if (r.request().method() === "GET" && reqUrl.pathname === "/api/v1/sessions") {
+      notify("sessions", body);
+    } else if (r.request().method() === "GET" && /^\/api\/v1\/sessions\/([^/]+)\/state$/.test(reqUrl.pathname)) {
+      applySnapshot(body);
+      notify("state", body);
+    } else if (r.request().method() === "GET" && /^\/api\/v1\/sessions\/([^/]+)\/messages$/.test(reqUrl.pathname)) {
+      const sessionId = reqUrl.pathname.split("/")[4];
+      const start = Number(reqUrl.searchParams.get("start") || 0);
+      notify("messages", { sessionId, block: Math.floor(start / HISTORY_BLOCK), ...body });
+    } else if (r.request().method() === "POST" && /^\/api\/v1\/sessions\/[^/]+\/(turns|queue)$/.test(reqUrl.pathname)) {
+      if (body.snapshot) applySnapshot(body.snapshot);
+    }
+  });
+
+  page.on("websocket", ws => {
+    ws.on("framereceived", frame => {
+      if (typeof frame.payload !== "string") return;
+      let msg;
+      try { msg = JSON.parse(frame.payload); } catch { return; }
+      if (msg.kind === "welcome") {
+        notify("ws_welcome", msg);
+      } else if (msg.kind === "session_snapshot" && msg.snapshot) {
+        applySnapshot(msg.snapshot);
+      } else if (msg.kind === "session_event" && msg.envelope) {
+        const { session_id, event } = msg.envelope;
+        if (event.kind === "submitted") {
+          const sameTurn = live.phase === "running" && live.turn === event.invocation.turn_id;
+          live.sessionId = session_id;
+          live.turn = event.invocation.turn_id;
+          live.phase = "running";
+          live.submission = event.prompt;
+          if (!sameTurn) live.preview = [];
+          notify("live", snapshotLive());
+        } else if (event.kind === "preview_delta") {
+          applyPreviewDelta(event.delta);
+          notify("live", snapshotLive());
+        } else if (event.kind === "queue_updated") {
+          live.followups = (event.followups || []).map(f => f.preview);
+          notify("live", snapshotLive());
+        } else if (event.kind === "turn_finished") {
+          live.sessionId = session_id;
+          live.turn = event.invocation.turn_id;
+          live.phase = event.phase;
+          live.submission = null;
+          if (event.phase !== "cancelled" && !event.retained) live.preview = [];
+          notify("live", snapshotLive());
+          notify("turn_finished", { sessionId: session_id, ...event });
+        }
+      }
+    });
+  });
+
+  function wait(kind, match = () => true, timeout = 60000) {
+    if (kind === "live") {
+      const current = snapshotLive();
+      if (match(current)) return Promise.resolve(current);
+    }
+    return new Promise((resolve, reject) => {
+      const waiter = { kind, match, last: undefined, resolve, timer: null };
+      waiter.timer = setTimeout(() => {
+        const idx = waiters.indexOf(waiter);
+        if (idx >= 0) waiters.splice(idx, 1);
+        reject(new Error(`Timed out waiting for ${kind} (last: ${JSON.stringify(waiter.last)})`));
+      }, timeout);
+      waiters.push(waiter);
+    });
+  }
+
+  return { actions, blocks, wait, snapshotLive };
+}
+
 async function switchSession(page, wait, id) {
   const [menu] = await Promise.all([wait("sessions"), page.keyboard.press("Control+s")]);
-  const index = menu.items.findIndex(session => session.id === id);
+  const index = menu.sessions.findIndex(session => session.id === id);
   assert.ok(index >= 0, "target session must be in the picker");
   await frames(page);
   for (let i = 0; i < index; i++) await page.keyboard.press("ArrowDown");
   await frames(page);
-  await Promise.all([wait("state", s => s.session?.id === id && s.history), page.keyboard.press("Enter")]);
+  await Promise.all([
+    wait("messages", m => m.sessionId === id),
+    page.keyboard.press("Enter"),
+  ]);
   await frames(page);
 }
 
@@ -178,7 +393,7 @@ async function refocusEditor(page) {
   await frames(page);
 }
 
-async function browseHistory(page, wait, provider, workspace, blocks) {
+async function browseHistory(page, wait, provider, workspace, blocks, sessionId) {
   // A long agent loop pushes the original guide and its own prompt outside the newest block.
   await writeFile(path.join(workspace, "page.txt"), Array.from({ length: 72 }, (_, i) => `**literal page result ${i}**`).join("\n"));
   await refocusEditor(page);
@@ -193,28 +408,29 @@ async function browseHistory(page, wait, provider, workspace, blocks) {
     answer = next;
   }
   answer.send(`[Open the latest conversation guide](${provider.origin}/guide#latest)`);
-  const [done] = await Promise.all([
-    wait("state", s => s.phase === "succeeded" && s.history?.start > 0),
-    // The short tail block sits inside the initial lookahead and fills automatically before scrolling.
-    wait("history", h => h.index === 1),
+  const [, tail] = await Promise.all([
+    wait("turn_finished", e => e.sessionId === sessionId && e.phase === "succeeded"),
+    wait("messages", m => m.sessionId === sessionId && m.range_start > 0),
     answer.finish(),
   ]);
-  const tail = done.history;
-  assert.deepEqual(tail.items.map(r => r.sequence), Array.from({ length: tail.end - tail.start }, (_, i) => tail.start + i));
-  assert.ok(tail.items.some(r => r.speaker.tool), "A block boundary can split a tool exchange");
-  assert.match(tail.items.find(r => r.speaker.tool).text, /\*\*literal page result \d+\*\*/);
+  assert.deepEqual(
+    tail.messages.map(r => r.sequence),
+    Array.from({ length: tail.range_end - tail.range_start }, (_, i) => tail.range_start + i),
+  );
+  assert.ok(tail.messages.some(r => r.message.kind === "tool_result"), "A block boundary can split a tool exchange");
+  assert.match(tail.messages.find(r => r.message.kind === "tool_result").message.content, /\*\*literal page result \d+\*\*/);
   await frames(page);
   const { width } = page.viewportSize();
-  const loaded = () => blocks.filter(block => typeof block?.at === "number").map(block => block.at);
-  const requested = blocks.length;
-  const earlier = wait("history", h => h.index < 1, 90000);
+  const baseCount = blocks.length;
+  const loaded = () => blocks.slice(baseCount);
+  const earlier = wait("messages", m => m.sessionId === sessionId && m.block < tail.block, 90000);
   await page.mouse.move(width / 2, 480);
-  for (let step = 0; step < 80 && blocks.length === requested; step++) {
+  for (let step = 0; step < 80 && blocks.length === baseCount; step++) {
     await page.mouse.wheel(0, -500);
     await frames(page);
     await page.waitForTimeout(80);
   }
-  assert.ok(blocks.length > requested, "scrolling up must request an earlier block");
+  assert.ok(blocks.length > baseCount, "scrolling up must request an earlier block");
   await earlier;
   await frames(page);
   // The reader stays away from the tail and keeps the newest answer off screen.
@@ -238,54 +454,58 @@ async function browseHistory(page, wait, provider, workspace, blocks) {
   assert.ok(order.includes(0), `scrolling up must load the oldest block: ${JSON.stringify(order)}`);
   assert.ok(order.every((block, index) => index === 0 || block < order[index - 1]),
     `earlier blocks must be requested from the tail backwards: ${JSON.stringify(order)}`);
-  // An idle poll must neither reload stored blocks nor move the reader off the older records.
+  // Idle time must neither reload stored blocks nor move the reader off the older records.
   const clip = { x: 0, y: 150, width, height: 460 };
   await frames(page);
   await page.waitForTimeout(300);
   const settled = await page.screenshot({ clip });
   const stored = blocks.length;
   await page.waitForTimeout(2400);
-  assert.equal(blocks.length, stored, "a poll must not reload stored blocks");
-  assert.ok((await page.screenshot({ clip })).equals(settled), "a poll must not move the reader");
+  assert.equal(blocks.length, stored, "idle wait must not reload stored blocks");
+  assert.ok((await page.screenshot({ clip })).equals(settled), "idle wait must not move the reader");
   await command(page, "Jump to the latest messages");
   await frames(page);
   await openGuide(page, `${provider.origin}/guide#latest`, true);
 }
 
-// Deliver a real stale history response after A -> B -> A, when checking the session ID alone would accept it.
+// Deliver a delayed history error from an earlier visit after A -> B -> A, when checking session ID alone would accept it.
 async function lateHistoryReply(page, wait, long, short) {
   await page.evaluate(id => {
     const send = window.fetch;
     window.fetch = async (request, ...args) => {
-      if (request instanceof Request && new URL(request.url).pathname === "/api/chat") {
-        const text = await request.text();
-        const body = JSON.parse(text);
-        const forwarded = new Request(request.url, { method: request.method, headers: request.headers, body: text });
-        if (body.kind === "history" && body.session === id) {
-          window.fetch = send;
-          await new Promise(resolve => { window.startOldRead = resolve; });
-          const response = await send(forwarded, ...args);
-          await new Promise(resolve => { window.deliverOldRead = resolve; });
-          return response;
-        }
-        return send(forwarded, ...args);
+      const url = request instanceof Request ? request.url : String(request);
+      if (new URL(url).pathname === `/api/v1/sessions/${id}/messages`) {
+        window.fetch = send;
+        await new Promise(resolve => { window.deliverOldRead = resolve; });
+        return new Response(JSON.stringify({ code: "stale", message: "stale visit response" }), {
+          status: 409,
+          headers: { "Content-Type": "application/json" },
+        });
       }
       return send(request, ...args);
     };
   }, long);
-  await switchSession(page, wait, long);
-  await page.waitForFunction(() => !!window.startOldRead);
-  await switchSession(page, wait, short);
-  await Promise.all([page.waitForResponse(r => r.status() === 409), page.evaluate(() => window.startOldRead())]);
+  await Promise.all([
+    wait("state", s => s.session?.id === long),
+    (async () => {
+      const [menu] = await Promise.all([wait("sessions"), page.keyboard.press("Control+s")]);
+      const index = menu.sessions.findIndex(session => session.id === long);
+      assert.ok(index >= 0, "target session must be in the picker");
+      await frames(page);
+      for (let i = 0; i < index; i++) await page.keyboard.press("ArrowDown");
+      await frames(page);
+      await page.keyboard.press("Enter");
+    })(),
+  ]);
   await page.waitForFunction(() => !!window.deliverOldRead);
-
-  await Promise.all([wait("history", h => h.index === 1), switchSession(page, wait, long)]);
+  await switchSession(page, wait, short);
+  await switchSession(page, wait, long);
   await frames(page);
   const { width, height } = page.viewportSize();
   const clip = { x: 0, y: 155, width, height: height - 320 };
   const before = await page.screenshot({ clip });
   await page.evaluate(() => window.deliverOldRead());
-  await page.waitForTimeout(100);
+  await page.waitForTimeout(150);
   await frames(page);
   assert.ok((await page.screenshot({ clip })).equals(before), "a previous visit's history error must not change the current transcript");
 }
@@ -315,29 +535,16 @@ async function smoke() {
     browser = await chromium.launch({ channel: "chrome", executablePath: process.env.CHROMIUM_PATH,
       args: ["--enable-unsafe-swiftshader", "--force-device-scale-factor=1"] });
     const page = await browser.newPage({ viewport: { width: 1240, height: 920 }, deviceScaleFactor: 2 });
-    const errors = [], actions = [], blocks = [];
+    const errors = [];
     page.on("pageerror", e => errors.push(e.message));
-    page.on("request", r => {
-      if (r.url() !== new URL("api/chat", url).href) return;
-      const body = r.postDataJSON();
-      if (body?.action) actions.push(body.action);
-      if (body?.kind === "history") blocks.push(body.block);
-    });
-    const wait = (kind, match = () => true, timeout = 60000) => {
-      let last;
-      return page.waitForResponse(async r => {
-        if (r.url() !== new URL("api/chat", url).href) return false;
-        const value = await r.json();
-        if (value.kind !== kind) return false;
-        last = value;
-        return match(value);
-      }, { timeout }).then(r => r.json(), err => {
-        err.message = `${err.message} (last ${kind}: ${JSON.stringify(last)})`;
-        throw err;
-      });
-    };
-    const [ready] = await Promise.all([wait("state"), page.goto(url.href)]);
-    assert.equal(ready.session, null);
+    const { actions, blocks, wait } = attachWireObserver(page, url.origin);
+
+    const [ready] = await Promise.all([
+      wait("server"),
+      wait("ws_welcome"),
+      page.goto(url.href),
+    ]);
+    assert.equal(ready.mode, "chat");
     await page.locator("canvas").first().waitFor();
     const prompt = await composePrompt(page);
     await page.keyboard.press("Escape");
@@ -348,15 +555,15 @@ async function smoke() {
     assert.deepEqual(actions, []);
     const [first] = await Promise.all([provider.nextAnswer(), page.keyboard.press("Alt+Enter")]);
     assert.equal(actions[0].text, prompt);
-    const preview = (...parts) => wait("state", s => s.phase === "running" && isDeepStrictEqual(s.preview, parts));
-    const text = text => ({ kind: "text", text });
+    const preview = (...parts) => wait("live", s => s.phase === "running" && isDeepStrictEqual(s.preview, parts));
+    const text = value => ({ kind: "text", text: value });
     const tool = args => ({ kind: "tool_call", name: "bash", arguments: args });
     const prefix = "## Result\n\n- **One";
     const suffix = "**\n- `two`";
     const [partial] = await Promise.all([preview(text(prefix)), first.send(prefix)]);
     await Promise.all([preview(text(prefix + suffix)), first.send(suffix)]);
     await page.keyboard.type("Continue");
-    await Promise.all([wait("state", s => s.followups.includes("Continue")), page.keyboard.press("Alt+Enter")]);
+    await Promise.all([wait("live", s => s.followups.includes("Continue")), page.keyboard.press("Alt+Enter")]);
     const [next] = await Promise.all([provider.nextAnswer(), first.finish()]);
     const guide = `${provider.origin}/guide`;
     const answer = `[Open the local conversation guide](${guide})`;
@@ -399,15 +606,29 @@ async function smoke() {
     const [live] = await Promise.all([preview(text(answer), tool(args), finalOutput, text(lastBody)), last.send(lastBody)]);
     assert.equal(live.turn, followup.turn);
     await openGuide(page, guide); // The earlier call must still be rendered, not just present in JSON.
-    const [saved] = await Promise.all([wait("state", s => s.phase === "succeeded" && s.history), last.finish()]);
-    assert.deepEqual(saved.preview, []);
-    const rows = saved.history.items;
-    assert.deepEqual(rows.map(r => r.speaker), ["user", "assistant", "queued", "assistant", { tool: { id: "call-1" } }, "assistant"]);
-    assert.deepEqual(rows.filter(r => typeof r.speaker === "string").map(r => r.text), [prompt, prefix + suffix, "Continue", answer, lastBody]);
-    assert.deepEqual(rows[3].calls.map(c => [c.id, c.name, JSON.parse(c.arguments)]), [
+    const [savedTurn, savedPage] = await Promise.all([
+      wait("turn_finished", e => e.phase === "succeeded" && e.next_sequence >= 6),
+      wait("messages", m => m.messages.length >= 6),
+      last.finish(),
+    ]);
+    const savedSessionId = savedTurn.sessionId;
+    const rows = savedPage.messages;
+    assert.deepEqual(
+      rows.map(r => {
+        if (r.message.kind === "user") return r.message.placement === "queued" ? "queued" : "user";
+        if (r.message.kind === "tool_result") return { tool: { id: r.message.id } };
+        return r.message.kind;
+      }),
+      ["user", "assistant", "queued", "assistant", { tool: { id: "call-1" } }, "assistant"],
+    );
+    assert.deepEqual(
+      rows.filter(r => r.message.kind !== "tool_result").map(r => r.message.content),
+      [prompt, prefix + suffix, "Continue", answer, lastBody],
+    );
+    assert.deepEqual(rows[3].message.tools.map(c => [c.id, c.name, JSON.parse(c.arguments)]), [
       ["call-1", "bash", JSON.parse(args)],
     ]);
-    const result = JSON.parse(rows[4].text);
+    const result = JSON.parse(rows[4].message.content);
     assert.equal(result.stdout, stdout);
     assert.equal(result.stderr, stderr + " / phase two\ndone");
     // Both surfaces read the footer text the native side formats from the same call facts.
@@ -418,30 +639,38 @@ async function smoke() {
     assert.match(footers[0].compact, /^FTT .+ · Gen .+ tok\/s$/);
     assert.match(footers[1].full, /^Avg FTT .+ · Gen .+ \| E2E .+ tok\/s$/);
     await frames(page);
-    await command(page, "New conversation", () => wait("state", s => !s.session));
+    await command(page, "New conversation");
     await frames(page);
     await page.keyboard.type("A shorter conversation");
     const [shortAnswer] = await Promise.all([provider.nextAnswer(), page.keyboard.press("Alt+Enter")]);
     const shortGuide = guide + "#short";
     shortAnswer.send(`[Open the short conversation guide](${shortGuide})`);
-    const [short] = await Promise.all([wait("state", s => s.phase === "succeeded" && s.history), shortAnswer.finish()]);
-    assert.equal(short.history.items.length, 2);
+    const [shortTurn, shortPage] = await Promise.all([
+      wait("turn_finished", e => e.sessionId !== savedSessionId && e.phase === "succeeded"),
+      wait("messages", m => m.sessionId !== savedSessionId && m.messages.length === 2),
+      shortAnswer.finish(),
+    ]);
+    const shortSessionId = shortTurn.sessionId;
+    assert.equal(shortPage.messages.length, 2);
     // Reload the short session so both it and the session we switch to have loaded one block.
-    const [restored] = await Promise.all([wait("state", s => s.history), page.reload()]);
-    assert.deepEqual(restored.history, short.history);
+    const [restored] = await Promise.all([
+      wait("messages", m => m.sessionId === shortSessionId && m.messages.length === 2),
+      page.reload(),
+    ]);
+    assert.deepEqual(restored.messages, shortPage.messages);
     await frames(page);
     const draft = "Unsent short-session draft";
     await page.keyboard.type(draft);
-    await switchSession(page, wait, saved.session.id);
+    await switchSession(page, wait, savedSessionId);
     await openGuide(page, guide); // This link is beyond the short session's last row.
-    await browseHistory(page, wait, provider, workspace, blocks);
+    await browseHistory(page, wait, provider, workspace, blocks, savedSessionId);
     assert.equal(actions.at(-1).text, "Read a long tool exchange");
-    await switchSession(page, wait, short.session.id);
+    await switchSession(page, wait, shortSessionId);
     await openGuide(page, shortGuide, true);
     await refocusEditor(page);
     assert.equal(await page.locator("textarea:focus").inputValue(), draft);
-    await lateHistoryReply(page, wait, saved.session.id, short.session.id);
-    assert.deepEqual(actions.map(a => a.kind), ["send", "queue", "new", "send", "switch", "send", "switch", "switch", "switch", "switch"]);
+    await lateHistoryReply(page, wait, savedSessionId, shortSessionId);
+    assert.deepEqual(actions.map(a => a.kind), ["send", "queue", "send", "send"]);
     assert.deepEqual(errors, []);
     console.log("PASS Ely/WASM: IME anchor and candidate keys, streaming Markdown, live tool arguments and output, queue, turn rates, infinite history and session switching");
   } finally {

@@ -1018,3 +1018,31 @@ runtime `flows` map is provenance only and cannot substitute an executor.
 
 Snapshots replace callable payloads with `"<Flow>"`, or `"[REDACTED]"` when secret. Business JSON
 serialization does not use this placeholder: it rejects executable values.
+
+## Remote observation and workflow service mode
+
+`mf-cli` can host any compiled workflow executable as a long-lived HTTP + WebSocket service while
+preserving the full local OTLP observation pipeline:
+
+```sh
+# Standby workflow service on TCP or Unix socket
+mf run ./runner --serve --listen 127.0.0.1:8787 --generate-token [--node.port value...]
+mf run ./runner --serve --socket /tmp/mf-wf.sock
+
+# Attach the terminal UI to trigger, inspect, or cancel runs
+mf attach http://127.0.0.1:8787 --token <TOKEN> [--run <RUN_ID>] [--no-observe]
+mf attach unix:///tmp/mf-wf.sock
+```
+
+Inside the server, `LoopbackReceiver::bind_with_tap` taps raw OTLP/HTTP protobuf trace and log
+payloads emitted by each child runner and buffers them per run in a memory-bounded ring
+(`ObservationBuffer`). Subscribed WebSocket clients receive `ObservationStarted` followed by compact
+binary OTLP frames (`mf-protocol`) and feed them directly into `ObservationReader::detached`, so the
+remote TUI renders the exact same Graph, PiP, Traces, Logs, Data snapshots, and node performance
+views as local `mf run ./runner --tui`.
+
+In remote workflow attach mode, clients can inspect the workflow's `WorkflowInputSchema` (with
+secret defaults redacted), launch new runs with `n`, switch between active and historical runs with
+`r`, cancel an active run with `x`, reload the executable on disk with `R`, or detach cleanly with
+`q` without stopping in-flight server work. Local `mf run ./runner --tui` runs the same architecture
+over an ephemeral private loopback server while retaining stdout spooling and the child's exit code.

@@ -89,7 +89,7 @@ release_packages=(
   mfn-coding
   mf-chat
   mf-tui
-  mf-web-protocol
+  mf-protocol
   mf-web
   mf-cli
 )

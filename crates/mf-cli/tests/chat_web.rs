@@ -120,32 +120,79 @@ fn installed_cli_serves_a_source_free_chat_and_releases_its_database_on_ctrl_c()
             .unwrap(),
         "index.html"
     );
-    let request = |payload: Value| -> Value {
-        client
-            .post(format!("{origin}/api/chat"))
-            .header("Origin", origin)
-            .json(&payload)
+    let info: Value = client
+        .get(format!("{origin}/api/v1/server"))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(info["mode"], "chat");
+    assert_eq!(info["workflow_name"], "chat-title");
+    assert_eq!(info["chat"]["profile"], "browser");
+
+    // Loopback --web rejects cross-origin mutating requests and missing Origin headers.
+    let cross_origin = client
+        .post(format!("{origin}/api/v1/sessions"))
+        .header("Origin", "http://evil.example")
+        .json(&json!({}))
+        .send()
+        .unwrap();
+    assert_eq!(cross_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let session: Value = client
+        .post(format!("{origin}/api/v1/sessions"))
+        .header("Origin", origin)
+        .json(&json!({"prompt_title": "hello"}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let session_id = session["id"].as_str().unwrap().to_owned();
+
+    let mut snap: Value = client
+        .post(format!("{origin}/api/v1/sessions/{session_id}/turns"))
+        .header("Origin", origin)
+        .json(&json!({"prompt": "hello"}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let deadline = Instant::now() + timeout;
+    let mut phase = snap["snapshot"]["phase"]
+        .as_str()
+        .unwrap_or("running")
+        .to_owned();
+    while phase == "running" {
+        assert!(Instant::now() < deadline, "{snap}");
+        thread::sleep(Duration::from_millis(25));
+        snap = client
+            .get(format!("{origin}/api/v1/sessions/{session_id}/state"))
             .send()
             .unwrap()
             .error_for_status()
             .unwrap()
             .json()
-            .unwrap()
-    };
-    let state = || request(json!({"kind":"state"}));
-    let initial = state();
-    assert_eq!(initial["workflow"], "chat-title");
-    let mut reply = request(
-        json!({"kind":"apply", "revision":initial["revision"], "action":{"kind":"send", "text":"hello"}}),
-    );
-    let deadline = Instant::now() + timeout;
-    while reply["phase"] == "running" {
-        assert!(Instant::now() < deadline, "{reply}");
-        thread::sleep(Duration::from_millis(25));
-        reply = state();
+            .unwrap();
+        phase = snap["phase"].as_str().unwrap_or("running").to_owned();
     }
-    assert_eq!(reply["phase"], "succeeded", "{reply}");
-    assert_eq!(reply["history"]["items"][1]["text"], "**A reply**");
+    assert_eq!(phase, "succeeded", "{snap}");
+    let page: Value = client
+        .get(format!(
+            "{origin}/api/v1/sessions/{session_id}/messages?start=0&end=50"
+        ))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(page["messages"][1]["message"]["content"], "**A reply**");
 
     kill(
         Pid::from_raw(server.0.id().try_into().unwrap()),
@@ -163,7 +210,7 @@ fn installed_cli_serves_a_source_free_chat_and_releases_its_database_on_ctrl_c()
     assert!(status.success(), "{status}");
     let saved = mf_chat::ChatDatabase::open(database)
         .unwrap()
-        .session(reply["session"]["id"].as_str().unwrap())
+        .session(&session_id)
         .unwrap();
     assert_eq!(saved.profile, "browser");
 }

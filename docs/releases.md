@@ -8,7 +8,7 @@ A distributed CLI resolves SemVer-compatible (`^<cli-version>`) `mf-runtime`, `m
 The runtime also requires `mf-telemetry` and `mf-runtime-derive`; publish them before packages
 depending on them. The bundled examples also require `mfn-core`, `mfn-code`, `mfn-deepseek`,
 `mfn-llm`, `mfn-coding`, and `mf-chat`. Prepare and publish these support packages before
-publishing the matching CLI release. `mf-tui`, `mf-web`, and `mf-web-protocol` are CLI
+publishing the matching CLI release. `mf-tui`, `mf-web`, and `mf-protocol` are CLI
 dependencies: runners do not resolve them, but `cargo install mf-cli` does, so they are published
 too.
 

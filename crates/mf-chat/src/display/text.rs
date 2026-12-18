@@ -74,7 +74,7 @@ impl Reader {
 }
 
 impl Text {
-    pub(super) fn inline(text: String) -> Self {
+    pub fn inline(text: String) -> Self {
         if text.is_empty() {
             Self::default()
         } else {

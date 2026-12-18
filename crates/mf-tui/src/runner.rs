@@ -152,6 +152,19 @@ impl RunnerInvocation<'_> {
         self,
         cancellation: StreamCancellation,
         observe: impl FnOnce(LocalObservation),
+        consume: impl FnMut(&mut dyn Iterator<Item = NodeValues>) -> Result<(), E>,
+        should_cancel: impl FnMut() -> bool,
+    ) -> Result<RunnerCompletion<E>, RunnerError> {
+        self.run_batches_with_tap(cancellation, None, None, observe, consume, should_cancel)
+    }
+
+    /// Consume available records in wire order while optionally tapping raw OTLP protobuf frames.
+    pub fn run_batches_with_tap<E>(
+        self,
+        cancellation: StreamCancellation,
+        run_id: Option<RunId>,
+        tap: Option<crate::receiver::OtlpTap>,
+        observe: impl FnOnce(LocalObservation),
         mut consume: impl FnMut(&mut dyn Iterator<Item = NodeValues>) -> Result<(), E>,
         mut should_cancel: impl FnMut() -> bool,
     ) -> Result<RunnerCompletion<E>, RunnerError> {
@@ -192,15 +205,16 @@ impl RunnerInvocation<'_> {
             mf_telemetry::SNAPSHOT_CAPTURE_ENV,
             if self.snapshots { "1" } else { "0" },
         );
-        let run_id = RunId::new();
+        let run_id = run_id.unwrap_or_default();
         let description = self.runner.description.clone();
-        let mut run = LocalRun::start_invocation(
+        let mut run = LocalRun::start_invocation_with_tap(
             command,
             description,
             run_id,
             cancellation.clone(),
             Some((&self.runner.manifest.descriptor.callbacks, self.callbacks)),
             io,
+            tap,
         )?;
         observe(run.observation());
         let mut protocol_failure = None;

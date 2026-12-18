@@ -647,11 +647,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
 dependencies = [
  "axum-core",
+ "base64 0.22.1",
  "bytes",
+ "form_urlencoded",
  "futures-util",
  "http",
  "http-body",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "itoa",
  "matchit",
  "memchr",
@@ -661,7 +665,11 @@ dependencies = [
  "serde_core",
  "serde_json",
  "serde_path_to_error",
+ "serde_urlencoded",
+ "sha1",
  "sync_wrapper",
+ "tokio",
+ "tokio-tungstenite",
  "tower",
  "tower-layer",
  "tower-service",
@@ -4509,11 +4517,18 @@ dependencies = [
 name = "mf-cli"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "bytes",
  "clap",
  "diesel",
  "flate2",
+ "futures",
+ "getrandom 0.4.3",
+ "hyper",
+ "hyper-util",
  "mf-chat",
  "mf-compiler",
+ "mf-protocol",
  "mf-runtime",
  "mf-telemetry",
  "mf-tui",
@@ -4524,11 +4539,15 @@ dependencies = [
  "opentelemetry-proto",
  "prost",
  "reqwest",
+ "serde",
  "serde_json",
  "sha2 0.11.3",
  "snafu",
+ "subtle",
  "tar",
  "tempfile",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -4554,6 +4573,14 @@ dependencies = [
  "syn 3.0.6",
  "tempfile",
  "toml 1.1.4+spec-1.1.0",
+]
+
+[[package]]
+name = "mf-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -4612,12 +4639,14 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "crossterm",
+ "futures",
  "http-body-util",
  "hyper",
  "hyper-util",
  "image",
  "mf-chat",
  "mf-compiler",
+ "mf-protocol",
  "mf-runtime",
  "mf-telemetry",
  "mfn-core",
@@ -4641,8 +4670,10 @@ dependencies = [
  "syntect",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
  "unicode-segmentation",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -4650,27 +4681,12 @@ name = "mf-web"
 version = "0.1.0"
 dependencies = [
  "axum",
- "diesel",
  "hyper",
  "hyper-util",
- "mf-chat",
- "mf-runtime",
- "mf-telemetry",
- "mf-web-protocol",
- "mfn-coding",
- "mfn-llm",
  "reqwest",
- "serde_json",
  "snafu",
  "tempfile",
  "tokio",
-]
-
-[[package]]
-name = "mf-web-protocol"
-version = "0.1.0"
-dependencies = [
- "serde",
 ]
 
 [[package]]
@@ -4826,7 +4842,9 @@ dependencies = [
  "gpui-pre-platform",
  "gpui-pre-web",
  "js-sys",
- "mf-web-protocol",
+ "mf-protocol",
+ "serde",
+ "serde_json",
  "wasm-bindgen",
  "web-sys",
 ]

@@ -1,8 +1,8 @@
 use crate::{
     Browse, CancelTurn, Commands, Edit, LineBreak, NewChat, Sessions, Steer, Submit, WithdrawNext,
     WithdrawSteering,
-    client::{Picker, Workbench},
-    history::{Entry, Transcript},
+    client::{Picker, PreviewBlock, UiAction, Workbench, WorkbenchState},
+    history::{Entry, Row, Speaker, Transcript},
 };
 use ely_gpui_component::{
     agent::ToolCallCard,
@@ -25,7 +25,7 @@ use gpui::{
     AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
     Render, SharedString, Styled, Window, div, px, relative,
 };
-use mf_web_protocol::{Action, Phase, PreviewBlock, Row, Snapshot, Speaker, TurnFooter};
+use mf_protocol::chat::{SessionPhase as Phase, TurnFooter};
 
 /// The conversation column the transcript centers in, and its horizontal padding.
 const THREAD_MAX: f32 = 720.;
@@ -77,7 +77,7 @@ struct LiveLane {
 }
 
 impl LiveLane {
-    fn capture(state: &Snapshot, busy: bool) -> Self {
+    fn capture(state: &WorkbenchState, busy: bool) -> Self {
         Self {
             submission: state.submission.clone(),
             preview: state.preview.clone(),
@@ -158,13 +158,15 @@ fn live_lane(lane: &LiveLane, view: &Entity<Workbench>, columns: u16, cx: &mut A
         for (index, block) in lane.preview.iter().enumerate() {
             let id = format!("preview-{index}");
             live = live.child(match block {
-                PreviewBlock::Text { text } => {
+                PreviewBlock::Text { text, .. } => {
                     assistant_markdown(id, text.clone()).into_any_element()
                 }
-                PreviewBlock::ToolCall { name, arguments } => CodeBlock::new(id, arguments.clone())
+                PreviewBlock::ToolCall {
+                    name, arguments, ..
+                } => CodeBlock::new(id, arguments.clone())
                     .language(format!("{} / Arguments", name.as_deref().unwrap_or("Tool")))
                     .into_any_element(),
-                PreviewBlock::ToolOutput { name, output } => {
+                PreviewBlock::ToolOutput { name, output, .. } => {
                     tool_output_preview(id, name.as_deref(), output.clone().into(), cx)
                         .into_any_element()
                 }
@@ -740,14 +742,14 @@ impl Render for Workbench {
             .on_action(cx.listener(|v, _: &Submit, _, cx| v.send(false, cx)))
             .on_action(cx.listener(|v, _: &Steer, _, cx| v.send(true, cx)))
             .on_action(cx.listener(|v, _: &WithdrawNext, _, cx| {
-                v.apply(Action::Withdraw { steering: false }, cx)
+                v.apply(UiAction::Withdraw { steering: false }, cx)
             }))
             .on_action(cx.listener(|v, _: &WithdrawSteering, _, cx| {
-                v.apply(Action::Withdraw { steering: true }, cx)
+                v.apply(UiAction::Withdraw { steering: true }, cx)
             }))
-            .on_action(cx.listener(|v, _: &CancelTurn, _, cx| v.apply(Action::Cancel, cx)))
+            .on_action(cx.listener(|v, _: &CancelTurn, _, cx| v.apply(UiAction::Cancel, cx)))
             .on_action(cx.listener(|v, _: &Commands, _, cx| v.show_picker(Picker::Commands, cx)))
-            .on_action(cx.listener(|v, _: &NewChat, _, cx| v.apply(Action::New, cx)))
+            .on_action(cx.listener(|v, _: &NewChat, _, cx| v.apply(UiAction::New, cx)))
             .on_action(cx.listener(|v, _: &Sessions, _, cx| v.show_picker(Picker::Sessions, cx)))
             .on_action(cx.listener(|v, _: &Browse, w, cx| {
                 w.focus(&v.root, cx);

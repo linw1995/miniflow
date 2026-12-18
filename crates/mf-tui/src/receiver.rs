@@ -48,6 +48,16 @@ pub const CONNECTION_LIFETIME: Duration = Duration::from_secs(5);
 const MAX_VALUE_DEPTH: usize = 8;
 const MAX_COLLECTION_ITEMS: usize = 1024;
 
+/// Raw OTLP protobuf request category captured by a receiver tap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OtlpFrameKind {
+    Logs,
+    Traces,
+}
+
+/// Non-blocking callback invoked with each validated raw OTLP protobuf payload.
+pub type OtlpTap = Arc<dyn Fn(OtlpFrameKind, &[u8]) + Send + Sync>;
+
 #[derive(Debug, Snafu)]
 pub enum ReceiverError {
     #[snafu(display("could not bind loopback OTLP receiver: {source}"))]
@@ -56,6 +66,8 @@ pub enum ReceiverError {
     Runtime { source: io::Error },
     #[snafu(display("could not initialize workflow state: {source}"))]
     State { source: StateError },
+    #[snafu(display("could not ingest OTLP payload: {message}"))]
+    Ingest { message: String },
 }
 
 #[derive(Debug, Snafu)]
@@ -90,6 +102,7 @@ struct Context {
     workflow_id: WorkflowId,
     run: RunId,
     run_id: String,
+    tap: Option<OtlpTap>,
 }
 
 pub struct LoopbackReceiver {
@@ -103,6 +116,7 @@ pub struct LoopbackReceiver {
 fn session_context(
     description: WorkflowDescription,
     run_id: RunId,
+    tap: Option<OtlpTap>,
 ) -> Result<Arc<Context>, ReceiverError> {
     let workflow_id = description.workflow_id.clone();
     let state = SessionState::new(description, run_id).context(StateSnafu)?;
@@ -118,12 +132,21 @@ fn session_context(
         workflow_id,
         run: run_id,
         run_id: run_id.to_string(),
+        tap,
     }))
 }
 
 impl LoopbackReceiver {
     pub fn bind(description: WorkflowDescription, run_id: RunId) -> Result<Self, ReceiverError> {
-        let context = session_context(description, run_id)?;
+        Self::bind_with_tap(description, run_id, None)
+    }
+
+    pub fn bind_with_tap(
+        description: WorkflowDescription,
+        run_id: RunId,
+        tap: Option<OtlpTap>,
+    ) -> Result<Self, ReceiverError> {
+        let context = session_context(description, run_id, tap)?;
         let listener = TcpListener::bind("127.0.0.1:0").context(BindSnafu)?;
         let endpoint = format!("http://{}", listener.local_addr().context(BindSnafu)?);
         listener.set_nonblocking(true).context(BindSnafu)?;
@@ -235,8 +258,43 @@ impl ObservationReader {
         run_id: RunId,
     ) -> Result<Self, ReceiverError> {
         Ok(Self {
-            context: session_context(description, run_id)?,
+            context: session_context(description, run_id, None)?,
         })
+    }
+
+    /// Ingest a raw OTLP `/v1/logs` protobuf payload into this reader's local state.
+    pub fn ingest_logs_protobuf(&self, bytes: &[u8]) -> Result<(), ReceiverError> {
+        receive_logs(bytes, &self.context).map_err(|error| {
+            IngestSnafu {
+                message: error.to_string(),
+            }
+            .build()
+        })
+    }
+
+    /// Ingest a raw OTLP `/v1/traces` protobuf payload into this reader's local state.
+    pub fn ingest_traces_protobuf(&self, bytes: &[u8]) -> Result<(), ReceiverError> {
+        receive_traces(bytes, &self.context).map_err(|error| {
+            IngestSnafu {
+                message: error.to_string(),
+            }
+            .build()
+        })
+    }
+
+    /// Mark a remotely observed run as finished and close open tool/snapshot/state tracking.
+    pub fn finish_with_interruption(&self, interrupted: bool) {
+        self.context.tools.close(interrupted);
+        self.context
+            .snapshots
+            .lock()
+            .expect("snapshot capture was not poisoned")
+            .finish();
+        self.context
+            .state
+            .lock()
+            .expect("receiver state was not poisoned")
+            .close();
     }
 
     pub fn run_id(&self) -> RunId {
@@ -446,11 +504,16 @@ async fn handle(
             bytes.extend_from_slice(&data);
         }
     }
-    let result = if path == "/v1/logs" {
-        receive_logs(&bytes, &context)
+    let (kind, result) = if path == "/v1/logs" {
+        (OtlpFrameKind::Logs, receive_logs(&bytes, &context))
     } else {
-        receive_traces(&bytes, &context)
+        (OtlpFrameKind::Traces, receive_traces(&bytes, &context))
     };
+    if result.is_ok()
+        && let Some(tap) = &context.tap
+    {
+        tap(kind, &bytes);
+    }
     Ok(match result {
         Ok(()) => response(StatusCode::OK, ""),
         Err(error) => response(StatusCode::BAD_REQUEST, &error.to_string()),
@@ -1226,4 +1289,41 @@ fn hex(bytes: &[u8]) -> String {
         output.push(DIGITS[(byte & 0xf) as usize] as char);
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_description() -> WorkflowDescription {
+        serde_json::from_value(serde_json::json!({
+            "version": "2026-09-29",
+            "workflow_id": format!("sha256:{}", "a".repeat(64)),
+            "nodes": [{"id": "step", "kind": "fixture.task"}],
+            "data_edges": [],
+            "control_edges": [],
+            "execution_order": ["step"]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn observation_reader_ingest_protobuf_handles_valid_and_invalid_payloads() {
+        let reader = ObservationReader::detached(minimal_description(), RunId::new()).unwrap();
+
+        assert!(reader.ingest_logs_protobuf(&[]).is_ok());
+        assert!(reader.ingest_traces_protobuf(&[]).is_ok());
+
+        // Truncated varint header triggers protobuf decode failure on both endpoints.
+        let log_err = reader.ingest_logs_protobuf(&[0x08]).unwrap_err();
+        assert!(matches!(log_err, ReceiverError::Ingest { .. }));
+
+        let trace_err = reader.ingest_traces_protobuf(&[0x08]).unwrap_err();
+        assert!(matches!(trace_err, ReceiverError::Ingest { .. }));
+
+        let snapshot = reader.snapshot();
+        assert!(snapshot.observation.errors >= 1);
+
+        reader.finish_with_interruption(true);
+    }
 }
