@@ -566,26 +566,28 @@ impl ChatHub {
             });
         } else {
             let model = self.model_selection.lock().unwrap().display_model();
-            if let Some(model) = model
-                && let Some(window) = self
+            if let Some(model) = model {
+                let window = self
                     .model_selection
                     .lock()
                     .unwrap()
-                    .probe_context_window(&model)
-                && !self.closed.load(Ordering::Acquire)
-            {
+                    .probe_context_window(&model);
+                if let Some(window) = window
+                    && !self.closed.load(Ordering::Acquire)
                 {
-                    let mut rt = self.runtime.write().unwrap();
-                    if rt.active_model.as_deref() == Some(model.as_str()) {
-                        rt.active_context_window = Some(window);
+                    {
+                        let mut rt = self.runtime.write().unwrap();
+                        if rt.active_model.as_deref() == Some(model.as_str()) {
+                            rt.active_context_window = Some(window);
+                        }
                     }
+                    let _ = self.global_tx.send(WsServerMessage::GlobalEvent {
+                        event: GlobalEvent::ContextWindowUpdated {
+                            model,
+                            context_window: Some(window),
+                        },
+                    });
                 }
-                let _ = self.global_tx.send(WsServerMessage::GlobalEvent {
-                    event: GlobalEvent::ContextWindowUpdated {
-                        model,
-                        context_window: Some(window),
-                    },
-                });
             }
         }
     }
@@ -603,12 +605,12 @@ impl ChatHub {
     }
 
     pub fn server_info(&self) -> ServerInfo {
-        let rt = self.runtime.read().unwrap();
         let supports_model_selection = self
             .model_selection
             .lock()
             .unwrap()
             .supports_model_selection();
+        let rt = self.runtime.read().unwrap();
         ServerInfo {
             protocol_version: PROTOCOL_VERSION,
             mode: ServerMode::Chat,
@@ -872,11 +874,12 @@ impl ChatHub {
             if let Ok(handle) = thread::Builder::new()
                 .name("mf-chat-window-probe".into())
                 .spawn(move || {
-                    if let Some(window) = hub
+                    let window = hub
                         .model_selection
                         .lock()
                         .unwrap()
-                        .probe_context_window(&model)
+                        .probe_context_window(&model);
+                    if let Some(window) = window
                         && !hub.closed.load(Ordering::Acquire)
                     {
                         {
