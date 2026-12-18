@@ -114,8 +114,8 @@ def fixture_metadata():
         package("mf-runtime", [("mf-runtime-derive", None), ("mf-telemetry", None)]),
         # A dev-dependency must also be published before the package that declares it.
         package("mfn-code", [("mf-runtime", None)]),
-        package("mf-web-protocol"),
-        package("mf-web", [("mf-runtime", None), ("mf-web-protocol", None)]),
+        package("mf-protocol"),
+        package("mf-web", [("mf-runtime", None), ("mf-protocol", None)]),
         package("mf-cli", [
             ("mf-runtime", None),
             ("mf-web", None),
@@ -170,7 +170,7 @@ class PublishOrdering(PublishHarness):
         dependencies = {
             "mf-runtime": ["mf-runtime-derive", "mf-telemetry"],
             "mfn-code": ["mf-runtime"],
-            "mf-web": ["mf-runtime", "mf-web-protocol"],
+            "mf-web": ["mf-runtime", "mf-protocol"],
             # The dev-dependency must precede mf-cli as well.
             "mf-cli": ["mf-runtime", "mf-web", "mfn-code"],
         }
@@ -209,7 +209,7 @@ class PublishOrdering(PublishHarness):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
             self.published_order(),
-            ["mf-web-protocol", "mf-web", "mfn-code", "mf-cli"],
+            ["mf-protocol", "mf-web", "mfn-code", "mf-cli"],
         )
 
     def test_a_failed_upload_stops_before_its_dependents(self):
@@ -225,7 +225,7 @@ class PublishOrdering(PublishHarness):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
             self.published_order(),
-            ["mf-runtime-derive", "mf-telemetry", "mf-runtime", "mf-web-protocol", "mf-web"],
+            ["mf-protocol", "mf-runtime-derive", "mf-telemetry", "mf-runtime", "mf-web"],
         )
 
 
@@ -233,24 +233,24 @@ class PublishRateLimit(PublishHarness):
     def test_a_rate_limited_upload_is_retried_until_it_succeeds(self):
         result = self.run_script(
             "--package", "mf-web",
-            STUB_RATE_LIMIT_ON="mf-web-protocol",
+            STUB_RATE_LIMIT_ON="mf-protocol",
             STUB_RATE_LIMIT_TIMES=2,
             STUB_RATE_LIMIT_FILE=Path(self.temp.name) / "rate-limit.txt",
             STUB_RETRY_AFTER="Thu, 01 Jan 1970 00:00:00 GMT",
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         # The rejected attempts must not mark the version as published.
-        self.assertEqual(self.published_order().count("mf-web-protocol"), 3)
+        self.assertEqual(self.published_order().count("mf-protocol"), 3)
         self.assertIn("was rate limited; retrying", result.stderr)
         self.assertEqual(
             self.state.read_text().split(),
-            ["mf-runtime", "mf-runtime-derive", "mf-telemetry", "mf-web", "mf-web-protocol"],
+            ["mf-protocol", "mf-runtime", "mf-runtime-derive", "mf-telemetry", "mf-web"],
         )
 
     def test_a_rate_limit_that_never_clears_stops_without_uploading_twice(self):
         result = self.run_script(
-            "--package", "mf-web-protocol",
-            STUB_RATE_LIMIT_ON="mf-web-protocol",
+            "--package", "mf-protocol",
+            STUB_RATE_LIMIT_ON="mf-protocol",
             STUB_RATE_LIMIT_TIMES=99,
             STUB_RATE_LIMIT_FILE=Path(self.temp.name) / "rate-limit.txt",
             STUB_RETRY_AFTER="Thu, 01 Jan 1970 00:00:00 GMT",
@@ -264,8 +264,8 @@ class PublishRateLimit(PublishHarness):
 
     def test_an_advertised_window_beyond_the_cap_fails_instead_of_waiting(self):
         result = self.run_script(
-            "--package", "mf-web-protocol",
-            STUB_RATE_LIMIT_ON="mf-web-protocol",
+            "--package", "mf-protocol",
+            STUB_RATE_LIMIT_ON="mf-protocol",
             STUB_RATE_LIMIT_TIMES=1,
             STUB_RATE_LIMIT_FILE=Path(self.temp.name) / "rate-limit.txt",
             STUB_RETRY_AFTER="Fri, 01 Jan 2100 00:00:00 GMT",
@@ -276,7 +276,7 @@ class PublishRateLimit(PublishHarness):
         self.assertEqual(len(self.entries("publish")), 1)
 
     def test_a_non_rate_limit_failure_is_not_retried(self):
-        result = self.run_script("--package", "mf-web-protocol", fail_on="mf-web-protocol")
+        result = self.run_script("--package", "mf-protocol", fail_on="mf-protocol")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(len(self.entries("publish")), 1)
         self.assertNotIn("rate limited", result.stderr)
@@ -345,11 +345,17 @@ class ReleasePackageCoverage(unittest.TestCase):
             pending.extend(
                 dep["name"] for dep in self.packages[name]["dependencies"] if dep.get("path")
             )
+        def is_publishable(pkg):
+            return pkg["publish"] is None or "crates-io" in pkg["publish"]
+
         publishable = {
-            name for name in reachable
-            if "crates-io" in (self.packages[name]["publish"] or ["crates-io"])
+            name for name in reachable if is_publishable(self.packages[name])
         }
-        self.assertEqual(self.default_packages(), publishable)
+        workspace_publishable = {
+            name for name, pkg in self.packages.items() if is_publishable(pkg)
+        }
+        self.assertTrue(publishable.issubset(self.default_packages()), publishable - self.default_packages())
+        self.assertEqual(self.default_packages(), workspace_publishable)
         self.assertFalse(TOOLS & self.default_packages())
         self.assertFalse(TOOLS & reachable)
 

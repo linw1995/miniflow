@@ -155,6 +155,7 @@ struct RemoteWorkflowApp {
     configured_ports: Vec<ConfiguredPort>,
     runs: Vec<RunSummary>,
     active_run_id: Option<String>,
+    subscribed_run_id: Option<String>,
     observation: Option<LocalObservation>,
     detached_reader: ObservationReader,
     view: ObservationView,
@@ -193,6 +194,7 @@ impl RemoteWorkflowApp {
             schema,
             configured_ports,
             runs: Vec::new(),
+            subscribed_run_id: initial_run_id.clone().filter(|_| observe),
             active_run_id: initial_run_id,
             observation: None,
             detached_reader,
@@ -221,6 +223,11 @@ impl RemoteWorkflowApp {
             );
         }
         self.active_run_id = Some(run_id.clone());
+        self.subscribed_run_id = if self.observe {
+            Some(run_id.clone())
+        } else {
+            None
+        };
         self.observation = None;
         self.notice = None;
         if self.observe {
@@ -260,9 +267,10 @@ impl RemoteWorkflowApp {
                     {
                         self.select_run(first.run_id.clone(), ws);
                     } else if let Some(target_id) = self.active_run_id.clone()
-                        && self.observation.is_none()
+                        && self.subscribed_run_id.as_deref() != Some(target_id.as_str())
                         && self.observe
                     {
+                        self.subscribed_run_id = Some(target_id.clone());
                         ws.subscribe_observation(
                             ObservationTarget::Run { run_id: target_id },
                             true,
@@ -294,8 +302,11 @@ impl RemoteWorkflowApp {
                     let parsed_run_id =
                         RunId::try_from(run.run_id.clone()).unwrap_or_else(|_| RunId::new());
                     if let Ok(reader) = ObservationReader::detached(desc.clone(), parsed_run_id) {
-                        if let Ok(view) = ObservationView::new(&desc) {
+                        if desc != self.description
+                            && let Ok(view) = ObservationView::new(&desc)
+                        {
                             self.view = view;
+                            self.description = desc;
                         }
                         self.observation = Some(LocalObservation::remote(
                             reader,
