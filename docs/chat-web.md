@@ -33,10 +33,13 @@ turn finishes. To use a different OpenAI-compatible endpoint, pass `--params.bas
 Refresh reconnects to the active workbench; after restarting the host, use **Switch session** to
 reopen saved history. Stop the host with Ctrl+C **in the terminal**.
 
-`mf run runner --chat` alone keeps the terminal surface; `--web` replaces it for that launch. Only run trusted Flow definitions. The server binds exclusively to
-IPv4 loopback, validates the Host and Origin on chat requests and serves only the packaged assets.
-It is a single local workbench, not an authenticated network service. Do not publish it through a
-proxy or open the same database with a second owning CLI/TUI process.
+`mf run runner --chat` alone keeps the terminal surface; `--web` mounts the browser workbench on the
+unified `mf-cli` chat server (`/api/v1/*` REST + WebSocket push). By default `--web` binds
+exclusively to IPv4 loopback without a bearer token and enforces exact `Host` and same-`Origin`
+validation to block DNS rebinding and cross-site requests. Combine `--chat --serve --web` with
+`--listen` and `--token` / `--generate-token` to share the same server with both browsers and
+remote `mf attach` terminal clients. Only run trusted Flow definitions, and do not open the same
+SQLite database with a second owning CLI process.
 
 ## Behavior
 
@@ -100,11 +103,14 @@ attachments or voice input.
   The web shell supplies the wasm target and matching
   `wasm-bindgen` CLI. `scripts/build-chat-web.sh --debug` trades download size for faster rebuilds,
   and its output under `target/share/miniflow/chat-web` is a local development artifact.
-- `crates/mf-web/` runs the workbench behind an Axum router. The loopback transport allows up to
-  32 Hyper connections, each with a 60-second lifetime. `crates/mf-web-protocol/` defines the
-  Serde wire contract shared with the browser; the server never links GPUI.
-- `mf-tui` owns the runner backend for both surfaces: `ChatLaunch::open_host` prepares the same
-  executable and parameters for the browser, so terminal and web share one chat contract.
+- `crates/mf-web/` provides `WebAssets` and a static-asset Axum router with strict CSP (`ws:`/`wss:`
+  allowed for live updates), `nosniff`, and `no-store` headers. `mf-cli` hosts the unified `/api/v1/*`
+  HTTP + WebSocket API (`ChatHub`) and merges `WebAssets::router()` when `--web` is enabled.
+  `crates/mf-protocol/` defines the pure Serde wire contract shared across `mf-cli`, `mf-tui`, and
+  the WASM browser client; the server never links GPUI.
+- Terminal (`mf run --chat` / `mf attach`) and browser (`mf run --chat --web` / `--serve --web`)
+  connect to the exact same `ChatHub` server and protocol, streaming live previews over WebSocket
+  via single-use `/api/v1/ws-ticket` credentials instead of polling.
 - The browser smoke test drives composition and candidate selection in Chrome. It runs the coding
   Flow against a local provider fixture in a disposable workspace, copies streamed tool arguments
   and output from the live UI, checks single- and multi-call footers, and scrolls a reopened

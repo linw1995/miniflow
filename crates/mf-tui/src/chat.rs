@@ -28,10 +28,12 @@ mod clipboard;
 mod history;
 mod preview;
 use preview::Capture;
-pub use preview::{LivePreview, PreviewError};
+pub use preview::{LivePreview, LiveSubAgentRun, PreviewError};
+mod remote_backend;
+pub use remote_backend::RemoteChatController;
 mod transcript;
 mod ui;
-pub use ui::run_chat;
+pub use ui::{run_chat, run_remote_chat};
 const QUEUE_CAPACITY: usize = 16;
 const PAGE_SIZE: usize = 50;
 
@@ -73,6 +75,8 @@ pub enum ChatRunError {
     MissingReply,
     #[snafu(display("invalid chat options: {reason}"))]
     Options { reason: &'static str },
+    #[snafu(display("remote chat error: {message}"))]
+    Remote { message: String },
 }
 
 #[derive(Clone, Debug)]
@@ -118,7 +122,7 @@ impl ChatLaunch {
         })
     }
 
-    fn reload_with_selection(
+    pub fn reload_with_selection(
         &self,
         current: &ModelSelection,
     ) -> Result<(Self, ModelSelection), ChatRunError> {
@@ -144,7 +148,7 @@ impl ChatLaunch {
         ))
     }
 
-    fn open_database(&self) -> Result<(ChatDatabase, ModelSelection), ChatRunError> {
+    pub fn open_database(&self) -> Result<(ChatDatabase, ModelSelection), ChatRunError> {
         let database = ChatDatabase::open(&self.options.database_path)?;
         let mut selection = ModelSelection::prepare(
             database.path(),
@@ -281,6 +285,25 @@ pub enum ChatEvent {
         id: PendingMessageId,
         invocation: Invocation,
     },
+    /// Remote server advanced a queued follow-up turn.
+    RemoteTurnClaimed {
+        invocation: Invocation,
+    },
+    /// Remote server completed or reconciled a turn.
+    RemoteFinished {
+        invocation: Invocation,
+        phase: mf_protocol::chat::SessionPhase,
+        detail: Option<String>,
+        notice: Option<String>,
+        diagnostics: Vec<String>,
+        result: Option<mf_chat::ConversationResult>,
+        saved: bool,
+        retained: bool,
+        stderr: String,
+        capture_error: Option<String>,
+    },
+    /// Remote WebSocket connection state transition.
+    Connection(crate::remote::ConnectionState),
     UnsentNextTurns {
         session_id: String,
         prompts: Vec<String>,
@@ -326,6 +349,15 @@ type ActiveSteering = Arc<Mutex<Option<mf_chat::SteeringInbox>>>;
 type ActiveNextTurns = Arc<Mutex<Option<NextTurnQueue<QueuedItem>>>>;
 
 pub struct ChatController {
+    inner: ChatControllerInner,
+}
+
+enum ChatControllerInner {
+    Local(Box<LocalChatController>),
+    Remote(Box<RemoteChatController>),
+}
+
+struct LocalChatController {
     next_turns: ActiveNextTurns,
     steering: ActiveSteering,
     supports_steering: Arc<AtomicBool>,
@@ -347,8 +379,289 @@ pub struct ChatController {
     cancel: Arc<AtomicBool>,
     worker: Option<JoinHandle<Result<(), ChatRunError>>>,
 }
+
 impl ChatController {
+    pub fn connect(
+        config: crate::remote::RemoteConfig,
+        server: &mf_protocol::ServerInfo,
+        mode: crate::remote::AttachMode,
+        initial_session: Option<String>,
+    ) -> Result<Self, ChatRunError> {
+        let remote = RemoteChatController::connect(config, server, mode, initial_session)?;
+        Ok(Self {
+            inner: ChatControllerInner::Remote(Box::new(remote)),
+        })
+    }
+
     pub fn open(launch: ChatLaunch) -> Result<Self, ChatRunError> {
+        Ok(Self {
+            inner: ChatControllerInner::Local(Box::new(LocalChatController::open(launch)?)),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_db(&self) -> &Arc<ChatDatabase> {
+        match &self.inner {
+            ChatControllerInner::Local(local) => &local._database,
+            ChatControllerInner::Remote(_) => {
+                panic!("test_db is only available on local test controller")
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_preview(&self) -> &Arc<Mutex<Capture>> {
+        match &self.inner {
+            ChatControllerInner::Local(local) => &local.preview,
+            ChatControllerInner::Remote(_) => {
+                panic!("test_preview is only available on local test controller")
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_next(&self, session_id: &str) -> Vec<(PendingMessageId, Arc<str>)> {
+        match &self.inner {
+            ChatControllerInner::Local(local) => local.pending_next(session_id),
+            ChatControllerInner::Remote(_) => Vec::new(),
+        }
+    }
+
+    pub fn is_remote_attach(&self) -> bool {
+        matches!(
+            &self.inner,
+            ChatControllerInner::Remote(r) if r.attach_mode() == crate::remote::AttachMode::RemoteAttach
+        )
+    }
+
+    pub fn remote_badge(&self) -> Option<(String, crate::remote::ConnectionState)> {
+        match &self.inner {
+            ChatControllerInner::Remote(r)
+                if r.attach_mode() == crate::remote::AttachMode::RemoteAttach =>
+            {
+                Some((r.endpoint_label().to_owned(), r.connection_state()))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn initial_context_window(&self) -> Option<u64> {
+        match &self.inner {
+            ChatControllerInner::Local(_) => None,
+            ChatControllerInner::Remote(r) => r.initial_context_window(),
+        }
+    }
+
+    pub fn request_history(
+        &self,
+        history: &mut history::History,
+        session_id: &str,
+        range: std::ops::Range<i64>,
+    ) -> Result<(), ChatRunError> {
+        match &self.inner {
+            ChatControllerInner::Local(local) => {
+                history.request(&local._database, session_id, range)
+            }
+            ChatControllerInner::Remote(remote) => {
+                let fetch = remote.history_fetcher(session_id, range.clone());
+                history.request_with(range, fetch)
+            }
+        }
+    }
+
+    pub fn request_subagent(
+        &self,
+        cache: &mut history::SubAgentCache,
+        run_id: &str,
+    ) -> Result<(), ChatRunError> {
+        match &self.inner {
+            ChatControllerInner::Local(local) => cache.request(&local._database, run_id),
+            ChatControllerInner::Remote(remote) => {
+                let fetch = remote.subagent_fetcher(run_id);
+                cache.request_with(run_id, fetch)
+            }
+        }
+    }
+
+    pub fn display_reply(
+        &self,
+        invocation: &Invocation,
+        expected_messages: usize,
+    ) -> Option<Result<Vec<display::Message>, mf_chat::ChatError>> {
+        match &self.inner {
+            ChatControllerInner::Local(local) => {
+                Some(local._database.display_reply(invocation, expected_messages))
+            }
+            ChatControllerInner::Remote(_) => None,
+        }
+    }
+
+    pub fn queue_next(
+        &self,
+        session_id: &str,
+        text: String,
+    ) -> Result<PendingMessageId, ChatRunError> {
+        match &self.inner {
+            ChatControllerInner::Local(local) => local.queue_next(session_id, text),
+            ChatControllerInner::Remote(remote) => {
+                remote.queue_next(session_id, text)?;
+                // Remote queue IDs are tracked on the server; UI ignores the returned ID.
+                Ok(NextTurnQueue::<String>::new(Invocation::new(session_id))
+                    .enqueue("x".into())
+                    .expect("placeholder id"))
+            }
+        }
+    }
+
+    pub fn reload(&self) -> Result<ReloadDisposition, ChatRunError> {
+        match &self.inner {
+            ChatControllerInner::Local(local) => local.reload(),
+            ChatControllerInner::Remote(remote) => remote.reload(),
+        }
+    }
+
+    pub fn pending_next_texts(&self, session_id: &str) -> Vec<Arc<str>> {
+        match &self.inner {
+            ChatControllerInner::Local(local) => local
+                .pending_next(session_id)
+                .into_iter()
+                .map(|(_, text)| text)
+                .collect(),
+            ChatControllerInner::Remote(remote) => remote
+                .pending_next_entries(session_id)
+                .into_iter()
+                .map(|(_, text)| text)
+                .collect(),
+        }
+    }
+
+    pub fn pending_steering_texts(&self, target: &Invocation) -> Vec<Arc<str>> {
+        match &self.inner {
+            ChatControllerInner::Local(local) => {
+                local.steering(target).map_or_else(Vec::new, |inbox| {
+                    inbox.pending().into_iter().map(|(_, text)| text).collect()
+                })
+            }
+            ChatControllerInner::Remote(remote) => remote
+                .pending_steering_entries(target)
+                .into_iter()
+                .map(|(_, text)| text)
+                .collect(),
+        }
+    }
+
+    pub fn withdraw_next(&self, session_id: &str, id: PendingMessageId) -> Option<String> {
+        match &self.inner {
+            ChatControllerInner::Local(local) => local.withdraw_next(session_id, id),
+            ChatControllerInner::Remote(remote) => remote.withdraw_last_next(session_id),
+        }
+    }
+
+    pub fn withdraw_last_next(&self, session_id: &str) -> Option<String> {
+        match &self.inner {
+            ChatControllerInner::Local(local) => local.withdraw_last_next(session_id),
+            ChatControllerInner::Remote(remote) => remote.withdraw_last_next(session_id),
+        }
+    }
+
+    pub fn withdraw_last_steering(&self, target: &Invocation) -> Option<String> {
+        match &self.inner {
+            ChatControllerInner::Local(local) => local
+                .steering(target)
+                .and_then(|inbox| inbox.withdraw_last()),
+            ChatControllerInner::Remote(remote) => remote.withdraw_last_steering(target),
+        }
+    }
+
+    pub fn supports_steering(&self) -> bool {
+        match &self.inner {
+            ChatControllerInner::Local(local) => local.supports_steering(),
+            ChatControllerInner::Remote(remote) => remote.supports_steering(),
+        }
+    }
+
+    pub fn steer(
+        &self,
+        target: &Invocation,
+        text: String,
+    ) -> Result<mf_chat::PendingMessageId, ChatRunError> {
+        match &self.inner {
+            ChatControllerInner::Local(local) => local.steer(target, text),
+            ChatControllerInner::Remote(remote) => {
+                remote.steer(target, text)?;
+                Ok(NextTurnQueue::<String>::new(target.clone())
+                    .enqueue("x".into())
+                    .expect("placeholder id"))
+            }
+        }
+    }
+
+    pub fn steering(&self, target: &Invocation) -> Option<mf_chat::SteeringInbox> {
+        match &self.inner {
+            ChatControllerInner::Local(local) => local.steering(target),
+            ChatControllerInner::Remote(_) => None,
+        }
+    }
+
+    pub fn supports_model_selection(&self) -> bool {
+        match &self.inner {
+            ChatControllerInner::Local(local) => local.supports_model_selection(),
+            ChatControllerInner::Remote(remote) => remote.supports_model_selection(),
+        }
+    }
+
+    pub fn initial_model(&self) -> Option<&str> {
+        match &self.inner {
+            ChatControllerInner::Local(local) => local.initial_model(),
+            ChatControllerInner::Remote(remote) => remote.initial_model(),
+        }
+    }
+
+    pub fn loading_default_model(&self) -> bool {
+        match &self.inner {
+            ChatControllerInner::Local(local) => local.loading_default_model(),
+            ChatControllerInner::Remote(remote) => remote.loading_default_model(),
+        }
+    }
+
+    pub fn send(&self, command: ChatCommand) -> Result<(), ChatRunError> {
+        match &self.inner {
+            ChatControllerInner::Local(local) => local.send(command),
+            ChatControllerInner::Remote(remote) => remote.send(command),
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        match &self.inner {
+            ChatControllerInner::Local(local) => local.busy(),
+            ChatControllerInner::Remote(remote) => remote.busy(),
+        }
+    }
+
+    pub fn cancel(&self) {
+        match &self.inner {
+            ChatControllerInner::Local(local) => local.cancel(),
+            ChatControllerInner::Remote(remote) => remote.cancel(),
+        }
+    }
+
+    pub fn try_event(&self) -> Option<ChatEvent> {
+        match &self.inner {
+            ChatControllerInner::Local(local) => local.try_event(),
+            ChatControllerInner::Remote(remote) => remote.try_event(),
+        }
+    }
+
+    pub fn close(self) -> Result<(), ChatRunError> {
+        match self.inner {
+            ChatControllerInner::Local(local) => local.close(),
+            ChatControllerInner::Remote(remote) => remote.close(),
+        }
+    }
+}
+
+impl LocalChatController {
+    fn open(launch: ChatLaunch) -> Result<Self, ChatRunError> {
         let (database, model_selection) = launch.open_database()?;
         let database = Arc::new(database);
         let supports_model_selection =
@@ -633,7 +946,7 @@ impl ChatController {
         Ok(())
     }
 }
-impl Drop for ChatController {
+impl Drop for LocalChatController {
     fn drop(&mut self) {
         let _ = self.join_worker();
     }

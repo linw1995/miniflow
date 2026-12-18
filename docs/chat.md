@@ -923,3 +923,44 @@ those remain programmatic APIs or Flow policy. Storage and supervision run on a 
 and cancellation stay responsive. Quit cancels and reaps children, reconciles retained work, releases
 ownership, and never prints turn JSON to stdout. Handled turn failures allow normal exit; display or
 cleanup failures return status 1. Unsaved results are memory-only and are not resent after restart.
+
+## Client/server mode (`--serve` and `mf attach`)
+
+`mf-chat` remains a pure embedded core library with no network or server dependencies. `mf-cli`
+hosts the multi-client HTTP + WebSocket server, and `mf-tui` attaches as a client (local
+`mf run <exe> --chat` starts a private in-process loopback server and attaches automatically).
+
+Start a long-lived headless chat server:
+
+```sh
+# Local Unix domain socket (mode 0600, no network port)
+mf run ./runner --chat --serve --socket /tmp/mf-chat.sock --chat-db ./chat.sqlite
+
+# Network TCP listener (non-loopback requires a bearer token of at least 16 bytes)
+mf run ./runner --chat --serve --listen 0.0.0.0:8787 --generate-token --chat-db ./chat.sqlite
+
+# Optional: mount the browser workbench on the same server
+mf run ./runner --chat --serve --web --listen 127.0.0.1:8787 --generate-token
+```
+
+Attach one or more terminal clients from local or remote machines:
+
+```sh
+mf attach unix:///tmp/mf-chat.sock
+mf attach http://host:8787 --token <TOKEN> [--session <SESSION_ID>] [--no-observe]
+```
+
+Key properties:
+
+- **Multi-session and shared attach:** Independent sessions run concurrently on the server, and
+  multiple clients can attach to the same session simultaneously to observe live previews, queues,
+  and Flow execution panels.
+- **Disconnect resilience:** Closing or disconnecting an attached client never cancels an in-flight
+  turn. Reconnecting replays missed session events from the event cursor or resynchronizes from a
+  full `SessionSnapshot`.
+- **Auth and transport security:** Non-loopback TCP bindings require Bearer authentication (`--token`,
+  `--token-file`, `MF_TOKEN`, or `--generate-token`) and reject `--no-auth`. Unix sockets are created
+  with `0600` permissions and unlinked on clean shutdown. Browser WebSocket upgrades exchange Bearer
+  credentials for single-use 30-second tickets (`POST /api/v1/ws-ticket`).
+- **Remote safety:** Attached remote TUI clients never open the server's SQLite file directly and
+  disable local filesystem image loading. All wire contracts live in `mf-protocol`.

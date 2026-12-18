@@ -1,10 +1,11 @@
 [package]
-name = "mf-web-protocol"
+name = "mf-protocol"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Display-only contract between a miniflow chat owner and its browser window"
+description = "Shared HTTP and WebSocket wire contract for miniflow workflow and chat servers"
 
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true

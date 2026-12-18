@@ -28,7 +28,7 @@ impl Cli {
         // Global Count arguments overwrite parent counts when repeated in a subcommand.
         let local = match &self.command {
             Command::Compile(options) => options.verbose,
-            Command::Flows { .. } => 0,
+            Command::Flows { .. } | Command::Attach { .. } => 0,
             Command::Run { verbose, .. } => *verbose,
         };
         self.verbose.saturating_add(local).min(3)
@@ -63,6 +63,41 @@ enum Command {
         /// Serve chat in a local browser instead of the terminal.
         #[arg(long, requires = "chat", conflicts_with_all = ["tui", "preview"])]
         web: bool,
+        /// Run headlessly as a multi-client HTTP + WebSocket server.
+        #[arg(long, conflicts_with_all = ["tui", "preview"])]
+        serve: bool,
+        /// Bind a TCP address for remote/local attachment (e.g. 127.0.0.1:8787).
+        #[arg(long, value_name = "ADDR", conflicts_with = "preview")]
+        listen: Option<String>,
+        /// Bind a Unix domain socket path (mode 0600) for local attachment.
+        #[arg(long, value_name = "PATH", conflicts_with = "preview")]
+        socket: Option<PathBuf>,
+        /// Bearer token required to access the hosted server (or set MF_TOKEN).
+        #[arg(
+            long,
+            value_name = "TOKEN",
+            conflicts_with_all = ["token_file", "no_auth", "generate_token", "preview"]
+        )]
+        token: Option<String>,
+        /// Read the server bearer token from a file.
+        #[arg(
+            long,
+            value_name = "PATH",
+            conflicts_with_all = ["token", "no_auth", "generate_token", "preview"]
+        )]
+        token_file: Option<PathBuf>,
+        /// Generate and print a random 256-bit bearer token on startup.
+        #[arg(
+            long,
+            conflicts_with_all = ["token", "token_file", "no_auth", "preview"]
+        )]
+        generate_token: bool,
+        /// Disable bearer authentication (allowed only on loopback TCP or Unix sockets).
+        #[arg(
+            long,
+            conflicts_with_all = ["token", "token_file", "generate_token", "preview"]
+        )]
+        no_auth: bool,
         #[arg(long, value_name = "PATH", requires = "chat", help = chat_database_help())]
         chat_db: Option<PathBuf>,
         /// Session profile label; model configuration stays in the executable.
@@ -77,6 +112,26 @@ enum Command {
         /// Workflow parameters, such as --read.path /data/events.txt.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, conflicts_with_all = ["inputs", "inputs_file", "preview"])]
         arguments: Vec<std::ffi::OsString>,
+    },
+    /// Attach the terminal UI to a running local or remote miniflow server.
+    Attach {
+        /// Server endpoint URL (http://, https://) or Unix socket (unix:///path).
+        target: String,
+        /// Bearer token for authenticating with the server (or set MF_TOKEN).
+        #[arg(long, value_name = "TOKEN", conflicts_with = "token_file")]
+        token: Option<String>,
+        /// Read the bearer token from a file.
+        #[arg(long, value_name = "PATH", conflicts_with = "token")]
+        token_file: Option<PathBuf>,
+        /// Attach directly to a specific chat session ID.
+        #[arg(long, value_name = "ID", conflicts_with = "run")]
+        session: Option<String>,
+        /// Attach directly to a specific workflow run ID.
+        #[arg(long, value_name = "ID", conflicts_with = "session")]
+        run: Option<String>,
+        /// Disable live OTLP execution observation streaming.
+        #[arg(long)]
+        no_observe: bool,
     },
 }
 
@@ -106,6 +161,31 @@ enum CliError {
     #[cfg(unix)]
     #[snafu(transparent)]
     Web { source: mf_web::Error },
+    #[cfg(unix)]
+    #[snafu(transparent)]
+    Server { source: mf_cli::server::ServerError },
+    #[cfg(unix)]
+    #[snafu(transparent)]
+    WorkflowHub {
+        source: mf_cli::server::workflow_hub::WorkflowHubError,
+    },
+    #[cfg(unix)]
+    #[snafu(transparent)]
+    Attach { source: mf_tui::remote::AttachError },
+    #[cfg(unix)]
+    #[snafu(transparent)]
+    RemoteWorkflow {
+        source: mf_tui::remote::RemoteWorkflowError,
+    },
+    #[cfg(unix)]
+    #[snafu(transparent)]
+    Remote { source: mf_tui::remote::RemoteError },
+    #[cfg(unix)]
+    #[snafu(display("{message}"))]
+    Options { message: String },
+    #[cfg(unix)]
+    #[snafu(display("could not read token file {path:?}: {source}"))]
+    TokenFile { path: PathBuf, source: io::Error },
     #[cfg(unix)]
     #[snafu(display("could not determine the user data directory; specify --chat-db <PATH>"))]
     ChatDataDirectory,
@@ -272,12 +352,48 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             Ok(0)
         }
         Command::Flows { name } => flows(name),
+        Command::Attach {
+            target,
+            token,
+            token_file,
+            session,
+            run,
+            no_observe,
+        } => {
+            #[cfg(unix)]
+            {
+                let endpoint = mf_tui::remote::RemoteEndpoint::parse(&target)?;
+                let token = resolve_client_token(token, token_file)?;
+                let config = mf_tui::remote::RemoteConfig {
+                    endpoint,
+                    token,
+                    observe: !no_observe,
+                };
+                let options = mf_tui::remote::AttachOptions {
+                    session_id: session,
+                    run_id: run,
+                };
+                Ok(mf_tui::remote::attach(config, options)?)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (target, token, token_file, session, run, no_observe);
+                UnsupportedTuiSnafu.fail()
+            }
+        }
         Command::Run {
             executable,
             tui,
             preview,
             chat,
             web,
+            serve,
+            listen,
+            socket,
+            token,
+            token_file,
+            generate_token,
+            no_auth,
             chat_db,
             chat_profile,
             inputs,
@@ -291,14 +407,27 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                 #[cfg(not(unix))]
                 return UnsupportedTuiSnafu.fail();
             }
-            if !tui && !chat {
-                #[cfg(not(unix))]
-                return UnsupportedInspectionSnafu.fail();
-                #[cfg(unix)]
-                return run_direct(executable, verbose, inputs, inputs_file, arguments);
-            }
             #[cfg(unix)]
             {
+                let has_listener = listen.is_some() || socket.is_some();
+                let has_auth_flags =
+                    token.is_some() || token_file.is_some() || generate_token || no_auth;
+                if has_listener && !serve && !tui && !chat {
+                    return OptionsSnafu {
+                        message: "--listen and --socket require --serve, --tui, or --chat",
+                    }
+                    .fail();
+                }
+                if has_auth_flags && !serve && !has_listener {
+                    return OptionsSnafu {
+                        message:
+                            "--token, --token-file, --generate-token, and --no-auth require --serve, --listen, or --socket",
+                    }
+                    .fail();
+                }
+                if !tui && !chat && !serve {
+                    return run_direct(executable, verbose, inputs, inputs_file, arguments);
+                }
                 let options = mf_tui::run::RunOptions {
                     verbose,
                     inputs,
@@ -313,42 +442,112 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                             std::env::var_os("XDG_DATA_HOME"),
                         )?,
                     };
-                    let options = mf_tui::chat::ChatOptions {
+                    let chat_options = mf_tui::chat::ChatOptions {
                         database_path,
                         profile: chat_profile.unwrap_or_else(|| "default".into()),
                         run: options,
                     };
-                    if web {
-                        let launch = mf_tui::chat::ChatLaunch::prepare(&executable, options)?;
-                        let server = mf_web::WebChat::installed()?;
-                        let profile = launch.options.profile.clone();
-                        let name = executable
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned();
-                        server.run(launch.open_host()?, name, profile)?;
-                        Ok(0)
+                    if web && !serve {
+                        let assets = mf_web::WebAssets::installed()?;
+                        let bind = parse_bind_config(listen.as_deref(), socket, false)?;
+                        let (auth, printed_token) =
+                            if has_auth_flags || bind.tcp.is_some_and(|a| !a.ip().is_loopback()) {
+                                resolve_server_auth(
+                                    &bind,
+                                    token,
+                                    token_file,
+                                    generate_token,
+                                    no_auth,
+                                    true,
+                                )?
+                            } else {
+                                (mf_cli::server::auth::AuthConfig::Disabled, false)
+                            };
+                        run_chat_web(
+                            executable,
+                            chat_options,
+                            bind,
+                            auth,
+                            printed_token,
+                            assets.router(),
+                        )
+                    } else if serve {
+                        let web_router = if web {
+                            Some(mf_web::WebAssets::installed()?.router())
+                        } else {
+                            None
+                        };
+                        let bind = parse_bind_config(listen.as_deref(), socket, true)?;
+                        let (auth, printed_token) = resolve_server_auth(
+                            &bind,
+                            token,
+                            token_file,
+                            generate_token,
+                            no_auth,
+                            true,
+                        )?;
+                        run_chat_serve(
+                            executable,
+                            chat_options,
+                            bind,
+                            auth,
+                            printed_token,
+                            web_router,
+                        )
                     } else {
-                        Ok(mf_tui::chat::run_chat(&executable, options)?)
+                        let bind = parse_bind_config(listen.as_deref(), socket, false)?;
+                        let (auth, _) = resolve_server_auth(
+                            &bind,
+                            token,
+                            token_file,
+                            generate_token,
+                            no_auth,
+                            false,
+                        )?;
+                        run_chat_tui_hosted(executable, chat_options, bind, auth)
                     }
+                } else if serve {
+                    let bind = parse_bind_config(listen.as_deref(), socket, true)?;
+                    let (auth, printed_token) = resolve_server_auth(
+                        &bind,
+                        token,
+                        token_file,
+                        generate_token,
+                        no_auth,
+                        true,
+                    )?;
+                    run_workflow_serve(executable, options, bind, auth, printed_token)
                 } else {
-                    Ok(mf_tui::run::run_executable_with_options(
-                        &executable,
-                        &options,
-                    )?)
+                    let bind = parse_bind_config(listen.as_deref(), socket, false)?;
+                    let (auth, _) = resolve_server_auth(
+                        &bind,
+                        token,
+                        token_file,
+                        generate_token,
+                        no_auth,
+                        false,
+                    )?;
+                    run_workflow_tui_hosted(executable, options, bind, auth)
                 }
             }
             #[cfg(not(unix))]
             {
                 let _ = (
                     executable,
+                    tui,
                     inputs,
                     inputs_file,
                     arguments,
                     preview,
                     chat,
                     web,
+                    serve,
+                    listen,
+                    socket,
+                    token,
+                    token_file,
+                    generate_token,
+                    no_auth,
                     chat_db,
                     chat_profile,
                 );
@@ -356,6 +555,310 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn read_token_file(path: &PathBuf) -> Result<String, CliError> {
+    let raw =
+        std::fs::read_to_string(path).with_context(|_| TokenFileSnafu { path: path.clone() })?;
+    let trimmed = raw.trim().to_owned();
+    if trimmed.is_empty() {
+        return OptionsSnafu {
+            message: format!("token file {path:?} is empty"),
+        }
+        .fail();
+    }
+    Ok(trimmed)
+}
+
+#[cfg(unix)]
+fn resolve_client_token(
+    token: Option<String>,
+    token_file: Option<PathBuf>,
+) -> Result<Option<String>, CliError> {
+    if let Some(token) = token {
+        return Ok(Some(token));
+    }
+    if let Some(path) = token_file {
+        return Ok(Some(read_token_file(&path)?));
+    }
+    Ok(std::env::var("MF_TOKEN")
+        .ok()
+        .filter(|v| !v.trim().is_empty()))
+}
+
+#[cfg(unix)]
+fn parse_bind_config(
+    listen: Option<&str>,
+    socket: Option<PathBuf>,
+    serve_mode: bool,
+) -> Result<mf_cli::server::BindConfig, CliError> {
+    let tcp = match listen {
+        Some(raw) => Some(raw.parse::<std::net::SocketAddr>().map_err(|error| {
+            OptionsSnafu {
+                message: format!("invalid --listen address `{raw}`: {error}"),
+            }
+            .build()
+        })?),
+        None if socket.is_none() => Some(std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            0,
+        )),
+        None => None,
+    };
+    let _ = serve_mode;
+    Ok(mf_cli::server::BindConfig { tcp, unix: socket })
+}
+
+#[cfg(unix)]
+fn resolve_server_auth(
+    bind: &mf_cli::server::BindConfig,
+    token: Option<String>,
+    token_file: Option<PathBuf>,
+    generate_token: bool,
+    no_auth: bool,
+    standalone_serve: bool,
+) -> Result<(mf_cli::server::auth::AuthConfig, bool), CliError> {
+    use mf_cli::server::auth::AuthConfig;
+    if no_auth {
+        return Ok((AuthConfig::Disabled, false));
+    }
+    if let Some(token) = token {
+        return Ok((AuthConfig::Token(token), false));
+    }
+    if let Some(path) = token_file {
+        return Ok((AuthConfig::Token(read_token_file(&path)?), false));
+    }
+    if generate_token {
+        return Ok((AuthConfig::generate(), true));
+    }
+    if let Ok(env_token) = std::env::var("MF_TOKEN")
+        && !env_token.trim().is_empty()
+    {
+        return Ok((AuthConfig::Token(env_token), false));
+    }
+    let non_loopback = bind.tcp.is_some_and(|addr| !addr.ip().is_loopback());
+    if non_loopback {
+        return OptionsSnafu {
+            message: "binding a non-loopback TCP address requires --token, --token-file, MF_TOKEN, or --generate-token",
+        }
+        .fail();
+    }
+    Ok((AuthConfig::generate(), standalone_serve))
+}
+
+#[cfg(unix)]
+fn run_chat_web(
+    executable: PathBuf,
+    options: mf_tui::chat::ChatOptions,
+    bind: mf_cli::server::BindConfig,
+    auth: mf_cli::server::auth::AuthConfig,
+    print_token: bool,
+    web_router: axum::Router,
+) -> Result<u8, CliError> {
+    let hub_config = mf_cli::server::chat_hub::ChatHubConfig::new(executable, options);
+    let (server, hub) =
+        mf_cli::server::RunningServer::start_chat(hub_config, bind, auth, Some(web_router))?;
+    if let Some(addr) = server.tcp_addr() {
+        let mut stdout = io::stdout().lock();
+        let _ = writeln!(stdout, "Open http://{addr}/");
+        let _ = stdout.flush();
+    }
+    if print_token && let Some(token) = server.token() {
+        let mut stderr = io::stderr().lock();
+        let _ = writeln!(stderr, "Bearer token: {token}");
+        let _ = stderr.flush();
+    }
+    wait_for_shutdown_signal()?;
+    server.shutdown();
+    drop(hub);
+    Ok(0)
+}
+
+#[cfg(unix)]
+fn run_chat_serve(
+    executable: PathBuf,
+    options: mf_tui::chat::ChatOptions,
+    bind: mf_cli::server::BindConfig,
+    auth: mf_cli::server::auth::AuthConfig,
+    print_token: bool,
+    web_router: Option<axum::Router>,
+) -> Result<u8, CliError> {
+    let hub_config = mf_cli::server::chat_hub::ChatHubConfig::new(executable, options);
+    let (server, hub) =
+        mf_cli::server::RunningServer::start_chat(hub_config, bind, auth, web_router)?;
+    let mut stderr = io::stderr().lock();
+    if let Some(addr) = server.tcp_addr() {
+        let _ = writeln!(stderr, "Chat server listening on http://{addr}");
+    }
+    if let Some(path) = server.unix_path() {
+        let _ = writeln!(stderr, "Chat server listening on unix://{}", path.display());
+    }
+    if print_token && let Some(token) = server.token() {
+        let _ = writeln!(stderr, "Bearer token: {token}");
+    }
+    let _ = stderr.flush();
+    drop(stderr);
+
+    wait_for_shutdown_signal()?;
+    server.shutdown();
+    drop(hub);
+    Ok(0)
+}
+
+#[cfg(unix)]
+fn wait_for_shutdown_signal() -> Result<(), CliError> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context(ExecuteSnafu {
+            path: PathBuf::from("tokio"),
+        })?;
+    rt.block_on(async {
+        let ctrl_c = tokio::signal::ctrl_c();
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    });
+    Ok(())
+}
+
+#[cfg(unix)]
+fn run_chat_tui_hosted(
+    executable: PathBuf,
+    options: mf_tui::chat::ChatOptions,
+    bind: mf_cli::server::BindConfig,
+    auth: mf_cli::server::auth::AuthConfig,
+) -> Result<u8, CliError> {
+    use std::io::IsTerminal;
+
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        return Err(mf_tui::chat::ChatRunError::TerminalRequired.into());
+    }
+    let hub_config = mf_cli::server::chat_hub::ChatHubConfig::new(executable, options);
+    let (server, hub) = mf_cli::server::RunningServer::start_chat(hub_config, bind, auth, None)?;
+    let info = hub.server_info();
+    let endpoint = mf_tui::remote::RemoteEndpoint::parse(&server.endpoint_uri())?;
+    let config = mf_tui::remote::RemoteConfig {
+        endpoint,
+        token: server.token().map(str::to_owned),
+        observe: true,
+    };
+    let ui_result = mf_tui::chat::run_remote_chat(
+        config,
+        info,
+        mf_tui::remote::AttachMode::LocalEmbedded,
+        None,
+    );
+    server.shutdown();
+    Ok(ui_result?)
+}
+
+#[cfg(unix)]
+fn run_workflow_serve(
+    executable: PathBuf,
+    options: mf_tui::run::RunOptions,
+    bind: mf_cli::server::BindConfig,
+    auth: mf_cli::server::auth::AuthConfig,
+    print_token: bool,
+) -> Result<u8, CliError> {
+    let hub_config = mf_cli::server::workflow_hub::WorkflowHubConfig::new(executable, options);
+    let (server, hub) = mf_cli::server::RunningServer::start_workflow(hub_config, bind, auth)?;
+    let mut stderr = io::stderr().lock();
+    if let Some(addr) = server.tcp_addr() {
+        let _ = writeln!(stderr, "Workflow server listening on http://{addr}");
+    }
+    if let Some(path) = server.unix_path() {
+        let _ = writeln!(
+            stderr,
+            "Workflow server listening on unix://{}",
+            path.display()
+        );
+    }
+    if print_token && let Some(token) = server.token() {
+        let _ = writeln!(stderr, "Bearer token: {token}");
+    }
+    let _ = stderr.flush();
+    drop(stderr);
+
+    wait_for_shutdown_signal()?;
+    server.shutdown();
+    drop(hub);
+    Ok(0)
+}
+
+#[cfg(unix)]
+fn run_workflow_tui_hosted(
+    executable: PathBuf,
+    options: mf_tui::run::RunOptions,
+    bind: mf_cli::server::BindConfig,
+    auth: mf_cli::server::auth::AuthConfig,
+) -> Result<u8, CliError> {
+    use std::io::IsTerminal;
+    use std::os::unix::process::ExitStatusExt;
+
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        return Err(mf_tui::run::RunError::TerminalRequired.into());
+    }
+    let hub_config = mf_cli::server::workflow_hub::WorkflowHubConfig::new(executable, options);
+    let (server, hub) = mf_cli::server::RunningServer::start_workflow(hub_config, bind, auth)?;
+    let info = hub.server_info();
+    let initial = hub.start_run(mf_protocol::workflow::StartRunRequest::default(), true)?;
+    let endpoint = mf_tui::remote::RemoteEndpoint::parse(&server.endpoint_uri())?;
+    let config = mf_tui::remote::RemoteConfig {
+        endpoint,
+        token: server.token().map(str::to_owned),
+        observe: true,
+    };
+    let ui_result = mf_tui::remote::run_remote_workflow(
+        config,
+        info,
+        mf_tui::remote::AttachMode::LocalEmbedded,
+        Some(initial.run_id.clone()),
+    );
+    server.shutdown();
+    ui_result?;
+
+    let Some(outcome) = hub.take_full_outcome(&initial.run_id) else {
+        return Ok(0);
+    };
+    if let Some(error) = &outcome.capture_error {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "workflow stdout capture incomplete: {error}"
+        );
+    }
+    let mut stdout = io::stdout().lock();
+    let delivery = stdout
+        .write_all(&outcome.stdout)
+        .and_then(|()| stdout.flush());
+    if let Err(error) = &delivery {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "could not deliver captured workflow stdout: {error}"
+        );
+    }
+    if outcome.interrupted {
+        return Ok(130);
+    }
+    let code = outcome
+        .status
+        .code()
+        .unwrap_or_else(|| 128 + outcome.status.signal().unwrap_or(0)) as u8;
+    Ok(if outcome.capture_error.is_some() || delivery.is_err() {
+        if outcome.status.success() { 1 } else { code }
+    } else {
+        code
+    })
 }
 
 #[cfg(unix)]

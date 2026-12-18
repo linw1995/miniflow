@@ -450,6 +450,48 @@ pub struct LocalObservation {
     completion: Arc<Mutex<Option<(ExitStatus, Instant)>>>,
 }
 impl LocalObservation {
+    pub fn remote(reader: ObservationReader, elapsed: Duration) -> Self {
+        let started = Instant::now()
+            .checked_sub(elapsed)
+            .unwrap_or_else(Instant::now);
+        Self {
+            reader,
+            capture: Arc::new(Mutex::new(
+                Capture::new(None).expect("empty remote capture initializes without spool"),
+            )),
+            started,
+            completion: Arc::new(Mutex::new(None)),
+        }
+    }
+    pub fn push_stderr(&self, text: &str) {
+        self.capture
+            .lock()
+            .expect("capture lock was not poisoned")
+            .store_stderr(text.as_bytes());
+    }
+    pub fn set_capture_error(&self, error: String) {
+        self.capture
+            .lock()
+            .expect("capture lock was not poisoned")
+            .error = Some(error);
+    }
+    pub fn mark_finished(&self, exit_code: Option<i32>, signal: Option<i32>, elapsed: Duration) {
+        let raw = if let Some(sig) = signal {
+            sig & 0x7f
+        } else {
+            (exit_code.unwrap_or(0) & 0xff) << 8
+        };
+        let status = ExitStatus::from_raw(raw);
+        let at = self
+            .started
+            .checked_add(elapsed)
+            .unwrap_or_else(Instant::now);
+        *self
+            .completion
+            .lock()
+            .expect("run completion was not poisoned") = Some((status, at));
+        self.reader.finish_with_interruption(signal.is_some());
+    }
     pub fn status(&self) -> Option<ExitStatus> {
         self.completion
             .lock()
@@ -612,13 +654,53 @@ impl LocalRun {
         )
     }
 
+    pub fn start_with_tap(
+        command: Command,
+        description: WorkflowDescription,
+        run_id: RunId,
+        stdout_limit: u64,
+        tap: Option<crate::receiver::OtlpTap>,
+    ) -> Result<Self, RunError> {
+        Self::start_invocation_with_tap(
+            command,
+            description,
+            run_id,
+            Default::default(),
+            None,
+            InvocationIo::Standard(crate::runner::RunnerOutput::Finite {
+                limit: stdout_limit,
+            }),
+            tap,
+        )
+    }
+
     pub fn start_invocation(
+        command: Command,
+        description: WorkflowDescription,
+        run_id: RunId,
+        cancellation: mf_runtime::StreamCancellation,
+        bindings: Option<(&CallbackSites, HostCallbacks)>,
+        io: InvocationIo,
+    ) -> Result<Self, RunError> {
+        Self::start_invocation_with_tap(
+            command,
+            description,
+            run_id,
+            cancellation,
+            bindings,
+            io,
+            None,
+        )
+    }
+
+    pub fn start_invocation_with_tap(
         mut command: Command,
         description: WorkflowDescription,
         run_id: RunId,
         cancellation: mf_runtime::StreamCancellation,
         bindings: Option<(&CallbackSites, HostCallbacks)>,
         io: InvocationIo,
+        tap: Option<crate::receiver::OtlpTap>,
     ) -> Result<Self, RunError> {
         use crate::runner::RunnerOutput;
         if let Some(error) = cancellation.failure() {
@@ -671,7 +753,8 @@ impl LocalRun {
             }
         }
         let listener = Listener::prepare_session(&mut command, sites, session)?;
-        let receiver = LoopbackReceiver::bind(description, run_id).context(ReceiverSnafu)?;
+        let receiver =
+            LoopbackReceiver::bind_with_tap(description, run_id, tap).context(ReceiverSnafu)?;
         command
             .stdin(Stdio::null())
             .stdout(if hosted {
@@ -2135,24 +2218,56 @@ fn draw<B: Backend>(
     status: Option<ExitStatus>,
     presentation: Presentation,
 ) -> Result<(), B::Error> {
+    terminal.draw(|frame| {
+        render_frame(
+            frame,
+            frame.area(),
+            root_layout,
+            pip_layout,
+            description,
+            snapshot,
+            capture,
+            elapsed,
+            view_state,
+            receiver,
+            status,
+            presentation,
+        );
+    })?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_frame(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    root_layout: &GraphLayout,
+    pip_layout: &GraphLayout,
+    description: &WorkflowDescription,
+    snapshot: &StateSnapshot,
+    capture: &CaptureView,
+    elapsed: Duration,
+    view_state: &mut ViewState,
+    receiver: &ObservationReader,
+    status: Option<ExitStatus>,
+    presentation: Presentation,
+) {
     if view_state.traces.visible {
         view_state.pips.get_mut().clear();
-        terminal.draw(|frame| {
-            let traces = receiver.trace_snapshot();
-            let logs = receiver.log_snapshot();
-            view_state.traces.draw(
-                frame,
-                &TraceViewSnapshot {
-                    traces: &traces,
-                    logs: &logs,
-                    data: &receiver.data_snapshot(),
-                    spans: snapshot.traces,
-                    finished: status.is_some(),
-                },
-            );
-            draw_help(frame, view_state);
-        })?;
-        return Ok(());
+        let traces = receiver.trace_snapshot();
+        let logs = receiver.log_snapshot();
+        view_state.traces.draw(
+            frame,
+            &TraceViewSnapshot {
+                traces: &traces,
+                logs: &logs,
+                data: &receiver.data_snapshot(),
+                spans: snapshot.traces,
+                finished: status.is_some(),
+            },
+        );
+        draw_help(frame, view_state);
+        return;
     }
     let layout = root_layout;
     view_state.follow_latest(snapshot, layout);
@@ -2171,29 +2286,54 @@ fn draw<B: Backend>(
         &view_state.history_offsets(),
         &view_state.iteration_items,
     );
-    terminal.draw(|frame| {
-        let [header, body, footer] = Layout::vertical([
-            Constraint::Length(1), Constraint::Min(1), Constraint::Length(2),
-        ]).areas(frame.area());
-        let phase = status.map_or_else(|| "Running".to_owned(), |status| format!("Exited: {}", exit_code(status)));
-        let workflow = snapshot.workflow_outcome.map_or("Unknown", |outcome| match outcome {
+    let [header, body, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(2),
+    ])
+    .areas(area);
+    let phase = status.map_or_else(
+        || "Running".to_owned(),
+        |status| format!("Exited: {}", exit_code(status)),
+    );
+    let workflow = snapshot
+        .workflow_outcome
+        .map_or("Unknown", |outcome| match outcome {
             mf_telemetry::event::Outcome::Succeeded => "Succeeded",
             mf_telemetry::event::Outcome::Failed => "Failed",
         });
-        let scope = if view_state.path.is_empty() {
-            "root".to_owned()
-        } else {
-            format!("{:?}", view_state.path)
-        };
-        let pass_label = if let Some(item) = iteration { format!("  |  Item: {}  |  Iteration invocation: {}", item.identity.index.get(), item.identity.invocation.get()) } else if static_body { "  |  No retained iteration item records".into() } else { pass.map_or(String::new(), |pass| {
+    let scope = if view_state.path.is_empty() {
+        "root".to_owned()
+    } else {
+        format!("{:?}", view_state.path)
+    };
+    let pass_label = if let Some(item) = iteration {
+        format!(
+            "  |  Item: {}  |  Iteration invocation: {}",
+            item.identity.index.get(),
+            item.identity.invocation.get()
+        )
+    } else if static_body {
+        "  |  No retained iteration item records".into()
+    } else {
+        pass.map_or(String::new(), |pass| {
             let index = pass.path.last().map_or(0, |entry| entry.index().get());
-            let scope_label = if pass.path.last().is_some_and(mf_telemetry::event::LoopPathEntry::is_call) { "Call".to_owned() } else { format!("Pass: {index}") };
+            let scope_label = if pass
+                .path
+                .last()
+                .is_some_and(mf_telemetry::event::LoopPathEntry::is_call)
+            {
+                "Call".to_owned()
+            } else {
+                format!("Pass: {index}")
+            };
             match pass.stream_invocation {
                 Some(owner) => format!("  |  Invocation: {owner}  |  {scope_label}"),
                 None => format!("  |  {scope_label}"),
             }
-        }) };
-        frame.render_widget(Paragraph::new(match presentation {
+        })
+    };
+    frame.render_widget(Paragraph::new(match presentation {
             Presentation::Live => format!(
                 "{}  |  Workflow: {workflow}  |  Process: {phase}  |  Scope: {scope}{pass_label}  |  {:.1}s",
                 connection_summary(layout), elapsed.as_secs_f64()
@@ -2203,116 +2343,159 @@ fn draw<B: Backend>(
                 layout.nodes().len(), connection_summary(layout)
             ),
         }), header);
-        let (graph, details) = if view_state.details_visible {
-            let [graph, details] = Layout::horizontal([Constraint::Percentage(70), Constraint::Percentage(30)]).areas(body);
-            (graph, Some(details))
-        } else {
-            (body, None)
-        };
-        let graph = if view_state.graph_notice.is_some() || layout.unresolved_count() > 0 {
-            let [warning, graph] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(graph);
-            frame.render_widget(Paragraph::new(view_state.graph_notice.clone().unwrap_or_else(|| routing_warning(layout))).style(Style::default().fg(Color::Yellow)), warning);
-            graph
-        } else { graph };
-        view_state.reveal(layout, graph);
-        view_state.mouse_graph = graph;
-        let elapsed_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
-        let graph_view = GraphView::new(layout)
-            .reader(receiver)
-            .selected(view_state.selected)
-            .offset(view_state.offset.0, view_state.offset.1)
-            .elapsed_ns(elapsed_ns)
-            .minimap(!view_state.minimap_hidden)
-            .nodes(&display_nodes);
-        let minimap_area = graph_view.minimap_area(graph);
-        frame.render_widget(graph_view, graph);
-        let observations = display_nodes.as_slice();
-        view_state.mouse_overlays = if presentation == Presentation::Live {
-            let pip_nodes = inline_observations_with_items(
-                pip_layout,
-                description,
-                snapshot,
-                &view_state.history_offsets(),
-                &view_state.iteration_items,
-            );
-            let pip_views = execution_pips(pip_layout, &pip_nodes, description, snapshot);
-            view_state.pips.get_mut().draw(
-                frame,
-                graph,
-                PipSurface::Graph,
-                PipScene { layout: pip_layout, nodes: &pip_nodes, reader: receiver, elapsed_ns },
-                &pip_views,
-                Instant::now(),
+    let (graph, details) = if view_state.details_visible {
+        let [graph, details] =
+            Layout::horizontal([Constraint::Percentage(70), Constraint::Percentage(30)])
+                .areas(body);
+        (graph, Some(details))
+    } else {
+        (body, None)
+    };
+    let graph = if view_state.graph_notice.is_some() || layout.unresolved_count() > 0 {
+        let [warning, graph] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(graph);
+        frame.render_widget(
+            Paragraph::new(
+                view_state
+                    .graph_notice
+                    .clone()
+                    .unwrap_or_else(|| routing_warning(layout)),
             )
-        } else {
-            view_state.pips.get_mut().clear();
-            Vec::new()
-        };
-        view_state.mouse_overlays.extend(minimap_area);
-        if let Some(details) = details {
-            view_state.details_height = usize::from(details.height.saturating_sub(2));
-            let selected = view_state.selected;
-            let collapsed_cluster = layout.is_collapsed_cluster(selected);
-            let selected_node = (!collapsed_cluster)
-                .then(|| {
-                    layout
-                        .sources(selected)
-                        .first()
-                        .and_then(|source| observations.get(*source))
-                })
-                .flatten();
-            let cluster = layout.cluster_of(selected).map(|cluster| {
-                let cluster = &layout.clusters()[cluster];
-                if collapsed_cluster {
-                    collapsed_cluster_details(cluster, layout.sources(selected), observations)
-                } else {
-                    format!(
-                        "Cluster: {}\n{}\nMembers: {}\n",
-                        display_text(&cluster.label),
-                        display_text(&cluster.annotation),
-                        cluster.members.len()
-                    )
-                }
-            });
-            let mut bindings = binding_details(description, &view_state.path, selected_node);
-            bindings.push_str(&flow_invocation_details(description, snapshot, &view_state.path, selected_node, pass, iteration));
-            if let Some(node) = selected_node.filter(|node| node.kind == "builtin.llm") {
-                bindings.push_str(&crate::performance::details(&crate::performance::node_calls(receiver, node)));
+            .style(Style::default().fg(Color::Yellow)),
+            warning,
+        );
+        graph
+    } else {
+        graph
+    };
+    view_state.reveal(layout, graph);
+    view_state.mouse_graph = graph;
+    let elapsed_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+    let graph_view = GraphView::new(layout)
+        .reader(receiver)
+        .selected(view_state.selected)
+        .offset(view_state.offset.0, view_state.offset.1)
+        .elapsed_ns(elapsed_ns)
+        .minimap(!view_state.minimap_hidden)
+        .nodes(&display_nodes);
+    let minimap_area = graph_view.minimap_area(graph);
+    frame.render_widget(graph_view, graph);
+    let observations = display_nodes.as_slice();
+    view_state.mouse_overlays = if presentation == Presentation::Live {
+        let pip_nodes = inline_observations_with_items(
+            pip_layout,
+            description,
+            snapshot,
+            &view_state.history_offsets(),
+            &view_state.iteration_items,
+        );
+        let pip_views = execution_pips(pip_layout, &pip_nodes, description, snapshot);
+        view_state.pips.get_mut().draw(
+            frame,
+            graph,
+            PipSurface::Graph,
+            PipScene {
+                layout: pip_layout,
+                nodes: &pip_nodes,
+                reader: receiver,
+                elapsed_ns,
+            },
+            &pip_views,
+            Instant::now(),
+        )
+    } else {
+        view_state.pips.get_mut().clear();
+        Vec::new()
+    };
+    view_state.mouse_overlays.extend(minimap_area);
+    if let Some(details) = details {
+        view_state.details_height = usize::from(details.height.saturating_sub(2));
+        let selected = view_state.selected;
+        let collapsed_cluster = layout.is_collapsed_cluster(selected);
+        let selected_node = (!collapsed_cluster)
+            .then(|| {
+                layout
+                    .sources(selected)
+                    .first()
+                    .and_then(|source| observations.get(*source))
+            })
+            .flatten();
+        let cluster = layout.cluster_of(selected).map(|cluster| {
+            let cluster = &layout.clusters()[cluster];
+            if collapsed_cluster {
+                collapsed_cluster_details(cluster, layout.sources(selected), observations)
+            } else {
+                format!(
+                    "Cluster: {}\n{}\nMembers: {}\n",
+                    display_text(&cluster.label),
+                    display_text(&cluster.annotation),
+                    cluster.members.len()
+                )
             }
-            let details_body = format!(
-                "{}\n{}\n{}\n{}",
-                view_state.graph_notice.as_deref().unwrap_or_default(),
-                cluster.unwrap_or_default(),
-                details_text(selected_node, pass, snapshot, capture, &bindings),
-                layout.routing_details(selected)
-            );
-            let (window, offset) = details_window(&details_body, usize::from(details.width.saturating_sub(2)), usize::from(details.height.saturating_sub(2)), view_state.details_offset);
-            view_state.details_offset = offset;
-            frame.render_widget(Paragraph::new(window)
-                .block(Block::default().title("Details · d hide").title_bottom("PgUp/PgDn scroll").borders(Borders::ALL)), details);
+        });
+        let mut bindings = binding_details(description, &view_state.path, selected_node);
+        bindings.push_str(&flow_invocation_details(
+            description,
+            snapshot,
+            &view_state.path,
+            selected_node,
+            pass,
+            iteration,
+        ));
+        if let Some(node) = selected_node.filter(|node| node.kind == "builtin.llm") {
+            bindings.push_str(&crate::performance::details(
+                &crate::performance::node_calls(receiver, node),
+            ));
         }
-        let lifecycle = &snapshot.lifecycle;
-        let controls = match presentation {
-            Presentation::Preview => "q close",
-            Presentation::Live if status.is_some() => "q/Enter close",
-            Presentation::Live => "Ctrl-C interrupt",
-        };
-        let observation_line = match presentation {
-            Presentation::Live => format!(
-                "Delivery: {:?} | gaps: {} | drops: {} | errors: {} | traces: {}",
-                lifecycle.completeness, lifecycle.known_missing_count, lifecycle.local_drops,
-                snapshot.observation.errors + snapshot.observation.protocol_conflicts + lifecycle.protocol_conflicts, snapshot.traces.observed_spans,
+        let details_body = format!(
+            "{}\n{}\n{}\n{}",
+            view_state.graph_notice.as_deref().unwrap_or_default(),
+            cluster.unwrap_or_default(),
+            details_text(selected_node, pass, snapshot, capture, &bindings),
+            layout.routing_details(selected)
+        );
+        let (window, offset) = details_window(
+            &details_body,
+            usize::from(details.width.saturating_sub(2)),
+            usize::from(details.height.saturating_sub(2)),
+            view_state.details_offset,
+        );
+        view_state.details_offset = offset;
+        frame.render_widget(
+            Paragraph::new(window).block(
+                Block::default()
+                    .title("Details · d hide")
+                    .title_bottom("PgUp/PgDn scroll")
+                    .borders(Borders::ALL),
             ),
-            // A preview receives nothing, so reporting delivery or loss counts would
-            // present unobserved state as fact.
-            Presentation::Preview => "Description: static | no execution observed".to_owned(),
-        };
-        frame.render_widget(Paragraph::new(format!(
+            details,
+        );
+    }
+    let lifecycle = &snapshot.lifecycle;
+    let controls = match presentation {
+        Presentation::Preview => "q close",
+        Presentation::Live if status.is_some() => "q/Enter close",
+        Presentation::Live => "Ctrl-C interrupt",
+    };
+    let observation_line = match presentation {
+        Presentation::Live => format!(
+            "Delivery: {:?} | gaps: {} | drops: {} | errors: {} | traces: {}",
+            lifecycle.completeness,
+            lifecycle.known_missing_count,
+            lifecycle.local_drops,
+            snapshot.observation.errors
+                + snapshot.observation.protocol_conflicts
+                + lifecycle.protocol_conflicts,
+            snapshot.traces.observed_spans,
+        ),
+        // A preview receives nothing, so reporting delivery or loss counts would
+        // present unobserved state as fact.
+        Presentation::Preview => "Description: static | no execution observed".to_owned(),
+    };
+    frame.render_widget(Paragraph::new(format!(
             "{observation_line}\nArrows/wheel pan | Tab/click select | m minimap | d details | ? help | {controls}",
         )), footer);
-        draw_help(frame, view_state);
-    })?;
-    Ok(())
+    draw_help(frame, view_state);
 }
 
 fn draw_help(frame: &mut Frame<'_>, state: &ViewState) {
@@ -3757,6 +3940,41 @@ impl ObservationView {
         )
         .context(TerminalSnafu)
     }
+    pub fn help_visible(&self) -> bool {
+        self.state.help_visible
+    }
+
+    pub fn has_open_panel(&self) -> bool {
+        self.can_collapse_body() || self.state.traces.visible || self.state.details_visible
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_observation_in_area(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        reader: &ObservationReader,
+        capture: &CaptureView,
+        elapsed: Duration,
+        status: Option<ExitStatus>,
+        presentation: Presentation,
+    ) {
+        render_frame(
+            frame,
+            area,
+            &self.root,
+            &self.pip_layout,
+            &self.description,
+            &reader.snapshot_shared(),
+            capture,
+            elapsed,
+            &mut self.state,
+            reader,
+            status,
+            presentation,
+        );
+    }
+
     /// Render the presentation from explicit observation inputs.
     ///
     /// Live supervision and static previews differ only in where these values come

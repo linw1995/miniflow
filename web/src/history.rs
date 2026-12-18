@@ -1,5 +1,94 @@
-use mf_web_protocol::{HISTORY_BLOCK, History, Row};
+use mf_protocol::chat::{
+    DisplayMessageDto, DisplayPageReply, DisplayRecordDto, TurnFooter, UserPlacementDto,
+};
 use std::collections::{BTreeMap, HashMap};
+
+pub const HISTORY_BLOCK: i64 = 40;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Speaker {
+    User,
+    Queued,
+    Steering,
+    System,
+    Assistant,
+    Tool { id: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub id: String,
+    pub turn: String,
+    pub sequence: i64,
+    pub speaker: Speaker,
+    pub text: String,
+    pub calls: Vec<ToolCall>,
+    pub footer: Option<TurnFooter>,
+}
+
+pub struct HistoryPage {
+    pub index: i64,
+    pub start: i64,
+    pub end: i64,
+    pub next_sequence: i64,
+    pub items: Vec<Row>,
+}
+
+impl HistoryPage {
+    pub fn from_reply(block: i64, reply: DisplayPageReply) -> Self {
+        Self {
+            index: block,
+            start: reply.range_start,
+            end: reply.range_end,
+            next_sequence: reply.next_sequence,
+            items: reply.messages.into_iter().map(row_from_dto).collect(),
+        }
+    }
+}
+
+fn row_from_dto(record: DisplayRecordDto) -> Row {
+    let (speaker, text, calls) = match record.message {
+        DisplayMessageDto::User { content, placement } => {
+            let speaker = match placement {
+                UserPlacementDto::Prompt => Speaker::User,
+                UserPlacementDto::Queued => Speaker::Queued,
+                UserPlacementDto::Steering => Speaker::Steering,
+            };
+            (speaker, content.text, Vec::new())
+        }
+        DisplayMessageDto::System { content } => (Speaker::System, content.text, Vec::new()),
+        DisplayMessageDto::Assistant { content, tools } => {
+            let calls = tools
+                .into_iter()
+                .map(|t| ToolCall {
+                    id: t.id,
+                    name: t.name,
+                    arguments: t.arguments.text,
+                })
+                .collect();
+            (Speaker::Assistant, content.text, calls)
+        }
+        DisplayMessageDto::ToolResult { id, content, .. } => {
+            (Speaker::Tool { id }, content.text, Vec::new())
+        }
+    };
+    Row {
+        id: record.id,
+        turn: record.turn_id,
+        sequence: record.sequence,
+        speaker,
+        text,
+        calls,
+        footer: record.footer,
+    }
+}
 
 /// One scrollable position: a stored record, the first block where records are missing, or the
 /// live turn that has not been stored yet.
@@ -46,8 +135,7 @@ impl Transcript {
     }
 
     /// Whether every stored block up to the tail is complete, so a missing result really is
-    /// absent. A block read while it was the tail can be short of the records that later joined
-    /// it; only a range that still covers the block counts.
+    /// absent.
     pub fn complete(&self) -> bool {
         let Some(tail) = self.tail_index() else {
             return false;
@@ -60,10 +148,9 @@ impl Transcript {
     }
 
     /// Merge a block; records already held keep their body and only refresh the call index.
-    pub fn absorb(&mut self, page: History) {
+    pub fn absorb(&mut self, page: HistoryPage) {
         for row in page.items {
             if self.rows.contains_key(&row.sequence) {
-                // A later block repeats the exchange of a split tool call without its body.
                 self.index(&row);
                 continue;
             }
@@ -71,7 +158,7 @@ impl Transcript {
             self.rows.insert(row.sequence, row);
         }
         self.pages.insert(page.index, (page.start, page.end));
-        self.tail = self.tail.max(page.end);
+        self.tail = self.tail.max(page.end).max(page.next_sequence);
     }
 
     fn index(&mut self, row: &Row) {
@@ -80,7 +167,7 @@ impl Transcript {
                 .calls
                 .insert((row.turn.clone(), call.id.clone()), row.sequence);
         }
-        if let mf_web_protocol::Speaker::Tool { id } = &row.speaker {
+        if let Speaker::Tool { id } = &row.speaker {
             self.lookups
                 .results
                 .insert((row.turn.clone(), id.clone()), row.sequence);
@@ -104,7 +191,7 @@ impl Transcript {
     /// that call's card.
     pub fn renders(&self, row: &Row) -> bool {
         match &row.speaker {
-            mf_web_protocol::Speaker::Tool { id } => !self.paired(&row.turn, id),
+            Speaker::Tool { id } => !self.paired(&row.turn, id),
             _ => true,
         }
     }
@@ -127,8 +214,6 @@ impl Transcript {
                 entries.push(Entry::Gap(block));
                 continue;
             };
-            // A block read while it was the tail can be short of the records that later joined
-            // it; only the current tail may stay partial, because the server refreshes it.
             let expected = ((block + 1) * HISTORY_BLOCK).min(self.tail);
             if block != tail && end < expected {
                 entries.push(Entry::Gap(block));

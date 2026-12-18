@@ -9,6 +9,7 @@ description = "Terminal observation of locally launched miniflow workflows"
 [dependencies]
 # Chat persistence, runtime state, and snapshot contracts.
 mf-chat.workspace = true
+mf-protocol.workspace = true
 mf-runtime = { workspace = true, features = ["callback-host"] }
 mf-telemetry = { workspace = true, features = ["snapshot"] }
 
@@ -24,16 +25,19 @@ pulldown-cmark.workspace = true
 syntect = { workspace = true, features = ["parsing", "default-syntaxes", "default-themes", "regex-fancy"] }
 image = { workspace = true, features = ["png", "jpeg", "webp"] }
 ratatui-image.workspace = true
-reqwest = { workspace = true, features = ["blocking", "rustls"] }
+reqwest = { workspace = true, features = ["blocking", "json", "rustls"] }
 url.workspace = true
 
-# Local OTLP HTTP receiver and protobuf decoding.
+# Local OTLP HTTP receiver, remote HTTP/WS client, and protobuf decoding.
+futures = { workspace = true, features = ["std"] }
 http-body-util.workspace = true
-hyper = { workspace = true, features = ["http1", "server"] }
+hyper = { workspace = true, features = ["client", "http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "logs", "trace"] }
 prost.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = { workspace = true, features = ["connect", "rustls-tls-webpki-roots"] }
+uuid = { workspace = true, features = ["v4"] }
 
 # Runner process control, signal handling, and output buffering.
 nix = { workspace = true, features = ["fs", "signal", "process"] }

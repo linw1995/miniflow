@@ -1608,3 +1608,66 @@ fn business_validation_errors_preserve_delivered_sequence_evidence() {
     assert_eq!(snapshot.lifecycle.local_drops, 0);
     assert_eq!(snapshot.observation.errors, 1);
 }
+
+#[test]
+fn otlp_tap_replays_into_detached_observation_reader_with_identical_state() {
+    if !loopback_available() {
+        return;
+    }
+    use mf_tui::receiver::{ObservationReader, OtlpFrameKind};
+    use std::sync::{Arc, Mutex};
+
+    let frames = Arc::new(Mutex::new(Vec::<(OtlpFrameKind, Vec<u8>)>::new()));
+    let sink = Arc::clone(&frames);
+    let mut receiver = LoopbackReceiver::bind_with_tap(
+        graph(),
+        run_id(),
+        Some(Arc::new(move |kind, bytes| {
+            sink.lock().unwrap().push((kind, bytes.to_vec()));
+        })),
+    )
+    .unwrap();
+
+    let start = record(
+        1,
+        false,
+        &run_id().to_string(),
+        mf_telemetry::EVENT_SCHEMA_VERSION,
+    );
+    let end = record(
+        2,
+        true,
+        &run_id().to_string(),
+        mf_telemetry::EVENT_SCHEMA_VERSION,
+    );
+    assert_eq!(
+        send(
+            receiver.endpoint(),
+            "/v1/logs",
+            "application/x-protobuf",
+            &logs(vec![start, end]),
+        ),
+        200
+    );
+    let local = receiver.finish();
+
+    let remote = ObservationReader::detached(graph(), run_id()).unwrap();
+    for (kind, payload) in frames.lock().unwrap().iter() {
+        match kind {
+            OtlpFrameKind::Logs => remote.ingest_logs_protobuf(payload).unwrap(),
+            OtlpFrameKind::Traces => remote.ingest_traces_protobuf(payload).unwrap(),
+        }
+    }
+    remote.finish_with_interruption(false);
+    let replayed = remote.snapshot();
+
+    assert_eq!(
+        replayed.lifecycle.completeness,
+        local.lifecycle.completeness
+    );
+    assert_eq!(
+        replayed.lifecycle.final_sequence,
+        local.lifecycle.final_sequence
+    );
+    assert_eq!(replayed.workflow_outcome, local.workflow_outcome);
+}

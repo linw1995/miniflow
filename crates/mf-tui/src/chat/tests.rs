@@ -322,7 +322,7 @@ fn queued_turns_run_without_a_view_and_withdrawal_is_scoped_to_the_session() {
         Err(ChatRunError::NextTurnClosed)
     ));
     let page = controller
-        ._database
+        .test_db()
         .messages(&session.id, 20, None)
         .unwrap();
     assert_eq!(page.messages.len(), 4);
@@ -569,13 +569,13 @@ fn event_backpressure_does_not_prevent_cancellation_or_shutdown_before_launch() 
         }
         let turn_id = loop {
             if let Some(session) = controller
-                ._database
+                .test_db()
                 .list_sessions(false, 50, None)
                 .unwrap()
                 .sessions
                 .first()
                 && let Some(message) = controller
-                    ._database
+                    .test_db()
                     .messages(&session.id, 10, None)
                     .unwrap()
                     .messages
@@ -705,7 +705,7 @@ fn a_stdout_only_chat_runner_cannot_settle_or_offer_a_reply_to_save() {
             );
             assert!(
                 controller
-                    ._database
+                    .test_db()
                     .call(&invocation.call_id)
                     .unwrap()
                     .terminal_result
@@ -752,7 +752,7 @@ fn executable_live_previews_arrive_before_authoritative_settlement() {
         assert!(controller.busy());
         assert_eq!(
             controller
-                ._database
+                .test_db()
                 .messages(&invocation.session_id, 50, None)
                 .unwrap()
                 .messages
@@ -937,7 +937,7 @@ fn invalid_terminal_records_invalidate_hosted_recovery_instead_of_saving_first()
         );
         assert_eq!(
             controller
-                ._database
+                .test_db()
                 .messages(&invocation.session_id, 50, None)
                 .unwrap()
                 .messages
@@ -946,7 +946,7 @@ fn invalid_terminal_records_invalidate_hosted_recovery_instead_of_saving_first()
         );
         assert_eq!(
             controller
-                ._database
+                .test_db()
                 .model_context(&invocation.session_id)
                 .unwrap()
                 .revision,
@@ -954,7 +954,7 @@ fn invalid_terminal_records_invalidate_hosted_recovery_instead_of_saving_first()
         );
         assert!(
             controller
-                ._database
+                .test_db()
                 .call(&invocation.call_id)
                 .unwrap()
                 .terminal_result
@@ -1009,7 +1009,14 @@ fn paused_rendering_delivers_the_full_preview_before_authoritative_settlement() 
                     panic!("expected saved final");
                 };
                 assert_eq!(completion.result.final_text(), Some("canonical"));
-                assert!(controller.preview.lock().unwrap().segments.is_empty());
+                assert!(
+                    controller
+                        .test_preview()
+                        .lock()
+                        .unwrap()
+                        .segments
+                        .is_empty()
+                );
                 break;
             }
             _ => {}
@@ -1031,7 +1038,7 @@ fn closing_a_live_controller_reaps_a_child_without_rendering() {
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while controller
-        .preview
+        .test_preview()
         .lock()
         .unwrap()
         .segments

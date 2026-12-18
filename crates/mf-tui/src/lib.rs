@@ -20,6 +20,8 @@ mod markdown;
 mod performance;
 pub mod receiver;
 #[cfg(unix)]
+pub mod remote;
+#[cfg(unix)]
 pub mod run;
 #[cfg(unix)]
 pub mod runner;
