@@ -267,3 +267,130 @@ pub fn unix_ms() -> i64 {
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffer_evicts_oldest_frames_and_marks_oversized_frames_truncated() {
+        let buffer = ObservationBuffer::new(
+            ObservationTarget::Run {
+                run_id: "run-1".into(),
+            },
+            "run-1".into(),
+            "wf-1".into(),
+            serde_json::json!({ "workflow_id": "wf-1" }),
+            10,
+        );
+        let (initial, mut rx) = buffer.replay_and_subscribe(None);
+        assert!(initial.frames.is_empty());
+        assert!(initial.stderr.is_empty());
+        assert!(initial.finished.is_none());
+        assert!(!initial.info.truncated);
+        assert_eq!(initial.info.last_obs_seq, 0);
+
+        let tap = buffer.tap();
+        tap(OtlpFrameKind::Logs, b"123456");
+        tap(OtlpFrameKind::Traces, b"abcdef");
+
+        let (replay, _) = buffer.replay_and_subscribe(None);
+        assert!(replay.info.truncated);
+        assert_eq!(replay.info.last_obs_seq, 2);
+        assert_eq!(replay.frames.len(), 1);
+        assert_eq!(replay.frames[0].obs_seq, 2);
+        assert_eq!(replay.frames[0].kind, ObservationFrameKind::Traces);
+        assert_eq!(replay.frames[0].payload, b"abcdef");
+
+        // Oversized frame evicts existing frames and is broadcast without being retained.
+        buffer.push_frame(ObservationFrameKind::Logs, b"0123456789abcdef");
+        let (after_oversized, _) = buffer.replay_and_subscribe(None);
+        assert!(after_oversized.info.truncated);
+        assert_eq!(after_oversized.info.last_obs_seq, 3);
+        assert!(after_oversized.frames.is_empty());
+
+        let mut received_seqs = Vec::new();
+        while let Ok(update) = rx.try_recv() {
+            if let ObservationUpdate::Frame(frame) = update {
+                received_seqs.push(frame.obs_seq);
+            }
+        }
+        assert_eq!(received_seqs, [1, 2, 3]);
+    }
+
+    #[test]
+    fn output_and_finish_replay_respect_after_seq() {
+        let buffer = ObservationBuffer::new(
+            ObservationTarget::Session {
+                session_id: "sess-1".into(),
+            },
+            "run-2".into(),
+            "wf-2".into(),
+            serde_json::json!({ "workflow_id": "wf-2" }),
+            1024,
+        );
+        let (_, mut rx) = buffer.replay_and_subscribe(None);
+
+        // Empty output is ignored without broadcasting.
+        buffer.push_output(ObservationStream::Stderr, String::new());
+        assert!(rx.try_recv().is_err());
+
+        buffer.push_output(ObservationStream::Stderr, "warn\n".into());
+        buffer.push_output(ObservationStream::Stdout, "hello\n".into());
+        buffer.push_frame(ObservationFrameKind::Logs, b"one");
+        buffer.push_frame(ObservationFrameKind::Traces, b"two");
+        buffer.mark_finished(Some(0), None, 42, Some("cap".into()));
+
+        let info = buffer.info();
+        assert_eq!(info.exit_code, Some(0));
+        assert_eq!(info.elapsed_ms, 42);
+        assert!(info.finished_at_ms.is_some());
+
+        let (full, _) = buffer.replay_and_subscribe(None);
+        assert_eq!(full.stderr, "warn\n");
+        assert_eq!(full.frames.len(), 2);
+        let finished = full.finished.expect("finished summary");
+        assert_eq!(finished.exit_code, Some(0));
+        assert_eq!(finished.signal, None);
+        assert_eq!(finished.elapsed_ms, 42);
+        assert_eq!(finished.capture_error.as_deref(), Some("cap"));
+
+        let (resumed, _) = buffer.replay_and_subscribe(Some(1));
+        assert!(resumed.stderr.is_empty());
+        assert_eq!(resumed.frames.len(), 1);
+        assert_eq!(resumed.frames[0].obs_seq, 2);
+
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ObservationUpdate::Output {
+                stream: ObservationStream::Stderr,
+                text,
+                ..
+            } if text == "warn\n"
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ObservationUpdate::Output {
+                stream: ObservationStream::Stdout,
+                text,
+                ..
+            } if text == "hello\n"
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ObservationUpdate::Frame(frame) if frame.obs_seq == 1
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ObservationUpdate::Frame(frame) if frame.obs_seq == 2
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ObservationUpdate::Finished {
+                exit_code: Some(0),
+                elapsed_ms: 42,
+                ..
+            }
+        ));
+    }
+}

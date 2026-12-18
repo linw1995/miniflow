@@ -1222,3 +1222,973 @@ async fn send_json(tx: &mpsc::Sender<Outbound>, message: WsServerMessage) -> Res
         .await
         .map_err(|_| ())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::{chat_hub::ChatHubConfig, workflow_hub::WorkflowHubConfig};
+    use mf_protocol::ObservationFrameKind;
+    use mf_runtime::{CompiledGraph, ValueType, WorkflowInputSchema, WorkflowManifest};
+    use mf_tui::{chat::ChatOptions, run::RunOptions};
+    use std::net::{Ipv4Addr, SocketAddr};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn elf_with_manifest(manifest: &WorkflowManifest) -> Vec<u8> {
+        let payload = manifest.to_bytes().unwrap();
+        let names = b"\0.shstrtab\0.mf_manifest\0";
+        let count = 3usize;
+        let table_end = 64 + count * 64;
+        let payload_offset = table_end + names.len();
+        let mut bytes = vec![0u8; payload_offset + payload.len()];
+        let put16 = |buf: &mut [u8], off: usize, v: u16| {
+            buf[off..off + 2].copy_from_slice(&v.to_le_bytes())
+        };
+        let put32 = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes())
+        };
+        let put64 = |buf: &mut [u8], off: usize, v: u64| {
+            buf[off..off + 8].copy_from_slice(&v.to_le_bytes())
+        };
+        bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        put16(&mut bytes, 16, 2);
+        put16(&mut bytes, 18, 62);
+        put32(&mut bytes, 20, 1);
+        put64(&mut bytes, 40, 64);
+        put16(&mut bytes, 52, 64);
+        put16(&mut bytes, 54, 56);
+        put16(&mut bytes, 58, 64);
+        put16(&mut bytes, 60, count as u16);
+        put16(&mut bytes, 62, 1);
+        put32(&mut bytes, 128, 1);
+        put32(&mut bytes, 132, 3);
+        put64(&mut bytes, 152, table_end as u64);
+        put64(&mut bytes, 160, names.len() as u64);
+        put32(&mut bytes, 192, 11);
+        put32(&mut bytes, 196, 1);
+        put64(&mut bytes, 216, payload_offset as u64);
+        put64(&mut bytes, 224, payload.len() as u64);
+        bytes[table_end..payload_offset].copy_from_slice(names);
+        bytes[payload_offset..].copy_from_slice(&payload);
+        bytes
+    }
+
+    fn workflow_manifest() -> WorkflowManifest {
+        WorkflowManifest::from_graph(
+            &CompiledGraph {
+                definition: serde_json::from_value(serde_json::json!({
+                    "version": "2026-10-03",
+                    "dependencies": {},
+                    "nodes": []
+                }))
+                .unwrap(),
+                execution_order: vec![],
+                relations: Default::default(),
+                children: Default::default(),
+            },
+            WorkflowInputSchema::default(),
+        )
+        .unwrap()
+    }
+
+    fn chat_manifest() -> WorkflowManifest {
+        let mut manifest = workflow_manifest();
+        manifest.definition = serde_json::from_value(serde_json::json!({
+            "version": "2026-10-03",
+            "dependencies": {},
+            "nodes": [{"id": "start", "kind": "builtin.llm", "config": {"model": "fixture-model"}}],
+            "outputs": [
+                {"name": "append", "node": "start", "port": "append"}
+            ]
+        }))
+        .unwrap();
+        manifest.descriptor.input_schema = serde_json::from_value(serde_json::json!({
+            "inputs": {
+                "start": {
+                    "messages": {
+                        "type": ValueType::List(Box::new(ValueType::Object)),
+                        "required": true
+                    }
+                }
+            },
+            "stdin": {}
+        }))
+        .unwrap();
+        manifest.descriptor.description = mf_runtime::describe_graph(&CompiledGraph {
+            definition: manifest.definition.clone(),
+            execution_order: vec!["start".into()],
+            relations: Default::default(),
+            children: Default::default(),
+        })
+        .unwrap();
+        manifest
+    }
+
+    fn open_workflow_hub(dir: &std::path::Path, max_concurrent: usize) -> Arc<WorkflowHub> {
+        let exe = dir.join("wf-bin");
+        std::fs::write(&exe, elf_with_manifest(&workflow_manifest())).unwrap();
+        let mut cfg = WorkflowHubConfig::new(exe, RunOptions::default());
+        cfg.max_concurrent_runs = max_concurrent;
+        WorkflowHub::open(cfg).unwrap()
+    }
+
+    fn open_chat_hub(dir: &std::path::Path) -> Arc<ChatHub> {
+        let exe = dir.join("chat-bin");
+        std::fs::write(&exe, elf_with_manifest(&chat_manifest())).unwrap();
+        let cfg = ChatHubConfig::new(
+            exe,
+            ChatOptions {
+                database_path: dir.join("chat.sqlite"),
+                profile: "default".into(),
+                run: RunOptions::default(),
+            },
+        );
+        ChatHub::open(cfg).unwrap()
+    }
+
+    async fn spawn_tcp_server(
+        state: Arc<AppState>,
+    ) -> (SocketAddr, oneshot::Sender<()>, JoinHandle<()>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state, None);
+        let (tx, rx) = oneshot::channel();
+        let handle = tokio::spawn(serve_listeners(app, Some(listener), None, rx));
+        (addr, tx, handle)
+    }
+
+    async fn raw_http_request(addr: SocketAddr, request: &str) -> String {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        String::from_utf8_lossy(&response).into_owned()
+    }
+
+    async fn raw_http_headers(addr: SocketAddr, request: &str) -> String {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        while !response.ends_with(b"\r\n\r\n") {
+            let mut b = [0u8; 1];
+            if stream.read_exact(&mut b).await.is_err() {
+                break;
+            }
+            response.push(b[0]);
+        }
+        String::from_utf8_lossy(&response).into_owned()
+    }
+
+    async fn ws_connect(
+        addr: SocketAddr,
+        path_and_query: &str,
+        bearer: Option<&str>,
+    ) -> tokio::net::TcpStream {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut req = format!(
+            "GET {path_and_query} HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n"
+        );
+        if let Some(token) = bearer {
+            req.push_str(&format!("Authorization: Bearer {token}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut header_buf = Vec::new();
+        while !header_buf.ends_with(b"\r\n\r\n") {
+            let mut b = [0u8; 1];
+            stream.read_exact(&mut b).await.unwrap();
+            header_buf.push(b[0]);
+        }
+        let header_str = String::from_utf8_lossy(&header_buf);
+        assert!(
+            header_str.starts_with("HTTP/1.1 101"),
+            "expected 101 Switching Protocols, got: {header_str}"
+        );
+        stream
+    }
+
+    async fn ws_send_frame(stream: &mut tokio::net::TcpStream, opcode: u8, payload: &[u8]) {
+        let mut frame = Vec::with_capacity(payload.len() + 14);
+        frame.push(0x80 | (opcode & 0x0f));
+        let len = payload.len();
+        if len < 126 {
+            frame.push(0x80 | (len as u8));
+        } else if len <= usize::from(u16::MAX) {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(&[0u8; 4]);
+        frame.extend_from_slice(payload);
+        stream.write_all(&frame).await.unwrap();
+    }
+
+    async fn ws_send_json(stream: &mut tokio::net::TcpStream, msg: &WsClientMessage) {
+        let body = serde_json::to_vec(msg).unwrap();
+        ws_send_frame(stream, 0x1, &body).await;
+    }
+
+    async fn ws_read_frame(stream: &mut tokio::net::TcpStream) -> Option<(u8, Vec<u8>)> {
+        let mut hdr = [0u8; 2];
+        if stream.read_exact(&mut hdr).await.is_err() {
+            return None;
+        }
+        let opcode = hdr[0] & 0x0f;
+        let masked = (hdr[1] & 0x80) != 0;
+        let payload_len = match hdr[1] & 0x7f {
+            126 => {
+                let mut ext = [0u8; 2];
+                stream.read_exact(&mut ext).await.ok()?;
+                usize::from(u16::from_be_bytes(ext))
+            }
+            127 => {
+                let mut ext = [0u8; 8];
+                stream.read_exact(&mut ext).await.ok()?;
+                usize::try_from(u64::from_be_bytes(ext)).ok()?
+            }
+            n => usize::from(n),
+        };
+        let mask = if masked {
+            let mut m = [0u8; 4];
+            stream.read_exact(&mut m).await.ok()?;
+            Some(m)
+        } else {
+            None
+        };
+        let mut payload = vec![0u8; payload_len];
+        stream.read_exact(&mut payload).await.ok()?;
+        if let Some(m) = mask {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= m[i % 4];
+            }
+        }
+        Some((opcode, payload))
+    }
+
+    async fn ws_read_json(stream: &mut tokio::net::TcpStream) -> WsServerMessage {
+        loop {
+            let (opcode, payload) =
+                tokio::time::timeout(Duration::from_secs(5), ws_read_frame(stream))
+                    .await
+                    .expect("timed out waiting for ws frame")
+                    .expect("ws stream closed unexpectedly");
+            if opcode == 0x1 {
+                return serde_json::from_slice(&payload).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn run_blocking_reports_worker_panic_as_internal_error() {
+        let err = run_blocking(
+            || -> Result<(), ()> { panic!("worker failure") },
+            |()| unreachable!(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(err.1.0.code, ErrorCode::Internal);
+    }
+
+    #[tokio::test]
+    async fn workflow_http_endpoints_handle_auth_body_errors_mode_mismatch_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = open_workflow_hub(dir.path(), 0);
+        let token = "secret-workflow-token-0123456789";
+        let state = Arc::new(AppState {
+            backend: ServerBackend::Workflow(Arc::clone(&hub)),
+            auth: AuthConfig::Token(token.into()),
+            tickets: WsTicketStore::default(),
+            loopback_web_authority: None,
+        });
+        let (addr, shutdown, server) = spawn_tcp_server(state).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // Health is unauthenticated.
+        let health = client
+            .get(format!("{base}/api/v1/health"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health.status().as_u16(), 200);
+
+        // Protected endpoints require auth.
+        let unauth = client
+            .post(format!("{base}/api/v1/ws-ticket"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status().as_u16(), 401);
+
+        // Authorized ticket issuance.
+        let ticket_resp = client
+            .post(format!("{base}/api/v1/ws-ticket"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ticket_resp.status().as_u16(), 200);
+        let ticket: WsTicketReply = ticket_resp.json().await.unwrap();
+        assert!(!ticket.ticket.is_empty());
+        assert_eq!(ticket.expires_in_secs, WS_TICKET_TTL.as_secs());
+
+        // List runs succeeds in workflow mode.
+        let runs_resp = client
+            .get(format!("{base}/api/v1/runs"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(runs_resp.status().as_u16(), 200);
+        let runs: RunsListReply = runs_resp.json().await.unwrap();
+        assert!(runs.runs.is_empty());
+
+        // Chat routes reject workflow mode.
+        let chat_on_wf = client
+            .get(format!("{base}/api/v1/sessions"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chat_on_wf.status().as_u16(), 400);
+        let err: ErrorReply = chat_on_wf.json().await.unwrap();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+
+        // Malformed JSON body -> 400 BadRequest.
+        let bad_json = client
+            .post(format!("{base}/api/v1/runs"))
+            .bearer_auth(token)
+            .header("content-type", "application/json")
+            .body("{invalid")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_json.status().as_u16(), 400);
+        assert_eq!(
+            bad_json.json::<ErrorReply>().await.unwrap().code,
+            ErrorCode::BadRequest
+        );
+
+        // Oversized body (> 2 MiB) -> 413 PayloadTooLarge.
+        let huge = vec![b'a'; MAX_BODY_BYTES + 128];
+        let too_large = client
+            .post(format!("{base}/api/v1/runs"))
+            .bearer_auth(token)
+            .header("content-type", "application/json")
+            .body(huge)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(too_large.status().as_u16(), 413);
+        assert_eq!(
+            too_large.json::<ErrorReply>().await.unwrap().code,
+            ErrorCode::PayloadTooLarge
+        );
+
+        // Start run fails with capacity (max_concurrent = 0) -> 429 CapacityExceeded.
+        let cap_resp = client
+            .post(format!("{base}/api/v1/runs"))
+            .bearer_auth(token)
+            .json(&StartRunRequest::default())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cap_resp.status().as_u16(), 429);
+        assert_eq!(
+            cap_resp.json::<ErrorReply>().await.unwrap().code,
+            ErrorCode::CapacityExceeded
+        );
+
+        // Missing run_id on get/output/cancel -> 404 NotFound.
+        for resp in [
+            client
+                .get(format!("{base}/api/v1/runs/missing"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap(),
+            client
+                .get(format!("{base}/api/v1/runs/missing/output"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap(),
+            client
+                .post(format!("{base}/api/v1/runs/missing/cancel"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap(),
+        ] {
+            assert_eq!(resp.status().as_u16(), 404);
+            assert_eq!(
+                resp.json::<ErrorReply>().await.unwrap().code,
+                ErrorCode::NotFound
+            );
+        }
+
+        // Removing the executable makes workflow reload fail -> 500 Internal.
+        std::fs::remove_file(dir.path().join("wf-bin")).unwrap();
+        let reload_err = client
+            .post(format!("{base}/api/v1/reload"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reload_err.status().as_u16(), 500);
+        assert_eq!(
+            reload_err.json::<ErrorReply>().await.unwrap().code,
+            ErrorCode::Internal
+        );
+
+        // WebSocket upgrade without credentials returns 401.
+        let ws_unauth = raw_http_headers(
+            addr,
+            &format!(
+                "GET /api/v1/ws HTTP/1.1\r\n\
+                 Host: {addr}\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade, close\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(ws_unauth.starts_with("HTTP/1.1 401"));
+
+        let _ = shutdown.send(());
+        let _ = server.await;
+        hub.shutdown();
+    }
+
+    #[tokio::test]
+    async fn chat_http_endpoints_cover_mode_mismatch_sessions_models_and_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = open_chat_hub(dir.path());
+        let state = Arc::new(AppState {
+            backend: ServerBackend::Chat(Arc::clone(&hub)),
+            auth: AuthConfig::Disabled,
+            tickets: WsTicketStore::default(),
+            loopback_web_authority: None,
+        });
+        let (addr, shutdown, server) = spawn_tcp_server(state).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // Workflow routes reject chat mode.
+        let wf_on_chat = client
+            .get(format!("{base}/api/v1/runs"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wf_on_chat.status().as_u16(), 400);
+
+        // List sessions without query parameters uses default_page_limit().
+        let list_resp = client
+            .get(format!("{base}/api/v1/sessions"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status().as_u16(), 200);
+
+        // Create and update a session.
+        let created: SessionInfo = client
+            .post(format!("{base}/api/v1/sessions"))
+            .json(&CreateSessionRequest {
+                title: Some("Initial".into()),
+                ..Default::default()
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let updated: SessionInfo = client
+            .patch(format!("{base}/api/v1/sessions/{}", created.id))
+            .json(&UpdateSessionRequest {
+                title: Some("Renamed".into()),
+                archived: Some(false),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(updated.title, "Renamed");
+
+        // Display page without query parameters uses default_range_end().
+        let messages_resp = client
+            .get(format!("{base}/api/v1/sessions/{}/messages", created.id))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(messages_resp.status().as_u16(), 200);
+
+        // Agent run page for unknown run hits handler and error mapping.
+        let agent_resp = client
+            .get(format!("{base}/api/v1/agent-runs/nonexistent"))
+            .send()
+            .await
+            .unwrap();
+        assert!(agent_resp.status().as_u16() >= 400);
+
+        // List and select models hit chat handlers (fixture has no model selection ports -> 400).
+        let models_resp = client
+            .get(format!("{base}/api/v1/models"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(models_resp.status().as_u16(), 400);
+
+        let select_resp = client
+            .post(format!("{base}/api/v1/models/select"))
+            .json(&SelectModelRequest {
+                model: "test-model".into(),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(select_resp.status().as_u16(), 400);
+
+        let _ = shutdown.send(());
+        let _ = server.await;
+        hub.shutdown();
+    }
+
+    #[tokio::test]
+    async fn loopback_web_guard_enforces_host_and_same_origin_policies() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = open_workflow_hub(dir.path(), 1);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(AppState {
+            backend: ServerBackend::Workflow(Arc::clone(&hub)),
+            auth: AuthConfig::Disabled,
+            tickets: WsTicketStore::default(),
+            loopback_web_authority: Some(addr.to_string()),
+        });
+        let app = build_router(state, None);
+        let (shutdown, rx) = oneshot::channel();
+        let server = tokio::spawn(serve_listeners(app, Some(listener), None, rx));
+
+        let bad_host = raw_http_request(
+            addr,
+            "GET /api/v1/health HTTP/1.1\r\nHost: evil.local:80\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(bad_host.starts_with("HTTP/1.1 403"));
+        assert!(bad_host.contains("invalid Host header"));
+
+        let bad_origin = raw_http_request(
+            addr,
+            &format!(
+                "GET /api/v1/health HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://evil.local\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(bad_origin.starts_with("HTTP/1.1 403"));
+        assert!(bad_origin.contains("cross-origin request rejected"));
+
+        let missing_origin = raw_http_request(
+            addr,
+            &format!(
+                "POST /api/v1/reload HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(missing_origin.starts_with("HTTP/1.1 403"));
+        assert!(missing_origin.contains("same-origin Origin header required"));
+
+        let ok_post = raw_http_request(
+            addr,
+            &format!(
+                "POST /api/v1/reload HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(ok_post.starts_with("HTTP/1.1 200"));
+
+        let _ = shutdown.send(());
+        let _ = server.await;
+        hub.shutdown();
+    }
+
+    #[tokio::test]
+    async fn serve_listeners_handles_unix_only_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = open_workflow_hub(dir.path(), 1);
+        let sock_path = dir.path().join("mf-http-test.sock");
+        let unix = UnixListener::bind(&sock_path).unwrap();
+        let state = Arc::new(AppState {
+            backend: ServerBackend::Workflow(Arc::clone(&hub)),
+            auth: AuthConfig::Disabled,
+            tickets: WsTicketStore::default(),
+            loopback_web_authority: None,
+        });
+        let app = build_router(state, None);
+        let (shutdown, rx) = oneshot::channel();
+        let server = tokio::spawn(serve_listeners(app, None, Some(unix), rx));
+
+        let mut stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+        stream
+            .write_all(
+                b"GET /api/v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 200"));
+        assert!(text.contains("\"workflow\""));
+
+        let _ = shutdown.send(());
+        let _ = server.await;
+        hub.shutdown();
+    }
+
+    #[tokio::test]
+    async fn ws_workflow_mode_handles_commands_errors_and_control_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = open_workflow_hub(dir.path(), 1);
+        let state = Arc::new(AppState {
+            backend: ServerBackend::Workflow(Arc::clone(&hub)),
+            auth: AuthConfig::Disabled,
+            tickets: WsTicketStore::default(),
+            loopback_web_authority: None,
+        });
+        let (addr, shutdown, server) = spawn_tcp_server(state).await;
+
+        let mut ws = ws_connect(addr, "/api/v1/ws", None).await;
+
+        // Invalid JSON command.
+        ws_send_frame(&mut ws, 0x1, b"not-json").await;
+        match ws_read_json(&mut ws).await {
+            WsServerMessage::Error(err) => assert_eq!(err.code, ErrorCode::BadRequest),
+            other => panic!("unexpected message: {other:?}"),
+        }
+
+        // Binary and Pong frames are ignored.
+        ws_send_frame(&mut ws, 0x2, &[1, 2, 3]).await;
+        ws_send_frame(&mut ws, 0xA, &[]).await;
+
+        // Ping -> Pong.
+        ws_send_json(&mut ws, &WsClientMessage::Ping { nonce: 77 }).await;
+        match ws_read_json(&mut ws).await {
+            WsServerMessage::Pong { nonce } => assert_eq!(nonce, 77),
+            other => panic!("unexpected message: {other:?}"),
+        }
+
+        // SubscribeRuns + UnsubscribeRuns.
+        ws_send_json(&mut ws, &WsClientMessage::SubscribeRuns).await;
+        assert!(matches!(
+            ws_read_json(&mut ws).await,
+            WsServerMessage::RunsSnapshot { .. }
+        ));
+        ws_send_json(&mut ws, &WsClientMessage::UnsubscribeRuns).await;
+
+        // SubscribeSession on workflow server -> BadRequest.
+        ws_send_json(
+            &mut ws,
+            &WsClientMessage::SubscribeSession {
+                session_id: "s1".into(),
+                after_seq: None,
+            },
+        )
+        .await;
+        match ws_read_json(&mut ws).await {
+            WsServerMessage::Error(err) => assert_eq!(err.code, ErrorCode::BadRequest),
+            other => panic!("unexpected message: {other:?}"),
+        }
+
+        // SubscribeObservation missing run -> NotFound.
+        ws_send_json(
+            &mut ws,
+            &WsClientMessage::SubscribeObservation {
+                target: ObservationTarget::Run {
+                    run_id: "missing".into(),
+                },
+                enabled: true,
+                after_seq: None,
+            },
+        )
+        .await;
+        match ws_read_json(&mut ws).await {
+            WsServerMessage::Error(err) => assert_eq!(err.code, ErrorCode::NotFound),
+            other => panic!("unexpected message: {other:?}"),
+        }
+
+        // SubscribeObservation mode mismatch (Session on workflow server) -> BadRequest.
+        ws_send_json(
+            &mut ws,
+            &WsClientMessage::SubscribeObservation {
+                target: ObservationTarget::Session {
+                    session_id: "s1".into(),
+                },
+                enabled: true,
+                after_seq: None,
+            },
+        )
+        .await;
+        match ws_read_json(&mut ws).await {
+            WsServerMessage::Error(err) => assert_eq!(err.code, ErrorCode::BadRequest),
+            other => panic!("unexpected message: {other:?}"),
+        }
+
+        // Unsupported protocol version returns Error and closes.
+        ws_send_json(
+            &mut ws,
+            &WsClientMessage::Hello {
+                client_id: "c1".into(),
+                protocol_version: PROTOCOL_VERSION + 99,
+            },
+        )
+        .await;
+        match ws_read_json(&mut ws).await {
+            WsServerMessage::Error(err) => {
+                assert_eq!(err.code, ErrorCode::BadRequest);
+                assert!(err.message.contains("unsupported protocol version"));
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+
+        let _ = shutdown.send(());
+        let _ = server.await;
+        hub.shutdown();
+    }
+
+    #[tokio::test]
+    async fn ws_chat_mode_handles_ticket_replay_mode_mismatch_and_missing_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = open_chat_hub(dir.path());
+        let session = hub
+            .create_session(CreateSessionRequest {
+                title: Some("One".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        hub.update_session(
+            &session.id,
+            UpdateSessionRequest {
+                title: Some("Two".into()),
+                archived: None,
+            },
+        )
+        .unwrap();
+
+        let state = Arc::new(AppState {
+            backend: ServerBackend::Chat(Arc::clone(&hub)),
+            auth: AuthConfig::Token("chat-token-0123456789abcdef".into()),
+            tickets: WsTicketStore::default(),
+            loopback_web_authority: None,
+        });
+        let ticket = state.tickets.issue();
+        let (addr, shutdown, server) = spawn_tcp_server(state).await;
+
+        let mut ws = ws_connect(addr, &format!("/api/v1/ws?ticket={ticket}"), None).await;
+
+        // SubscribeRuns on chat server -> BadRequest.
+        ws_send_json(&mut ws, &WsClientMessage::SubscribeRuns).await;
+        match ws_read_json(&mut ws).await {
+            WsServerMessage::Error(err) => assert_eq!(err.code, ErrorCode::BadRequest),
+            other => panic!("unexpected message: {other:?}"),
+        }
+
+        // SubscribeSession missing session -> NotFound.
+        ws_send_json(
+            &mut ws,
+            &WsClientMessage::SubscribeSession {
+                session_id: "does-not-exist".into(),
+                after_seq: None,
+            },
+        )
+        .await;
+        match ws_read_json(&mut ws).await {
+            WsServerMessage::Error(err) => assert_eq!(err.code, ErrorCode::NotFound),
+            other => panic!("unexpected message: {other:?}"),
+        }
+
+        // SubscribeSession with after_seq = Some(0) replays buffered SessionUpdated event.
+        ws_send_json(
+            &mut ws,
+            &WsClientMessage::SubscribeSession {
+                session_id: session.id.clone(),
+                after_seq: Some(0),
+            },
+        )
+        .await;
+        match ws_read_json(&mut ws).await {
+            WsServerMessage::SessionEvent { envelope } => {
+                assert_eq!(envelope.session_id, session.id);
+                assert_eq!(envelope.seq, 1);
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+
+        // SubscribeObservation with Run target on chat server -> BadRequest.
+        ws_send_json(
+            &mut ws,
+            &WsClientMessage::SubscribeObservation {
+                target: ObservationTarget::Run {
+                    run_id: "r1".into(),
+                },
+                enabled: true,
+                after_seq: None,
+            },
+        )
+        .await;
+        match ws_read_json(&mut ws).await {
+            WsServerMessage::Error(err) => assert_eq!(err.code, ErrorCode::BadRequest),
+            other => panic!("unexpected message: {other:?}"),
+        }
+
+        // Subscribe and disable session observation.
+        ws_send_json(
+            &mut ws,
+            &WsClientMessage::SubscribeObservation {
+                target: ObservationTarget::Session {
+                    session_id: session.id.clone(),
+                },
+                enabled: true,
+                after_seq: None,
+            },
+        )
+        .await;
+        ws_send_json(
+            &mut ws,
+            &WsClientMessage::SubscribeObservation {
+                target: ObservationTarget::Session {
+                    session_id: session.id.clone(),
+                },
+                enabled: false,
+                after_seq: None,
+            },
+        )
+        .await;
+        ws_send_frame(&mut ws, 0x8, &[]).await;
+
+        let _ = shutdown.send(());
+        let _ = server.await;
+        hub.shutdown();
+    }
+
+    #[tokio::test]
+    async fn spawn_observation_forwarder_handles_backpressure_disconnects_and_lag() {
+        let target = ObservationTarget::Run {
+            run_id: "r1".into(),
+        };
+
+        // 1. Receiver already closed when sending ObservationStarted.
+        let buf = ObservationBuffer::new(
+            target.clone(),
+            "r1".into(),
+            "wf".into(),
+            serde_json::json!({}),
+            64 * 1024,
+        );
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        spawn_observation_forwarder(target.clone(), buf, None, tx)
+            .await
+            .unwrap();
+
+        // 2. Receiver closed before replay stderr.
+        let buf = ObservationBuffer::new(
+            target.clone(),
+            "r1".into(),
+            "wf".into(),
+            serde_json::json!({}),
+            64 * 1024,
+        );
+        buf.push_output(ObservationStream::Stderr, "replay-err".into());
+        buf.mark_finished(Some(0), None, 1, None);
+        let (tx, mut rx) = mpsc::channel(1);
+        let handle = spawn_observation_forwarder(target.clone(), buf, None, tx);
+        assert!(rx.recv().await.is_some());
+        drop(rx);
+        handle.await.unwrap();
+
+        // 3. Receiver closed before replay frames.
+        let buf = ObservationBuffer::new(
+            target.clone(),
+            "r1".into(),
+            "wf".into(),
+            serde_json::json!({}),
+            64 * 1024,
+        );
+        buf.push_frame(ObservationFrameKind::Logs, &[1, 2, 3]);
+        buf.push_frame(ObservationFrameKind::Logs, &[4, 5, 6]);
+        buf.mark_finished(Some(0), None, 1, None);
+        let (tx, mut rx) = mpsc::channel(1);
+        let handle = spawn_observation_forwarder(target.clone(), buf, None, tx);
+        assert!(rx.recv().await.is_some());
+        drop(rx);
+        handle.await.unwrap();
+
+        // 4. Stale seq skipped (after_seq > pushed seq) and try_send failure breaks loop.
+        let buf = ObservationBuffer::new(
+            target.clone(),
+            "r1".into(),
+            "wf".into(),
+            serde_json::json!({}),
+            64 * 1024,
+        );
+        let (tx, mut rx) = mpsc::channel(1);
+        let handle = spawn_observation_forwarder(target.clone(), buf.clone(), Some(2), tx);
+        assert!(rx.recv().await.is_some()); // ObservationStarted
+        buf.push_frame(ObservationFrameKind::Logs, &[1]); // seq 1 <= 2 (skipped)
+        buf.push_frame(ObservationFrameKind::Logs, &[2]); // seq 2 <= 2 (skipped)
+        buf.push_frame(ObservationFrameKind::Logs, &[3]); // seq 3 fills cap-1 channel
+        buf.push_frame(ObservationFrameKind::Logs, &[4]); // seq 4 fails try_send -> breaks
+        handle.await.unwrap();
+
+        // 5. Live output send failure when receiver drops.
+        let buf = ObservationBuffer::new(
+            target.clone(),
+            "r1".into(),
+            "wf".into(),
+            serde_json::json!({}),
+            64 * 1024,
+        );
+        let (tx, mut rx) = mpsc::channel(1);
+        let handle = spawn_observation_forwarder(target.clone(), buf.clone(), None, tx);
+        assert!(rx.recv().await.is_some()); // ObservationStarted
+        drop(rx);
+        buf.push_output(ObservationStream::Stderr, "live-err".into());
+        handle.await.unwrap();
+
+        // 6. Broadcast lag emits Stale error and stops.
+        let buf = ObservationBuffer::new(
+            target.clone(),
+            "r1".into(),
+            "wf".into(),
+            serde_json::json!({}),
+            1024 * 1024,
+        );
+        let (tx, mut rx) = mpsc::channel(32);
+        let handle = spawn_observation_forwarder(target, buf.clone(), None, tx);
+        assert!(rx.recv().await.is_some()); // ObservationStarted
+        for i in 0..300u32 {
+            buf.push_frame(ObservationFrameKind::Logs, &i.to_be_bytes());
+        }
+        let lagged = rx.recv().await.unwrap();
+        match lagged {
+            Outbound::Json(msg) => match *msg {
+                WsServerMessage::Error(err) => assert_eq!(err.code, ErrorCode::Stale),
+                other => panic!("expected Stale error, got {other:?}"),
+            },
+            Outbound::Binary(_) => panic!("expected Stale JSON error, got binary frame"),
+        }
+        handle.await.unwrap();
+    }
+}

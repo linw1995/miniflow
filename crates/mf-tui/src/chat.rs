@@ -1830,3 +1830,326 @@ impl ExternalBackend {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod remote_dispatch_tests {
+    use super::*;
+    use crate::remote::{AttachMode, RemoteConfig, RemoteEndpoint};
+    use http_body_util::{BodyExt, Full};
+    use hyper::{
+        Request, Response, StatusCode,
+        body::{Bytes, Incoming},
+        header::CONTENT_TYPE,
+        server::conn::http1,
+        service::service_fn,
+    };
+    use hyper_util::rt::TokioIo;
+    use mf_protocol::{
+        PROTOCOL_VERSION, ReloadDisposition as WireReloadDisposition, ReloadReply, ServerInfo,
+        ServerMode,
+        chat::{
+            AgentRunPageReply, AgentRunSummaryDto, ChatServerInfo, DisplayPageReply,
+            LivePreviewSnapshot, SessionInfo, SessionPhase, SessionSnapshot, WithdrawReply,
+        },
+    };
+    use std::{collections::BTreeMap, time::Instant};
+
+    fn sample_server_info() -> ServerInfo {
+        let description = crate::test_support::sample_manifest()
+            .descriptor
+            .description;
+        ServerInfo {
+            protocol_version: PROTOCOL_VERSION,
+            mode: ServerMode::Chat,
+            workflow_name: "demo".into(),
+            workflow_id: "wf-demo".into(),
+            description: serde_json::to_value(description).unwrap(),
+            workflow: None,
+            chat: Some(ChatServerInfo {
+                profile: "default".into(),
+                supports_steering: true,
+                supports_model_selection: true,
+                active_model: Some("gpt-test".into()),
+                active_context_window: Some(32_000),
+                loading_default_model: false,
+            }),
+        }
+    }
+
+    fn sample_snapshot(id: &str) -> SessionSnapshot {
+        SessionSnapshot {
+            session: SessionInfo {
+                id: id.into(),
+                profile: "default".into(),
+                title: "Test".into(),
+                title_source: "user".into(),
+                title_revision: 1,
+                system: None,
+                archived: false,
+                created_at: 1,
+                updated_at: 2,
+                next_sequence: 1,
+                context_revision: 1,
+            },
+            revision: 1,
+            event_seq: 1,
+            history_version: 1,
+            phase: SessionPhase::Ready,
+            active_invocation: None,
+            active_prompt: None,
+            active_placement: None,
+            elapsed_ms: None,
+            compacting: false,
+            can_steer: true,
+            context_tokens: Some(10),
+            detail: None,
+            preview: LivePreviewSnapshot::default(),
+            retained: None,
+            followups: Vec::new(),
+            steering: Vec::new(),
+            returned: Vec::new(),
+            observation: None,
+            tool_executions: BTreeMap::new(),
+        }
+    }
+
+    struct MiniHttpServer {
+        endpoint: RemoteEndpoint,
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl MiniHttpServer {
+        fn start() -> Self {
+            let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            std_listener.set_nonblocking(true).unwrap();
+            let addr = std_listener.local_addr().unwrap();
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let thread = thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+                    loop {
+                        tokio::select! {
+                            _ = &mut stop_rx => break,
+                            accepted = listener.accept() => {
+                                let Ok((stream, _)) = accepted else { break; };
+                                tokio::spawn(async move {
+                                    let service = service_fn(|req: Request<Incoming>| async move {
+                                        let method = req.method().as_str().to_owned();
+                                        let path = req.uri().path().to_owned();
+                                        let _ = req.into_body().collect().await;
+                                        let (status, body) = if method == "POST"
+                                            && path == "/api/v1/reload"
+                                        {
+                                            (
+                                                StatusCode::OK,
+                                                serde_json::to_string(&ReloadReply {
+                                                    disposition: WireReloadDisposition::Completed,
+                                                    server: None,
+                                                    warning: None,
+                                                })
+                                                .unwrap(),
+                                            )
+                                        } else if method == "DELETE"
+                                            && path == "/api/v1/sessions/s1/queue"
+                                        {
+                                            (
+                                                StatusCode::OK,
+                                                serde_json::to_string(&WithdrawReply {
+                                                    text: Some("queued-item".into()),
+                                                    snapshot: Box::new(sample_snapshot("s1")),
+                                                })
+                                                .unwrap(),
+                                            )
+                                        } else if method == "GET"
+                                            && path == "/api/v1/sessions/s1/messages"
+                                        {
+                                            (
+                                                StatusCode::OK,
+                                                serde_json::to_string(&DisplayPageReply {
+                                                    range_start: 0,
+                                                    range_end: 1,
+                                                    next_sequence: 1,
+                                                    context_tokens: Some(10),
+                                                    messages: Vec::new(),
+                                                })
+                                                .unwrap(),
+                                            )
+                                        } else if method == "GET"
+                                            && path == "/api/v1/agent-runs/run-1"
+                                        {
+                                            (
+                                                StatusCode::OK,
+                                                serde_json::to_string(&AgentRunPageReply {
+                                                    run: AgentRunSummaryDto {
+                                                        id: "run-1".into(),
+                                                        turn_id: "t1".into(),
+                                                        parent_run_id: None,
+                                                        parent_model_call_id: "mc-1".into(),
+                                                        parent_tool_call_id: "tc-1".into(),
+                                                        agent_name: "sub".into(),
+                                                        model: Some("gpt-test".into()),
+                                                        depth: 1,
+                                                        state: "succeeded".into(),
+                                                        started_at: 1,
+                                                        finished_at: Some(2),
+                                                        duration_ms: Some(1),
+                                                        error: None,
+                                                        message_count: 0,
+                                                        assistant_rounds: 0,
+                                                        tool_call_count: 0,
+                                                        child_run_count: 0,
+                                                        input_tokens: 0,
+                                                        output_tokens: 0,
+                                                        total_tokens: 0,
+                                                        llm_calls: 0,
+                                                    },
+                                                    range_start: 0,
+                                                    range_end: 0,
+                                                    messages: Vec::new(),
+                                                    unfinished: Vec::new(),
+                                                    usages: Vec::new(),
+                                                    children: Vec::new(),
+                                                })
+                                                .unwrap(),
+                                            )
+                                        } else {
+                                            (StatusCode::NOT_FOUND, "{}".into())
+                                        };
+                                        Ok::<_, std::convert::Infallible>(
+                                            Response::builder()
+                                                .status(status)
+                                                .header(CONTENT_TYPE, "application/json")
+                                                .body(Full::new(Bytes::from(body)))
+                                                .unwrap(),
+                                        )
+                                    });
+                                    let _ = http1::Builder::new()
+                                        .serve_connection(TokioIo::new(stream), service)
+                                        .await;
+                                });
+                            }
+                        }
+                    }
+                });
+            });
+            Self {
+                endpoint: RemoteEndpoint::parse(&format!("http://{addr}")).unwrap(),
+                stop: Some(stop_tx),
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for MiniHttpServer {
+        fn drop(&mut self) {
+            if let Some(tx) = self.stop.take() {
+                let _ = tx.send(());
+            }
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[test]
+    fn chat_controller_dispatches_remote_and_local_steering_methods() {
+        let server = MiniHttpServer::start();
+        let config = RemoteConfig {
+            endpoint: server.endpoint.clone(),
+            token: None,
+            observe: false,
+        };
+        let info = sample_server_info();
+
+        // Embedded remote attach is not a remote-attach badge.
+        let embedded =
+            ChatController::connect(config.clone(), &info, AttachMode::LocalEmbedded, None)
+                .unwrap();
+        assert!(!embedded.is_remote_attach());
+        assert!(embedded.remote_badge().is_none());
+        embedded.close().unwrap();
+
+        // RemoteAttach controller exercises remote dispatch branches.
+        let remote =
+            ChatController::connect(config, &info, AttachMode::RemoteAttach, None).unwrap();
+        assert!(remote.is_remote_attach());
+        let (label, _) = remote.remote_badge().expect("remote badge");
+        assert!(label.starts_with("127.0.0.1:"));
+        assert_eq!(remote.initial_context_window(), Some(32_000));
+
+        let inv = Invocation::new("s1");
+        assert!(remote.display_reply(&inv, 1).is_none());
+        assert!(remote.steering(&inv).is_none());
+        assert_eq!(remote.reload().unwrap(), ReloadDisposition::Started);
+
+        let placeholder_id = NextTurnQueue::<String>::new(inv)
+            .enqueue("p".into())
+            .unwrap();
+        assert_eq!(
+            remote.withdraw_next("s1", placeholder_id).as_deref(),
+            Some("queued-item")
+        );
+
+        let mut history = history::History::default();
+        remote.request_history(&mut history, "s1", 0..1).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while history.pages().is_empty() {
+            history.poll().unwrap();
+            assert!(Instant::now() < deadline, "timed out waiting for history");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(history.pages()[0].range, 0..1);
+
+        let mut cache = history::SubAgentCache::default();
+        remote.request_subagent(&mut cache, "run-1").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cache.get("run-1").is_none() {
+            cache.poll().unwrap();
+            assert!(Instant::now() < deadline, "timed out waiting for subagent");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(cache.get("run-1").unwrap().run.agent_name, "sub");
+        remote.close().unwrap();
+
+        // Local controller exercises local steering accessors & is_remote_attach == false.
+        let root = tempfile::tempdir().unwrap();
+        let local_controller = ChatController::open(tests::launch(root.path())).unwrap();
+        assert!(!local_controller.is_remote_attach());
+        assert!(local_controller.remote_badge().is_none());
+
+        let local_inv = Invocation::new("s-local");
+        let inbox = mf_chat::SteeringInbox::new(local_inv.clone());
+        inbox.submit("steer-one".into()).unwrap();
+        inbox.submit("steer-two".into()).unwrap();
+        {
+            let ChatControllerInner::Local(ref local) = local_controller.inner else {
+                panic!("expected local controller");
+            };
+            *local.steering.lock().unwrap() = Some(inbox);
+        }
+
+        assert!(local_controller.steering(&local_inv).is_some());
+        assert!(
+            local_controller
+                .steering(&Invocation::new("other"))
+                .is_none()
+        );
+        let texts = local_controller.pending_steering_texts(&local_inv);
+        assert_eq!(
+            texts,
+            vec![Arc::<str>::from("steer-one"), Arc::<str>::from("steer-two")]
+        );
+        assert_eq!(
+            local_controller
+                .withdraw_last_steering(&local_inv)
+                .as_deref(),
+            Some("steer-two")
+        );
+        local_controller.close().unwrap();
+    }
+}

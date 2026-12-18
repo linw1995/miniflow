@@ -643,4 +643,21 @@ mod tests {
         let bad = serde_json::from_str::<SubmitTurnRequest>(r#"{"prompt":"hi","unexpected":true}"#);
         assert!(bad.is_err());
     }
+
+    #[test]
+    fn session_phase_running_and_labels() {
+        let cases = [
+            (SessionPhase::Ready, false, "Ready"),
+            (SessionPhase::Running, true, "Running"),
+            (SessionPhase::Stopping, true, "Cancelling"),
+            (SessionPhase::Succeeded, false, "Saved"),
+            (SessionPhase::Failed, false, "Failed"),
+            (SessionPhase::Cancelled, false, "Cancelled"),
+            (SessionPhase::Unsaved, false, "Reply not saved"),
+        ];
+        for (phase, running, label) in cases {
+            assert_eq!(phase.running(), running);
+            assert_eq!(phase.label(), label);
+        }
+    }
 }

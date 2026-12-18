@@ -475,6 +475,24 @@ fn supervise_run(
         }
     };
 
+    finalize_run_outcome(
+        &hub,
+        &run_id,
+        &slot,
+        outcome,
+        last_stderr_len,
+        retain_full_outcome,
+    );
+}
+
+fn finalize_run_outcome(
+    hub: &WorkflowHub,
+    run_id: &str,
+    slot: &RunSlot,
+    outcome: Result<LocalOutcome, RunError>,
+    last_stderr_len: usize,
+    retain_full_outcome: bool,
+) {
     let elapsed_ms = slot.started.elapsed().as_millis() as u64;
     let finished_at = unix_ms();
 
@@ -495,7 +513,7 @@ fn supervise_run(
                     .push_output(ObservationStream::Stderr, delta.clone());
                 let _ = hub.events.send(WsServerMessage::RunEvent {
                     event: RunEvent::Output {
-                        run_id: run_id.clone(),
+                        run_id: run_id.to_owned(),
                         stream: ObservationStream::Stderr,
                         text: delta,
                     },
@@ -634,4 +652,452 @@ fn redacted_ports(
         }
     }
     ports
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+    use mf_runtime::{CompiledGraph, WorkflowManifest};
+    use std::process::ExitStatus;
+
+    fn sample_manifest() -> WorkflowManifest {
+        WorkflowManifest::from_graph(
+            &CompiledGraph {
+                definition: serde_json::from_value(serde_json::json!({
+                    "version": "2026-10-03",
+                    "dependencies": {},
+                    "nodes": []
+                }))
+                .unwrap(),
+                execution_order: vec![],
+                relations: Default::default(),
+                children: Default::default(),
+            },
+            WorkflowInputSchema::default(),
+        )
+        .unwrap()
+    }
+
+    fn elf_with_manifest(manifest: &WorkflowManifest) -> Vec<u8> {
+        let payload = manifest.to_bytes().unwrap();
+        let names = b"\0.shstrtab\0.mf_manifest\0";
+        let count = 3usize;
+        let table_end = 64 + count * 64;
+        let payload_offset = table_end + names.len();
+        let mut bytes = vec![0u8; payload_offset + payload.len()];
+        let put16 = |buf: &mut [u8], off: usize, v: u16| {
+            buf[off..off + 2].copy_from_slice(&v.to_le_bytes())
+        };
+        let put32 = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes())
+        };
+        let put64 = |buf: &mut [u8], off: usize, v: u64| {
+            buf[off..off + 8].copy_from_slice(&v.to_le_bytes())
+        };
+        bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        put16(&mut bytes, 16, 2);
+        put16(&mut bytes, 18, 62);
+        put32(&mut bytes, 20, 1);
+        put64(&mut bytes, 40, 64);
+        put16(&mut bytes, 52, 64);
+        put16(&mut bytes, 54, 56);
+        put16(&mut bytes, 58, 64);
+        put16(&mut bytes, 60, count as u16);
+        put16(&mut bytes, 62, 1);
+        put32(&mut bytes, 128, 1);
+        put32(&mut bytes, 132, 3);
+        put64(&mut bytes, 152, table_end as u64);
+        put64(&mut bytes, 160, names.len() as u64);
+        put32(&mut bytes, 192, 11);
+        put32(&mut bytes, 196, 1);
+        put64(&mut bytes, 216, payload_offset as u64);
+        put64(&mut bytes, 224, payload.len() as u64);
+        bytes[table_end..payload_offset].copy_from_slice(names);
+        bytes[payload_offset..].copy_from_slice(&payload);
+        bytes
+    }
+
+    fn open_test_hub(
+        dir: &Path,
+        max_concurrent_runs: usize,
+        max_retained_runs: usize,
+    ) -> Arc<WorkflowHub> {
+        let exe = dir.join("workflow-bin");
+        std::fs::write(&exe, elf_with_manifest(&sample_manifest())).unwrap();
+        let mut config = WorkflowHubConfig::new(exe, RunOptions::default());
+        config.max_concurrent_runs = max_concurrent_runs;
+        config.max_retained_runs = max_retained_runs;
+        WorkflowHub::open(config).unwrap()
+    }
+
+    fn make_slot(run_id: &str, state: RunState) -> Arc<RunSlot> {
+        let observation = ObservationBuffer::new(
+            ObservationTarget::Run {
+                run_id: run_id.to_owned(),
+            },
+            run_id.to_owned(),
+            "wf-test".into(),
+            serde_json::json!({}),
+            DEFAULT_MAX_OBSERVATION_BYTES,
+        );
+        Arc::new(RunSlot {
+            summary: Mutex::new(RunSummary {
+                run_id: run_id.to_owned(),
+                workflow_id: "wf-test".into(),
+                state,
+                created_at_ms: unix_ms(),
+                finished_at_ms: state.is_terminal().then(unix_ms),
+                elapsed_ms: 0,
+                exit_code: None,
+                signal: None,
+                inputs: vec![],
+                error: None,
+                capture_error: None,
+            }),
+            output: Mutex::new(RunOutputData {
+                stdout: "out".into(),
+                stderr: "err".into(),
+                capture_error: None,
+                full_outcome: None,
+            }),
+            observation,
+            cancel: Arc::new(AtomicBool::new(false)),
+            started: Instant::now(),
+        })
+    }
+
+    #[test]
+    fn workflow_hub_error_to_reply_maps_all_variants() {
+        let cases: Vec<(WorkflowHubError, StatusCode, ErrorCode)> = vec![
+            (
+                RunNotFoundSnafu {
+                    run_id: "r1".to_owned(),
+                }
+                .build(),
+                StatusCode::NOT_FOUND,
+                ErrorCode::NotFound,
+            ),
+            (
+                CapacitySnafu { limit: 4usize }.build(),
+                StatusCode::TOO_MANY_REQUESTS,
+                ErrorCode::CapacityExceeded,
+            ),
+            (
+                WorkflowHubError::Closed,
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::Closed,
+            ),
+            (
+                WorkflowHubError::StdinUnsupported,
+                StatusCode::BAD_REQUEST,
+                ErrorCode::BadRequest,
+            ),
+            (
+                mf_runtime::WorkflowInputTooLargeSnafu { limit: 16usize }
+                    .build()
+                    .into(),
+                StatusCode::BAD_REQUEST,
+                ErrorCode::BadRequest,
+            ),
+            (
+                WorkflowHubError::InputFile {
+                    source: std::io::Error::other("disk"),
+                },
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+            ),
+            (
+                WorkflowHubError::Json {
+                    source: serde_json::from_str::<serde_json::Value>("{").unwrap_err(),
+                },
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+            ),
+        ];
+
+        for (error, expected_status, expected_code) in cases {
+            let (status, reply) = error.to_reply();
+            assert_eq!(status, expected_status);
+            assert_eq!(reply.code, expected_code);
+            assert!(!reply.message.is_empty());
+        }
+    }
+
+    #[test]
+    fn get_run_output_observation_and_cancel_handle_missing_and_present_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = open_test_hub(dir.path(), 4, 8);
+
+        assert!(matches!(
+            hub.get_run("missing"),
+            Err(WorkflowHubError::RunNotFound { .. })
+        ));
+        assert!(matches!(
+            hub.get_run_output("missing"),
+            Err(WorkflowHubError::RunNotFound { .. })
+        ));
+        assert!(hub.observation_info("missing").is_none());
+        assert!(matches!(
+            hub.cancel_run("missing"),
+            Err(WorkflowHubError::RunNotFound { .. })
+        ));
+        assert!(hub.take_full_outcome("missing").is_none());
+
+        let slot = make_slot("run-1", RunState::Running);
+        {
+            let mut state = hub.state.lock().unwrap();
+            state.runs.insert("run-1".into(), Arc::clone(&slot));
+            state.order.push_back("run-1".into());
+        }
+
+        let summary = hub.get_run("run-1").unwrap();
+        assert_eq!(summary.run_id, "run-1");
+        assert_eq!(summary.state, RunState::Running);
+
+        let output = hub.get_run_output("run-1").unwrap();
+        assert_eq!(output.run_id, "run-1");
+        assert_eq!(output.stdout, "out");
+        assert_eq!(output.stderr, "err");
+
+        let obs_info = hub.observation_info("run-1").unwrap();
+        assert_eq!(obs_info.run_id, "run-1");
+
+        let cancelled = hub.cancel_run("run-1").unwrap();
+        assert_eq!(cancelled.run_id, "run-1");
+        assert!(slot.cancel.load(Ordering::Acquire));
+
+        let listed = hub.list_runs();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].run_id, "run-1");
+    }
+
+    #[test]
+    fn start_run_enforces_capacity_reaps_finished_workers_and_rejects_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = open_test_hub(dir.path(), 1, 8);
+
+        let finished_worker = thread::spawn(|| {});
+        while !finished_worker.is_finished() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let active_slot = make_slot("active-1", RunState::Running);
+        {
+            let mut state = hub.state.lock().unwrap();
+            state.runs.insert("active-1".into(), active_slot);
+            state.order.push_back("active-1".into());
+            state.workers.push(finished_worker);
+        }
+
+        let err = hub
+            .start_run(StartRunRequest::default(), false)
+            .unwrap_err();
+        assert!(matches!(err, WorkflowHubError::Capacity { limit: 1 }));
+        assert!(hub.state.lock().unwrap().workers.is_empty());
+
+        hub.shutdown();
+        // Second shutdown is a no-op.
+        hub.shutdown();
+        let closed_err = hub
+            .start_run(StartRunRequest::default(), false)
+            .unwrap_err();
+        assert!(matches!(closed_err, WorkflowHubError::Closed));
+    }
+
+    #[test]
+    fn finalize_run_outcome_handles_tail_stderr_cancel_failure_and_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = open_test_hub(dir.path(), 4, 8);
+        let mut rx = hub.subscribe_events();
+
+        // Success with trailing stderr delta, stdout, and retained outcome.
+        let slot_ok = make_slot("run-ok", RunState::Running);
+        {
+            let mut state = hub.state.lock().unwrap();
+            state.runs.insert("run-ok".into(), Arc::clone(&slot_ok));
+            state.order.push_back("run-ok".into());
+        }
+        finalize_run_outcome(
+            &hub,
+            "run-ok",
+            &slot_ok,
+            Ok(LocalOutcome {
+                status: ExitStatus::from_raw(0),
+                interrupted: false,
+                stdout: b"hello stdout\n".to_vec(),
+                stderr: "prefix-tail".into(),
+                capture_error: None,
+                capture_failure: None,
+                call_events: mf_chat::CallEventCollector::default(),
+            }),
+            7,
+            true,
+        );
+        match rx.try_recv().unwrap() {
+            WsServerMessage::RunEvent {
+                event:
+                    RunEvent::Output {
+                        run_id,
+                        stream,
+                        text,
+                    },
+            } => {
+                assert_eq!(run_id, "run-ok");
+                assert_eq!(stream, ObservationStream::Stderr);
+                assert_eq!(text, "tail");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        match rx.try_recv().unwrap() {
+            WsServerMessage::RunEvent {
+                event: RunEvent::Finished { run },
+            } => {
+                assert_eq!(run.run_id, "run-ok");
+                assert_eq!(run.state, RunState::Succeeded);
+                assert_eq!(run.exit_code, Some(0));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(hub.take_full_outcome("run-ok").is_some());
+        assert!(hub.take_full_outcome("run-ok").is_none());
+
+        // Interrupted run becomes Cancelled.
+        let slot_cancel = make_slot("run-cancel", RunState::Running);
+        finalize_run_outcome(
+            &hub,
+            "run-cancel",
+            &slot_cancel,
+            Ok(LocalOutcome {
+                status: ExitStatus::from_raw(2),
+                interrupted: true,
+                stdout: Vec::new(),
+                stderr: String::new(),
+                capture_error: None,
+                capture_failure: None,
+                call_events: mf_chat::CallEventCollector::default(),
+            }),
+            0,
+            false,
+        );
+        assert_eq!(
+            slot_cancel.summary.lock().unwrap().state,
+            RunState::Cancelled
+        );
+
+        // Non-zero exit becomes Failed.
+        let slot_fail = make_slot("run-fail", RunState::Running);
+        finalize_run_outcome(
+            &hub,
+            "run-fail",
+            &slot_fail,
+            Ok(LocalOutcome {
+                status: ExitStatus::from_raw(1 << 8),
+                interrupted: false,
+                stdout: Vec::new(),
+                stderr: String::new(),
+                capture_error: None,
+                capture_failure: None,
+                call_events: mf_chat::CallEventCollector::default(),
+            }),
+            0,
+            false,
+        );
+        assert_eq!(slot_fail.summary.lock().unwrap().state, RunState::Failed);
+
+        // Polling error sets error message and Failed state.
+        let slot_err = make_slot("run-err", RunState::Running);
+        finalize_run_outcome(
+            &hub,
+            "run-err",
+            &slot_err,
+            Err(RunError::TerminalRequired),
+            0,
+            false,
+        );
+        let err_summary = slot_err.summary.lock().unwrap().clone();
+        assert_eq!(err_summary.state, RunState::Failed);
+        assert!(err_summary.error.is_some());
+        assert!(slot_err.observation.info().finished_at_ms.is_some());
+    }
+
+    #[test]
+    fn evict_retained_runs_evicts_oldest_terminal_and_preserves_running() {
+        let mut state = RunsState {
+            closed: false,
+            runs: BTreeMap::new(),
+            order: VecDeque::new(),
+            workers: Vec::new(),
+        };
+        for (id, run_state) in [
+            ("running-1", RunState::Running),
+            ("done-1", RunState::Succeeded),
+            ("done-2", RunState::Failed),
+        ] {
+            state.runs.insert(id.into(), make_slot(id, run_state));
+            state.order.push_back(id.into());
+        }
+
+        evict_retained_runs(&mut state, 1);
+        assert_eq!(state.order.len(), 1);
+        assert!(state.runs.contains_key("running-1"));
+        assert!(!state.runs.contains_key("done-1"));
+        assert!(!state.runs.contains_key("done-2"));
+
+        // When all runs are non-terminal, eviction stops without dropping active runs.
+        state.runs.insert(
+            "running-2".into(),
+            make_slot("running-2", RunState::Running),
+        );
+        state.order.push_back("running-2".into());
+        evict_retained_runs(&mut state, 1);
+        assert_eq!(state.order.len(), 2);
+        assert!(state.runs.contains_key("running-1"));
+        assert!(state.runs.contains_key("running-2"));
+    }
+
+    #[test]
+    fn write_argument_file_handles_empty_valid_and_oversized_arguments() {
+        assert!(
+            write_argument_file(&WorkflowArguments::default())
+                .unwrap()
+                .is_none()
+        );
+
+        let small = WorkflowArguments::try_from(serde_json::json!({"node.port": "ok"})).unwrap();
+        let file = write_argument_file(&small).unwrap().unwrap();
+        let written = std::fs::read_to_string(file.path()).unwrap();
+        assert!(written.contains("node.port"));
+
+        let oversized = WorkflowArguments::try_from(serde_json::json!({
+            "node.port": "a".repeat(MAX_WORKFLOW_INPUT_BYTES + 64)
+        }))
+        .unwrap();
+        let err = write_argument_file(&oversized).unwrap_err();
+        assert!(matches!(
+            err,
+            WorkflowHubError::Inputs {
+                source: mf_runtime::WorkflowInputError::TooLarge { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn reload_updates_loaded_workflow_and_fails_when_binary_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = open_test_hub(dir.path(), 4, 8);
+        let mut rx = hub.subscribe_events();
+
+        let reply = hub.reload().unwrap();
+        assert_eq!(reply.disposition, ReloadDisposition::Completed);
+        assert!(reply.server.is_some());
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::WorkflowReloaded { .. }
+            }
+        ));
+
+        std::fs::remove_file(dir.path().join("workflow-bin")).unwrap();
+        assert!(matches!(hub.reload(), Err(WorkflowHubError::Runner { .. })));
+    }
 }

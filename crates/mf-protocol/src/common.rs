@@ -4,6 +4,15 @@ use crate::chat::{ChatServerInfo, SessionEventEnvelope, SessionSnapshot};
 use crate::workflow::{RunEvent, RunSummary, WorkflowServerInfo};
 use serde::{Deserialize, Serialize};
 
+/// Wire protocol version negotiated during handshake.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Maximum UTF-8 prompt or steering payload accepted over the wire.
+pub const MAX_INPUT_BYTES: usize = 256 * 1024;
+
+/// Maximum binary observation frame payload size (matches OTLP receiver cap).
+pub const MAX_OBSERVATION_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
 /// Operating mode of a hosted `mf` server instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -377,6 +386,78 @@ mod tests {
         );
         assert!(
             decode_observation_frame(&[1, 1, 9, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, b'a', 0, 0]).is_err()
+        );
+    }
+
+    #[test]
+    fn encode_observation_frame_rejects_oversized_fields() {
+        let too_long = "x".repeat(usize::from(u16::MAX) + 1);
+        let long_target = BinaryObservationFrame {
+            kind: ObservationFrameKind::Logs,
+            target: ObservationTarget::Run {
+                run_id: too_long.clone(),
+            },
+            run_id: "r1".into(),
+            obs_seq: 1,
+            payload: vec![],
+        };
+        assert_eq!(
+            encode_observation_frame(&long_target),
+            Err("target ID too long")
+        );
+
+        let long_run = BinaryObservationFrame {
+            kind: ObservationFrameKind::Traces,
+            target: ObservationTarget::Session {
+                session_id: "s1".into(),
+            },
+            run_id: too_long,
+            obs_seq: 1,
+            payload: vec![],
+        };
+        assert_eq!(encode_observation_frame(&long_run), Err("run ID too long"));
+
+        let huge_payload = BinaryObservationFrame {
+            kind: ObservationFrameKind::Logs,
+            target: ObservationTarget::Run {
+                run_id: "r1".into(),
+            },
+            run_id: "r1".into(),
+            obs_seq: 1,
+            payload: vec![0u8; MAX_OBSERVATION_FRAME_BYTES + 1],
+        };
+        assert_eq!(
+            encode_observation_frame(&huge_payload),
+            Err("observation payload exceeds size limit")
+        );
+    }
+
+    #[test]
+    fn decode_observation_frame_rejects_truncated_invalid_utf8_and_oversized_payload() {
+        assert_eq!(
+            decode_observation_frame(&[1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 10, b'a', 0, 0]),
+            Err("truncated observation target")
+        );
+        assert_eq!(
+            decode_observation_frame(&[1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0xff, 0xfe, 0, 0]),
+            Err("invalid UTF-8 target ID")
+        );
+        assert_eq!(
+            decode_observation_frame(&[1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, b'a', 0, 10, b'r']),
+            Err("truncated observation run ID")
+        );
+        assert_eq!(
+            decode_observation_frame(&[
+                1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, b'a', 0, 2, 0xff, 0xfe
+            ]),
+            Err("invalid UTF-8 run ID")
+        );
+
+        let mut oversized = vec![1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, b'a', 0, 1, b'r'];
+        oversized.resize(oversized.len() + MAX_OBSERVATION_FRAME_BYTES + 1, 0);
+        assert_eq!(
+            decode_observation_frame(&oversized),
+            Err("observation payload exceeds size limit")
         );
     }
 }

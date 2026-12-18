@@ -384,10 +384,10 @@ impl RemoteWorkflowApp {
         }
     }
 
-    fn draw(
+    fn draw<B: ratatui::backend::Backend>(
         &mut self,
-        terminal: &mut Terminal<CrosstermBackend<Box<dyn Write>>>,
-    ) -> io::Result<()> {
+        terminal: &mut Terminal<B>,
+    ) -> Result<(), B::Error> {
         let mode = self.mode;
         if mode == AttachMode::LocalEmbedded {
             // Preserve the exact full-screen ObservationView chrome for local `mf run --tui`.
@@ -684,22 +684,10 @@ pub fn run_remote_workflow(
                 let Some(event) = ws.try_recv() else { break };
                 app.handle_remote_event(event, &ws);
             }
-            if signal.interrupted.swap(false, Ordering::Relaxed) {
-                if mode == AttachMode::LocalEmbedded {
-                    if let Some(run_id) = app.active_run_id.as_deref() {
-                        let _ = runtime.block_on(http.cancel_run(run_id));
-                    }
-                    if app.active_run().is_some_and(|r| r.state.is_terminal())
-                        || app
-                            .observation
-                            .as_ref()
-                            .is_some_and(|o| o.status().is_some())
-                    {
-                        break;
-                    }
-                } else {
-                    break;
-                }
+            if signal.interrupted.swap(false, Ordering::Relaxed)
+                && handle_interrupt(&app, &runtime, &http)
+            {
+                break;
             }
 
             app.draw(&mut terminal).context(TerminalSnafu)?;
@@ -713,26 +701,11 @@ pub fn run_remote_workflow(
 
             let mut should_exit = false;
             for event in events.drain(..) {
-                match event {
-                    Event::Key(key)
-                        if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
-                    {
-                        if handle_key(&mut app, key, &runtime, &http, &ws) {
-                            should_exit = true;
-                            break;
-                        }
-                    }
-                    Event::Mouse(mouse) => {
-                        if matches!(app.modal, Modal::None) {
-                            app.view.handle_mouse(mouse);
-                        }
-                    }
-                    Event::Resize(w, h) => {
-                        terminal
-                            .resize(Rect::new(0, 0, w, h))
-                            .context(TerminalSnafu)?;
-                    }
-                    _ => {}
+                if handle_terminal_event(&mut app, event, &mut terminal, &runtime, &http, &ws)
+                    .context(TerminalSnafu)?
+                {
+                    should_exit = true;
+                    break;
                 }
             }
             if should_exit {
@@ -896,4 +869,1171 @@ fn handle_key(
         .map_or(&app.detached_reader, |o| &o.reader);
     app.view.handle_key(key.code, reader);
     false
+}
+
+fn handle_interrupt(
+    app: &RemoteWorkflowApp,
+    runtime: &tokio::runtime::Runtime,
+    http: &HttpClient,
+) -> bool {
+    if app.mode == AttachMode::LocalEmbedded {
+        if let Some(run_id) = app.active_run_id.as_deref() {
+            let _ = runtime.block_on(http.cancel_run(run_id));
+        }
+        app.active_run().is_some_and(|r| r.state.is_terminal())
+            || app
+                .observation
+                .as_ref()
+                .is_some_and(|o| o.status().is_some())
+    } else {
+        true
+    }
+}
+
+fn handle_terminal_event<B: ratatui::backend::Backend>(
+    app: &mut RemoteWorkflowApp,
+    event: Event,
+    terminal: &mut Terminal<B>,
+    runtime: &tokio::runtime::Runtime,
+    http: &HttpClient,
+    ws: &WsClientHandle,
+) -> Result<bool, B::Error> {
+    match event {
+        Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+            if handle_key(app, key, runtime, http, ws) {
+                return Ok(true);
+            }
+        }
+        Event::Mouse(mouse) => {
+            if matches!(app.modal, Modal::None) {
+                app.view.handle_mouse(mouse);
+            }
+        }
+        Event::Resize(w, h) => {
+            terminal.resize(Rect::new(0, 0, w, h))?;
+        }
+        _ => {}
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::RemoteEndpoint;
+    use crossterm::event::{MouseEvent, MouseEventKind};
+    use http_body_util::{BodyExt, Full};
+    use hyper::{
+        Request, Response, StatusCode,
+        body::{Bytes, Incoming},
+        header::CONTENT_TYPE,
+        server::conn::http1,
+        service::service_fn,
+    };
+    use hyper_util::rt::TokioIo;
+    use mf_protocol::{
+        BinaryObservationFrame, ErrorCode, ErrorReply, ObservationRunInfo, PROTOCOL_VERSION,
+        ReloadDisposition, ReloadReply, ServerMode,
+        workflow::{RunState, StartRunReply, WorkflowServerInfo},
+    };
+    use mf_runtime::{InputBinding, ValueType, WorkflowInput};
+    use ratatui::backend::TestBackend;
+    use std::{
+        convert::Infallible,
+        sync::{
+            Arc,
+            atomic::{AtomicU8, Ordering as AtomicOrdering},
+        },
+    };
+
+    fn workflow_description_json(node_id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "version": "2026-09-29",
+            "workflow_id": format!("sha256:{}", "c".repeat(64)),
+            "nodes": [{"id": node_id, "kind": "fixture.task"}],
+            "data_edges": [],
+            "control_edges": [],
+            "execution_order": [node_id]
+        })
+    }
+
+    fn sample_schema() -> (WorkflowInputSchema, Vec<ConfiguredPort>) {
+        let mut ports = BTreeMap::new();
+        ports.insert(
+            "text".into(),
+            WorkflowInput {
+                value_type: ValueType::String,
+                required: true,
+                binding: InputBinding::default(),
+            },
+        );
+        ports.insert(
+            "count".into(),
+            WorkflowInput {
+                value_type: ValueType::Int64,
+                required: false,
+                binding: InputBinding::default(),
+            },
+        );
+        ports.insert(
+            "token".into(),
+            WorkflowInput {
+                value_type: ValueType::String,
+                required: true,
+                binding: InputBinding {
+                    secret: true,
+                    ..InputBinding::default()
+                },
+            },
+        );
+        ports.insert(
+            "opt_str".into(),
+            WorkflowInput {
+                value_type: ValueType::Nullable(Box::new(ValueType::String)),
+                required: false,
+                binding: InputBinding {
+                    default: Some(serde_json::json!("short")),
+                    ..InputBinding::default()
+                },
+            },
+        );
+        ports.insert(
+            "long_def".into(),
+            WorkflowInput {
+                value_type: ValueType::String,
+                required: false,
+                binding: InputBinding {
+                    default: Some(serde_json::json!(
+                        "this default hint is much longer than twenty four chars"
+                    )),
+                    ..InputBinding::default()
+                },
+            },
+        );
+        ports.insert(
+            "plain_num".into(),
+            WorkflowInput {
+                value_type: ValueType::Int64,
+                required: false,
+                binding: InputBinding::default(),
+            },
+        );
+        let mut inputs = BTreeMap::new();
+        inputs.insert("entry".into(), ports);
+        let schema = WorkflowInputSchema {
+            inputs,
+            stdin: BTreeMap::new(),
+        };
+        let configured = vec![
+            ConfiguredPort {
+                name: "entry.text".into(),
+                secret: false,
+                value: Some(serde_json::json!("hello")),
+            },
+            ConfiguredPort {
+                name: "entry.count".into(),
+                secret: false,
+                value: Some(serde_json::json!(42)),
+            },
+            ConfiguredPort {
+                name: "entry.token".into(),
+                secret: true,
+                value: None,
+            },
+        ];
+        (schema, configured)
+    }
+
+    fn sample_server(node_id: &str) -> ServerInfo {
+        let (schema, configured_ports) = sample_schema();
+        ServerInfo {
+            protocol_version: PROTOCOL_VERSION,
+            mode: ServerMode::Workflow,
+            workflow_name: "demo-flow".into(),
+            workflow_id: format!("sha256:{}", "c".repeat(64)),
+            description: workflow_description_json(node_id),
+            workflow: Some(WorkflowServerInfo {
+                input_schema: serde_json::to_value(&schema).unwrap(),
+                configured_ports,
+                max_concurrent_runs: 4,
+                streaming: false,
+            }),
+            chat: None,
+        }
+    }
+
+    fn sample_run(id: &str, state: RunState) -> RunSummary {
+        RunSummary {
+            run_id: id.into(),
+            workflow_id: format!("sha256:{}", "c".repeat(64)),
+            state,
+            created_at_ms: 1,
+            finished_at_ms: state.is_terminal().then_some(50),
+            elapsed_ms: 49,
+            exit_code: (state == RunState::Succeeded).then_some(0),
+            signal: (state == RunState::Cancelled).then_some(9),
+            inputs: vec![],
+            error: None,
+            capture_error: None,
+        }
+    }
+
+    fn buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
+        let area = buffer.area;
+        (area.top()..area.bottom())
+            .map(|y| {
+                (area.left()..area.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn key_press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn spawn_mock_api(
+        runtime: &tokio::runtime::Runtime,
+        mode: Arc<AtomicU8>,
+    ) -> (RemoteEndpoint, tokio::task::JoinHandle<()>) {
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = runtime.spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mode = Arc::clone(&mode);
+                tokio::spawn(async move {
+                    let _ = http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |req: Request<Incoming>| {
+                                let mode = Arc::clone(&mode);
+                                async move {
+                                    let path = req.uri().path().to_owned();
+                                    let _ = req.into_body().collect().await;
+                                    let state = mode.load(AtomicOrdering::SeqCst);
+                                    let (status, body) = if state == 2 {
+                                        (
+                                            StatusCode::BAD_REQUEST,
+                                            serde_json::to_vec(&ErrorReply {
+                                                code: ErrorCode::BadRequest,
+                                                message: "mock failure".into(),
+                                            })
+                                            .unwrap(),
+                                        )
+                                    } else if path == "/api/v1/runs" {
+                                        (
+                                            StatusCode::OK,
+                                            serde_json::to_vec(&StartRunReply {
+                                                run: sample_run(
+                                                    "run-created-1234",
+                                                    RunState::Running,
+                                                ),
+                                            })
+                                            .unwrap(),
+                                        )
+                                    } else if path == "/api/v1/reload" {
+                                        let warning =
+                                            (state == 1).then(|| "reload warning".to_owned());
+                                        (
+                                            StatusCode::OK,
+                                            serde_json::to_vec(&ReloadReply {
+                                                disposition: ReloadDisposition::Completed,
+                                                server: None,
+                                                warning,
+                                            })
+                                            .unwrap(),
+                                        )
+                                    } else if path.ends_with("/cancel") {
+                                        (
+                                            StatusCode::OK,
+                                            serde_json::to_vec(&sample_run(
+                                                "run-1",
+                                                RunState::Cancelled,
+                                            ))
+                                            .unwrap(),
+                                        )
+                                    } else {
+                                        (StatusCode::NOT_FOUND, b"{}".to_vec())
+                                    };
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(status)
+                                            .header(CONTENT_TYPE, "application/json")
+                                            .body(Full::new(Bytes::from(body)))
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+        let endpoint = RemoteEndpoint::parse(&format!("http://{addr}")).unwrap();
+        (endpoint, task)
+    }
+
+    #[test]
+    fn new_run_form_from_schema_and_build_request_cover_all_types_and_errors() {
+        assert_eq!(format_input_value(&serde_json::json!("raw")), "raw");
+        assert_eq!(format_input_value(&serde_json::json!(123)), "123");
+
+        let (schema, configured) = sample_schema();
+        let mut form = NewRunForm::from_schema(&schema, &configured);
+        assert_eq!(form.fields.len(), 6);
+        assert_eq!(form.selected, 0);
+        assert!(form.error.is_none());
+
+        // Configured defaults prefill String and non-String values; empty fields are omitted.
+        let req = form.build_request().unwrap();
+        assert_eq!(
+            req.inputs.get("entry.text"),
+            Some(&serde_json::json!("hello"))
+        );
+        assert_eq!(req.inputs.get("entry.count"), Some(&serde_json::json!(42)));
+        assert!(!req.inputs.contains_key("entry.token"));
+
+        // Nullable(String) parses valid JSON (e.g. `null`) and falls back to raw String.
+        let opt_idx = form
+            .fields
+            .iter()
+            .position(|f| f.name == "entry.opt_str")
+            .unwrap();
+        form.fields[opt_idx].value = "null".into();
+        let req = form.build_request().unwrap();
+        assert_eq!(
+            req.inputs.get("entry.opt_str"),
+            Some(&serde_json::Value::Null)
+        );
+
+        form.fields[opt_idx].value = "plain text".into();
+        let req = form.build_request().unwrap();
+        assert_eq!(
+            req.inputs.get("entry.opt_str"),
+            Some(&serde_json::json!("plain text"))
+        );
+
+        // Non-string field rejects invalid JSON.
+        let num_idx = form
+            .fields
+            .iter()
+            .position(|f| f.name == "entry.plain_num")
+            .unwrap();
+        form.fields[num_idx].value = "not-a-number".into();
+        let err = form.build_request().unwrap_err();
+        assert!(err.contains("invalid JSON for `entry.plain_num`"), "{err}");
+    }
+
+    #[test]
+    fn remote_workflow_app_new_and_event_handling_cover_all_message_variants() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        let endpoint = RemoteEndpoint::parse(&format!("http://{dead_addr}")).unwrap();
+        let ws = WsClientHandle::spawn(runtime.handle(), endpoint, None);
+
+        // Invalid workflow description and invalid input schema both yield Metadata errors.
+        let mut bad_desc = sample_server("step");
+        bad_desc.description = serde_json::json!({"invalid": true});
+        assert!(matches!(
+            RemoteWorkflowApp::new(
+                AttachMode::RemoteAttach,
+                "local".into(),
+                bad_desc,
+                None,
+                true,
+            ),
+            Err(RemoteWorkflowError::Metadata { .. })
+        ));
+
+        let mut bad_schema = sample_server("step");
+        bad_schema.workflow.as_mut().unwrap().input_schema = serde_json::json!("bad");
+        assert!(matches!(
+            RemoteWorkflowApp::new(
+                AttachMode::RemoteAttach,
+                "local".into(),
+                bad_schema,
+                None,
+                true,
+            ),
+            Err(RemoteWorkflowError::Metadata { .. })
+        ));
+
+        // Non-observing app does not subscribe when selecting a run.
+        let mut non_obs = RemoteWorkflowApp::new(
+            AttachMode::RemoteAttach,
+            "local".into(),
+            sample_server("step"),
+            None,
+            false,
+        )
+        .unwrap();
+        non_obs.select_run("run-quiet".into(), &ws);
+        assert_eq!(non_obs.active_run_id.as_deref(), Some("run-quiet"));
+        assert!(non_obs.subscribed_run_id.is_none());
+
+        // Observing app covers every RemoteEvent and WsServerMessage branch.
+        let mut app = RemoteWorkflowApp::new(
+            AttachMode::RemoteAttach,
+            "127.0.0.1:8787".into(),
+            sample_server("step"),
+            None,
+            true,
+        )
+        .unwrap();
+
+        app.handle_remote_event(RemoteEvent::Connection(ConnectionState::Connected), &ws);
+        assert_eq!(app.connection, ConnectionState::Connected);
+
+        // RunsSnapshot with only terminal runs picks the first.
+        app.handle_remote_event(
+            RemoteEvent::Message(Box::new(WsServerMessage::RunsSnapshot {
+                runs: vec![sample_run("run-done", RunState::Succeeded)],
+            })),
+            &ws,
+        );
+        assert_eq!(app.active_run_id.as_deref(), Some("run-done"));
+
+        // RunsSnapshot with a non-terminal run prefers it when active_run_id is None.
+        app.active_run_id = None;
+        app.handle_remote_event(
+            RemoteEvent::Message(Box::new(WsServerMessage::RunsSnapshot {
+                runs: vec![
+                    sample_run("run-done", RunState::Succeeded),
+                    sample_run("run-live", RunState::Running),
+                ],
+            })),
+            &ws,
+        );
+        assert_eq!(app.active_run_id.as_deref(), Some("run-live"));
+
+        // RunsSnapshot resubscribes if active_run_id is set but subscribed_run_id differs.
+        app.subscribed_run_id = None;
+        app.handle_remote_event(
+            RemoteEvent::Message(Box::new(WsServerMessage::RunsSnapshot {
+                runs: vec![sample_run("run-live", RunState::Running)],
+            })),
+            &ws,
+        );
+        assert_eq!(app.subscribed_run_id.as_deref(), Some("run-live"));
+
+        // RunEvent::Created auto-selects when active_run_id is None; Updated/Finished/Output handled.
+        app.active_run_id = None;
+        app.handle_remote_event(
+            RemoteEvent::Message(Box::new(WsServerMessage::RunEvent {
+                event: RunEvent::Created {
+                    run: sample_run("run-new", RunState::Running),
+                },
+            })),
+            &ws,
+        );
+        assert_eq!(app.active_run_id.as_deref(), Some("run-new"));
+
+        app.handle_remote_event(
+            RemoteEvent::Message(Box::new(WsServerMessage::RunEvent {
+                event: RunEvent::Updated {
+                    run: sample_run("run-new", RunState::Running),
+                },
+            })),
+            &ws,
+        );
+        app.handle_remote_event(
+            RemoteEvent::Message(Box::new(WsServerMessage::RunEvent {
+                event: RunEvent::Output {
+                    run_id: "run-new".into(),
+                    stream: ObservationStream::Stdout,
+                    text: "ignored".into(),
+                },
+            })),
+            &ws,
+        );
+
+        // Switching run unsubscribes old run and subscribes new one.
+        app.select_run("run-active".into(), &ws);
+        assert_eq!(app.active_run_id.as_deref(), Some("run-active"));
+
+        // ObservationStarted with updated WorkflowDescription rebuilds view and creates observation.
+        app.handle_remote_event(
+            RemoteEvent::Message(Box::new(WsServerMessage::ObservationStarted {
+                target: ObservationTarget::Run {
+                    run_id: "run-active".into(),
+                },
+                run: ObservationRunInfo {
+                    run_id: RunId::new().to_string(),
+                    workflow_id: format!("sha256:{}", "c".repeat(64)),
+                    started_at_ms: 1,
+                    finished_at_ms: None,
+                    exit_code: None,
+                    signal: None,
+                    elapsed_ms: 25,
+                    truncated: false,
+                    last_obs_seq: 0,
+                },
+                description: Some(workflow_description_json("updated_step")),
+            })),
+            &ws,
+        );
+        assert!(app.observation.is_some());
+        assert_eq!(app.description.nodes[0].id, "updated_step");
+
+        // Binary ObservationFrame for Logs and Traces.
+        for kind in [ObservationFrameKind::Logs, ObservationFrameKind::Traces] {
+            app.handle_remote_event(
+                RemoteEvent::ObservationFrame(BinaryObservationFrame {
+                    kind,
+                    target: ObservationTarget::Run {
+                        run_id: "run-active".into(),
+                    },
+                    run_id: "run-active".into(),
+                    obs_seq: 1,
+                    payload: vec![],
+                }),
+                &ws,
+            );
+        }
+
+        // ObservationOutput for Stderr (stored) and Stdout (ignored).
+        app.handle_remote_event(
+            RemoteEvent::Message(Box::new(WsServerMessage::ObservationOutput {
+                target: ObservationTarget::Run {
+                    run_id: "run-active".into(),
+                },
+                run_id: "run-active".into(),
+                stream: ObservationStream::Stderr,
+                text: "stderr line\n".into(),
+            })),
+            &ws,
+        );
+        app.handle_remote_event(
+            RemoteEvent::Message(Box::new(WsServerMessage::ObservationOutput {
+                target: ObservationTarget::Run {
+                    run_id: "run-active".into(),
+                },
+                run_id: "run-active".into(),
+                stream: ObservationStream::Stdout,
+                text: "stdout line\n".into(),
+            })),
+            &ws,
+        );
+        assert!(
+            app.observation
+                .as_ref()
+                .unwrap()
+                .capture_view()
+                .stderr_tail
+                .contains("stderr line")
+        );
+
+        // ObservationFinished sets capture_error and marks completion status.
+        app.handle_remote_event(
+            RemoteEvent::Message(Box::new(WsServerMessage::ObservationFinished {
+                target: ObservationTarget::Run {
+                    run_id: "run-active".into(),
+                },
+                run_id: "run-active".into(),
+                exit_code: Some(1),
+                signal: None,
+                elapsed_ms: 100,
+                capture_error: Some("capture truncated".into()),
+            })),
+            &ws,
+        );
+        assert!(app.observation.as_ref().unwrap().status().is_some());
+        assert_eq!(
+            app.observation
+                .as_ref()
+                .unwrap()
+                .capture_view()
+                .error
+                .as_deref(),
+            Some("capture truncated")
+        );
+
+        // RunEvent::Finished updates run state.
+        app.handle_remote_event(
+            RemoteEvent::Message(Box::new(WsServerMessage::RunEvent {
+                event: RunEvent::Finished {
+                    run: sample_run("run-new", RunState::Succeeded),
+                },
+            })),
+            &ws,
+        );
+
+        // GlobalEvent::WorkflowReloaded with warning and without warning.
+        app.handle_remote_event(
+            RemoteEvent::Message(Box::new(WsServerMessage::GlobalEvent {
+                event: GlobalEvent::WorkflowReloaded {
+                    server: Box::new(sample_server("reloaded_step")),
+                    warning: Some("reloaded with warning".into()),
+                },
+            })),
+            &ws,
+        );
+        assert_eq!(app.description.nodes[0].id, "reloaded_step");
+        assert_eq!(app.notice.as_deref(), Some("reloaded with warning"));
+
+        app.handle_remote_event(
+            RemoteEvent::Message(Box::new(WsServerMessage::GlobalEvent {
+                event: GlobalEvent::WorkflowReloaded {
+                    server: Box::new(sample_server("reloaded_step")),
+                    warning: None,
+                },
+            })),
+            &ws,
+        );
+        assert_eq!(app.notice.as_deref(), Some("Workflow reloaded on server"));
+
+        // WsServerMessage::Error sets notice; unrelated messages are ignored.
+        app.handle_remote_event(
+            RemoteEvent::Message(Box::new(WsServerMessage::Error(ErrorReply {
+                code: ErrorCode::Busy,
+                message: "server busy".into(),
+            }))),
+            &ws,
+        );
+        assert_eq!(app.notice.as_deref(), Some("server busy"));
+
+        app.handle_remote_event(
+            RemoteEvent::Message(Box::new(WsServerMessage::Pong { nonce: 1 })),
+            &ws,
+        );
+        drop(ws);
+    }
+
+    #[test]
+    fn remote_workflow_app_draw_covers_local_embedded_remote_status_bar_and_modals() {
+        let mut terminal = Terminal::new(TestBackend::new(140, 36)).unwrap();
+
+        // 1. LocalEmbedded draws the full-screen ObservationView directly.
+        let mut local = RemoteWorkflowApp::new(
+            AttachMode::LocalEmbedded,
+            "unix:/tmp/local.sock".into(),
+            sample_server("step"),
+            None,
+            true,
+        )
+        .unwrap();
+        local.draw(&mut terminal).unwrap();
+        let local_screen = buffer_text(terminal.backend().buffer());
+        assert!(local_screen.contains("Workflow:"), "{local_screen}");
+
+        // 2. RemoteAttach covers all connection states, standby vs active run, notice vs legend.
+        let mut app = RemoteWorkflowApp::new(
+            AttachMode::RemoteAttach,
+            "127.0.0.1:8787".into(),
+            sample_server("step"),
+            None,
+            true,
+        )
+        .unwrap();
+
+        for (conn, expected) in [
+            (ConnectionState::Connecting, "Connecting..."),
+            (ConnectionState::Connected, "Connected"),
+            (
+                ConnectionState::Reconnecting {
+                    attempt: 3,
+                    detail: "retry".into(),
+                },
+                "Reconnecting (#3)...",
+            ),
+            (
+                ConnectionState::Disconnected {
+                    detail: "closed".into(),
+                },
+                "Disconnected: closed",
+            ),
+        ] {
+            app.connection = conn;
+            app.draw(&mut terminal).unwrap();
+            let screen = buffer_text(terminal.backend().buffer());
+            assert!(screen.contains(expected), "{screen}");
+            assert!(screen.contains("standby"), "{screen}");
+            assert!(screen.contains("[r]Runs"), "{screen}");
+        }
+
+        // Active run + live observation + notice banner.
+        let active = sample_run("run-1234567890", RunState::Succeeded);
+        app.runs = vec![
+            active.clone(),
+            sample_run("run-cancelled-1", RunState::Cancelled),
+            sample_run("run-running-1", RunState::Running),
+        ];
+        app.active_run_id = Some(active.run_id.clone());
+        let reader = ObservationReader::detached(app.description.clone(), RunId::new()).unwrap();
+        app.observation = Some(LocalObservation::remote(reader, Duration::from_millis(50)));
+        app.notice = Some("Custom status notice".into());
+        app.draw(&mut terminal).unwrap();
+        let live_screen = buffer_text(terminal.backend().buffer());
+        assert!(live_screen.contains("run:run-1234"), "{live_screen}");
+        assert!(
+            live_screen.contains("Custom status notice"),
+            "{live_screen}"
+        );
+
+        // 3. RunsPicker modal: empty and populated (exit code, signal, running '-').
+        app.modal = Modal::RunsPicker { selected: 0 };
+        app.draw(&mut terminal).unwrap();
+        let picker_screen = buffer_text(terminal.backend().buffer());
+        assert!(picker_screen.contains("exit 0"), "{picker_screen}");
+        assert!(picker_screen.contains("sig 9"), "{picker_screen}");
+
+        app.runs.clear();
+        app.active_run_id = None;
+        app.draw(&mut terminal).unwrap();
+        let empty_picker = buffer_text(terminal.backend().buffer());
+        assert!(empty_picker.contains("No runs yet"), "{empty_picker}");
+
+        // 4. NewRun modal: empty schema, then rich schema (secret, server default, short/long default, error).
+        app.modal = Modal::NewRun(NewRunForm::default());
+        app.draw(&mut terminal).unwrap();
+        let empty_form = buffer_text(terminal.backend().buffer());
+        assert!(empty_form.contains("no startup inputs"), "{empty_form}");
+
+        let (schema, configured) = sample_schema();
+        let mut form = NewRunForm::from_schema(&schema, &configured);
+        let token_idx = form
+            .fields
+            .iter()
+            .position(|f| f.name == "entry.token")
+            .unwrap();
+        form.fields[token_idx].value = "secret-val".into();
+        form.error = Some("invalid input".into());
+        app.modal = Modal::NewRun(form);
+        app.draw(&mut terminal).unwrap();
+        let form_screen = buffer_text(terminal.backend().buffer());
+        assert!(
+            form_screen.contains("[secret configured on server]"),
+            "{form_screen}"
+        );
+        assert!(form_screen.contains("[server default]"), "{form_screen}");
+        assert!(form_screen.contains("[has default]"), "{form_screen}");
+        assert!(form_screen.contains("••••••••••"), "{form_screen}");
+        assert!(form_screen.contains("(\"short\")"), "{form_screen}");
+        assert!(
+            form_screen.contains("Error: invalid input"),
+            "{form_screen}"
+        );
+    }
+
+    #[test]
+    fn handle_key_interrupt_and_terminal_events_cover_all_modals_and_modes() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let api_mode = Arc::new(AtomicU8::new(0));
+        let (endpoint, server_task) = spawn_mock_api(&runtime, Arc::clone(&api_mode));
+        let http = HttpClient::new(endpoint.clone(), None).unwrap();
+        let ws = WsClientHandle::spawn(runtime.handle(), endpoint, None);
+
+        let mut app = RemoteWorkflowApp::new(
+            AttachMode::RemoteAttach,
+            "127.0.0.1:8787".into(),
+            sample_server("step"),
+            None,
+            true,
+        )
+        .unwrap();
+
+        // Open RunsPicker via 'r' on empty runs, navigate, open NewRun via 'n', Esc back.
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Char('r')),
+            &runtime,
+            &http,
+            &ws
+        ));
+        assert!(matches!(app.modal, Modal::RunsPicker { selected: 0 }));
+        handle_key(&mut app, key_press(KeyCode::Down), &runtime, &http, &ws);
+        handle_key(&mut app, key_press(KeyCode::Enter), &runtime, &http, &ws);
+        handle_key(
+            &mut app,
+            key_press(KeyCode::Char('z')),
+            &runtime,
+            &http,
+            &ws,
+        );
+        handle_key(
+            &mut app,
+            key_press(KeyCode::Char('n')),
+            &runtime,
+            &http,
+            &ws,
+        );
+        assert!(matches!(app.modal, Modal::NewRun(_)));
+        handle_key(&mut app, key_press(KeyCode::Esc), &runtime, &http, &ws);
+        assert!(matches!(app.modal, Modal::None));
+
+        // Populated RunsPicker navigation, Enter selection, and 'r' close.
+        app.runs = vec![
+            sample_run("run-a", RunState::Running),
+            sample_run("run-b", RunState::Succeeded),
+        ];
+        handle_key(
+            &mut app,
+            key_press(KeyCode::Char('r')),
+            &runtime,
+            &http,
+            &ws,
+        );
+        handle_key(
+            &mut app,
+            key_press(KeyCode::Char('j')),
+            &runtime,
+            &http,
+            &ws,
+        );
+        assert!(matches!(app.modal, Modal::RunsPicker { selected: 1 }));
+        handle_key(
+            &mut app,
+            key_press(KeyCode::Char('k')),
+            &runtime,
+            &http,
+            &ws,
+        );
+        assert!(matches!(app.modal, Modal::RunsPicker { selected: 0 }));
+        handle_key(&mut app, key_press(KeyCode::Down), &runtime, &http, &ws);
+        handle_key(&mut app, key_press(KeyCode::Enter), &runtime, &http, &ws);
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.active_run_id.as_deref(), Some("run-b"));
+
+        handle_key(
+            &mut app,
+            key_press(KeyCode::Char('r')),
+            &runtime,
+            &http,
+            &ws,
+        );
+        handle_key(
+            &mut app,
+            key_press(KeyCode::Char('r')),
+            &runtime,
+            &http,
+            &ws,
+        );
+        assert!(matches!(app.modal, Modal::None));
+
+        // NewRun modal: typing, backspace, Tab/BackTab, invalid JSON error, HTTP error, HTTP success.
+        handle_key(
+            &mut app,
+            key_press(KeyCode::Char('n')),
+            &runtime,
+            &http,
+            &ws,
+        );
+        assert!(matches!(app.modal, Modal::NewRun(_)));
+        handle_key(&mut app, key_press(KeyCode::Tab), &runtime, &http, &ws);
+        handle_key(&mut app, key_press(KeyCode::BackTab), &runtime, &http, &ws);
+        handle_key(&mut app, key_press(KeyCode::Home), &runtime, &http, &ws);
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            &runtime,
+            &http,
+            &ws,
+        );
+        // Navigate to `entry.plain_num` (Int64) and type invalid JSON.
+        if let Modal::NewRun(form) = &mut app.modal {
+            form.selected = form
+                .fields
+                .iter()
+                .position(|f| f.name == "entry.plain_num")
+                .unwrap();
+        }
+        handle_key(
+            &mut app,
+            key_press(KeyCode::Char('b')),
+            &runtime,
+            &http,
+            &ws,
+        );
+        handle_key(&mut app, key_press(KeyCode::Enter), &runtime, &http, &ws);
+        assert!(matches!(
+            &app.modal,
+            Modal::NewRun(form) if form.error.as_deref().is_some_and(|e| e.contains("invalid JSON"))
+        ));
+        handle_key(
+            &mut app,
+            key_press(KeyCode::Backspace),
+            &runtime,
+            &http,
+            &ws,
+        );
+
+        // Valid request with failing HTTP server sets form.error.
+        api_mode.store(2, AtomicOrdering::SeqCst);
+        handle_key(&mut app, key_press(KeyCode::Enter), &runtime, &http, &ws);
+        assert!(matches!(
+            &app.modal,
+            Modal::NewRun(form) if form.error.is_some()
+        ));
+
+        // Valid request with succeeding HTTP server upserts run, closes modal, selects run.
+        api_mode.store(0, AtomicOrdering::SeqCst);
+        handle_key(&mut app, key_press(KeyCode::Enter), &runtime, &http, &ws);
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.active_run_id.as_deref(), Some("run-created-1234"));
+
+        // RemoteAttach top-level actions: 'R' (ok, warning, err), 'x' (ok, err, none), Tab, 'q', Ctrl-C.
+        handle_key(
+            &mut app,
+            key_press(KeyCode::Char('R')),
+            &runtime,
+            &http,
+            &ws,
+        );
+        assert_eq!(app.notice.as_deref(), Some("Reloaded workflow on server"));
+        api_mode.store(1, AtomicOrdering::SeqCst);
+        handle_key(
+            &mut app,
+            key_press(KeyCode::Char('R')),
+            &runtime,
+            &http,
+            &ws,
+        );
+        assert_eq!(app.notice.as_deref(), Some("reload warning"));
+        api_mode.store(2, AtomicOrdering::SeqCst);
+        handle_key(
+            &mut app,
+            key_press(KeyCode::Char('R')),
+            &runtime,
+            &http,
+            &ws,
+        );
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|n| n.starts_with("Reload failed:"))
+        );
+
+        api_mode.store(0, AtomicOrdering::SeqCst);
+        handle_key(
+            &mut app,
+            key_press(KeyCode::Char('x')),
+            &runtime,
+            &http,
+            &ws,
+        );
+        assert_eq!(app.notice.as_deref(), Some("Cancellation requested"));
+        api_mode.store(2, AtomicOrdering::SeqCst);
+        handle_key(
+            &mut app,
+            key_press(KeyCode::Char('x')),
+            &runtime,
+            &http,
+            &ws,
+        );
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|n| n.starts_with("Cancel failed:"))
+        );
+
+        app.active_run_id = None;
+        app.notice = None;
+        handle_key(
+            &mut app,
+            key_press(KeyCode::Char('x')),
+            &runtime,
+            &http,
+            &ws,
+        );
+        assert!(app.notice.is_none());
+
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Tab),
+            &runtime,
+            &http,
+            &ws
+        ));
+        assert!(handle_key(
+            &mut app,
+            key_press(KeyCode::Char('q')),
+            &runtime,
+            &http,
+            &ws
+        ));
+        assert!(handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &runtime,
+            &http,
+            &ws,
+        ));
+        assert!(handle_interrupt(&app, &runtime, &http));
+
+        // LocalEmbedded mode: Ctrl-C cancels running run; finished run exits on Ctrl-C, q, Enter, Esc.
+        api_mode.store(0, AtomicOrdering::SeqCst);
+        let mut local = RemoteWorkflowApp::new(
+            AttachMode::LocalEmbedded,
+            "local".into(),
+            sample_server("step"),
+            Some("run-live".into()),
+            true,
+        )
+        .unwrap();
+        local.runs = vec![sample_run("run-live", RunState::Running)];
+        assert!(!handle_key(
+            &mut local,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &runtime,
+            &http,
+            &ws,
+        ));
+        assert!(!handle_key(
+            &mut local,
+            key_press(KeyCode::Char('q')),
+            &runtime,
+            &http,
+            &ws
+        ));
+        assert!(!handle_interrupt(&local, &runtime, &http));
+
+        local.runs[0].state = RunState::Succeeded;
+        assert!(handle_key(
+            &mut local,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &runtime,
+            &http,
+            &ws,
+        ));
+        assert!(handle_key(
+            &mut local,
+            key_press(KeyCode::Char('q')),
+            &runtime,
+            &http,
+            &ws
+        ));
+        assert!(handle_key(
+            &mut local,
+            key_press(KeyCode::Enter),
+            &runtime,
+            &http,
+            &ws
+        ));
+        assert!(handle_key(
+            &mut local,
+            key_press(KeyCode::Esc),
+            &runtime,
+            &http,
+            &ws
+        ));
+        assert!(handle_interrupt(&local, &runtime, &http));
+
+        // handle_terminal_event covers Key (press/release), Mouse (modal open/closed), Resize, other.
+        let mut terminal = Terminal::with_options(
+            TestBackend::new(100, 30),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 100, 30)),
+            },
+        )
+        .unwrap();
+        let mouse = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 4,
+            row: 6,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(
+            !handle_terminal_event(&mut app, mouse.clone(), &mut terminal, &runtime, &http, &ws)
+                .unwrap()
+        );
+        app.modal = Modal::RunsPicker { selected: 0 };
+        assert!(
+            !handle_terminal_event(&mut app, mouse, &mut terminal, &runtime, &http, &ws).unwrap()
+        );
+        app.modal = Modal::None;
+        assert!(
+            !handle_terminal_event(
+                &mut app,
+                Event::Resize(80, 20),
+                &mut terminal,
+                &runtime,
+                &http,
+                &ws,
+            )
+            .unwrap()
+        );
+        assert_eq!(terminal.current_buffer_mut().area, Rect::new(0, 0, 80, 20));
+        assert!(
+            !handle_terminal_event(
+                &mut app,
+                Event::FocusGained,
+                &mut terminal,
+                &runtime,
+                &http,
+                &ws,
+            )
+            .unwrap()
+        );
+        assert!(
+            !handle_terminal_event(
+                &mut app,
+                Event::Key(key_press(KeyCode::Tab)),
+                &mut terminal,
+                &runtime,
+                &http,
+                &ws,
+            )
+            .unwrap()
+        );
+        let mut release_q = key_press(KeyCode::Char('q'));
+        release_q.kind = KeyEventKind::Release;
+        assert!(
+            !handle_terminal_event(
+                &mut app,
+                Event::Key(release_q),
+                &mut terminal,
+                &runtime,
+                &http,
+                &ws,
+            )
+            .unwrap()
+        );
+        assert!(
+            handle_terminal_event(
+                &mut app,
+                Event::Key(key_press(KeyCode::Char('q'))),
+                &mut terminal,
+                &runtime,
+                &http,
+                &ws,
+            )
+            .unwrap()
+        );
+
+        drop(ws);
+        server_task.abort();
+    }
+
+    #[test]
+    fn run_remote_workflow_requires_terminal_or_valid_metadata() {
+        let mut server = sample_server("step");
+        server.description = serde_json::json!({});
+        let config = RemoteConfig {
+            endpoint: RemoteEndpoint::parse("http://127.0.0.1:1").unwrap(),
+            token: None,
+            observe: true,
+        };
+        let err = run_remote_workflow(config, server, AttachMode::RemoteAttach, None).unwrap_err();
+        assert!(matches!(
+            err,
+            RemoteWorkflowError::TerminalRequired | RemoteWorkflowError::Metadata { .. }
+        ));
+    }
 }

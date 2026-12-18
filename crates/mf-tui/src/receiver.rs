@@ -1290,3 +1290,40 @@ fn hex(bytes: &[u8]) -> String {
     }
     output
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_description() -> WorkflowDescription {
+        serde_json::from_value(serde_json::json!({
+            "version": "2026-09-29",
+            "workflow_id": format!("sha256:{}", "a".repeat(64)),
+            "nodes": [{"id": "step", "kind": "fixture.task"}],
+            "data_edges": [],
+            "control_edges": [],
+            "execution_order": ["step"]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn observation_reader_ingest_protobuf_handles_valid_and_invalid_payloads() {
+        let reader = ObservationReader::detached(minimal_description(), RunId::new()).unwrap();
+
+        assert!(reader.ingest_logs_protobuf(&[]).is_ok());
+        assert!(reader.ingest_traces_protobuf(&[]).is_ok());
+
+        // Truncated varint header triggers protobuf decode failure on both endpoints.
+        let log_err = reader.ingest_logs_protobuf(&[0x08]).unwrap_err();
+        assert!(matches!(log_err, ReceiverError::Ingest { .. }));
+
+        let trace_err = reader.ingest_traces_protobuf(&[0x08]).unwrap_err();
+        assert!(matches!(trace_err, ReceiverError::Ingest { .. }));
+
+        let snapshot = reader.snapshot();
+        assert!(snapshot.observation.errors >= 1);
+
+        reader.finish_with_interruption(true);
+    }
+}

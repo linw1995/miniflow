@@ -98,11 +98,7 @@ impl WsTicketStore {
             .expect("ws ticket lock was not poisoned");
         tickets.retain(|_, expires| *expires > now);
         while tickets.len() >= MAX_ACTIVE_TICKETS {
-            if let Some(oldest) = tickets.keys().next().cloned() {
-                tickets.remove(&oldest);
-            } else {
-                break;
-            }
+            tickets.pop_first();
         }
         let ticket = generate_secret_hex();
         tickets.insert(ticket.clone(), now + WS_TICKET_TTL);
@@ -131,6 +127,18 @@ mod tests {
         let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787);
         assert!(AuthConfig::Disabled.validate_for_tcp(public).is_err());
         assert!(AuthConfig::Disabled.validate_for_tcp(loopback).is_ok());
+        assert!(AuthConfig::Disabled.token().is_none());
+        assert_eq!(AuthConfig::Token("abc".into()).token(), Some("abc"));
+        assert!(
+            AuthConfig::Token("   ".into())
+                .validate_for_tcp(loopback)
+                .is_err()
+        );
+        assert!(
+            AuthConfig::Token(String::new())
+                .validate_for_tcp(public)
+                .is_err()
+        );
         assert!(
             AuthConfig::Token("short".into())
                 .validate_for_tcp(public)
@@ -141,8 +149,13 @@ mod tests {
 
     #[test]
     fn bearer_and_tickets_enforce_exact_and_single_use_semantics() {
+        assert!(AuthConfig::Disabled.verify_bearer(None));
+
         let auth = AuthConfig::Token("0123456789abcdef".into());
         assert!(auth.verify_bearer(Some("Bearer 0123456789abcdef")));
+        assert!(auth.verify_bearer(Some("bearer  0123456789abcdef ")));
+        assert!(!auth.verify_bearer(Some("Basic 0123456789abcdef")));
+        assert!(!auth.verify_bearer(Some("0123456789abcdef")));
         assert!(!auth.verify_bearer(Some("Bearer wrong")));
         assert!(!auth.verify_bearer(None));
 
@@ -150,5 +163,22 @@ mod tests {
         let ticket = store.issue();
         assert!(store.redeem(&ticket));
         assert!(!store.redeem(&ticket));
+    }
+
+    #[test]
+    fn ticket_store_bounds_active_tickets_and_evicts_expired() {
+        let store = WsTicketStore::default();
+        if let Some(past) = Instant::now().checked_sub(Duration::from_secs(1)) {
+            store.tickets.lock().unwrap().insert("expired".into(), past);
+            assert!(!store.redeem("expired"));
+        }
+
+        let mut last = String::new();
+        for _ in 0..(MAX_ACTIVE_TICKETS + 5) {
+            last = store.issue();
+        }
+        assert_eq!(store.tickets.lock().unwrap().len(), MAX_ACTIVE_TICKETS);
+        assert!(store.redeem(&last));
+        assert!(!store.redeem(&last));
     }
 }

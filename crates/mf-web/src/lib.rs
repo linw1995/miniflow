@@ -191,4 +191,104 @@ mod tests {
         assert_eq!(resp.text().await.unwrap(), "body:index.html");
         server.abort();
     }
+
+    #[tokio::test]
+    async fn router_rejects_non_get_methods_missing_assets_and_symlink_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["index.html", "boot.js", "chat.js", "chat_bg.wasm"] {
+            std::fs::write(dir.path().join(name), format!("body:{name}")).unwrap();
+        }
+        let snippets_valid = dir.path().join("snippets/valid");
+        std::fs::create_dir_all(&snippets_valid).unwrap();
+        std::fs::write(snippets_valid.join("mod.js"), "export const ok = 1;").unwrap();
+
+        #[cfg(unix)]
+        let _outside = {
+            let outside = tempfile::tempdir().unwrap();
+            let secret = outside.path().join("secret.js");
+            std::fs::write(&secret, "secret").unwrap();
+            std::os::unix::fs::symlink(&secret, dir.path().join("snippets/escape.js")).unwrap();
+            outside
+        };
+
+        let assets = WebAssets::from_dir(dir.path().to_path_buf()).unwrap();
+        let app = assets.router();
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let service = TowerToHyperService::new(app.clone());
+                tokio::spawn(async move {
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let post = client.post(format!("http://{addr}/")).send().await.unwrap();
+        assert_eq!(post.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            post.headers()
+                .get(header::ALLOW)
+                .and_then(|v| v.to_str().ok()),
+            Some("GET")
+        );
+        assert_eq!(post.text().await.unwrap(), "Use GET.");
+
+        let head = client.head(format!("http://{addr}/")).send().await.unwrap();
+        assert_eq!(head.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            head.headers()
+                .get(header::ALLOW)
+                .and_then(|v| v.to_str().ok()),
+            Some("GET")
+        );
+
+        let missing = client
+            .get(format!("http://{addr}/missing.js"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let snippet = client
+            .get(format!("http://{addr}/snippets/valid/mod.js"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(snippet.status(), StatusCode::OK);
+        assert_eq!(
+            snippet
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/javascript")
+        );
+        assert_eq!(snippet.text().await.unwrap(), "export const ok = 1;");
+
+        #[cfg(unix)]
+        {
+            let escape = client
+                .get(format!("http://{addr}/snippets/escape.js"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(escape.status(), StatusCode::NOT_FOUND);
+        }
+
+        server.abort();
+    }
+
+    #[test]
+    fn from_dir_rejects_missing_directory_and_incomplete_assets() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(WebAssets::from_dir(dir.path().join("nope")).is_err());
+
+        std::fs::write(dir.path().join("index.html"), "hi").unwrap();
+        assert!(WebAssets::from_dir(dir.path().to_path_buf()).is_err());
+    }
 }

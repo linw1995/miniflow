@@ -11212,4 +11212,239 @@ mod tests {
         );
         controller.close().unwrap();
     }
+
+    #[test]
+    fn remote_badge_updates_and_renders_all_connection_states() {
+        let description = crate::test_support::sample_manifest()
+            .descriptor
+            .description;
+        let mut view = ChatView::new(&description).unwrap();
+        let server = mf_protocol::ServerInfo {
+            protocol_version: mf_protocol::PROTOCOL_VERSION,
+            mode: mf_protocol::ServerMode::Chat,
+            workflow_name: "demo".into(),
+            workflow_id: "wf-demo".into(),
+            description: serde_json::to_value(&description).unwrap(),
+            workflow: None,
+            chat: Some(mf_protocol::chat::ChatServerInfo {
+                profile: "default".into(),
+                supports_steering: true,
+                supports_model_selection: true,
+                active_model: Some("gpt-test".into()),
+                active_context_window: Some(64_000),
+                loading_default_model: false,
+            }),
+        };
+        let config = crate::remote::RemoteConfig {
+            endpoint: crate::remote::RemoteEndpoint::parse("http://127.0.0.1:1").unwrap(),
+            token: None,
+            observe: false,
+        };
+        let controller = ChatController::connect(
+            config,
+            &server,
+            crate::remote::AttachMode::RemoteAttach,
+            None,
+        )
+        .unwrap();
+        view.apply_controller_state(&controller);
+        assert!(view.remote_badge.is_some());
+
+        for (state, needle) in [
+            (
+                crate::remote::ConnectionState::Connecting,
+                "◌ 127.0.0.1:1 connecting...",
+            ),
+            (crate::remote::ConnectionState::Connected, "● 127.0.0.1:1"),
+            (
+                crate::remote::ConnectionState::Reconnecting {
+                    attempt: 3,
+                    detail: "eof".into(),
+                },
+                "◌ 127.0.0.1:1 reconnecting #3...",
+            ),
+            (
+                crate::remote::ConnectionState::Disconnected {
+                    detail: "closed".into(),
+                },
+                "✕ 127.0.0.1:1 disconnected",
+            ),
+        ] {
+            view.event(ChatEvent::Connection(state), &controller);
+            let screen = render(&view, 120, 24);
+            assert!(screen.contains(needle), "missing `{needle}` in:\n{screen}");
+        }
+
+        // Committed Finished against a remote controller takes the display_reply == None branch.
+        let inv = Invocation::new("s-remote");
+        view.latest_invocation = Some(inv.clone());
+        view.event(
+            ChatEvent::Finished {
+                invocation: inv.clone(),
+                resolution: Ok(ReconciledCompletion {
+                    state: CompletionState::Committed(mf_chat::Completion {
+                        invocation: inv,
+                        result: mf_chat::ConversationResult::assistant("done"),
+                    }),
+                    diagnostics: Vec::new(),
+                }),
+                status: None,
+                stderr: String::new(),
+                capture_error: None,
+            },
+            &controller,
+        );
+        assert!(view.reply.is_some());
+
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn remote_finished_handles_stale_invocations_replace_context_phases_and_diagnostics() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = super::super::tests::launch(root.path());
+        let mut view = ChatView::new(launch.runner.description()).unwrap();
+        let controller = ChatController::open(launch).unwrap();
+
+        let active_inv = Invocation::new("s1");
+        let stale_inv = Invocation::new("s1");
+        view.latest_invocation = Some(active_inv.clone());
+        view.notice = "keep-me".into();
+
+        // Stale invocation is ignored without changing view state.
+        view.event(
+            ChatEvent::RemoteFinished {
+                invocation: stale_inv,
+                phase: mf_protocol::chat::SessionPhase::Failed,
+                detail: Some("stale".into()),
+                notice: None,
+                diagnostics: Vec::new(),
+                result: None,
+                saved: false,
+                retained: false,
+                stderr: String::new(),
+                capture_error: None,
+            },
+            &controller,
+        );
+        assert_eq!(view.notice, "keep-me");
+
+        // ReplaceContext result resets context_tokens when saved & succeeded.
+        view.context_tokens = Some(1234);
+        let replace_result = tool_result(true, false);
+        view.event(
+            ChatEvent::RemoteFinished {
+                invocation: active_inv.clone(),
+                phase: mf_protocol::chat::SessionPhase::Succeeded,
+                detail: Some("detail fallback".into()),
+                notice: None,
+                diagnostics: Vec::new(),
+                result: Some(replace_result),
+                saved: true,
+                retained: false,
+                stderr: "stderr output".into(),
+                capture_error: Some("capture problem".into()),
+            },
+            &controller,
+        );
+        assert_eq!(view.context_tokens, None);
+        assert!(view.outcome.contains("detail fallback"));
+        assert!(view.outcome.contains("capture problem"));
+        assert!(view.outcome.contains("stderr output"));
+
+        // Unsaved result with no custom notice uses the default unsaved notice.
+        view.event(
+            ChatEvent::RemoteFinished {
+                invocation: active_inv.clone(),
+                phase: mf_protocol::chat::SessionPhase::Unsaved,
+                detail: None,
+                notice: None,
+                diagnostics: Vec::new(),
+                result: Some(mf_chat::ConversationResult::assistant("unsaved reply")),
+                saved: false,
+                retained: true,
+                stderr: String::new(),
+                capture_error: None,
+            },
+            &controller,
+        );
+        assert_eq!(
+            view.notice,
+            "Result not saved. Ctrl+P to save or discard it"
+        );
+        assert!(view.retained);
+
+        // No result: check fallback notices across Succeeded, Unsaved, Cancelled, Stopping, Failed.
+        for (phase, expected_notice) in [
+            (mf_protocol::chat::SessionPhase::Succeeded, "Saved"),
+            (
+                mf_protocol::chat::SessionPhase::Unsaved,
+                "Result not saved. Ctrl+P to save or discard it",
+            ),
+            (
+                mf_protocol::chat::SessionPhase::Cancelled,
+                "Turn cancelled. Ctrl+P for recovery",
+            ),
+            (
+                mf_protocol::chat::SessionPhase::Stopping,
+                "Turn cancelled. Ctrl+P for recovery",
+            ),
+            (
+                mf_protocol::chat::SessionPhase::Failed,
+                "Turn failed. Ctrl+P for recovery",
+            ),
+        ] {
+            view.event(
+                ChatEvent::RemoteFinished {
+                    invocation: active_inv.clone(),
+                    phase,
+                    detail: None,
+                    notice: None,
+                    diagnostics: Vec::new(),
+                    result: None,
+                    saved: false,
+                    retained: false,
+                    stderr: String::new(),
+                    capture_error: None,
+                },
+                &controller,
+            );
+            assert_eq!(view.notice, expected_notice);
+        }
+
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn run_remote_chat_rejects_invalid_description_and_run_chat_requires_terminal() {
+        let bad_server = mf_protocol::ServerInfo {
+            protocol_version: mf_protocol::PROTOCOL_VERSION,
+            mode: mf_protocol::ServerMode::Chat,
+            workflow_name: "broken".into(),
+            workflow_id: "wf-broken".into(),
+            description: serde_json::json!("not-a-description"),
+            workflow: None,
+            chat: None,
+        };
+        let config = crate::remote::RemoteConfig {
+            endpoint: crate::remote::RemoteEndpoint::parse("http://127.0.0.1:1").unwrap(),
+            token: None,
+            observe: false,
+        };
+        let err = run_remote_chat(
+            config,
+            bad_server,
+            crate::remote::AttachMode::RemoteAttach,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ChatRunError::Remote { .. }));
+
+        if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+            let root = tempfile::tempdir().unwrap();
+            let launch = super::super::tests::launch(root.path());
+            let err = run_chat(&launch.executable, launch.options).unwrap_err();
+            assert!(matches!(err, ChatRunError::TerminalRequired));
+        }
+    }
 }

@@ -63,3 +63,140 @@ pub fn attach(config: RemoteConfig, options: AttachOptions) -> Result<u8, Attach
         )?),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mf_protocol::{PROTOCOL_VERSION, ServerInfo};
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    fn spawn_json_server(status: u16, body: String) -> (RemoteEndpoint, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let mut total = 0;
+                while total < buf.len() {
+                    match stream.read(&mut buf[total..]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            total += n;
+                            if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        let endpoint = RemoteEndpoint::parse(&format!("http://{addr}")).unwrap();
+        (endpoint, handle)
+    }
+
+    fn server_info_json(mode: ServerMode, protocol_version: u32) -> String {
+        serde_json::to_string(&ServerInfo {
+            protocol_version,
+            mode,
+            workflow_name: "demo".into(),
+            workflow_id: "wf-1".into(),
+            description: serde_json::json!({}),
+            workflow: None,
+            chat: None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn attach_reports_connection_and_protocol_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let err = attach(
+            RemoteConfig {
+                endpoint: RemoteEndpoint::parse(&format!("http://{closed_addr}")).unwrap(),
+                token: None,
+                observe: true,
+            },
+            AttachOptions::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            AttachError::Remote {
+                source: RemoteError::Http { .. }
+            }
+        ));
+
+        let (endpoint, handle) = spawn_json_server(
+            200,
+            server_info_json(ServerMode::Workflow, PROTOCOL_VERSION + 1),
+        );
+        let err = attach(
+            RemoteConfig {
+                endpoint,
+                token: Some("tok".into()),
+                observe: true,
+            },
+            AttachOptions::default(),
+        )
+        .unwrap_err();
+        handle.join().unwrap();
+        assert!(matches!(
+            err,
+            AttachError::Remote {
+                source: RemoteError::ProtocolMismatch { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn attach_routes_workflow_and_chat_modes() {
+        let (endpoint, handle) = spawn_json_server(
+            200,
+            server_info_json(ServerMode::Workflow, PROTOCOL_VERSION),
+        );
+        let err = attach(
+            RemoteConfig {
+                endpoint,
+                token: None,
+                observe: true,
+            },
+            AttachOptions {
+                run_id: Some("run-1".into()),
+                session_id: None,
+            },
+        )
+        .unwrap_err();
+        handle.join().unwrap();
+        assert!(matches!(err, AttachError::Workflow { .. }));
+
+        let (endpoint, handle) =
+            spawn_json_server(200, server_info_json(ServerMode::Chat, PROTOCOL_VERSION));
+        let err = attach(
+            RemoteConfig {
+                endpoint,
+                token: None,
+                observe: false,
+            },
+            AttachOptions {
+                run_id: None,
+                session_id: Some("sess-1".into()),
+            },
+        )
+        .unwrap_err();
+        handle.join().unwrap();
+        assert!(matches!(err, AttachError::Chat { .. }));
+    }
+}

@@ -8634,4 +8634,221 @@ assert not reply.readline()
             SuperviseControl::Continue
         );
     }
+
+    #[test]
+    fn render_frame_covers_iteration_item_static_body_call_and_loop_pass_headers() {
+        use crate::state::{IterationEvent, IterationRecord, LoopPassObservation, SessionState};
+        use mf_telemetry::{event::ScopePathEntry, iteration::IterationContext};
+
+        let render = |view: &mut ObservationView,
+                      reader: &ObservationReader,
+                      snapshot: &StateSnapshot| {
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(220, 24)).unwrap();
+            terminal
+                .draw(|frame| {
+                    render_frame(
+                        frame,
+                        frame.area(),
+                        &view.root,
+                        &view.pip_layout,
+                        &view.description,
+                        snapshot,
+                        &CaptureView::default(),
+                        Duration::from_secs(1),
+                        &mut view.state,
+                        reader,
+                        None,
+                        Presentation::Live,
+                    );
+                })
+                .unwrap();
+            buffer_text(terminal.backend().buffer())
+        };
+
+        let description = edge_flow_fixture();
+        let reader = ObservationReader::detached(description.clone(), RunId::new()).unwrap();
+        let mut view = ObservationView::new(&description).unwrap();
+        view.expand_all_bodies();
+
+        // Inside an iteration body with no retained iteration items.
+        let each_path = vec!["A".to_owned(), "each".to_owned()];
+        view.state.selected = view
+            .root
+            .display_index_for_scoped_node(&each_path, "invoke")
+            .unwrap();
+        view.state.sync_scope(&view.root);
+        let empty_snapshot = SessionState::new(description.clone(), RunId::new())
+            .unwrap()
+            .snapshot();
+        let static_screen = render(&mut view, &reader, &empty_snapshot);
+        assert!(
+            static_screen.contains("No retained iteration item records"),
+            "{static_screen}"
+        );
+
+        // Inside an iteration body with an observed iteration item.
+        let mut session = SessionState::new(description.clone(), RunId::new()).unwrap();
+        let count = |value| Count::try_from(value).unwrap();
+        session
+            .apply_iteration(IterationRecord {
+                context: IterationContext {
+                    invocation: count(1),
+                    index: count(3),
+                    sequence: count(1),
+                    elapsed_ns: count(1),
+                    iteration_path: each_path.clone(),
+                    body_path: each_path,
+                    parent_path: vec![ScopePathEntry::Call {
+                        call_id: "A".into(),
+                    }],
+                    parent_stream_invocation: None,
+                },
+                event: IterationEvent::ItemStarted,
+                correlation: None,
+            })
+            .unwrap();
+        let item_snapshot = session.snapshot();
+        let item_screen = render(&mut view, &reader, &item_snapshot);
+        assert!(
+            item_screen.contains("Item: 3  |  Iteration invocation: 1"),
+            "{item_screen}"
+        );
+
+        // Inside a Call scope with a stream invocation owner.
+        view.state.selected = view
+            .root
+            .display_index_for_scoped_node(&["A".to_owned()], "leaf")
+            .unwrap();
+        view.state.sync_scope(&view.root);
+        let mut call_snapshot = empty_snapshot;
+        call_snapshot.loop_passes.push(LoopPassObservation {
+            path: vec![LoopPathEntry::Call {
+                call_id: "A".into(),
+            }],
+            nodes: vec![],
+            started: true,
+            outcome: None,
+            interrupted: false,
+            stream_invocation: Some(5),
+            compact_statuses: vec![],
+        });
+        let call_screen = render(&mut view, &reader, &call_snapshot);
+        assert!(
+            call_screen.contains("Invocation: 5  |  Call"),
+            "{call_screen}"
+        );
+
+        // Inside a Loop scope without a stream invocation owner.
+        let loop_desc = scope_fixture();
+        let loop_reader = ObservationReader::detached(loop_desc.clone(), RunId::new()).unwrap();
+        let mut loop_view = ObservationView::new(&loop_desc).unwrap();
+        loop_view.expand_all_bodies();
+        loop_view.state.selected = loop_view
+            .root
+            .display_index_for_scoped_node(&["first".to_owned()], "source")
+            .unwrap();
+        loop_view.state.sync_scope(&loop_view.root);
+        let mut loop_snapshot = SessionState::new(loop_desc, RunId::new())
+            .unwrap()
+            .snapshot();
+        loop_snapshot.loop_passes.push(LoopPassObservation {
+            path: vec![LoopPathEntry::Loop {
+                loop_id: "first".into(),
+                index: count(2),
+            }],
+            nodes: vec![],
+            started: true,
+            outcome: None,
+            interrupted: false,
+            stream_invocation: None,
+            compact_statuses: vec![],
+        });
+        let loop_screen = render(&mut loop_view, &loop_reader, &loop_snapshot);
+        assert!(loop_screen.contains("Pass: 2"), "{loop_screen}");
+    }
+
+    #[test]
+    fn render_observation_in_area_renders_expanded_and_collapsed_cluster_and_llm_details() {
+        let cluster_fixture = |collapsed: bool| WorkflowDescription {
+            order_edges: Vec::new(),
+            version: WorkflowDescriptionVersion::V2026_11_11,
+            workflow_id: WorkflowId::try_from(format!("sha256:{}", "b".repeat(64))).unwrap(),
+            nodes: vec![
+                NodeDescription {
+                    id: "llm".into(),
+                    kind: "builtin.llm".into(),
+                },
+                NodeDescription {
+                    id: "after".into(),
+                    kind: "fixture.task".into(),
+                },
+            ],
+            data_edges: Vec::new(),
+            control_edges: Vec::new(),
+            execution_order: vec!["llm".into(), "after".into()],
+            execution: Some(ExecutionDescription {
+                mode: ExecutionMode::Single,
+            }),
+            loop_bodies: Vec::new(),
+            clusters: vec![ClusterDescription {
+                label: "Model Cluster".into(),
+                annotation: "LLM steps".into(),
+                nodes: vec!["llm".into(), "after".into()],
+                collapsed,
+            }],
+        };
+
+        // Expanded cluster with builtin.llm selected exercises cluster header + LLM call details.
+        let expanded = cluster_fixture(false);
+        let reader = ObservationReader::detached(expanded.clone(), RunId::new()).unwrap();
+        let mut view = ObservationView::new(&expanded).unwrap();
+        view.state.details_visible = true;
+        view.state.selected = view.root.display_index_for_scoped_node(&[], "llm").unwrap();
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| {
+                view.render_observation_in_area(
+                    frame,
+                    frame.area(),
+                    &reader,
+                    &CaptureView::default(),
+                    Duration::from_secs(1),
+                    None,
+                    Presentation::Live,
+                );
+            })
+            .unwrap();
+        let expanded_screen = buffer_text(terminal.backend().buffer());
+        assert!(
+            expanded_screen.contains("Cluster: Model Cluster"),
+            "{expanded_screen}"
+        );
+        assert!(expanded_screen.contains("Members: 2"), "{expanded_screen}");
+
+        // Collapsed cluster exercises collapsed_cluster_details branch.
+        let collapsed = cluster_fixture(true);
+        let reader = ObservationReader::detached(collapsed.clone(), RunId::new()).unwrap();
+        let mut view = ObservationView::new(&collapsed).unwrap();
+        view.state.details_visible = true;
+        view.state.selected = 0;
+        assert!(view.root.is_collapsed_cluster(0));
+        terminal
+            .draw(|frame| {
+                view.render_observation_in_area(
+                    frame,
+                    frame.area(),
+                    &reader,
+                    &CaptureView::default(),
+                    Duration::ZERO,
+                    None,
+                    Presentation::Preview,
+                );
+            })
+            .unwrap();
+        let collapsed_screen = buffer_text(terminal.backend().buffer());
+        assert!(
+            collapsed_screen.contains("Model Cluster"),
+            "{collapsed_screen}"
+        );
+    }
 }

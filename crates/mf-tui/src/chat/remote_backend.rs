@@ -1542,3 +1542,1722 @@ fn from_live_subagent_dto(r: &LiveSubAgentRunDto) -> LiveSubAgentRun {
 fn remote_chat_error(message: String) -> ChatError {
     mf_chat::CaptureSnafu { message }.build()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::RemoteEndpoint;
+    use http_body_util::{BodyExt, Full};
+    use hyper::{
+        Request, Response, StatusCode,
+        body::{Bytes, Incoming},
+        header::CONTENT_TYPE,
+        server::conn::http1,
+        service::service_fn,
+    };
+    use hyper_util::rt::TokioIo;
+    use mf_chat::{
+        SubAgentEvent, SubAgentEventEnvelope, SubAgentRunStarted, TextDelta, ToolCallDelta,
+        ToolOutputContext, ToolOutputUpdate,
+    };
+    use mf_protocol::{
+        ErrorCode, ErrorReply, ObservationRunInfo, PROTOCOL_VERSION, ReloadReply, ServerMode,
+        chat::{
+            AgentCallFrameDto, ChatServerInfo, DisplayToolDto, ModelInfoDto, ModelsListReply,
+            QueueInputReply, RetainedSummary, SelectModelReply, SessionEventEnvelope,
+            SessionListReply, SessionPhase, SteerInputReply, ToolCallPreviewDto, ToolExecutionDto,
+            ToolExecutionPhaseDto, WithdrawReply,
+        },
+    };
+    use std::{collections::BTreeMap, sync::atomic::AtomicUsize, time::Instant};
+
+    fn sample_description() -> WorkflowDescription {
+        crate::test_support::sample_manifest()
+            .descriptor
+            .description
+    }
+
+    fn sample_server_info(supports_steering: bool, supports_model_selection: bool) -> ServerInfo {
+        ServerInfo {
+            protocol_version: PROTOCOL_VERSION,
+            mode: ServerMode::Chat,
+            workflow_name: "demo-chat".into(),
+            workflow_id: "wf-demo".into(),
+            description: serde_json::to_value(sample_description()).unwrap(),
+            workflow: None,
+            chat: Some(ChatServerInfo {
+                profile: "default".into(),
+                supports_steering,
+                supports_model_selection,
+                active_model: Some("gpt-test".into()),
+                active_context_window: Some(128_000),
+                loading_default_model: false,
+            }),
+        }
+    }
+
+    fn sample_session_info(id: &str, next_sequence: i64) -> SessionInfo {
+        SessionInfo {
+            id: id.into(),
+            profile: "default".into(),
+            title: format!("Session {id}"),
+            title_source: "user".into(),
+            title_revision: 1,
+            system: Some("sys".into()),
+            archived: false,
+            created_at: 100,
+            updated_at: 200,
+            next_sequence,
+            context_revision: 1,
+        }
+    }
+
+    fn sample_invocation_info(session_id: &str, turn_id: &str, call_id: &str) -> InvocationInfo {
+        InvocationInfo {
+            session_id: session_id.into(),
+            turn_id: turn_id.into(),
+            call_id: call_id.into(),
+        }
+    }
+
+    fn sample_snapshot(session_id: &str, phase: SessionPhase) -> SessionSnapshot {
+        SessionSnapshot {
+            session: sample_session_info(session_id, 2),
+            revision: 1,
+            event_seq: 1,
+            history_version: 1,
+            phase,
+            active_invocation: None,
+            active_prompt: None,
+            active_placement: None,
+            elapsed_ms: None,
+            compacting: false,
+            can_steer: true,
+            context_tokens: Some(512),
+            detail: None,
+            preview: LivePreviewSnapshot::default(),
+            retained: None,
+            followups: Vec::new(),
+            steering: Vec::new(),
+            returned: Vec::new(),
+            observation: None,
+            tool_executions: BTreeMap::new(),
+        }
+    }
+
+    fn sample_agent_run_summary_dto(id: &str) -> AgentRunSummaryDto {
+        AgentRunSummaryDto {
+            id: id.into(),
+            turn_id: "turn-1".into(),
+            parent_run_id: Some("parent-run".into()),
+            parent_model_call_id: "mc-1".into(),
+            parent_tool_call_id: "tc-1".into(),
+            agent_name: "helper".into(),
+            model: Some("gpt-test".into()),
+            depth: 1,
+            state: "succeeded".into(),
+            started_at: 1000,
+            finished_at: Some(2000),
+            duration_ms: Some(1000),
+            error: None,
+            message_count: 3,
+            assistant_rounds: 1,
+            tool_call_count: 1,
+            child_run_count: 0,
+            input_tokens: 10,
+            output_tokens: 20,
+            total_tokens: 30,
+            llm_calls: 1,
+        }
+    }
+
+    fn sample_live_subagent_dto() -> LiveSubAgentRunDto {
+        LiveSubAgentRunDto {
+            call_path: vec![AgentCallFrameDto {
+                model_call_id: "mc-1".into(),
+                tool_call_id: "tc-1".into(),
+                name: "helper".into(),
+            }],
+            call_path_key: "key-1".into(),
+            parent_call_path_key: None,
+            parent_tool_call_id: "tc-1".into(),
+            agent_name: "helper".into(),
+            model: Some("gpt-test".into()),
+            state: "running".into(),
+            started_at: Some(1000),
+            finished_at: None,
+            duration_ms: None,
+            error: None,
+            messages: vec![
+                serde_json::json!({"role": "assistant", "content": "working"}),
+                serde_json::json!({"invalid": true}),
+            ],
+            active_text: "partial".into(),
+            active_tool_name: Some("shell".into()),
+            active_tool_output: Some("out".into()),
+            assistant_rounds: 1,
+            tool_call_count: 1,
+            input_tokens: 5,
+            output_tokens: 6,
+            total_tokens: 11,
+            llm_calls: 1,
+        }
+    }
+
+    fn sample_display_page_reply() -> DisplayPageReply {
+        let usage = serde_json::json!({
+            "call_id": "mc-1",
+            "model": "gpt-test",
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        });
+        DisplayPageReply {
+            range_start: 0,
+            range_end: 4,
+            next_sequence: 4,
+            context_tokens: Some(420),
+            messages: vec![
+                DisplayRecordDto {
+                    id: "r0".into(),
+                    turn_id: "t1".into(),
+                    sequence: 0,
+                    turn_state: "committed".into(),
+                    ends_turn: false,
+                    message: DisplayMessageDto::System {
+                        content: "system prompt".into(),
+                    },
+                    unfinished: Vec::new(),
+                    usages: None,
+                    footer: None,
+                    compaction: Some(CompactionStatusDto::Attempted),
+                    subagents: Vec::new(),
+                },
+                DisplayRecordDto {
+                    id: "r1".into(),
+                    turn_id: "t1".into(),
+                    sequence: 1,
+                    turn_state: "committed".into(),
+                    ends_turn: false,
+                    message: DisplayMessageDto::User {
+                        content: "hello".into(),
+                        placement: UserPlacementDto::Prompt,
+                    },
+                    unfinished: Vec::new(),
+                    usages: None,
+                    footer: None,
+                    compaction: None,
+                    subagents: Vec::new(),
+                },
+                DisplayRecordDto {
+                    id: "r2".into(),
+                    turn_id: "t1".into(),
+                    sequence: 2,
+                    turn_state: "committed".into(),
+                    ends_turn: false,
+                    message: DisplayMessageDto::Assistant {
+                        content: "calling tool".into(),
+                        tools: vec![DisplayToolDto {
+                            id: "tc-1".into(),
+                            name: "echo".into(),
+                            arguments: "{\"x\":1}".into(),
+                        }],
+                    },
+                    unfinished: Vec::new(),
+                    usages: None,
+                    footer: None,
+                    compaction: None,
+                    subagents: Vec::new(),
+                },
+                DisplayRecordDto {
+                    id: "r3".into(),
+                    turn_id: "t1".into(),
+                    sequence: 3,
+                    turn_state: "committed".into(),
+                    ends_turn: true,
+                    message: DisplayMessageDto::ToolResult {
+                        id: "tc-1".into(),
+                        content: "ok".into(),
+                        bytes: 2,
+                    },
+                    unfinished: vec![
+                        PreviewSegmentDto {
+                            model_call_id: "mc-1".into(),
+                            tool: None,
+                            text: "draft".into(),
+                        },
+                        PreviewSegmentDto {
+                            model_call_id: "mc-1".into(),
+                            tool: Some(ToolCallPreviewDto {
+                                index: 0,
+                                id: Some("tc-2".into()),
+                                name: Some("run".into()),
+                                output: false,
+                            }),
+                            text: "{}".into(),
+                        },
+                        PreviewSegmentDto {
+                            model_call_id: "mc-1".into(),
+                            tool: Some(ToolCallPreviewDto {
+                                index: 0,
+                                id: Some("tc-2".into()),
+                                name: Some("run".into()),
+                                output: true,
+                            }),
+                            text: "stdout".into(),
+                        },
+                    ],
+                    usages: Some(vec![usage, serde_json::json!({"bad": true})]),
+                    footer: None,
+                    compaction: Some(CompactionStatusDto::Checkpoint {
+                        tokens_before: Some(900),
+                    }),
+                    subagents: vec![sample_agent_run_summary_dto("sub-1")],
+                },
+            ],
+        }
+    }
+
+    fn sample_agent_run_page_reply(run_id: &str) -> AgentRunPageReply {
+        let usage = serde_json::json!({
+            "call_id": "mc-sub",
+            "model": "gpt-test",
+            "usage": {"input_tokens": 3, "output_tokens": 4}
+        });
+        AgentRunPageReply {
+            run: sample_agent_run_summary_dto(run_id),
+            range_start: 0,
+            range_end: 2,
+            messages: vec![
+                AgentRunMessageDto {
+                    id: "m1".into(),
+                    run_id: run_id.into(),
+                    sequence: 0,
+                    message: DisplayMessageDto::User {
+                        content: "sub task".into(),
+                        placement: UserPlacementDto::Queued,
+                    },
+                },
+                AgentRunMessageDto {
+                    id: "m2".into(),
+                    run_id: run_id.into(),
+                    sequence: 1,
+                    message: DisplayMessageDto::Assistant {
+                        content: "sub answer".into(),
+                        tools: Vec::new(),
+                    },
+                },
+            ],
+            unfinished: vec![
+                PreviewSegmentDto {
+                    model_call_id: "mc-sub".into(),
+                    tool: None,
+                    text: "streaming".into(),
+                },
+                PreviewSegmentDto {
+                    model_call_id: "mc-sub".into(),
+                    tool: Some(ToolCallPreviewDto {
+                        index: 1,
+                        id: Some("tc-sub".into()),
+                        name: Some("grep".into()),
+                        output: true,
+                    }),
+                    text: "match".into(),
+                },
+            ],
+            usages: vec![usage, serde_json::json!(123)],
+            children: vec![sample_agent_run_summary_dto("child-1")],
+        }
+    }
+
+    fn err_json(message: &str) -> (StatusCode, String) {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::to_string(&ErrorReply {
+                code: ErrorCode::Internal,
+                message: message.into(),
+            })
+            .unwrap(),
+        )
+    }
+
+    struct MockHttpServer {
+        endpoint: RemoteEndpoint,
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl MockHttpServer {
+        fn start(
+            handler: impl Fn(&str, &str, &[u8]) -> (StatusCode, String) + Send + Sync + 'static,
+        ) -> Self {
+            let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            std_listener.set_nonblocking(true).unwrap();
+            let addr = std_listener.local_addr().unwrap();
+            let handler = Arc::new(handler);
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let thread = thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+                    loop {
+                        tokio::select! {
+                            _ = &mut stop_rx => break,
+                            accepted = listener.accept() => {
+                                let Ok((stream, _)) = accepted else { break; };
+                                let handler = Arc::clone(&handler);
+                                tokio::spawn(async move {
+                                    let service = service_fn(move |req: Request<Incoming>| {
+                                        let handler = Arc::clone(&handler);
+                                        async move {
+                                            let method = req.method().as_str().to_owned();
+                                            let uri = req
+                                                .uri()
+                                                .path_and_query()
+                                                .map(|pq| pq.as_str().to_owned())
+                                                .unwrap_or_else(|| req.uri().path().to_owned());
+                                            let body = req
+                                                .into_body()
+                                                .collect()
+                                                .await
+                                                .map(|c| c.to_bytes())
+                                                .unwrap_or_default();
+                                            let (status, payload) = handler(&method, &uri, &body);
+                                            Ok::<_, std::convert::Infallible>(
+                                                Response::builder()
+                                                    .status(status)
+                                                    .header(CONTENT_TYPE, "application/json")
+                                                    .body(Full::new(Bytes::from(payload)))
+                                                    .unwrap(),
+                                            )
+                                        }
+                                    });
+                                    let _ = http1::Builder::new()
+                                        .serve_connection(TokioIo::new(stream), service)
+                                        .await;
+                                });
+                            }
+                        }
+                    }
+                });
+            });
+            Self {
+                endpoint: RemoteEndpoint::parse(&format!("http://{addr}")).unwrap(),
+                stop: Some(stop_tx),
+                thread: Some(thread),
+            }
+        }
+
+        fn config(&self) -> RemoteConfig {
+            RemoteConfig {
+                endpoint: self.endpoint.clone(),
+                token: None,
+                observe: true,
+            }
+        }
+    }
+
+    impl Drop for MockHttpServer {
+        fn drop(&mut self) {
+            if let Some(tx) = self.stop.take() {
+                let _ = tx.send(());
+            }
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn next_non_connection_event(controller: &RemoteChatController) -> ChatEvent {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(event) = controller.try_event() {
+                if matches!(event, ChatEvent::Connection(_)) {
+                    continue;
+                }
+                return event;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for ChatEvent");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn client_preview_handles_inline_fallback_snapshots_and_all_delta_kinds() {
+        let mut preview = ClientPreview::default();
+        // Before reset(), fragments is None so inline fallback paths run.
+        let inline = preview.text_handle("hello");
+        assert_eq!(inline.load().unwrap(), "hello");
+        let appended = preview.append_text(&inline, " world");
+        assert_eq!(appended.load().unwrap(), "hello world");
+
+        // load_snapshot populates text, tool call, tool output segments, and subagents.
+        let snap = LivePreviewSnapshot {
+            invocation: Some(sample_invocation_info("s1", "t1", "c1")),
+            segments: vec![
+                PreviewSegmentDto {
+                    model_call_id: "mc-1".into(),
+                    tool: None,
+                    text: "intro".into(),
+                },
+                PreviewSegmentDto {
+                    model_call_id: "mc-1".into(),
+                    tool: Some(ToolCallPreviewDto {
+                        index: 0,
+                        id: Some("tc-1".into()),
+                        name: Some("bash".into()),
+                        output: false,
+                    }),
+                    text: "{\"cmd\":\"ls\"}".into(),
+                },
+                PreviewSegmentDto {
+                    model_call_id: "mc-1".into(),
+                    tool: Some(ToolCallPreviewDto {
+                        index: 0,
+                        id: Some("tc-1".into()),
+                        name: Some("bash".into()),
+                        output: true,
+                    }),
+                    text: "file.txt".into(),
+                },
+            ],
+            subagents: vec![sample_live_subagent_dto()],
+            warning: None,
+            incomplete: true,
+            revision: 3,
+        };
+        preview.load_snapshot(&snap);
+        assert!(preview.frame.incomplete);
+        assert_eq!(preview.frame.segments.len(), 3);
+        assert_eq!(preview.frame.segments[0].text.load().unwrap(), "intro");
+        assert_eq!(
+            preview.frame.segments[1]
+                .tool
+                .as_ref()
+                .and_then(|t| t.name.as_deref()),
+            Some("bash")
+        );
+        assert_eq!(
+            preview.frame.segments[2]
+                .output
+                .as_ref()
+                .map(|o| o.tool_call_id.as_str()),
+            Some("tc-1")
+        );
+        assert_eq!(preview.frame.subagent_order, vec!["key-1".to_owned()]);
+        assert_eq!(preview.frame.subagents["key-1"].messages.len(), 1);
+
+        // apply_delta with a different invocation resets the preview.
+        let inv2 = Invocation {
+            session_id: "s1".into(),
+            turn_id: "t2".into(),
+            call_id: "c2".into(),
+        };
+        preview.apply_delta(
+            &inv2,
+            &PreviewDelta::Text {
+                delta: TextDelta {
+                    model_call_id: "mc-2".into(),
+                    text: "part1".into(),
+                },
+            },
+        );
+        assert_eq!(preview.frame.invocation.as_ref(), Some(&inv2));
+        assert_eq!(preview.frame.segments.len(), 1);
+
+        // Appending text to the same model_call_id merges into the existing segment.
+        preview.apply_delta(
+            &inv2,
+            &PreviewDelta::Text {
+                delta: TextDelta {
+                    model_call_id: "mc-2".into(),
+                    text: "+part2".into(),
+                },
+            },
+        );
+        assert_eq!(preview.frame.segments.len(), 1);
+        assert_eq!(
+            preview.frame.segments[0].text.load().unwrap(),
+            "part1+part2"
+        );
+
+        // ToolCall delta creation + subsequent append preserving existing id/name.
+        preview.apply_delta(
+            &inv2,
+            &PreviewDelta::ToolCall {
+                delta: ToolCallDelta {
+                    model_call_id: "mc-2".into(),
+                    index: 0,
+                    arguments: "{\"a\":1".into(),
+                    id: Some("tc-2".into()),
+                    name: Some("calc".into()),
+                },
+            },
+        );
+        preview.apply_delta(
+            &inv2,
+            &PreviewDelta::ToolCall {
+                delta: ToolCallDelta {
+                    model_call_id: "mc-2".into(),
+                    index: 0,
+                    arguments: ",\"b\":2}".into(),
+                    id: None,
+                    name: None,
+                },
+            },
+        );
+        assert_eq!(preview.frame.segments.len(), 2);
+        assert_eq!(
+            preview.frame.segments[1].text.load().unwrap(),
+            "{\"a\":1,\"b\":2}"
+        );
+        let tool = preview.frame.segments[1].tool.as_ref().unwrap();
+        assert_eq!(tool.id.as_deref(), Some("tc-2"));
+        assert_eq!(tool.name.as_deref(), Some("calc"));
+
+        // ToolOutput delta creates and then replaces the matching output snapshot.
+        let ctx = ToolOutputContext {
+            model_call_id: "mc-2".into(),
+            tool_call_id: "tc-2".into(),
+            name: "calc".into(),
+        };
+        preview.apply_delta(
+            &inv2,
+            &PreviewDelta::ToolOutput {
+                delta: ToolOutputUpdate {
+                    context: ctx.clone(),
+                    value: "step1".into(),
+                },
+            },
+        );
+        preview.apply_delta(
+            &inv2,
+            &PreviewDelta::ToolOutput {
+                delta: ToolOutputUpdate {
+                    context: ctx,
+                    value: "step2".into(),
+                },
+            },
+        );
+        assert_eq!(preview.frame.segments.len(), 3);
+        assert_eq!(preview.frame.segments[2].text.load().unwrap(), "step2");
+
+        // SubAgent delta updates subagent tracking.
+        preview.apply_delta(
+            &inv2,
+            &PreviewDelta::SubAgent {
+                delta: SubAgentEventEnvelope {
+                    call_path: vec![AgentCallFrame {
+                        model_call_id: "mc-2".into(),
+                        tool_call_id: "tc-2".into(),
+                        name: "worker".into(),
+                    }],
+                    event: SubAgentEvent::RunStarted {
+                        data: SubAgentRunStarted {
+                            agent_name: "worker".into(),
+                            model: Some("gpt-test".into()),
+                            started_at: Some(500),
+                        },
+                    },
+                },
+            },
+        );
+        assert_eq!(preview.frame.subagents.len(), 1);
+    }
+
+    #[test]
+    fn dto_conversion_helpers_cover_all_variants_and_inline_text_fallback() {
+        assert_eq!(
+            from_compaction_dto(CompactionStatusDto::Attempted),
+            CompactionStatus::Attempted
+        );
+        assert_eq!(
+            from_compaction_dto(CompactionStatusDto::Failed),
+            CompactionStatus::Failed
+        );
+        assert_eq!(
+            from_compaction_dto(CompactionStatusDto::Checkpoint {
+                tokens_before: Some(1234),
+            }),
+            CompactionStatus::Checkpoint {
+                tokens_before: Some(1234),
+            }
+        );
+        assert_eq!(
+            from_placement_dto(UserPlacementDto::Prompt),
+            UserPlacement::Prompt
+        );
+        assert_eq!(
+            from_placement_dto(UserPlacementDto::Steering),
+            UserPlacement::Steering
+        );
+        assert_eq!(
+            from_placement_dto(UserPlacementDto::Queued),
+            UserPlacement::Queued
+        );
+
+        let err = remote_chat_error("remote failed".into());
+        assert!(err.to_string().contains("remote failed"));
+
+        let server = MockHttpServer::start(|_, _, _| err_json("unused"));
+        let controller = RemoteChatController::connect(
+            server.config(),
+            &sample_server_info(true, true),
+            AttachMode::LocalEmbedded,
+            None,
+        )
+        .unwrap();
+
+        // Force fragments = None to verify inline fallback in store_client_text.
+        *controller.shared.fragments.lock().unwrap() = None;
+        assert_eq!(
+            store_client_text(&controller.shared, String::new())
+                .load()
+                .unwrap(),
+            ""
+        );
+        assert_eq!(
+            store_client_text(&controller.shared, "inline-text".into())
+                .load()
+                .unwrap(),
+            "inline-text"
+        );
+
+        let page = convert_display_page(&controller.shared, sample_display_page_reply()).unwrap();
+        assert_eq!(page.range, 0..4);
+        assert_eq!(page.messages.len(), 4);
+        assert!(matches!(
+            page.messages[0].message,
+            display::Message::System(_)
+        ));
+        assert_eq!(
+            page.messages[0].compaction,
+            Some(CompactionStatus::Attempted)
+        );
+        assert_eq!(
+            page.messages[3].compaction,
+            Some(CompactionStatus::Checkpoint {
+                tokens_before: Some(900),
+            })
+        );
+        assert_eq!(page.messages[3].unfinished.len(), 3);
+        assert_eq!(page.messages[3].usages.as_ref().map(Vec::len), Some(1));
+        assert_eq!(page.messages[3].subagents.len(), 1);
+        assert_eq!(page.messages[3].subagents[0].agent_name, "helper");
+
+        let sub_page =
+            convert_agent_run_page(&controller.shared, sample_agent_run_page_reply("sub-run-1"))
+                .unwrap();
+        assert_eq!(sub_page.run.id, "sub-run-1");
+        assert_eq!(sub_page.range, 0..2);
+        assert_eq!(sub_page.messages.len(), 2);
+        assert_eq!(sub_page.unfinished.len(), 2);
+        assert!(sub_page.unfinished[1].output.is_some());
+        assert_eq!(sub_page.usages.len(), 1);
+        assert_eq!(sub_page.children.len(), 1);
+
+        let live_sub = from_live_subagent_dto(&sample_live_subagent_dto());
+        assert_eq!(live_sub.call_path.len(), 1);
+        assert_eq!(live_sub.messages.len(), 1);
+        assert_eq!(live_sub.active_tool_name.as_deref(), Some("shell"));
+
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn connect_validates_server_info_and_loads_initial_session() {
+        let server = MockHttpServer::start(|method, uri, _| {
+            if method == "GET" && uri == "/api/v1/sessions/init-s/state" {
+                return (
+                    StatusCode::OK,
+                    serde_json::to_string(&sample_snapshot("init-s", SessionPhase::Ready)).unwrap(),
+                );
+            }
+            if method == "GET" && uri.starts_with("/api/v1/sessions/init-s/messages") {
+                return (
+                    StatusCode::OK,
+                    serde_json::to_string(&sample_display_page_reply()).unwrap(),
+                );
+            }
+            err_json("not found")
+        });
+
+        // Invalid workflow description is rejected.
+        let mut bad_desc = sample_server_info(false, false);
+        bad_desc.description = serde_json::json!("invalid");
+        let err = RemoteChatController::connect(
+            server.config(),
+            &bad_desc,
+            AttachMode::RemoteAttach,
+            None,
+        )
+        .err()
+        .expect("invalid description should fail");
+        assert!(matches!(err, ChatRunError::Remote { .. }));
+
+        // Server without chat metadata is rejected.
+        let mut no_chat = sample_server_info(false, false);
+        no_chat.chat = None;
+        let err = RemoteChatController::connect(
+            server.config(),
+            &no_chat,
+            AttachMode::RemoteAttach,
+            None,
+        )
+        .err()
+        .expect("missing chat info should fail");
+        assert!(matches!(err, ChatRunError::Remote { .. }));
+
+        // Valid connection with initial_session dispatches Load and exposes getters.
+        let controller = RemoteChatController::connect(
+            server.config(),
+            &sample_server_info(true, false),
+            AttachMode::RemoteAttach,
+            Some("init-s".into()),
+        )
+        .unwrap();
+        assert_eq!(controller.attach_mode(), AttachMode::RemoteAttach);
+        assert!(controller.endpoint_label().starts_with("127.0.0.1:"));
+        let _ = controller.connection_state();
+        assert!(controller.supports_steering());
+        assert!(!controller.supports_model_selection());
+        assert_eq!(controller.initial_model(), Some("gpt-test"));
+        assert_eq!(controller.initial_context_window(), Some(128_000));
+        assert!(!controller.loading_default_model());
+        assert!(!controller.busy());
+
+        match next_non_connection_event(&controller) {
+            ChatEvent::Loaded {
+                session,
+                page,
+                context_tokens,
+            } => {
+                assert_eq!(session.id, "init-s");
+                assert_eq!(page.messages.len(), 4);
+                assert_eq!(context_tokens, Some(512));
+            }
+            other => panic!("expected Loaded, got {:?}", std::mem::discriminant(&other)),
+        }
+
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn sync_rpcs_reload_cancel_and_fetchers_cover_success_and_error_paths() {
+        let fail_requests = Arc::new(AtomicBool::new(false));
+        let queue_reload = Arc::new(AtomicBool::new(false));
+        let cancel_count = Arc::new(AtomicUsize::new(0));
+
+        let fail_flag = Arc::clone(&fail_requests);
+        let reload_flag = Arc::clone(&queue_reload);
+        let cancels = Arc::clone(&cancel_count);
+
+        let server = MockHttpServer::start(move |method, uri, _| {
+            if fail_flag.load(Ordering::Acquire) {
+                return err_json("forced failure");
+            }
+            if method == "POST" && uri == "/api/v1/sessions/s1/queue" {
+                let mut snap = sample_snapshot("s1", SessionPhase::Running);
+                snap.followups.push(PendingEntry {
+                    id: 1,
+                    text: "next msg".into(),
+                    preview: "next msg".into(),
+                    is_reload: false,
+                });
+                return (
+                    StatusCode::OK,
+                    serde_json::to_string(&QueueInputReply {
+                        id: 1,
+                        snapshot: Box::new(snap),
+                    })
+                    .unwrap(),
+                );
+            }
+            if method == "DELETE" && uri == "/api/v1/sessions/s1/queue" {
+                return (
+                    StatusCode::OK,
+                    serde_json::to_string(&WithdrawReply {
+                        text: Some("next msg".into()),
+                        snapshot: Box::new(sample_snapshot("s1", SessionPhase::Running)),
+                    })
+                    .unwrap(),
+                );
+            }
+            if method == "POST" && uri == "/api/v1/sessions/s1/steer" {
+                let mut snap = sample_snapshot("s1", SessionPhase::Running);
+                snap.steering.push(PendingEntry {
+                    id: 2,
+                    text: "steer msg".into(),
+                    preview: "steer msg".into(),
+                    is_reload: false,
+                });
+                return (
+                    StatusCode::OK,
+                    serde_json::to_string(&SteerInputReply {
+                        id: 2,
+                        snapshot: Box::new(snap),
+                    })
+                    .unwrap(),
+                );
+            }
+            if method == "DELETE" && uri == "/api/v1/sessions/s1/steer" {
+                return (
+                    StatusCode::OK,
+                    serde_json::to_string(&WithdrawReply {
+                        text: Some("steer msg".into()),
+                        snapshot: Box::new(sample_snapshot("s1", SessionPhase::Running)),
+                    })
+                    .unwrap(),
+                );
+            }
+            if method == "POST" && uri.starts_with("/api/v1/reload") {
+                let disposition = if reload_flag.load(Ordering::Acquire) {
+                    WireReloadDisposition::Queued { id: Some(7) }
+                } else {
+                    WireReloadDisposition::Completed
+                };
+                return (
+                    StatusCode::OK,
+                    serde_json::to_string(&ReloadReply {
+                        disposition,
+                        server: None,
+                        warning: None,
+                    })
+                    .unwrap(),
+                );
+            }
+            if method == "POST" && uri == "/api/v1/sessions/s1/cancel" {
+                cancels.fetch_add(1, Ordering::Release);
+                return (
+                    StatusCode::OK,
+                    serde_json::to_string(&sample_snapshot("s1", SessionPhase::Stopping)).unwrap(),
+                );
+            }
+            if method == "GET" && uri.starts_with("/api/v1/sessions/s1/messages") {
+                return (
+                    StatusCode::OK,
+                    serde_json::to_string(&sample_display_page_reply()).unwrap(),
+                );
+            }
+            if method == "GET" && uri.starts_with("/api/v1/agent-runs/run-1") {
+                return (
+                    StatusCode::OK,
+                    serde_json::to_string(&sample_agent_run_page_reply("run-1")).unwrap(),
+                );
+            }
+            err_json("unexpected route")
+        });
+
+        let controller = RemoteChatController::connect(
+            server.config(),
+            &sample_server_info(true, true),
+            AttachMode::RemoteAttach,
+            None,
+        )
+        .unwrap();
+
+        // Cancel with no active session is a no-op.
+        controller.cancel();
+
+        let inv = Invocation {
+            session_id: "s1".into(),
+            turn_id: "t1".into(),
+            call_id: "c1".into(),
+        };
+        *controller.shared.active_session.lock().unwrap() = Some("s1".into());
+        *controller.shared.active_invocation.lock().unwrap() = Some(inv.clone());
+
+        // Queue + withdraw next turn.
+        controller.queue_next("s1", "next msg".into()).unwrap();
+        assert_eq!(controller.pending_next_entries("s1").len(), 1);
+        assert!(controller.pending_next_entries("other").is_empty());
+        assert_eq!(
+            controller.withdraw_last_next("s1").as_deref(),
+            Some("next msg")
+        );
+
+        // Steer + withdraw steering.
+        controller.steer(&inv, "steer msg".into()).unwrap();
+        assert_eq!(controller.pending_steering_entries(&inv).len(), 1);
+        assert!(
+            controller
+                .pending_steering_entries(&Invocation::new("other"))
+                .is_empty()
+        );
+        assert_eq!(
+            controller.withdraw_last_steering(&inv).as_deref(),
+            Some("steer msg")
+        );
+
+        // Reload completed & queued.
+        assert_eq!(controller.reload().unwrap(), ReloadDisposition::Started);
+        queue_reload.store(true, Ordering::Release);
+        assert_eq!(
+            controller.reload().unwrap(),
+            ReloadDisposition::Queued(None)
+        );
+
+        // Cancel with active session dispatches HTTP cancel.
+        controller.cancel();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cancel_count.load(Ordering::Acquire) == 0 {
+            assert!(Instant::now() < deadline, "cancel never reached server");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Direct fetchers and background-thread-safe closure fetchers.
+        let page = controller.fetch_display_range("s1", 0..4).unwrap();
+        assert_eq!(page.messages.len(), 4);
+        let history_fetch = controller.history_fetcher("s1", 0..4);
+        let fetched = history_fetch().unwrap();
+        assert_eq!(fetched.messages.len(), 4);
+
+        let sub = controller.fetch_agent_run_page("run-1", 0..2).unwrap();
+        assert_eq!(sub.run.id, "run-1");
+        let subagent_fetch = controller.subagent_fetcher("run-1");
+        let sub_fetched = subagent_fetch().unwrap();
+        assert_eq!(sub_fetched.messages.len(), 2);
+
+        // Error paths when server returns 500.
+        fail_requests.store(true, Ordering::Release);
+        assert!(matches!(
+            controller.queue_next("s1", "fail".into()),
+            Err(ChatRunError::Remote { .. })
+        ));
+        assert!(matches!(
+            controller.steer(&inv, "fail".into()),
+            Err(ChatRunError::Remote { .. })
+        ));
+        assert!(matches!(
+            controller.reload(),
+            Err(ChatRunError::Remote { .. })
+        ));
+        assert!(controller.fetch_display_range("s1", 0..4).is_err());
+        assert!(controller.fetch_agent_run_page("run-1", 0..2).is_err());
+
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn handle_commands_covers_all_chat_commands_success_and_error_paths() {
+        #[derive(Default)]
+        struct RouteState {
+            fail_all: bool,
+            fail_messages: bool,
+            submit_queued: bool,
+            last_recovery: Option<RecoveryAction>,
+        }
+
+        let state = Arc::new(Mutex::new(RouteState::default()));
+        let route_state = Arc::clone(&state);
+
+        let server = MockHttpServer::start(move |method, uri, body| {
+            let mut st = route_state.lock().unwrap();
+            if st.fail_all {
+                return err_json("server unavailable");
+            }
+            if method == "GET" && uri.starts_with("/api/v1/sessions?") {
+                return (
+                    StatusCode::OK,
+                    serde_json::to_string(&SessionListReply {
+                        sessions: vec![sample_session_info("s1", 4)],
+                        next_after: Some("s1".into()),
+                    })
+                    .unwrap(),
+                );
+            }
+            if method == "GET" && uri == "/api/v1/sessions/s1/state" {
+                return (
+                    StatusCode::OK,
+                    serde_json::to_string(&sample_snapshot("s1", SessionPhase::Ready)).unwrap(),
+                );
+            }
+            if method == "GET" && uri.starts_with("/api/v1/sessions/s1/messages") {
+                if st.fail_messages {
+                    return err_json("messages error");
+                }
+                return (
+                    StatusCode::OK,
+                    serde_json::to_string(&sample_display_page_reply()).unwrap(),
+                );
+            }
+            if method == "GET" && uri == "/api/v1/models" {
+                return (
+                    StatusCode::OK,
+                    serde_json::to_string(&ModelsListReply {
+                        models: vec![ModelInfoDto {
+                            id: "gpt-test".into(),
+                            context_window: Some(64_000),
+                            owned_by: Some("test".into()),
+                        }],
+                    })
+                    .unwrap(),
+                );
+            }
+            if method == "POST" && uri == "/api/v1/models/select" {
+                return (
+                    StatusCode::OK,
+                    serde_json::to_string(&SelectModelReply {
+                        model: Some("gpt-test".into()),
+                        context_window: Some(64_000),
+                        warning: Some("saved".into()),
+                    })
+                    .unwrap(),
+                );
+            }
+            if method == "POST" && uri == "/api/v1/sessions" {
+                return (
+                    StatusCode::OK,
+                    serde_json::to_string(&sample_session_info("s-new", 0)).unwrap(),
+                );
+            }
+            if method == "POST" && (uri.ends_with("/turns") || uri.ends_with("/retry")) {
+                let sid = if uri.contains("/s-new/") {
+                    "s-new"
+                } else {
+                    "s1"
+                };
+                let mut snap = sample_snapshot(sid, SessionPhase::Running);
+                snap.active_prompt = Some("retried prompt".into());
+                let reply = if st.submit_queued {
+                    snap.followups.push(PendingEntry {
+                        id: 9,
+                        text: "queued".into(),
+                        preview: "queued".into(),
+                        is_reload: false,
+                    });
+                    SubmitTurnReply::Queued {
+                        id: 9,
+                        snapshot: Box::new(snap),
+                    }
+                } else {
+                    SubmitTurnReply::Started {
+                        invocation: sample_invocation_info(sid, "t1", "c1"),
+                        snapshot: Box::new(snap),
+                    }
+                };
+                return (StatusCode::OK, serde_json::to_string(&reply).unwrap());
+            }
+            if method == "POST" && uri == "/api/v1/sessions/s1/recovery" {
+                let req: RecoveryRequest = serde_json::from_slice(body).unwrap();
+                st.last_recovery = Some(req.action);
+                return (
+                    StatusCode::OK,
+                    serde_json::to_string(&sample_snapshot("s1", SessionPhase::Ready)).unwrap(),
+                );
+            }
+            if method == "POST" && uri.starts_with("/api/v1/reload") {
+                return (
+                    StatusCode::OK,
+                    serde_json::to_string(&ReloadReply {
+                        disposition: WireReloadDisposition::Completed,
+                        server: None,
+                        warning: None,
+                    })
+                    .unwrap(),
+                );
+            }
+            err_json("unmatched")
+        });
+
+        let controller = RemoteChatController::connect(
+            server.config(),
+            &sample_server_info(true, true),
+            AttachMode::LocalEmbedded,
+            None,
+        )
+        .unwrap();
+
+        let run_cmd = |cmd: ChatCommand| {
+            controller
+                .shared
+                .runtime
+                .block_on(handle_command(Arc::clone(&controller.shared), cmd));
+        };
+
+        // ListSessions success & error.
+        run_cmd(ChatCommand::ListSessions { after: None });
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::Sessions(page) if page.sessions.len() == 1
+        ));
+        state.lock().unwrap().fail_all = true;
+        run_cmd(ChatCommand::ListSessions { after: None });
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::Error {
+                admission: false,
+                ..
+            }
+        ));
+
+        // Load error when session_state fails, error when display_page fails, and success.
+        run_cmd(ChatCommand::Load {
+            session_id: "s1".into(),
+            before: None,
+        });
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::Error {
+                admission: false,
+                source: ChatRunError::Remote { .. },
+            }
+        ));
+        state.lock().unwrap().fail_all = false;
+        state.lock().unwrap().fail_messages = true;
+        run_cmd(ChatCommand::Load {
+            session_id: "s1".into(),
+            before: Some(2),
+        });
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::Error {
+                admission: false,
+                source: ChatRunError::Domain { .. },
+            }
+        ));
+        state.lock().unwrap().fail_messages = false;
+
+        // ListModels success & error.
+        run_cmd(ChatCommand::ListModels);
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::Models(Ok(models)) if models.len() == 1 && models[0].id == "gpt-test"
+        ));
+        state.lock().unwrap().fail_all = true;
+        run_cmd(ChatCommand::ListModels);
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::Models(Err(_))
+        ));
+
+        // SelectModel error & success.
+        run_cmd(ChatCommand::SelectModel {
+            model: "gpt-test".into(),
+        });
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::Error {
+                admission: false,
+                ..
+            }
+        ));
+        state.lock().unwrap().fail_all = false;
+        run_cmd(ChatCommand::SelectModel {
+            model: "gpt-test".into(),
+        });
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::ModelSelected {
+                model: Some(ref m),
+                context_window: Some(64_000),
+                automatic: false,
+                warning: Some(_),
+            } if m == "gpt-test"
+        ));
+
+        // Submit: create_session failure, create_session + Started, Queued, and submit_turn error.
+        state.lock().unwrap().fail_all = true;
+        controller.shared.busy.store(true, Ordering::Release);
+        run_cmd(ChatCommand::Submit {
+            session_id: None,
+            prompt: "hi".into(),
+        });
+        assert!(!controller.busy());
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::Error {
+                admission: true,
+                ..
+            }
+        ));
+
+        state.lock().unwrap().fail_all = false;
+        run_cmd(ChatCommand::Submit {
+            session_id: None,
+            prompt: "hi".into(),
+        });
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::Submitted { ref session, .. } if session.id == "s-new"
+        ));
+
+        state.lock().unwrap().submit_queued = true;
+        run_cmd(ChatCommand::Submit {
+            session_id: Some("s1".into()),
+            prompt: "later".into(),
+        });
+        assert_eq!(controller.shared.followups.lock().unwrap().len(), 1);
+        state.lock().unwrap().submit_queued = false;
+
+        state.lock().unwrap().fail_all = true;
+        controller.shared.busy.store(true, Ordering::Release);
+        run_cmd(ChatCommand::Submit {
+            session_id: Some("s1".into()),
+            prompt: "fail".into(),
+        });
+        assert!(!controller.busy());
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::Error {
+                admission: true,
+                ..
+            }
+        ));
+
+        // Retry with no active session clears busy and returns early.
+        *controller.shared.active_session.lock().unwrap() = None;
+        controller.shared.busy.store(true, Ordering::Release);
+        run_cmd(ChatCommand::Retry {
+            turn_id: "t1".into(),
+        });
+        assert!(!controller.busy());
+
+        // Retry with active session: error, Queued, and Started.
+        *controller.shared.active_session.lock().unwrap() = Some("s1".into());
+        controller.shared.busy.store(true, Ordering::Release);
+        run_cmd(ChatCommand::Retry {
+            turn_id: "t1".into(),
+        });
+        assert!(!controller.busy());
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::Error {
+                admission: true,
+                ..
+            }
+        ));
+
+        state.lock().unwrap().fail_all = false;
+        state.lock().unwrap().submit_queued = true;
+        run_cmd(ChatCommand::Retry {
+            turn_id: "t1".into(),
+        });
+        state.lock().unwrap().submit_queued = false;
+
+        *controller.shared.active_invocation.lock().unwrap() = None;
+        run_cmd(ChatCommand::Retry {
+            turn_id: "t1".into(),
+        });
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::Submitted { ref prompt, .. } if prompt == "retried prompt"
+        ));
+
+        // Save / Abandon with no active session, then Save, Abandon, and error.
+        *controller.shared.active_session.lock().unwrap() = None;
+        run_cmd(ChatCommand::Save);
+        *controller.shared.active_session.lock().unwrap() = Some("s1".into());
+        run_cmd(ChatCommand::Save);
+        assert_eq!(
+            state.lock().unwrap().last_recovery,
+            Some(RecoveryAction::Save)
+        );
+        run_cmd(ChatCommand::Abandon);
+        assert_eq!(
+            state.lock().unwrap().last_recovery,
+            Some(RecoveryAction::Discard)
+        );
+        state.lock().unwrap().fail_all = true;
+        run_cmd(ChatCommand::Abandon);
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::Error {
+                admission: false,
+                ..
+            }
+        ));
+
+        // Reload command error & success.
+        run_cmd(ChatCommand::Reload);
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::Error {
+                admission: false,
+                ..
+            }
+        ));
+        state.lock().unwrap().fail_all = false;
+        run_cmd(ChatCommand::Reload);
+
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn handle_ws_messages_and_snapshots_cover_all_events_and_observations() {
+        let server = MockHttpServer::start(|method, uri, _| {
+            if method == "GET" && uri.starts_with("/api/v1/sessions/s1/messages") {
+                return (
+                    StatusCode::OK,
+                    serde_json::to_string(&sample_display_page_reply()).unwrap(),
+                );
+            }
+            err_json("not found")
+        });
+
+        let controller = RemoteChatController::connect(
+            server.config(),
+            &sample_server_info(false, false),
+            AttachMode::RemoteAttach,
+            None,
+        )
+        .unwrap();
+
+        let shared = &controller.shared;
+
+        // GlobalEvent::ModelSelected, ContextWindowUpdated, and WorkflowReloaded.
+        handle_ws_message(
+            shared,
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::ModelSelected {
+                    model: Some("gpt-next".into()),
+                    context_window: Some(32_000),
+                    automatic: true,
+                    warning: None,
+                },
+            },
+        );
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::ModelSelected {
+                model: Some(ref m),
+                automatic: true,
+                ..
+            } if m == "gpt-next"
+        ));
+
+        handle_ws_message(
+            shared,
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::ContextWindowUpdated {
+                    model: "gpt-next".into(),
+                    context_window: Some(64_000),
+                },
+            },
+        );
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::ContextWindow {
+                ref model,
+                context_window: Some(64_000),
+            } if model == "gpt-next"
+        ));
+
+        handle_ws_message(
+            shared,
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::WorkflowReloaded {
+                    server: Box::new(sample_server_info(true, true)),
+                    warning: Some("reloaded warning".into()),
+                },
+            },
+        );
+        assert!(controller.supports_steering());
+        assert!(controller.supports_model_selection());
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::Reloaded {
+                supports_steering: true,
+                supports_model_selection: true,
+                warning: Some(_),
+                ..
+            }
+        ));
+
+        // SessionSnapshot: running + preview + compacting + retained + returned (matching + foreign client).
+        let mut snap = sample_snapshot("s1", SessionPhase::Running);
+        let inv_dto = sample_invocation_info("s1", "t-snap", "c-snap");
+        snap.active_invocation = Some(inv_dto.clone());
+        snap.active_prompt = Some("running prompt".into());
+        snap.compacting = true;
+        snap.preview = LivePreviewSnapshot {
+            invocation: Some(inv_dto.clone()),
+            segments: vec![PreviewSegmentDto {
+                model_call_id: "mc-1".into(),
+                tool: None,
+                text: "streamed".into(),
+            }],
+            subagents: vec![sample_live_subagent_dto()],
+            warning: None,
+            incomplete: false,
+            revision: 1,
+        };
+        snap.returned = vec![
+            ReturnedInput {
+                id: 1,
+                text: "for-other-client".into(),
+                kind: ReturnedInputKind::NextTurn,
+                invocation: None,
+                target_client_id: Some("other-client".into()),
+            },
+            ReturnedInput {
+                id: 2,
+                text: "returned-steering".into(),
+                kind: ReturnedInputKind::Steering,
+                invocation: Some(inv_dto.clone()),
+                target_client_id: None,
+            },
+            ReturnedInput {
+                id: 3,
+                text: "returned-next".into(),
+                kind: ReturnedInputKind::NextTurn,
+                invocation: None,
+                target_client_id: Some(shared.client_id.clone()),
+            },
+        ];
+        handle_ws_message(
+            shared,
+            WsServerMessage::SessionSnapshot {
+                snapshot: Box::new(snap),
+            },
+        );
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::Submitted { .. }
+        ));
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::Preview { .. }
+        ));
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::Compacting { active: true, .. }
+        ));
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::UnsentSteering { ref prompts, .. } if prompts.as_slice() == ["returned-steering"]
+        ));
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::UnsentNextTurns { ref prompts, .. } if prompts.as_slice() == ["returned-next"]
+        ));
+
+        // SessionEvent ignored when active_session doesn't match.
+        handle_ws_message(
+            shared,
+            WsServerMessage::SessionEvent {
+                envelope: Box::new(SessionEventEnvelope {
+                    session_id: "s1".into(),
+                    seq: 2,
+                    revision: 2,
+                    event: SessionEvent::CompactingChanged {
+                        invocation: inv_dto.clone(),
+                        active: false,
+                    },
+                }),
+            },
+        );
+
+        // Now activate s1 and exercise SessionEvent variants.
+        *shared.active_session.lock().unwrap() = Some("s1".into());
+        handle_ws_message(
+            shared,
+            WsServerMessage::SessionEvent {
+                envelope: Box::new(SessionEventEnvelope {
+                    session_id: "s1".into(),
+                    seq: 3,
+                    revision: 2,
+                    event: SessionEvent::CompactingChanged {
+                        invocation: inv_dto.clone(),
+                        active: false,
+                    },
+                }),
+            },
+        );
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::Compacting { active: false, .. }
+        ));
+
+        handle_ws_message(
+            shared,
+            WsServerMessage::SessionEvent {
+                envelope: Box::new(SessionEventEnvelope {
+                    session_id: "s1".into(),
+                    seq: 4,
+                    revision: 2,
+                    event: SessionEvent::ToolExecutionUpdated {
+                        invocation: inv_dto.clone(),
+                        execution: ToolExecutionDto {
+                            id: "tc-1".into(),
+                            name: "bash".into(),
+                            phase: ToolExecutionPhaseDto::Running,
+                            elapsed_ms: 10,
+                        },
+                    },
+                }),
+            },
+        );
+
+        // TurnFinished with result parsed from retained.result.
+        let conv_result =
+            serde_json::to_value(mf_chat::ConversationResult::assistant("kept")).unwrap();
+        handle_ws_message(
+            shared,
+            WsServerMessage::SessionEvent {
+                envelope: Box::new(SessionEventEnvelope {
+                    session_id: "s1".into(),
+                    seq: 5,
+                    revision: 3,
+                    event: SessionEvent::TurnFinished {
+                        invocation: inv_dto.clone(),
+                        phase: SessionPhase::Unsaved,
+                        detail: Some("unsaved".into()),
+                        notice: None,
+                        diagnostics: vec!["diag".into()],
+                        result: None,
+                        saved: false,
+                        elapsed_ms: Some(15),
+                        history_version: 2,
+                        next_sequence: 4,
+                        context_tokens: Some(420),
+                        session: Box::new(sample_session_info("s1", 4)),
+                        retained: Some(Box::new(RetainedSummary {
+                            invocation: inv_dto,
+                            status: "succeeded".into(),
+                            messages: Vec::new(),
+                            usages: Vec::new(),
+                            footer: None,
+                            compaction: None,
+                            error: None,
+                            can_save: true,
+                            result: Some(conv_result),
+                            diagnostics: Vec::new(),
+                        })),
+                        stderr: String::new(),
+                        capture_error: None,
+                        exit_code: Some(0),
+                        signal: None,
+                    },
+                }),
+            },
+        );
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::RemoteFinished {
+                retained: true,
+                result: Some(_),
+                ..
+            }
+        ));
+
+        // SessionUpdated triggers display page reload.
+        handle_ws_message(
+            shared,
+            WsServerMessage::SessionEvent {
+                envelope: Box::new(SessionEventEnvelope {
+                    session_id: "s1".into(),
+                    seq: 6,
+                    revision: 4,
+                    event: SessionEvent::SessionUpdated {
+                        session: sample_session_info("s1", 4),
+                    },
+                }),
+            },
+        );
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::Loaded {
+                ref session,
+                context_tokens: Some(420),
+                ..
+            } if session.id == "s1"
+        ));
+
+        // ObservationStarted ignored for wrong session, accepted for active session.
+        let run_info = ObservationRunInfo {
+            run_id: RunId::new().to_string(),
+            workflow_id: "wf-demo".into(),
+            started_at_ms: 100,
+            finished_at_ms: None,
+            exit_code: None,
+            signal: None,
+            elapsed_ms: 25,
+            truncated: false,
+            last_obs_seq: 0,
+        };
+        handle_ws_message(
+            shared,
+            WsServerMessage::ObservationStarted {
+                target: ObservationTarget::Session {
+                    session_id: "other".into(),
+                },
+                run: run_info.clone(),
+                description: None,
+            },
+        );
+        assert!(shared.observation.lock().unwrap().is_none());
+
+        handle_ws_message(
+            shared,
+            WsServerMessage::ObservationStarted {
+                target: ObservationTarget::Session {
+                    session_id: "s1".into(),
+                },
+                run: run_info.clone(),
+                description: None,
+            },
+        );
+        let obs = match next_non_connection_event(&controller) {
+            ChatEvent::Observing(obs) => obs,
+            other => panic!(
+                "expected Observing, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        };
+
+        handle_ws_message(
+            shared,
+            WsServerMessage::ObservationOutput {
+                target: ObservationTarget::Session {
+                    session_id: "s1".into(),
+                },
+                run_id: run_info.run_id.clone(),
+                stream: ObservationStream::Stderr,
+                text: "stderr line\n".into(),
+            },
+        );
+        assert!(obs.capture_view().stderr_tail.contains("stderr line"));
+
+        handle_ws_message(
+            shared,
+            WsServerMessage::ObservationFinished {
+                target: ObservationTarget::Session {
+                    session_id: "s1".into(),
+                },
+                run_id: run_info.run_id,
+                exit_code: Some(0),
+                signal: None,
+                elapsed_ms: 50,
+                capture_error: Some("truncated output".into()),
+            },
+        );
+        assert!(obs.status().is_some());
+        assert_eq!(
+            obs.capture_view().error.as_deref(),
+            Some("truncated output")
+        );
+
+        // WsServerMessage::Error emits ChatEvent::Error.
+        handle_ws_message(
+            shared,
+            WsServerMessage::Error(ErrorReply {
+                code: ErrorCode::Internal,
+                message: "ws failure".into(),
+            }),
+        );
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::Error {
+                admission: false,
+                source: ChatRunError::Remote { ref message },
+            } if message == "ws failure"
+        ));
+
+        // Unhandled message variant (Pong) is ignored cleanly.
+        handle_ws_message(shared, WsServerMessage::Pong { nonce: 42 });
+
+        controller.close().unwrap();
+    }
+}

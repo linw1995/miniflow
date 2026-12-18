@@ -450,19 +450,14 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                     if web && !serve {
                         let assets = mf_web::WebAssets::installed()?;
                         let bind = parse_bind_config(listen.as_deref(), socket, false)?;
-                        let (auth, printed_token) =
-                            if has_auth_flags || bind.tcp.is_some_and(|a| !a.ip().is_loopback()) {
-                                resolve_server_auth(
-                                    &bind,
-                                    token,
-                                    token_file,
-                                    generate_token,
-                                    no_auth,
-                                    true,
-                                )?
-                            } else {
-                                (mf_cli::server::auth::AuthConfig::Disabled, false)
-                            };
+                        let (auth, printed_token) = resolve_web_auth(
+                            &bind,
+                            has_auth_flags,
+                            token,
+                            token_file,
+                            generate_token,
+                            no_auth,
+                        )?;
                         run_chat_web(
                             executable,
                             chat_options,
@@ -576,15 +571,22 @@ fn resolve_client_token(
     token: Option<String>,
     token_file: Option<PathBuf>,
 ) -> Result<Option<String>, CliError> {
+    resolve_client_token_with_env(token, token_file, std::env::var("MF_TOKEN").ok())
+}
+
+#[cfg(unix)]
+fn resolve_client_token_with_env(
+    token: Option<String>,
+    token_file: Option<PathBuf>,
+    env_token: Option<String>,
+) -> Result<Option<String>, CliError> {
     if let Some(token) = token {
         return Ok(Some(token));
     }
     if let Some(path) = token_file {
         return Ok(Some(read_token_file(&path)?));
     }
-    Ok(std::env::var("MF_TOKEN")
-        .ok()
-        .filter(|v| !v.trim().is_empty()))
+    Ok(env_token.filter(|v| !v.trim().is_empty()))
 }
 
 #[cfg(unix)]
@@ -611,6 +613,22 @@ fn parse_bind_config(
 }
 
 #[cfg(unix)]
+fn resolve_web_auth(
+    bind: &mf_cli::server::BindConfig,
+    has_auth_flags: bool,
+    token: Option<String>,
+    token_file: Option<PathBuf>,
+    generate_token: bool,
+    no_auth: bool,
+) -> Result<(mf_cli::server::auth::AuthConfig, bool), CliError> {
+    if has_auth_flags || bind.tcp.is_some_and(|a| !a.ip().is_loopback()) {
+        resolve_server_auth(bind, token, token_file, generate_token, no_auth, true)
+    } else {
+        Ok((mf_cli::server::auth::AuthConfig::Disabled, false))
+    }
+}
+
+#[cfg(unix)]
 fn resolve_server_auth(
     bind: &mf_cli::server::BindConfig,
     token: Option<String>,
@@ -618,6 +636,27 @@ fn resolve_server_auth(
     generate_token: bool,
     no_auth: bool,
     standalone_serve: bool,
+) -> Result<(mf_cli::server::auth::AuthConfig, bool), CliError> {
+    resolve_server_auth_with_env(
+        bind,
+        token,
+        token_file,
+        generate_token,
+        no_auth,
+        standalone_serve,
+        std::env::var("MF_TOKEN").ok(),
+    )
+}
+
+#[cfg(unix)]
+fn resolve_server_auth_with_env(
+    bind: &mf_cli::server::BindConfig,
+    token: Option<String>,
+    token_file: Option<PathBuf>,
+    generate_token: bool,
+    no_auth: bool,
+    standalone_serve: bool,
+    env_token: Option<String>,
 ) -> Result<(mf_cli::server::auth::AuthConfig, bool), CliError> {
     use mf_cli::server::auth::AuthConfig;
     if no_auth {
@@ -632,7 +671,7 @@ fn resolve_server_auth(
     if generate_token {
         return Ok((AuthConfig::generate(), true));
     }
-    if let Ok(env_token) = std::env::var("MF_TOKEN")
+    if let Some(env_token) = env_token
         && !env_token.trim().is_empty()
     {
         return Ok((AuthConfig::Token(env_token), false));
@@ -656,6 +695,27 @@ fn run_chat_web(
     print_token: bool,
     web_router: axum::Router,
 ) -> Result<u8, CliError> {
+    run_chat_web_with(
+        executable,
+        options,
+        bind,
+        auth,
+        print_token,
+        web_router,
+        wait_for_shutdown_signal,
+    )
+}
+
+#[cfg(unix)]
+fn run_chat_web_with(
+    executable: PathBuf,
+    options: mf_tui::chat::ChatOptions,
+    bind: mf_cli::server::BindConfig,
+    auth: mf_cli::server::auth::AuthConfig,
+    print_token: bool,
+    web_router: axum::Router,
+    wait: impl FnOnce() -> Result<(), CliError>,
+) -> Result<u8, CliError> {
     let hub_config = mf_cli::server::chat_hub::ChatHubConfig::new(executable, options);
     let (server, hub) =
         mf_cli::server::RunningServer::start_chat(hub_config, bind, auth, Some(web_router))?;
@@ -669,7 +729,7 @@ fn run_chat_web(
         let _ = writeln!(stderr, "Bearer token: {token}");
         let _ = stderr.flush();
     }
-    wait_for_shutdown_signal()?;
+    wait()?;
     server.shutdown();
     drop(hub);
     Ok(0)
@@ -683,6 +743,27 @@ fn run_chat_serve(
     auth: mf_cli::server::auth::AuthConfig,
     print_token: bool,
     web_router: Option<axum::Router>,
+) -> Result<u8, CliError> {
+    run_chat_serve_with(
+        executable,
+        options,
+        bind,
+        auth,
+        print_token,
+        web_router,
+        wait_for_shutdown_signal,
+    )
+}
+
+#[cfg(unix)]
+fn run_chat_serve_with(
+    executable: PathBuf,
+    options: mf_tui::chat::ChatOptions,
+    bind: mf_cli::server::BindConfig,
+    auth: mf_cli::server::auth::AuthConfig,
+    print_token: bool,
+    web_router: Option<axum::Router>,
+    wait: impl FnOnce() -> Result<(), CliError>,
 ) -> Result<u8, CliError> {
     let hub_config = mf_cli::server::chat_hub::ChatHubConfig::new(executable, options);
     let (server, hub) =
@@ -700,7 +781,7 @@ fn run_chat_serve(
     let _ = stderr.flush();
     drop(stderr);
 
-    wait_for_shutdown_signal()?;
+    wait()?;
     server.shutdown();
     drop(hub);
     Ok(0)
@@ -771,6 +852,25 @@ fn run_workflow_serve(
     auth: mf_cli::server::auth::AuthConfig,
     print_token: bool,
 ) -> Result<u8, CliError> {
+    run_workflow_serve_with(
+        executable,
+        options,
+        bind,
+        auth,
+        print_token,
+        wait_for_shutdown_signal,
+    )
+}
+
+#[cfg(unix)]
+fn run_workflow_serve_with(
+    executable: PathBuf,
+    options: mf_tui::run::RunOptions,
+    bind: mf_cli::server::BindConfig,
+    auth: mf_cli::server::auth::AuthConfig,
+    print_token: bool,
+    wait: impl FnOnce() -> Result<(), CliError>,
+) -> Result<u8, CliError> {
     let hub_config = mf_cli::server::workflow_hub::WorkflowHubConfig::new(executable, options);
     let (server, hub) = mf_cli::server::RunningServer::start_workflow(hub_config, bind, auth)?;
     let mut stderr = io::stderr().lock();
@@ -790,7 +890,7 @@ fn run_workflow_serve(
     let _ = stderr.flush();
     drop(stderr);
 
-    wait_for_shutdown_signal()?;
+    wait()?;
     server.shutdown();
     drop(hub);
     Ok(0)
@@ -1424,5 +1524,568 @@ mod chat_tests {
                 custom,
             );
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod server_cli_tests {
+    use super::*;
+    use mf_cli::server::{BindConfig, auth::AuthConfig};
+    use mf_runtime::{CompiledGraph, ValueType, WorkflowInputSchema, WorkflowManifest};
+    use mf_tui::{chat::ChatOptions, run::RunOptions};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    fn elf_with_manifest(manifest: &WorkflowManifest) -> Vec<u8> {
+        let payload = manifest.to_bytes().unwrap();
+        let names = b"\0.shstrtab\0.mf_manifest\0";
+        let count = 3usize;
+        let table_end = 64 + count * 64;
+        let payload_offset = table_end + names.len();
+        let mut bytes = vec![0u8; payload_offset + payload.len()];
+        let put16 = |buf: &mut [u8], off: usize, v: u16| {
+            buf[off..off + 2].copy_from_slice(&v.to_le_bytes())
+        };
+        let put32 = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes())
+        };
+        let put64 = |buf: &mut [u8], off: usize, v: u64| {
+            buf[off..off + 8].copy_from_slice(&v.to_le_bytes())
+        };
+        bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        put16(&mut bytes, 16, 2);
+        put16(&mut bytes, 18, 62);
+        put32(&mut bytes, 20, 1);
+        put64(&mut bytes, 40, 64);
+        put16(&mut bytes, 52, 64);
+        put16(&mut bytes, 54, 56);
+        put16(&mut bytes, 58, 64);
+        put16(&mut bytes, 60, count as u16);
+        put16(&mut bytes, 62, 1);
+        put32(&mut bytes, 128, 1);
+        put32(&mut bytes, 132, 3);
+        put64(&mut bytes, 152, table_end as u64);
+        put64(&mut bytes, 160, names.len() as u64);
+        put32(&mut bytes, 192, 11);
+        put32(&mut bytes, 196, 1);
+        put64(&mut bytes, 216, payload_offset as u64);
+        put64(&mut bytes, 224, payload.len() as u64);
+        bytes[table_end..payload_offset].copy_from_slice(names);
+        bytes[payload_offset..].copy_from_slice(&payload);
+        bytes
+    }
+
+    fn workflow_manifest() -> WorkflowManifest {
+        WorkflowManifest::from_graph(
+            &CompiledGraph {
+                definition: serde_json::from_value(serde_json::json!({
+                    "version": "2026-10-03",
+                    "dependencies": {},
+                    "nodes": []
+                }))
+                .unwrap(),
+                execution_order: vec![],
+                relations: Default::default(),
+                children: Default::default(),
+            },
+            WorkflowInputSchema::default(),
+        )
+        .unwrap()
+    }
+
+    fn chat_manifest() -> WorkflowManifest {
+        let mut manifest = workflow_manifest();
+        manifest.definition = serde_json::from_value(serde_json::json!({
+            "version": "2026-10-03",
+            "dependencies": {},
+            "nodes": [{"id": "start", "kind": "builtin.llm", "config": {"model": "fixture-model"}}],
+            "outputs": [
+                {"name": "append", "node": "start", "port": "append"}
+            ]
+        }))
+        .unwrap();
+        manifest.descriptor.input_schema = serde_json::from_value(serde_json::json!({
+            "inputs": {
+                "start": {
+                    "messages": {
+                        "type": ValueType::List(Box::new(ValueType::Object)),
+                        "required": true
+                    }
+                }
+            },
+            "stdin": {}
+        }))
+        .unwrap();
+        manifest.descriptor.description = mf_runtime::describe_graph(&CompiledGraph {
+            definition: manifest.definition.clone(),
+            execution_order: vec!["start".into()],
+            relations: Default::default(),
+            children: Default::default(),
+        })
+        .unwrap();
+        manifest
+    }
+
+    #[test]
+    fn parse_bind_config_handles_listen_socket_defaults_and_invalid_addr() {
+        let explicit = parse_bind_config(Some("127.0.0.1:8787"), None, true).unwrap();
+        assert_eq!(
+            explicit.tcp,
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787))
+        );
+        assert!(explicit.unix.is_none());
+
+        assert!(matches!(
+            parse_bind_config(Some("not-a-socket-addr"), None, true),
+            Err(CliError::Options { .. })
+        ));
+
+        let unix_only =
+            parse_bind_config(None, Some(PathBuf::from("/tmp/mf-bind.sock")), false).unwrap();
+        assert!(unix_only.tcp.is_none());
+        assert_eq!(unix_only.unix, Some(PathBuf::from("/tmp/mf-bind.sock")));
+
+        let default_loopback = parse_bind_config(None, None, false).unwrap();
+        assert_eq!(
+            default_loopback.tcp,
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        );
+        assert!(default_loopback.unix.is_none());
+    }
+
+    #[test]
+    fn read_token_file_and_resolve_client_token_cover_all_sources_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.tok");
+        let empty = dir.path().join("empty.tok");
+        let valid = dir.path().join("valid.tok");
+        std::fs::write(&empty, "   \n\t ").unwrap();
+        std::fs::write(&valid, "  file-secret-token \n").unwrap();
+
+        assert!(matches!(
+            read_token_file(&missing),
+            Err(CliError::TokenFile { .. })
+        ));
+        assert!(matches!(
+            read_token_file(&empty),
+            Err(CliError::Options { .. })
+        ));
+        assert_eq!(read_token_file(&valid).unwrap(), "file-secret-token");
+
+        assert_eq!(
+            resolve_client_token_with_env(Some("direct".into()), None, None).unwrap(),
+            Some("direct".into())
+        );
+        assert_eq!(
+            resolve_client_token_with_env(None, Some(valid), None).unwrap(),
+            Some("file-secret-token".into())
+        );
+        assert!(matches!(
+            resolve_client_token_with_env(None, Some(missing), None),
+            Err(CliError::TokenFile { .. })
+        ));
+        assert_eq!(
+            resolve_client_token_with_env(None, None, Some("env-token".into())).unwrap(),
+            Some("env-token".into())
+        );
+        assert_eq!(
+            resolve_client_token_with_env(None, None, Some("   ".into())).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_client_token_with_env(None, None, None).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_server_auth_and_web_auth_cover_all_policies() {
+        let dir = tempfile::tempdir().unwrap();
+        let token_file = dir.path().join("tok");
+        std::fs::write(&token_file, "file-token-0123456789abcdef\n").unwrap();
+
+        let loopback = BindConfig::ephemeral_loopback();
+        let non_loopback = BindConfig {
+            tcp: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8787)),
+            unix: None,
+        };
+
+        assert_eq!(
+            resolve_server_auth_with_env(&loopback, None, None, false, true, true, None).unwrap(),
+            (AuthConfig::Disabled, false)
+        );
+        assert_eq!(
+            resolve_server_auth_with_env(
+                &loopback,
+                Some("explicit-tok".into()),
+                None,
+                false,
+                false,
+                true,
+                None
+            )
+            .unwrap(),
+            (AuthConfig::Token("explicit-tok".into()), false)
+        );
+        assert_eq!(
+            resolve_server_auth_with_env(
+                &loopback,
+                None,
+                Some(token_file),
+                false,
+                false,
+                true,
+                None
+            )
+            .unwrap(),
+            (
+                AuthConfig::Token("file-token-0123456789abcdef".into()),
+                false
+            )
+        );
+        let (gen_auth, printed) =
+            resolve_server_auth_with_env(&loopback, None, None, true, false, false, None).unwrap();
+        assert!(printed);
+        assert_eq!(gen_auth.token().map(str::len), Some(64));
+
+        assert_eq!(
+            resolve_server_auth_with_env(
+                &loopback,
+                None,
+                None,
+                false,
+                false,
+                true,
+                Some("from-env-token".into())
+            )
+            .unwrap(),
+            (AuthConfig::Token("from-env-token".into()), false)
+        );
+
+        assert!(matches!(
+            resolve_server_auth_with_env(
+                &non_loopback,
+                None,
+                None,
+                false,
+                false,
+                true,
+                Some("   ".into())
+            ),
+            Err(CliError::Options { .. })
+        ));
+
+        let (auto_serve, auto_printed) =
+            resolve_server_auth_with_env(&loopback, None, None, false, false, true, None).unwrap();
+        assert!(auto_printed);
+        assert!(auto_serve.token().is_some());
+
+        let (auto_local, local_printed) =
+            resolve_server_auth_with_env(&loopback, None, None, false, false, false, None).unwrap();
+        assert!(!local_printed);
+        assert!(auto_local.token().is_some());
+
+        // Web auth stays disabled on loopback when no auth flags are passed, and enforces auth otherwise.
+        assert_eq!(
+            resolve_web_auth(&loopback, false, None, None, false, false).unwrap(),
+            (AuthConfig::Disabled, false)
+        );
+        assert_eq!(
+            resolve_web_auth(
+                &loopback,
+                true,
+                Some("web-token-0123456789".into()),
+                None,
+                false,
+                false
+            )
+            .unwrap(),
+            (AuthConfig::Token("web-token-0123456789".into()), false)
+        );
+        assert_eq!(
+            resolve_web_auth(
+                &non_loopback,
+                false,
+                Some("public-web-token-0123456789".into()),
+                None,
+                false,
+                false
+            )
+            .unwrap(),
+            (
+                AuthConfig::Token("public-web-token-0123456789".into()),
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn cli_run_rejects_invalid_listener_and_auth_flag_combinations() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("chat.sqlite").display().to_string();
+
+        for args in [
+            vec!["mf", "run", "./flow", "--listen", "127.0.0.1:0"],
+            vec!["mf", "run", "./flow", "--socket", "/tmp/mf.sock"],
+            vec!["mf", "run", "./flow", "--tui", "--token", "secret"],
+            vec!["mf", "run", "./flow", "--tui", "--generate-token"],
+            vec!["mf", "run", "./flow", "--tui", "--no-auth"],
+            vec![
+                "mf",
+                "run",
+                "./flow",
+                "--chat",
+                "--chat-db",
+                db.as_str(),
+                "--token",
+                "secret",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(matches!(run(cli), Err(CliError::Options { .. })));
+        }
+    }
+
+    #[test]
+    fn cli_attach_and_serve_dispatch_validate_arguments_and_propagate_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("chat.sqlite").display().to_string();
+        let missing_bin = dir.path().join("missing-bin").display().to_string();
+        let missing_tok = dir.path().join("missing.tok").display().to_string();
+        let missing_sock = format!("unix://{}", dir.path().join("missing.sock").display());
+
+        // Attach CLI parsing and conflict validation.
+        let attach_cli = Cli::try_parse_from([
+            "mf",
+            "attach",
+            "http://127.0.0.1:8787",
+            "--token",
+            "tok",
+            "--session",
+            "s1",
+            "--no-observe",
+        ])
+        .unwrap();
+        assert_eq!(attach_cli.verbosity(), 0);
+        assert!(
+            Cli::try_parse_from([
+                "mf",
+                "attach",
+                "http://127.0.0.1:8787",
+                "--token",
+                "a",
+                "--token-file",
+                "b"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "mf",
+                "attach",
+                "http://127.0.0.1:8787",
+                "--session",
+                "s1",
+                "--run",
+                "r1"
+            ])
+            .is_err()
+        );
+
+        // Attach dispatch errors: invalid URI, missing token file, unreachable endpoint.
+        assert!(matches!(
+            run(Cli::try_parse_from(["mf", "attach", "ftp://invalid"]).unwrap()),
+            Err(CliError::Remote { .. })
+        ));
+        assert!(matches!(
+            run(Cli::try_parse_from([
+                "mf",
+                "attach",
+                missing_sock.as_str(),
+                "--token-file",
+                missing_tok.as_str()
+            ])
+            .unwrap()),
+            Err(CliError::TokenFile { .. })
+        ));
+        assert!(matches!(
+            run(Cli::try_parse_from([
+                "mf",
+                "attach",
+                missing_sock.as_str(),
+                "--token",
+                "tok",
+                "--run",
+                "r1",
+                "--no-observe",
+            ])
+            .unwrap()),
+            Err(CliError::Attach { .. })
+        ));
+
+        // Chat serve dispatch (with and without --web).
+        assert!(matches!(
+            run(Cli::try_parse_from([
+                "mf",
+                "run",
+                missing_bin.as_str(),
+                "--chat",
+                "--serve",
+                "--chat-db",
+                db.as_str(),
+                "--listen",
+                "127.0.0.1:0",
+                "--no-auth",
+            ])
+            .unwrap()),
+            Err(CliError::Server { .. })
+        ));
+        assert!(matches!(
+            run(Cli::try_parse_from([
+                "mf",
+                "run",
+                missing_bin.as_str(),
+                "--chat",
+                "--serve",
+                "--web",
+                "--chat-db",
+                db.as_str(),
+                "--listen",
+                "127.0.0.1:0",
+                "--no-auth",
+            ])
+            .unwrap()),
+            Err(CliError::Web { .. } | CliError::Server { .. })
+        ));
+
+        // Chat TUI hosted auth error propagation.
+        assert!(matches!(
+            run(Cli::try_parse_from([
+                "mf",
+                "run",
+                missing_bin.as_str(),
+                "--chat",
+                "--chat-db",
+                db.as_str(),
+                "--listen",
+                "127.0.0.1:0",
+                "--token-file",
+                missing_tok.as_str(),
+            ])
+            .unwrap()),
+            Err(CliError::TokenFile { .. })
+        ));
+
+        // Workflow serve dispatch and auth error propagation.
+        assert!(matches!(
+            run(Cli::try_parse_from([
+                "mf",
+                "run",
+                missing_bin.as_str(),
+                "--serve",
+                "--listen",
+                "127.0.0.1:0",
+                "--no-auth",
+            ])
+            .unwrap()),
+            Err(CliError::Server { .. })
+        ));
+        assert!(matches!(
+            run(Cli::try_parse_from([
+                "mf",
+                "run",
+                missing_bin.as_str(),
+                "--serve",
+                "--listen",
+                "127.0.0.1:0",
+                "--token-file",
+                missing_tok.as_str(),
+            ])
+            .unwrap()),
+            Err(CliError::TokenFile { .. })
+        ));
+
+        // Workflow TUI hosted auth error propagation.
+        assert!(matches!(
+            run(Cli::try_parse_from([
+                "mf",
+                "run",
+                missing_bin.as_str(),
+                "--tui",
+                "--listen",
+                "127.0.0.1:0",
+                "--token-file",
+                missing_tok.as_str(),
+            ])
+            .unwrap()),
+            Err(CliError::TokenFile { .. })
+        ));
+    }
+
+    #[test]
+    fn serve_and_web_launchers_bind_announce_and_shut_down_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let wf_bin = dir.path().join("wf-serve");
+        std::fs::write(&wf_bin, elf_with_manifest(&workflow_manifest())).unwrap();
+        let chat_bin = dir.path().join("chat-serve");
+        std::fs::write(&chat_bin, elf_with_manifest(&chat_manifest())).unwrap();
+
+        let wf_bind = BindConfig {
+            tcp: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            unix: Some(dir.path().join("wf.sock")),
+        };
+        assert_eq!(
+            run_workflow_serve_with(
+                wf_bin,
+                RunOptions::default(),
+                wf_bind,
+                AuthConfig::generate(),
+                true,
+                || Ok(()),
+            )
+            .unwrap(),
+            0
+        );
+
+        let chat_bind = BindConfig {
+            tcp: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            unix: Some(dir.path().join("chat.sock")),
+        };
+        let chat_opts = ChatOptions {
+            database_path: dir.path().join("chat-serve.sqlite"),
+            profile: "default".into(),
+            run: RunOptions::default(),
+        };
+        assert_eq!(
+            run_chat_serve_with(
+                chat_bin.clone(),
+                chat_opts,
+                chat_bind,
+                AuthConfig::generate(),
+                true,
+                None,
+                || Ok(()),
+            )
+            .unwrap(),
+            0
+        );
+
+        let web_opts = ChatOptions {
+            database_path: dir.path().join("chat-web.sqlite"),
+            profile: "default".into(),
+            run: RunOptions::default(),
+        };
+        assert_eq!(
+            run_chat_web_with(
+                chat_bin,
+                web_opts,
+                BindConfig::ephemeral_loopback(),
+                AuthConfig::generate(),
+                true,
+                axum::Router::new(),
+                || Ok(()),
+            )
+            .unwrap(),
+            0
+        );
     }
 }

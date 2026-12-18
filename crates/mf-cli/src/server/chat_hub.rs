@@ -4,7 +4,7 @@ use crate::server::observation::{DEFAULT_MAX_OBSERVATION_BYTES, ObservationBuffe
 use mf_chat::{
     AgentCallFrame, AgentRunSummary, CallUsage, ChatDatabase, ChatError, ConversationResult,
     Invocation, ModelIdentity, ModelSelection, NextTurnQueue, PendingMessageId, PreviewDelta,
-    Session, ToolExecution, ToolExecutionMetrics, ToolExecutionPhase, UncommittedCompletion,
+    Session, ToolExecutionMetrics, UncommittedCompletion,
     contract::{CompletionState, ReconciledCompletion, TurnExit},
     display::{self, CompactionStatus, DraftWriter, UserPlacement},
     performance::{CallSummary, FULL_FOOTER_COLUMNS},
@@ -21,8 +21,8 @@ use mf_protocol::{
         RetryTurnRequest, ReturnedInput, ReturnedInputKind, SelectModelReply, SelectModelRequest,
         SessionEvent, SessionEventEnvelope, SessionInfo, SessionListReply, SessionPhase,
         SessionSnapshot, SteerInputReply, SteerInputRequest, SubmitTurnReply, SubmitTurnRequest,
-        ToolCallPreviewDto, ToolExecutionDto, ToolExecutionPhaseDto, TurnFooter,
-        UpdateSessionRequest, UserPlacementDto, WithdrawReply, WithdrawRequest,
+        ToolCallPreviewDto, ToolExecutionDto, TurnFooter, UpdateSessionRequest, UserPlacementDto,
+        WithdrawReply, WithdrawRequest,
     },
 };
 use mf_runtime::StreamCancellation;
@@ -2870,17 +2870,2328 @@ fn retained_summary_from_result(
     })
 }
 
-#[allow(dead_code)]
-fn tool_execution_dto(id: String, exec: &ToolExecution) -> ToolExecutionDto {
-    ToolExecutionDto {
-        id,
-        name: exec.name.clone(),
-        phase: match exec.phase {
-            Some(ToolExecutionPhase::Running) | None => ToolExecutionPhaseDto::Running,
-            Some(ToolExecutionPhase::Succeeded) => ToolExecutionPhaseDto::Succeeded,
-            Some(ToolExecutionPhase::Failed) => ToolExecutionPhaseDto::Failed,
-            Some(ToolExecutionPhase::Interrupted) => ToolExecutionPhaseDto::Interrupted,
-        },
-        elapsed_ms: exec.duration_ns.unwrap_or(0) / 1_000_000,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+    use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection};
+    use mf_chat::{
+        ChatMessage, ConversationBackend, MessageUpdate, SubAgentEvent, SubAgentEventEnvelope,
+        SubAgentMessageCommitted, SubAgentRunFinished, SubAgentRunStarted, SubAgentUsageRecorded,
+        TextDelta, ToolCallDelta, ToolOutputContext, ToolOutputUpdate, UsageAttribution,
+    };
+    use mf_runtime::{CompiledGraph, ValueType, WorkflowArguments, WorkflowManifest};
+    use mf_tui::run::RunOptions;
+    use mfn_llm::{
+        ToolCall,
+        test_support::{Reply, Server as ModelsServer},
+    };
+    use serde_json::json;
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+
+    const HOSTED_RUNNER: &str = r#"#!/usr/bin/env python3
+import json, os, signal, socket, sys, time
+from pathlib import Path
+grant = json.loads(os.environ['MF_RUNNER_RPC_V1'])
+sock = socket.socket(socket.AF_UNIX)
+sock.connect(grant['socket'])
+wire = sock.makefile('rb')
+def send(frame): sock.sendall(json.dumps(frame).encode() + b'\n')
+send({'get_inputs': {}})
+_inputs = json.loads(wire.readline())
+def emit(record): send({'output': record})
+def finish():
+    send({'flush': {}})
+    assert json.loads(wire.readline()) == {'flushed': True}
+"#;
+
+    fn elf_with_manifest(payload: &[u8]) -> Vec<u8> {
+        let names = b"\0.shstrtab\0.mf_manifest\0";
+        let count = 3usize;
+        let table_end = 64 + count * 64;
+        let payload_offset = table_end + names.len();
+        let mut bytes = vec![0u8; payload_offset + payload.len()];
+        bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        bytes[16..18].copy_from_slice(&2u16.to_le_bytes());
+        bytes[18..20].copy_from_slice(&62u16.to_le_bytes());
+        bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
+        bytes[40..48].copy_from_slice(&64u64.to_le_bytes());
+        bytes[52..54].copy_from_slice(&64u16.to_le_bytes());
+        bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
+        bytes[58..60].copy_from_slice(&64u16.to_le_bytes());
+        bytes[60..62].copy_from_slice(&(count as u16).to_le_bytes());
+        bytes[62..64].copy_from_slice(&1u16.to_le_bytes());
+        bytes[128..132].copy_from_slice(&1u32.to_le_bytes());
+        bytes[132..136].copy_from_slice(&3u32.to_le_bytes());
+        bytes[152..160].copy_from_slice(&(table_end as u64).to_le_bytes());
+        bytes[160..168].copy_from_slice(&(names.len() as u64).to_le_bytes());
+        bytes[192..196].copy_from_slice(&11u32.to_le_bytes());
+        bytes[196..200].copy_from_slice(&1u32.to_le_bytes());
+        bytes[216..224].copy_from_slice(&(payload_offset as u64).to_le_bytes());
+        bytes[224..232].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        bytes[table_end..payload_offset].copy_from_slice(names);
+        bytes[payload_offset..].copy_from_slice(payload);
+        bytes
+    }
+
+    fn write_runner(path: &Path, manifest: &WorkflowManifest, script: &str) {
+        let script_path = path.with_extension("script");
+        fs::write(&script_path, script).unwrap();
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700)).unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+        let bytes = manifest.to_bytes().unwrap();
+        let code = format!(
+            r#"
+use std::os::unix::process::CommandExt;
+#[used]
+#[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mf_manifest"))]
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".mf_manifest"))]
+static MANIFEST: [u8; {length}] = {bytes:?};
+fn main() {{
+    std::hint::black_box(&MANIFEST);
+    let error = std::process::Command::new({script_path:?})
+        .args(std::env::args_os().skip(1))
+        .exec();
+    panic!("fixture script failed: {{error}}");
+}}
+"#,
+            length = bytes.len()
+        );
+        let rust_file = source_dir.path().join("runner.rs");
+        fs::write(&rust_file, code).unwrap();
+        let output = Command::new("rustc")
+            .arg("--edition=2024")
+            .arg(&rust_file)
+            .arg("-o")
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn write_script(exe: &Path, script: &str) {
+        let script_path = exe.with_extension("script");
+        fs::write(&script_path, script).unwrap();
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn chat_manifest() -> WorkflowManifest {
+        WorkflowManifest::from_graph(
+            &CompiledGraph {
+                definition: serde_json::from_value(json!({
+                    "version": "2026-10-03",
+                    "dependencies": {},
+                    "nodes": [
+                        {"id": "params", "kind": "builtin.identity", "config": {}},
+                        {"id": "start", "kind": "builtin.llm", "config": {"model": "fixture-model"}}
+                    ],
+                    "outputs": [{"name": "append", "node": "start", "port": "append"}]
+                }))
+                .unwrap(),
+                execution_order: vec!["params".into(), "start".into()],
+                relations: Default::default(),
+                children: Default::default(),
+            },
+            serde_json::from_value(json!({
+                "inputs": {
+                    "start": {
+                        "messages": {
+                            "type": ValueType::List(Box::new(ValueType::Object)),
+                            "required": true
+                        }
+                    },
+                    "params": {
+                        "extra_env": {
+                            "type": "string",
+                            "required": false,
+                            "binding": {
+                                "env": "MF_CHAT_HUB_TEST_ENV",
+                                "default": "fallback",
+                                "secret": false
+                            }
+                        }
+                    }
+                },
+                "stdin": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn live_manifest() -> WorkflowManifest {
+        let mut manifest = chat_manifest();
+        manifest.descriptor.description.execution =
+            Some(mf_telemetry::description::ExecutionDescription {
+                mode: mf_telemetry::description::ExecutionMode::Stream,
+            });
+        manifest.definition.outputs.push(
+            serde_json::from_value(json!({"name": "answer", "node": "start", "port": "delta"}))
+                .unwrap(),
+        );
+        manifest
+    }
+
+    fn model_selectable_manifest() -> WorkflowManifest {
+        WorkflowManifest::from_graph(
+            &CompiledGraph {
+                definition: serde_json::from_value(json!({
+                    "version": "2026-10-03",
+                    "dependencies": {},
+                    "nodes": [
+                        {"id": "params", "kind": "builtin.identity", "config": {}},
+                        {"id": "start", "kind": "builtin.llm", "config": {"model": "fixture-model"}}
+                    ],
+                    "outputs": [{"name": "append", "node": "start", "port": "append"}]
+                }))
+                .unwrap(),
+                execution_order: vec!["params".into(), "start".into()],
+                relations: Default::default(),
+                children: Default::default(),
+            },
+            serde_json::from_value(json!({
+                "inputs": {
+                    "start": {
+                        "messages": {
+                            "type": ValueType::List(Box::new(ValueType::Object)),
+                            "required": true
+                        }
+                    },
+                    "params": {
+                        "model": {
+                            "type": "string",
+                            "required": true,
+                            "binding": {"default": "fallback-model", "secret": false}
+                        },
+                        "base_url": {
+                            "type": "string",
+                            "required": true,
+                            "binding": {"default": "", "secret": false}
+                        },
+                        "api_key": {
+                            "type": "string",
+                            "required": false,
+                            "binding": {"default": "", "secret": true}
+                        }
+                    }
+                },
+                "stdin": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn open_elf_hub(dir: &Path, manifest: &WorkflowManifest, args: Vec<String>) -> Arc<ChatHub> {
+        let exe = dir.join("chat.elf");
+        fs::write(&exe, elf_with_manifest(&manifest.to_bytes().unwrap())).unwrap();
+        let config = ChatHubConfig::new(
+            exe,
+            ChatOptions {
+                database_path: dir.join("chat.sqlite"),
+                profile: "default".into(),
+                run: RunOptions {
+                    arguments: args.into_iter().map(Into::into).collect(),
+                    ..Default::default()
+                },
+            },
+        );
+        ChatHub::open(config).unwrap()
+    }
+
+    fn wait_for_event(
+        rx: &mut broadcast::Receiver<SessionEventEnvelope>,
+        mut predicate: impl FnMut(&SessionEvent) -> bool,
+    ) -> SessionEventEnvelope {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen = Vec::new();
+        loop {
+            match rx.try_recv() {
+                Ok(env) if predicate(&env.event) => return env,
+                Ok(env) => {
+                    seen.push(env.event);
+                    continue;
+                }
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for session event; seen={seen:?}"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
+    fn wait_idle(hub: &ChatHub, session_id: &str) -> SessionSnapshot {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let snap = hub.session_state(session_id).unwrap();
+            if !snap.phase.running() {
+                return snap;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for idle session"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn error_replies_input_validation_and_queued_entries_cover_all_variants() {
+        let input_err = mf_runtime::WorkflowInputSchema::default()
+            .validate(&WorkflowArguments(BTreeMap::from([(
+                "x.y".into(),
+                mf_runtime::ValueRef::from("v"),
+            )])))
+            .unwrap_err();
+        let json_err = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+
+        let cases: [(ChatHubError, StatusCode, ErrorCode); 14] = [
+            (ChatHubError::Stale, StatusCode::CONFLICT, ErrorCode::Stale),
+            (ChatHubError::Busy, StatusCode::CONFLICT, ErrorCode::Busy),
+            (
+                ChatHubError::Capacity { limit: 4 },
+                StatusCode::TOO_MANY_REQUESTS,
+                ErrorCode::CapacityExceeded,
+            ),
+            (
+                ChatHubError::Closed,
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::Closed,
+            ),
+            (
+                ChatHubError::Domain {
+                    source: ChatError::SessionMissing { id: "s1".into() },
+                },
+                StatusCode::NOT_FOUND,
+                ErrorCode::NotFound,
+            ),
+            (
+                ChatHubError::Domain {
+                    source: ChatError::TurnMissing { id: "t1".into() },
+                },
+                StatusCode::NOT_FOUND,
+                ErrorCode::NotFound,
+            ),
+            (
+                ChatHubError::Invalid {
+                    message: "bad".into(),
+                },
+                StatusCode::BAD_REQUEST,
+                ErrorCode::BadRequest,
+            ),
+            (
+                ChatHubError::NextTurnClosed,
+                StatusCode::BAD_REQUEST,
+                ErrorCode::BadRequest,
+            ),
+            (
+                ChatHubError::SteeringClosed,
+                StatusCode::BAD_REQUEST,
+                ErrorCode::BadRequest,
+            ),
+            (
+                ChatHubError::MissingReply,
+                StatusCode::BAD_REQUEST,
+                ErrorCode::BadRequest,
+            ),
+            (
+                ChatHubError::Inputs { source: input_err },
+                StatusCode::BAD_REQUEST,
+                ErrorCode::BadRequest,
+            ),
+            (
+                ChatHubError::Domain {
+                    source: ChatError::Invalid {
+                        field: "f",
+                        reason: "r",
+                    },
+                },
+                StatusCode::BAD_REQUEST,
+                ErrorCode::BadRequest,
+            ),
+            (
+                ChatHubError::Domain {
+                    source: ChatError::SessionArchived { id: "s2".into() },
+                },
+                StatusCode::BAD_REQUEST,
+                ErrorCode::BadRequest,
+            ),
+            (
+                ChatHubError::Json { source: json_err },
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+            ),
+        ];
+        for (err, expected_status, expected_code) in cases {
+            let (status, reply) = err.to_reply();
+            assert_eq!(status, expected_status);
+            assert_eq!(reply.code, expected_code);
+            assert!(!reply.message.is_empty());
+        }
+
+        assert!(validate_input("hello").is_ok());
+        assert!(validate_input("   \n\t ").is_err());
+        assert!(validate_input(&"a".repeat(MAX_INPUT_BYTES + 1)).is_err());
+
+        let prompt_entry = QueuedEntry {
+            wire_id: 1,
+            client_id: None,
+            kind: QueuedKind::Prompt("follow-up".into()),
+        };
+        let reload_entry = QueuedEntry {
+            wire_id: 2,
+            client_id: None,
+            kind: QueuedKind::Reload,
+        };
+        assert_eq!(prompt_entry.as_ref(), "follow-up");
+        assert_eq!(reload_entry.as_ref(), "/reload");
+        assert_eq!(summarize_line("first line\nsecond"), "first line");
+        assert_eq!(summarize_line(&"z".repeat(120)).chars().count(), 92);
+    }
+
+    #[test]
+    fn preview_state_merges_deltas_tracks_subagents_and_evicts_event_ring() {
+        let mut preview = ServerPreviewState::default();
+        let inv = Invocation::new("sess-1");
+        preview.begin(inv);
+
+        // Text deltas for the same model_call_id merge into one segment.
+        preview.apply_delta(&PreviewDelta::Text {
+            delta: TextDelta {
+                model_call_id: "mc-1".into(),
+                text: "hello ".into(),
+            },
+        });
+        preview.apply_delta(&PreviewDelta::Text {
+            delta: TextDelta {
+                model_call_id: "mc-1".into(),
+                text: "world".into(),
+            },
+        });
+
+        // ToolCall deltas merge by (model_call_id, index) and fill late id/name hints.
+        preview.apply_delta(&PreviewDelta::ToolCall {
+            delta: ToolCallDelta {
+                model_call_id: "mc-1".into(),
+                index: 0,
+                arguments: "{\"cmd\":".into(),
+                id: None,
+                name: None,
+            },
+        });
+        preview.apply_delta(&PreviewDelta::ToolCall {
+            delta: ToolCallDelta {
+                model_call_id: "mc-1".into(),
+                index: 0,
+                arguments: "\"ls\"}".into(),
+                id: Some("tc-1".into()),
+                name: Some("bash".into()),
+            },
+        });
+
+        // ToolOutput deltas replace existing snapshot by tool_call_id.
+        preview.apply_delta(&PreviewDelta::ToolOutput {
+            delta: ToolOutputUpdate {
+                context: ToolOutputContext {
+                    model_call_id: "mc-1".into(),
+                    tool_call_id: "tc-1".into(),
+                    name: "bash".into(),
+                },
+                value: "line 1".into(),
+            },
+        });
+        preview.apply_delta(&PreviewDelta::ToolOutput {
+            delta: ToolOutputUpdate {
+                context: ToolOutputContext {
+                    model_call_id: "mc-1".into(),
+                    tool_call_id: "tc-1".into(),
+                    name: "bash".into(),
+                },
+                value: "line 1\nline 2".into(),
+            },
+        });
+
+        // SubAgent deltas populate live_subagent_dto and call_frame_dto in snapshot().
+        let path = vec![AgentCallFrame {
+            model_call_id: "mc-1".into(),
+            tool_call_id: "tc-sub".into(),
+            name: "researcher".into(),
+        }];
+        for event in [
+            SubAgentEvent::RunStarted {
+                data: SubAgentRunStarted {
+                    agent_name: "researcher".into(),
+                    model: Some("sub-model".into()),
+                    started_at: Some(100),
+                },
+            },
+            SubAgentEvent::Text {
+                delta: TextDelta {
+                    model_call_id: "sub-mc".into(),
+                    text: "thinking".into(),
+                },
+            },
+            SubAgentEvent::ToolCall {
+                delta: ToolCallDelta {
+                    model_call_id: "sub-mc".into(),
+                    index: 0,
+                    arguments: "{}".into(),
+                    id: Some("sub-tc".into()),
+                    name: Some("read".into()),
+                },
+            },
+            SubAgentEvent::ToolOutput {
+                delta: ToolOutputUpdate {
+                    context: ToolOutputContext {
+                        model_call_id: "sub-mc".into(),
+                        tool_call_id: "sub-tc".into(),
+                        name: "read".into(),
+                    },
+                    value: "ok".into(),
+                },
+            },
+            SubAgentEvent::Message {
+                data: SubAgentMessageCommitted {
+                    message: ChatMessage::Assistant {
+                        content: "done".into(),
+                        tool_calls: None,
+                        metadata: None,
+                    },
+                },
+            },
+            SubAgentEvent::Usage {
+                data: SubAgentUsageRecorded {
+                    usage: CallUsage {
+                        attribution: None,
+                        started_at: Some(101),
+                        timing: None,
+                        call_id: "sub-mc".into(),
+                        node: None,
+                        model: "sub-model".into(),
+                        usage: Some(BTreeMap::from([
+                            ("input_tokens".into(), 10),
+                            ("output_tokens".into(), 5),
+                        ])),
+                        error: None,
+                    },
+                },
+            },
+            SubAgentEvent::RunFinished {
+                data: SubAgentRunFinished {
+                    status: "succeeded".into(),
+                    error: None,
+                    finished_at: Some(250),
+                    duration_ms: Some(150),
+                },
+            },
+        ] {
+            preview.apply_delta(&PreviewDelta::SubAgent {
+                delta: SubAgentEventEnvelope {
+                    call_path: path.clone(),
+                    event,
+                },
+            });
+        }
+
+        let snap = preview.snapshot();
+        assert_eq!(snap.segments.len(), 3);
+        assert_eq!(snap.segments[0].text, "hello world");
+        assert_eq!(snap.segments[1].text, "{\"cmd\":\"ls\"}");
+        assert_eq!(
+            snap.segments[1].tool.as_ref().and_then(|t| t.id.as_deref()),
+            Some("tc-1")
+        );
+        assert_eq!(
+            snap.segments[1]
+                .tool
+                .as_ref()
+                .and_then(|t| t.name.as_deref()),
+            Some("bash")
+        );
+        assert_eq!(snap.segments[2].text, "line 1\nline 2");
+        assert_eq!(snap.subagents.len(), 1);
+        assert_eq!(snap.subagents[0].agent_name, "researcher");
+        assert_eq!(snap.subagents[0].call_path.len(), 1);
+        assert_eq!(snap.subagents[0].total_tokens, 15);
+        assert_eq!(snap.subagents[0].messages.len(), 1);
+
+        // SessionRuntimeState event ring stays bounded at EVENT_RING_LIMIT.
+        let (tx, _) = broadcast::channel(16);
+        let mut state = SessionRuntimeState::default();
+        for _ in 0..(EVENT_RING_LIMIT + 3) {
+            state.push_event(
+                "sess-1",
+                false,
+                SessionEvent::QueueUpdated {
+                    followups: Vec::new(),
+                    steering: Vec::new(),
+                },
+                &tx,
+            );
+        }
+        assert_eq!(state.events_ring.len(), EVENT_RING_LIMIT);
+        assert_eq!(state.events_ring.front().unwrap().seq, 4);
+    }
+
+    #[test]
+    fn dto_conversions_cover_compaction_system_messages_output_previews_and_retained_summary() {
+        assert_eq!(
+            compaction_dto(CompactionStatus::Attempted),
+            CompactionStatusDto::Attempted
+        );
+        assert_eq!(
+            compaction_dto(CompactionStatus::Failed),
+            CompactionStatusDto::Failed
+        );
+        assert_eq!(
+            compaction_dto(CompactionStatus::Checkpoint {
+                tokens_before: Some(12_000),
+            }),
+            CompactionStatusDto::Checkpoint {
+                tokens_before: Some(12_000),
+            }
+        );
+        assert_eq!(
+            placement_dto(UserPlacement::Prompt),
+            UserPlacementDto::Prompt
+        );
+        assert_eq!(
+            placement_dto(UserPlacement::Steering),
+            UserPlacementDto::Steering
+        );
+        assert_eq!(
+            placement_dto(UserPlacement::Queued),
+            UserPlacementDto::Queued
+        );
+
+        let output_seg = display::PreviewSegment {
+            model_call_id: "mc-1".into(),
+            text: display::Text::inline("out".into()),
+            tool: None,
+            output: Some(ToolOutputContext {
+                model_call_id: "mc-1".into(),
+                tool_call_id: "tc-1".into(),
+                name: "bash".into(),
+            }),
+        };
+        let output_dto = preview_segment_dto(&output_seg).unwrap();
+        assert_eq!(
+            output_dto.tool,
+            Some(ToolCallPreviewDto {
+                index: 0,
+                id: Some("tc-1".into()),
+                name: Some("bash".into()),
+                output: true,
+            })
+        );
+
+        let sys_dto = display_message_dto(&display::Message::System(display::Text::inline(
+            "sys".into(),
+        )))
+        .unwrap();
+        assert_eq!(
+            sys_dto,
+            DisplayMessageDto::System {
+                content: "sys".into(),
+            }
+        );
+
+        let inv = Invocation::new("sess-1");
+        let mut metadata = BTreeMap::new();
+        metadata.insert(
+            "compaction".into(),
+            mf_runtime::ValueRef::from(json!({"tokens_before": 9000})),
+        );
+        let result = ConversationResult {
+            status: "succeeded".into(),
+            update: MessageUpdate::ReplaceContext {
+                context_messages: vec![ChatMessage::User {
+                    content: "summary".into(),
+                    metadata: Some(metadata),
+                }],
+                display_messages: vec![ChatMessage::Assistant {
+                    content: "final answer".into(),
+                    tool_calls: None,
+                    metadata: None,
+                }],
+            },
+            usages: vec![CallUsage {
+                attribution: Some(UsageAttribution {
+                    purpose: Some("compaction".into()),
+                    profile: Some("default".into()),
+                }),
+                started_at: Some(10),
+                timing: None,
+                call_id: "c1".into(),
+                node: None,
+                model: "m1".into(),
+                usage: Some(BTreeMap::from([
+                    ("input_tokens".into(), 100),
+                    ("output_tokens".into(), 50),
+                ])),
+                error: None,
+            }],
+            error: None,
+            title: None,
+        };
+        let summary = retained_summary_from_result(
+            &inv,
+            &result,
+            true,
+            Some("fallback".into()),
+            vec!["diag".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            summary.compaction,
+            Some(CompactionStatusDto::Checkpoint {
+                tokens_before: Some(9000),
+            })
+        );
+        assert_eq!(summary.error.as_deref(), Some("fallback"));
+        assert!(summary.can_save);
+        assert_eq!(summary.messages.len(), 1);
+    }
+
+    #[test]
+    fn session_lifecycle_hydration_subagent_pages_and_event_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = open_elf_hub(dir.path(), &chat_manifest(), Vec::new());
+
+        let s1 = hub
+            .create_session(CreateSessionRequest {
+                prompt_title: Some("First prompt title".into()),
+                max_title_chars: Some(24),
+                ..Default::default()
+            })
+            .unwrap();
+        let s2 = hub
+            .create_session(CreateSessionRequest {
+                title: Some("Second".into()),
+                system: Some("be concise".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let s3 = hub
+            .create_session(CreateSessionRequest {
+                title: Some("Third".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let s4 = hub
+            .create_session(CreateSessionRequest {
+                title: Some("Fourth".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Update session (rename, archive, restore) and test after_seq replay.
+        let updated = hub
+            .update_session(
+                &s1.id,
+                UpdateSessionRequest {
+                    title: Some("Renamed".into()),
+                    archived: Some(true),
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.title, "Renamed");
+        assert!(updated.archived);
+        assert_eq!(hub.list_sessions(true, 10, None).unwrap().sessions.len(), 1);
+
+        let restored = hub
+            .update_session(
+                &s1.id,
+                UpdateSessionRequest {
+                    title: None,
+                    archived: Some(false),
+                },
+            )
+            .unwrap();
+        assert!(!restored.archived);
+
+        hub.update_session(
+            &s1.id,
+            UpdateSessionRequest {
+                title: Some("Renamed Again".into()),
+                archived: None,
+            },
+        )
+        .unwrap();
+
+        let (up_to_date, _) = hub.subscribe_session(&s1.id, Some(3)).unwrap();
+        assert!(matches!(up_to_date, SessionSubscribeResult::Events(ev) if ev.is_empty()));
+        let (missed, _) = hub.subscribe_session(&s1.id, Some(1)).unwrap();
+        assert!(matches!(missed, SessionSubscribeResult::Events(ev) if ev.len() == 2));
+        let (out_of_range, _) = hub.subscribe_session(&s1.id, Some(999)).unwrap();
+        assert!(matches!(out_of_range, SessionSubscribeResult::Snapshot(_)));
+        let (full, _) = hub.subscribe_session(&s1.id, None).unwrap();
+        assert!(matches!(full, SessionSubscribeResult::Snapshot(_)));
+
+        // Hydrate historical turn states via hub.database() across fresh sessions.
+        let db = hub.database();
+        let identity = ModelIdentity {
+            profile: "default".into(),
+            model: None,
+        };
+        let t1 = db.begin_turn(&s1.id, "hi", identity.clone(), None).unwrap();
+        db.complete_turn(t1.invocation, ConversationResult::assistant("ok"))
+            .unwrap();
+        let t2 = db
+            .begin_turn(&s2.id, "cancel", identity.clone(), None)
+            .unwrap();
+        db.fail_turn(t2.invocation, "cancelled", "stopped").unwrap();
+        let t3 = db
+            .begin_turn(&s3.id, "fail", identity.clone(), None)
+            .unwrap();
+        db.fail_turn(t3.invocation, "failed", "boom").unwrap();
+        let t4 = db.begin_turn(&s4.id, "running", identity, None).unwrap();
+
+        assert_eq!(
+            hub.session_state(&s2.id).unwrap().phase,
+            SessionPhase::Cancelled
+        );
+        assert_eq!(
+            hub.session_state(&s2.id).unwrap().detail.as_deref(),
+            Some("stopped")
+        );
+        assert_eq!(
+            hub.session_state(&s3.id).unwrap().phase,
+            SessionPhase::Failed
+        );
+        assert_eq!(
+            hub.session_state(&s3.id).unwrap().detail.as_deref(),
+            Some("boom")
+        );
+        assert_eq!(
+            hub.session_state(&s4.id).unwrap().phase,
+            SessionPhase::Ready
+        );
+
+        // Populate parent + child sub-agent runs with messages, usages, and unfinished drafts.
+        let parent_path = vec![AgentCallFrame {
+            model_call_id: "mc-root".into(),
+            tool_call_id: "tc-parent".into(),
+            name: "researcher".into(),
+        }];
+        let child_path = vec![
+            parent_path[0].clone(),
+            AgentCallFrame {
+                model_call_id: "mc-parent".into(),
+                tool_call_id: "tc-child".into(),
+                name: "reviewer".into(),
+            },
+        ];
+        for (call_path, event) in [
+            (
+                parent_path.clone(),
+                SubAgentEvent::RunStarted {
+                    data: SubAgentRunStarted {
+                        agent_name: "researcher".into(),
+                        model: Some("sub-m".into()),
+                        started_at: Some(100),
+                    },
+                },
+            ),
+            (
+                parent_path.clone(),
+                SubAgentEvent::Message {
+                    data: SubAgentMessageCommitted {
+                        message: ChatMessage::System {
+                            content: "sub-system".into(),
+                            metadata: None,
+                        },
+                    },
+                },
+            ),
+            (
+                parent_path.clone(),
+                SubAgentEvent::Message {
+                    data: SubAgentMessageCommitted {
+                        message: ChatMessage::User {
+                            content: "sub-user".into(),
+                            metadata: None,
+                        },
+                    },
+                },
+            ),
+            (
+                parent_path.clone(),
+                SubAgentEvent::Message {
+                    data: SubAgentMessageCommitted {
+                        message: ChatMessage::Assistant {
+                            content: "calling tool".into(),
+                            tool_calls: Some(vec![ToolCall {
+                                id: "sub-tc-1".into(),
+                                name: "read".into(),
+                                arguments: json!({"path": "a.rs"}).into(),
+                            }]),
+                            metadata: None,
+                        },
+                    },
+                },
+            ),
+            (
+                parent_path.clone(),
+                SubAgentEvent::Message {
+                    data: SubAgentMessageCommitted {
+                        message: ChatMessage::ToolResult {
+                            tool_call_id: "sub-tc-1".into(),
+                            content: "file contents".into(),
+                            metadata: None,
+                        },
+                    },
+                },
+            ),
+            (
+                parent_path.clone(),
+                SubAgentEvent::Usage {
+                    data: SubAgentUsageRecorded {
+                        usage: CallUsage {
+                            attribution: None,
+                            started_at: Some(101),
+                            timing: None,
+                            call_id: "sub-call-1".into(),
+                            node: None,
+                            model: "sub-m".into(),
+                            usage: Some(BTreeMap::from([
+                                ("input_tokens".into(), 20),
+                                ("output_tokens".into(), 10),
+                            ])),
+                            error: None,
+                        },
+                    },
+                },
+            ),
+            (
+                child_path.clone(),
+                SubAgentEvent::RunStarted {
+                    data: SubAgentRunStarted {
+                        agent_name: "reviewer".into(),
+                        model: Some("sub-m".into()),
+                        started_at: Some(110),
+                    },
+                },
+            ),
+            (
+                child_path,
+                SubAgentEvent::RunFinished {
+                    data: SubAgentRunFinished {
+                        status: "succeeded".into(),
+                        error: None,
+                        finished_at: Some(150),
+                        duration_ms: Some(40),
+                    },
+                },
+            ),
+            // Unfinished drafts: text, tool call arguments, and rolling tool output.
+            (
+                parent_path.clone(),
+                SubAgentEvent::Text {
+                    delta: TextDelta {
+                        model_call_id: "mc-draft".into(),
+                        text: "partial answer".into(),
+                    },
+                },
+            ),
+            (
+                parent_path.clone(),
+                SubAgentEvent::ToolCall {
+                    delta: ToolCallDelta {
+                        model_call_id: "mc-draft".into(),
+                        index: 0,
+                        arguments: "{\"k\":1}".into(),
+                        id: Some("tc-draft".into()),
+                        name: Some("bash".into()),
+                    },
+                },
+            ),
+            (
+                parent_path,
+                SubAgentEvent::ToolOutput {
+                    delta: ToolOutputUpdate {
+                        context: ToolOutputContext {
+                            model_call_id: "mc-draft".into(),
+                            tool_call_id: "tc-draft".into(),
+                            name: "bash".into(),
+                        },
+                        value: "running...".into(),
+                    },
+                },
+            ),
+        ] {
+            db.record_subagent_event(&t4.invocation, &SubAgentEventEnvelope { call_path, event })
+                .unwrap();
+        }
+
+        let runs = db.agent_run_tree(&t4.invocation.turn_id).unwrap();
+        let parent_run = runs.iter().find(|r| r.depth == 1).unwrap();
+        let page = hub.agent_run_page(&parent_run.id, 0, 100).unwrap();
+        assert_eq!(page.run.agent_name, "researcher");
+        assert_eq!(page.messages.len(), 4);
+        assert_eq!(page.unfinished.len(), 3);
+        assert_eq!(page.usages.len(), 1);
+        assert_eq!(page.children.len(), 1);
+        assert_eq!(page.children[0].agent_name, "reviewer");
+        assert!(hub.agent_run_page("missing-run", 0, 10).is_err());
+
+        let display = hub.display_page(&s1.id, 0, 50).unwrap();
+        assert_eq!(display.messages.len(), 2);
+
+        hub.shutdown();
+    }
+
+    #[test]
+    fn model_discovery_selection_context_window_probe_and_reload() {
+        let server = ModelsServer::start_models(vec![
+            Reply::models(json!([
+                {"id": "auto-model", "owned_by": "test-org", "context_window": 32_768}
+            ])),
+            Reply::models(json!([
+                {"id": "auto-model", "owned_by": "test-org", "context_window": 32_768},
+                {"id": "listed-model", "owned_by": "test-org", "context_window": 16_384}
+            ])),
+            Reply::models(json!([
+                {"id": "unlisted-model", "owned_by": "test-org", "context_window": 65_536}
+            ])),
+            Reply::models(json!([
+                {"id": "unlisted-model", "owned_by": "test-org", "context_window": 65_536}
+            ])),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = model_selectable_manifest();
+
+        // 1. Open without explicit model -> discovers default model asynchronously.
+        let hub1 = open_elf_hub(
+            dir.path(),
+            &manifest,
+            vec!["--params.base_url".into(), server.base_url.clone()],
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let info = hub1.server_info().chat.unwrap();
+            if !info.loading_default_model {
+                assert_eq!(info.active_model.as_deref(), Some("auto-model"));
+                assert_eq!(info.active_context_window, Some(32_768));
+                break;
+            }
+            assert!(Instant::now() < deadline, "default model probe timed out");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // 2. List models and select an uncached model to trigger async context-window probe.
+        let listed = hub1.list_models().unwrap();
+        assert_eq!(listed.models.len(), 2);
+        assert_eq!(listed.models[0].id, "auto-model");
+
+        let selected = hub1
+            .select_model(SelectModelRequest {
+                model: "unlisted-model".into(),
+            })
+            .unwrap();
+        assert_eq!(selected.model.as_deref(), Some("unlisted-model"));
+        assert_eq!(selected.context_window, None);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let info = hub1.server_info().chat.unwrap();
+            if info.active_context_window == Some(65_536) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "context window probe timed out");
+            thread::sleep(Duration::from_millis(10));
+        }
+        hub1.shutdown();
+        drop(hub1);
+
+        // 3. Reopen with persisted model -> startup probes context window for saved model.
+        let hub2 = open_elf_hub(dir.path(), &manifest, Vec::new());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let info = hub2.server_info().chat.unwrap();
+            if info.active_context_window == Some(65_536) {
+                assert_eq!(info.active_model.as_deref(), Some("unlisted-model"));
+                break;
+            }
+            assert!(Instant::now() < deadline, "startup window probe timed out");
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Closed early-exit path in run_startup_model_probe.
+        hub2.closed.store(true, Ordering::Release);
+        hub2.run_startup_model_probe();
+        hub2.closed.store(false, Ordering::Release);
+        hub2.shutdown();
+
+        // 4. Reload when preferences were removed hits loading_default_model == true in reload_now.
+        let reload_dir = tempfile::tempdir().unwrap();
+        let hub3 = open_elf_hub(reload_dir.path(), &manifest, Vec::new());
+        let prefs = reload_dir.path().join("chat.sqlite.preferences.json");
+        let _ = fs::remove_file(&prefs);
+        let reloaded = hub3.reload(None).unwrap();
+        assert_eq!(reloaded.disposition, ReloadDisposition::Completed);
+        assert!(reloaded.server.unwrap().chat.unwrap().loading_default_model);
+        hub3.shutdown();
+    }
+
+    #[test]
+    fn queue_steer_withdraw_cancel_ack_and_capacity_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("chat.elf");
+        fs::write(
+            &exe,
+            elf_with_manifest(&chat_manifest().to_bytes().unwrap()),
+        )
+        .unwrap();
+        let mut config = ChatHubConfig::new(
+            exe,
+            ChatOptions {
+                database_path: dir.path().join("chat.sqlite"),
+                profile: "default".into(),
+                run: RunOptions::default(),
+            },
+        );
+        config.max_active_sessions = 1;
+        let hub = ChatHub::open(config).unwrap();
+
+        let s1 = hub
+            .create_session(CreateSessionRequest {
+                title: Some("S1".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let s2 = hub
+            .create_session(CreateSessionRequest {
+                title: Some("S2".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let archived = hub
+            .create_session(CreateSessionRequest {
+                title: Some("Archived".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        hub.update_session(
+            &archived.id,
+            UpdateSessionRequest {
+                title: None,
+                archived: Some(true),
+            },
+        )
+        .unwrap();
+
+        // Archived submit rejected.
+        assert!(matches!(
+            hub.submit_turn(
+                &archived.id,
+                SubmitTurnRequest {
+                    prompt: "hello".into(),
+                    expected_revision: None,
+                    queue_if_busy: false,
+                    client_id: None,
+                },
+            ),
+            Err(ChatHubError::Invalid { .. })
+        ));
+
+        // Stale revisions rejected across mutation endpoints.
+        assert!(matches!(
+            hub.submit_turn(
+                &s1.id,
+                SubmitTurnRequest {
+                    prompt: "hi".into(),
+                    expected_revision: Some(999),
+                    queue_if_busy: false,
+                    client_id: None,
+                },
+            ),
+            Err(ChatHubError::Stale)
+        ));
+        assert!(matches!(
+            hub.queue_input(
+                &s1.id,
+                QueueInputRequest {
+                    text: "hi".into(),
+                    expected_revision: Some(999),
+                    client_id: None,
+                },
+            ),
+            Err(ChatHubError::Stale)
+        ));
+        assert!(matches!(
+            hub.steer_input(
+                &s1.id,
+                SteerInputRequest {
+                    text: "hi".into(),
+                    expected_revision: Some(999),
+                    client_id: None,
+                },
+            ),
+            Err(ChatHubError::Stale)
+        ));
+        assert!(matches!(
+            hub.recover_session(
+                &s1.id,
+                RecoveryRequest {
+                    action: RecoveryAction::Save,
+                    expected_revision: Some(999),
+                },
+            ),
+            Err(ChatHubError::Stale)
+        ));
+
+        // Idle queue/steer/withdraw/cancel/retry behavior.
+        assert!(matches!(
+            hub.queue_input(
+                &s1.id,
+                QueueInputRequest {
+                    text: "hi".into(),
+                    expected_revision: None,
+                    client_id: None,
+                },
+            ),
+            Err(ChatHubError::NextTurnClosed)
+        ));
+        assert!(
+            hub.withdraw_queue(&s1.id, WithdrawRequest::default())
+                .unwrap()
+                .text
+                .is_none()
+        );
+        assert!(matches!(
+            hub.steer_input(
+                &s1.id,
+                SteerInputRequest {
+                    text: "hi".into(),
+                    expected_revision: None,
+                    client_id: None,
+                },
+            ),
+            Err(ChatHubError::SteeringClosed)
+        ));
+        assert!(
+            hub.withdraw_steer(&s1.id, WithdrawRequest::default())
+                .unwrap()
+                .text
+                .is_none()
+        );
+        assert_eq!(
+            hub.cancel_session(&s1.id).unwrap().phase,
+            SessionPhase::Ready
+        );
+
+        // Retry errors: empty session, wrong session turn, stale revision.
+        assert!(matches!(
+            hub.retry_turn(&s1.id, RetryTurnRequest::default()),
+            Err(ChatHubError::Invalid { .. })
+        ));
+        let failed_on_s2 = hub
+            .database()
+            .begin_turn(
+                &s2.id,
+                "prompt on s2",
+                ModelIdentity {
+                    profile: "default".into(),
+                    model: None,
+                },
+                None,
+            )
+            .unwrap();
+        hub.database()
+            .fail_turn(failed_on_s2.invocation.clone(), "failed", "err")
+            .unwrap();
+        assert!(matches!(
+            hub.retry_turn(
+                &s1.id,
+                RetryTurnRequest {
+                    turn_id: Some(failed_on_s2.invocation.turn_id.clone()),
+                    expected_revision: None,
+                    client_id: None,
+                },
+            ),
+            Err(ChatHubError::Invalid { .. })
+        ));
+        assert!(matches!(
+            hub.retry_turn(
+                &s2.id,
+                RetryTurnRequest {
+                    turn_id: Some(failed_on_s2.invocation.turn_id),
+                    expected_revision: Some(999),
+                    client_id: None,
+                },
+            ),
+            Err(ChatHubError::Stale)
+        ));
+
+        // Simulate an active running turn with queue & steering on s1.
+        let slot1 = hub.slot_for(&s1.id);
+        let inv = Invocation::new(&s1.id);
+        {
+            let mut state = slot1.state.lock().unwrap();
+            state.running = true;
+            state.phase = SessionPhase::Running;
+            state.next_turns = Some(NextTurnQueue::new(inv.clone()));
+            state.steering = Some(mf_chat::SteeringInbox::new(inv));
+            state.returned.push_back(ReturnedInput {
+                id: 10,
+                text: "keep".into(),
+                kind: ReturnedInputKind::NextTurn,
+                invocation: None,
+                target_client_id: None,
+            });
+            state.returned.push_back(ReturnedInput {
+                id: 11,
+                text: "drop".into(),
+                kind: ReturnedInputKind::Steering,
+                invocation: None,
+                target_client_id: None,
+            });
+        }
+
+        // Capacity limit enforced for s2 while s1 is running.
+        assert!(matches!(
+            hub.submit_turn(
+                &s2.id,
+                SubmitTurnRequest {
+                    prompt: "blocked by capacity".into(),
+                    expected_revision: None,
+                    queue_if_busy: false,
+                    client_id: None,
+                },
+            ),
+            Err(ChatHubError::Capacity { limit: 1 })
+        ));
+
+        // Busy submit rejected when queue_if_busy=false, queued when true.
+        assert!(matches!(
+            hub.submit_turn(
+                &s1.id,
+                SubmitTurnRequest {
+                    prompt: "busy".into(),
+                    expected_revision: None,
+                    queue_if_busy: false,
+                    client_id: None,
+                },
+            ),
+            Err(ChatHubError::Busy)
+        ));
+        let SubmitTurnReply::Queued { id: q1, .. } = hub
+            .submit_turn(
+                &s1.id,
+                SubmitTurnRequest {
+                    prompt: "queued-1".into(),
+                    expected_revision: None,
+                    queue_if_busy: true,
+                    client_id: Some("c1".into()),
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected Queued reply");
+        };
+        let q2 = hub
+            .queue_input(
+                &s1.id,
+                QueueInputRequest {
+                    text: "queued-2".into(),
+                    expected_revision: None,
+                    client_id: None,
+                },
+            )
+            .unwrap()
+            .id;
+        let reload_reply = hub.reload(Some(&s1.id)).unwrap();
+        assert!(matches!(
+            reload_reply.disposition,
+            ReloadDisposition::Queued { id: Some(_) }
+        ));
+
+        // Withdraw queue by explicit id and by LIFO last.
+        assert_eq!(
+            hub.withdraw_queue(
+                &s1.id,
+                WithdrawRequest {
+                    id: Some(q1),
+                    client_id: None,
+                },
+            )
+            .unwrap()
+            .text
+            .as_deref(),
+            Some("queued-1")
+        );
+        assert_eq!(
+            hub.withdraw_queue(&s1.id, WithdrawRequest::default())
+                .unwrap()
+                .text
+                .as_deref(),
+            Some("/reload")
+        );
+        assert_eq!(
+            hub.withdraw_queue(
+                &s1.id,
+                WithdrawRequest {
+                    id: Some(q2),
+                    client_id: None,
+                },
+            )
+            .unwrap()
+            .text
+            .as_deref(),
+            Some("queued-2")
+        );
+
+        // Steer input + withdraw by id and LIFO last.
+        let st1 = hub
+            .steer_input(
+                &s1.id,
+                SteerInputRequest {
+                    text: "steer-1".into(),
+                    expected_revision: None,
+                    client_id: Some("c1".into()),
+                },
+            )
+            .unwrap()
+            .id;
+        let _st2 = hub
+            .steer_input(
+                &s1.id,
+                SteerInputRequest {
+                    text: "steer-2".into(),
+                    expected_revision: None,
+                    client_id: None,
+                },
+            )
+            .unwrap()
+            .id;
+        assert_eq!(
+            hub.withdraw_steer(
+                &s1.id,
+                WithdrawRequest {
+                    id: Some(st1),
+                    client_id: None,
+                },
+            )
+            .unwrap()
+            .text
+            .as_deref(),
+            Some("steer-1")
+        );
+        assert_eq!(
+            hub.withdraw_steer(&s1.id, WithdrawRequest::default())
+                .unwrap()
+                .text
+                .as_deref(),
+            Some("steer-2")
+        );
+
+        // Ack returned removes only the acknowledged ID.
+        hub.ack_returned(&s1.id, 11);
+        assert_eq!(slot1.state.lock().unwrap().returned.len(), 1);
+        assert_eq!(slot1.state.lock().unwrap().returned[0].id, 10);
+
+        // Cancel transitions running session to Stopping and closes steering + queueing.
+        let cancelled = hub.cancel_session(&s1.id).unwrap();
+        assert_eq!(cancelled.phase, SessionPhase::Stopping);
+        assert!(matches!(
+            hub.submit_turn(
+                &s1.id,
+                SubmitTurnRequest {
+                    prompt: "after cancel".into(),
+                    expected_revision: None,
+                    queue_if_busy: true,
+                    client_id: None,
+                },
+            ),
+            Err(ChatHubError::NextTurnClosed)
+        ));
+
+        slot1.state.lock().unwrap().running = false;
+        hub.shutdown();
+    }
+
+    #[test]
+    fn recover_session_and_shutdown_handle_all_retained_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = open_elf_hub(dir.path(), &chat_manifest(), Vec::new());
+        let db = hub.database();
+        let identity = ModelIdentity {
+            profile: "default".into(),
+            model: None,
+        };
+
+        let make_session = |name: &str| {
+            hub.create_session(CreateSessionRequest {
+                title: Some(name.into()),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+
+        // Missing reply error.
+        let s_missing = make_session("Missing");
+        assert!(matches!(
+            hub.recover_session(
+                &s_missing.id,
+                RecoveryRequest {
+                    action: RecoveryAction::Save,
+                    expected_revision: None,
+                },
+            ),
+            Err(ChatHubError::MissingReply)
+        ));
+
+        // 1. Ready + Save (succeeded)
+        let s1 = make_session("ReadySaveOk");
+        let t1 = db.begin_turn(&s1.id, "p1", identity.clone(), None).unwrap();
+        let res1 = ConversationResult::assistant("saved reply");
+        let summary1 =
+            retained_summary_from_result(&t1.invocation, &res1, true, None, Vec::new()).unwrap();
+        hub.slot_for(&s1.id).state.lock().unwrap().retained = Some(RetainedState {
+            invocation: t1.invocation.clone(),
+            inner: RetainedInner::Ready(UncommittedCompletion {
+                database_path: db.path().to_path_buf(),
+                completion: mf_chat::Completion {
+                    invocation: t1.invocation,
+                    result: res1,
+                },
+            }),
+            summary: summary1,
+        });
+        let snap1 = hub
+            .recover_session(
+                &s1.id,
+                RecoveryRequest {
+                    action: RecoveryAction::Save,
+                    expected_revision: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(snap1.phase, SessionPhase::Succeeded);
+
+        // 2. Ready + Save (business failed result)
+        let s2 = make_session("ReadySaveFailed");
+        let t2 = db.begin_turn(&s2.id, "p2", identity.clone(), None).unwrap();
+        let res2 = ConversationResult {
+            status: "failed".into(),
+            update: MessageUpdate::Append { messages: vec![] },
+            usages: vec![],
+            error: Some("model failed".into()),
+            title: None,
+        };
+        let summary2 =
+            retained_summary_from_result(&t2.invocation, &res2, true, None, Vec::new()).unwrap();
+        hub.slot_for(&s2.id).state.lock().unwrap().retained = Some(RetainedState {
+            invocation: t2.invocation.clone(),
+            inner: RetainedInner::Ready(UncommittedCompletion {
+                database_path: db.path().to_path_buf(),
+                completion: mf_chat::Completion {
+                    invocation: t2.invocation,
+                    result: res2,
+                },
+            }),
+            summary: summary2,
+        });
+        let snap2 = hub
+            .recover_session(
+                &s2.id,
+                RecoveryRequest {
+                    action: RecoveryAction::Save,
+                    expected_revision: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(snap2.phase, SessionPhase::Failed);
+
+        // 3. Ready + Discard -> Cancelled
+        let s3 = make_session("ReadyDiscard");
+        let t3 = db.begin_turn(&s3.id, "p3", identity.clone(), None).unwrap();
+        let res3 = ConversationResult::assistant("discard me");
+        let summary3 =
+            retained_summary_from_result(&t3.invocation, &res3, true, None, Vec::new()).unwrap();
+        hub.slot_for(&s3.id).state.lock().unwrap().retained = Some(RetainedState {
+            invocation: t3.invocation.clone(),
+            inner: RetainedInner::Ready(UncommittedCompletion {
+                database_path: db.path().to_path_buf(),
+                completion: mf_chat::Completion {
+                    invocation: t3.invocation,
+                    result: res3,
+                },
+            }),
+            summary: summary3,
+        });
+        let snap3 = hub
+            .recover_session(
+                &s3.id,
+                RecoveryRequest {
+                    action: RecoveryAction::Discard,
+                    expected_revision: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(snap3.phase, SessionPhase::Cancelled);
+
+        // 4. Exited with reply + Save -> Succeeded
+        let s4 = make_session("ExitedSave");
+        let t4 = db.begin_turn(&s4.id, "p4", identity.clone(), None).unwrap();
+        let res4 = ConversationResult::assistant("from exit");
+        let summary4 =
+            retained_summary_from_result(&t4.invocation, &res4, true, None, Vec::new()).unwrap();
+        hub.slot_for(&s4.id).state.lock().unwrap().retained = Some(RetainedState {
+            invocation: t4.invocation,
+            inner: RetainedInner::Exited(CapturedTurn {
+                status: ExitStatus::from_raw(1 << 8),
+                reason: TurnExit::Failed,
+                stderr: "nonempty stderr".into(),
+                capture_error: None,
+                reply: Some(res4),
+            }),
+            summary: summary4,
+        });
+        let snap4 = hub
+            .recover_session(
+                &s4.id,
+                RecoveryRequest {
+                    action: RecoveryAction::Save,
+                    expected_revision: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(snap4.phase, SessionPhase::Succeeded);
+
+        // 5. Exited without reply + empty stderr -> Failed
+        let s5 = make_session("ExitedFailed");
+        let t5 = db.begin_turn(&s5.id, "p5", identity.clone(), None).unwrap();
+        hub.slot_for(&s5.id).state.lock().unwrap().retained = Some(RetainedState {
+            invocation: t5.invocation.clone(),
+            inner: RetainedInner::Exited(CapturedTurn {
+                status: ExitStatus::from_raw(1 << 8),
+                reason: TurnExit::Failed,
+                stderr: String::new(),
+                capture_error: None,
+                reply: None,
+            }),
+            summary: RetainedSummary {
+                invocation: invocation_dto(&t5.invocation),
+                status: "failed".into(),
+                messages: vec![],
+                usages: vec![],
+                footer: None,
+                compaction: None,
+                error: Some("err".into()),
+                can_save: false,
+                result: None,
+                diagnostics: vec![],
+            },
+        });
+        let snap5 = hub
+            .recover_session(
+                &s5.id,
+                RecoveryRequest {
+                    action: RecoveryAction::Discard,
+                    expected_revision: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(snap5.phase, SessionPhase::Failed);
+
+        // 6. Exited with NotBegun invocation -> fallback Cancelled arm
+        let s6 = make_session("ExitedNotBegun");
+        let unbegun = Invocation::new(&s6.id);
+        hub.slot_for(&s6.id).state.lock().unwrap().retained = Some(RetainedState {
+            invocation: unbegun.clone(),
+            inner: RetainedInner::Exited(CapturedTurn {
+                status: ExitStatus::from_raw(1 << 8),
+                reason: TurnExit::Failed,
+                stderr: "never admitted".into(),
+                capture_error: None,
+                reply: None,
+            }),
+            summary: RetainedSummary {
+                invocation: invocation_dto(&unbegun),
+                status: "failed".into(),
+                messages: vec![],
+                usages: vec![],
+                footer: None,
+                compaction: None,
+                error: None,
+                can_save: false,
+                result: None,
+                diagnostics: vec![],
+            },
+        });
+        let snap6 = hub
+            .recover_session(
+                &s6.id,
+                RecoveryRequest {
+                    action: RecoveryAction::Discard,
+                    expected_revision: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(snap6.phase, SessionPhase::Cancelled);
+
+        // 7. Shutdown closes active steering and abandons remaining Ready + Exited retained states.
+        let s7 = make_session("ShutdownReady");
+        let t7 = db.begin_turn(&s7.id, "p7", identity.clone(), None).unwrap();
+        let res7 = ConversationResult::assistant("abandoned on shutdown");
+        let summary7 =
+            retained_summary_from_result(&t7.invocation, &res7, true, None, Vec::new()).unwrap();
+        let inbox = mf_chat::SteeringInbox::new(t7.invocation.clone());
+        {
+            let slot = hub.slot_for(&s7.id);
+            let mut st = slot.state.lock().unwrap();
+            st.steering = Some(inbox.clone());
+            st.retained = Some(RetainedState {
+                invocation: t7.invocation.clone(),
+                inner: RetainedInner::Ready(UncommittedCompletion {
+                    database_path: db.path().to_path_buf(),
+                    completion: mf_chat::Completion {
+                        invocation: t7.invocation.clone(),
+                        result: res7,
+                    },
+                }),
+                summary: summary7,
+            });
+        }
+
+        let s8 = make_session("ShutdownExited");
+        let t8 = db.begin_turn(&s8.id, "p8", identity, None).unwrap();
+        hub.slot_for(&s8.id).state.lock().unwrap().retained = Some(RetainedState {
+            invocation: t8.invocation.clone(),
+            inner: RetainedInner::Exited(CapturedTurn {
+                status: ExitStatus::from_raw(1 << 8),
+                reason: TurnExit::Failed,
+                stderr: "err".into(),
+                capture_error: None,
+                reply: None,
+            }),
+            summary: RetainedSummary {
+                invocation: invocation_dto(&t8.invocation),
+                status: "failed".into(),
+                messages: vec![],
+                usages: vec![],
+                footer: None,
+                compaction: None,
+                error: None,
+                can_save: false,
+                result: None,
+                diagnostics: vec![],
+            },
+        });
+
+        hub.shutdown();
+        hub.shutdown();
+        assert!(inbox.submit("too late".into()).is_err());
+        assert_eq!(db.turn(&t7.invocation.turn_id).unwrap().state, "cancelled");
+        assert_eq!(db.turn(&t8.invocation.turn_id).unwrap().state, "cancelled");
+    }
+
+    #[test]
+    fn live_runner_covers_queued_reload_retry_prelaunch_cancel_and_loop_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("chat-runner");
+        let gate = dir.path().join("gate");
+        let gated_ok_script = format!(
+            "{HOSTED_RUNNER}\n\
+             while not Path({gate:?}).exists(): time.sleep(0.01)\n\
+             emit({{'append': {{'status': 'succeeded', 'messages': [{{'role': 'assistant', 'content': 'ok'}}], 'usages': []}}}})\n\
+             finish()\n"
+        );
+        write_runner(&exe, &chat_manifest(), &gated_ok_script);
+
+        let hub = ChatHub::open(ChatHubConfig::new(
+            exe.clone(),
+            ChatOptions {
+                database_path: dir.path().join("chat.sqlite"),
+                profile: "default".into(),
+                run: RunOptions::default(),
+            },
+        ))
+        .unwrap();
+
+        let s = hub
+            .create_session(CreateSessionRequest {
+                title: Some("Runner".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let (_, mut rx) = hub.subscribe_session(&s.id, None).unwrap();
+
+        // A. Queued /reload followed by a queued follow-up prompt.
+        hub.submit_turn(
+            &s.id,
+            SubmitTurnRequest {
+                prompt: "turn 1".into(),
+                expected_revision: None,
+                queue_if_busy: false,
+                client_id: None,
+            },
+        )
+        .unwrap();
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::Submitted { .. }));
+        let rel = hub.reload(Some(&s.id)).unwrap();
+        assert!(matches!(
+            rel.disposition,
+            ReloadDisposition::Queued { id: Some(_) }
+        ));
+        hub.queue_input(
+            &s.id,
+            QueueInputRequest {
+                text: "after reload".into(),
+                expected_revision: None,
+                client_id: None,
+            },
+        )
+        .unwrap();
+        fs::write(&gate, "go").unwrap();
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::TurnFinished { .. }));
+        wait_for_event(&mut rx, |e| {
+            matches!(e, SessionEvent::NextTurnClaimed { .. })
+        });
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::TurnFinished { .. }));
+        assert_eq!(wait_idle(&hub, &s.id).phase, SessionPhase::Succeeded);
+        let _ = fs::remove_file(&gate);
+
+        // B. Queued /reload alone (no follow-up prompt) stops queue cleanly.
+        hub.submit_turn(
+            &s.id,
+            SubmitTurnRequest {
+                prompt: "turn before reload only".into(),
+                expected_revision: None,
+                queue_if_busy: false,
+                client_id: None,
+            },
+        )
+        .unwrap();
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::Submitted { .. }));
+        let rel2 = hub.reload(Some(&s.id)).unwrap();
+        assert!(matches!(
+            rel2.disposition,
+            ReloadDisposition::Queued { id: Some(_) }
+        ));
+        fs::write(&gate, "go").unwrap();
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::TurnFinished { .. }));
+        assert_eq!(wait_idle(&hub, &s.id).phase, SessionPhase::Succeeded);
+        let _ = fs::remove_file(&gate);
+
+        // C. Queued follow-ups fail admission when session is archived mid-turn -> UnsentReturned.
+        hub.submit_turn(
+            &s.id,
+            SubmitTurnRequest {
+                prompt: "turn before archive".into(),
+                expected_revision: None,
+                queue_if_busy: false,
+                client_id: None,
+            },
+        )
+        .unwrap();
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::Submitted { .. }));
+        hub.queue_input(
+            &s.id,
+            QueueInputRequest {
+                text: "fail-admission".into(),
+                expected_revision: None,
+                client_id: Some("c1".into()),
+            },
+        )
+        .unwrap();
+        hub.queue_input(
+            &s.id,
+            QueueInputRequest {
+                text: "still-queued".into(),
+                expected_revision: None,
+                client_id: Some("c2".into()),
+            },
+        )
+        .unwrap();
+        hub.database().archive_session(&s.id).unwrap();
+        fs::write(&gate, "go").unwrap();
+        wait_for_event(&mut rx, |e| {
+            matches!(
+                e,
+                SessionEvent::TurnFinished {
+                    phase: SessionPhase::Failed,
+                    ..
+                }
+            )
+        });
+        let snap = wait_idle(&hub, &s.id);
+        assert_eq!(snap.phase, SessionPhase::Failed);
+        assert!(snap.returned.iter().any(|r| r.text == "fail-admission"));
+        assert!(snap.returned.iter().any(|r| r.text == "still-queued"));
+        hub.database().restore_session(&s.id).unwrap();
+
+        // D. Pre-launch cancel inside execute_single_turn.
+        let slot = hub.slot_for(&s.id);
+        slot.state
+            .lock()
+            .unwrap()
+            .cancel
+            .store(true, Ordering::Release);
+        let session_row = hub.database().session(&s.id).unwrap();
+        let pre_err = hub
+            .execute_single_turn(
+                &slot,
+                &session_row,
+                &Invocation::new(&s.id),
+                "cancelled before launch",
+                None,
+                false,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .expect_err("cancelled flag must fail before launch");
+        assert!(matches!(pre_err, ChatHubError::Invalid { .. }));
+        slot.state
+            .lock()
+            .unwrap()
+            .cancel
+            .store(false, Ordering::Release);
+
+        // E. Runner exits 1 with stderr -> Failed, then retry_turn(turn_id: None) recovers.
+        write_script(
+            &exe,
+            &format!(
+                "{HOSTED_RUNNER}\nprint('runner failed stderr', file=sys.stderr)\nfinish()\nsys.exit(1)\n"
+            ),
+        );
+        hub.submit_turn(
+            &s.id,
+            SubmitTurnRequest {
+                prompt: "will fail".into(),
+                expected_revision: None,
+                queue_if_busy: false,
+                client_id: None,
+            },
+        )
+        .unwrap();
+        wait_for_event(&mut rx, |e| {
+            matches!(
+                e,
+                SessionEvent::TurnFinished {
+                    phase: SessionPhase::Failed,
+                    ..
+                }
+            )
+        });
+        assert_eq!(wait_idle(&hub, &s.id).phase, SessionPhase::Failed);
+
+        write_script(
+            &exe,
+            &format!(
+                "{HOSTED_RUNNER}\n\
+                 emit({{'append': {{'status': 'succeeded', 'messages': [{{'role': 'assistant', 'content': 'retried ok'}}], 'usages': []}}}})\n\
+                 finish()\n"
+            ),
+        );
+        hub.retry_turn(&s.id, RetryTurnRequest::default()).unwrap();
+        wait_for_event(&mut rx, |e| {
+            matches!(
+                e,
+                SessionEvent::TurnFinished {
+                    phase: SessionPhase::Succeeded,
+                    ..
+                }
+            )
+        });
+        assert_eq!(wait_idle(&hub, &s.id).phase, SessionPhase::Succeeded);
+        hub.shutdown();
+
+        // F. Queued reload fails when executable disappears -> queued prompt returned cleanly.
+        let fail_dir = tempfile::tempdir().unwrap();
+        let exe_fail = fail_dir.path().join("chat-runner-fail");
+        fs::copy(&exe, &exe_fail).unwrap();
+        let _ = fs::remove_file(&gate);
+        write_script(&exe, &gated_ok_script);
+
+        let hub_fail = ChatHub::open(ChatHubConfig::new(
+            exe_fail.clone(),
+            ChatOptions {
+                database_path: fail_dir.path().join("chat.sqlite"),
+                profile: "default".into(),
+                run: RunOptions::default(),
+            },
+        ))
+        .unwrap();
+        let sf = hub_fail
+            .create_session(CreateSessionRequest {
+                title: Some("ReloadFail".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let (_, mut rx_f) = hub_fail.subscribe_session(&sf.id, None).unwrap();
+        hub_fail
+            .submit_turn(
+                &sf.id,
+                SubmitTurnRequest {
+                    prompt: "before broken reload".into(),
+                    expected_revision: None,
+                    queue_if_busy: false,
+                    client_id: None,
+                },
+            )
+            .unwrap();
+        wait_for_event(&mut rx_f, |e| matches!(e, SessionEvent::Submitted { .. }));
+        hub_fail.reload(Some(&sf.id)).unwrap();
+        hub_fail
+            .queue_input(
+                &sf.id,
+                QueueInputRequest {
+                    text: "returned-after-failed-reload".into(),
+                    expected_revision: None,
+                    client_id: None,
+                },
+            )
+            .unwrap();
+        fs::remove_file(&exe_fail).unwrap();
+        fs::write(&gate, "go").unwrap();
+        let snap_f = wait_idle(&hub_fail, &sf.id);
+        assert!(
+            snap_f
+                .returned
+                .iter()
+                .any(|r| r.text == "returned-after-failed-reload")
+        );
+        hub_fail.shutdown();
+    }
+
+    #[test]
+    fn streaming_runner_covers_previews_batching_protocol_errors_signals_and_db_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let offline_dir = dir.path().join("offline");
+        fs::create_dir_all(&state_dir).unwrap();
+        let db_path = state_dir.join("chat.sqlite");
+        let exe = dir.path().join("live-runner");
+        let gate = dir.path().join("gate");
+
+        // A. 35 deltas (batch flush at 32) + valid append + stderr + exit 1 -> Uncommitted + seal.
+        let batch_and_exit1 = format!(
+            "{HOSTED_RUNNER}\n\
+             chunk = b''.join((json.dumps({{'output': {{'answer': {{'model_call_id': 'c1', 'text': 'x'}}}}}}).encode() + b'\\n') for _ in range(35))\n\
+             sock.sendall(chunk)\n\
+             emit({{'append': {{'status': 'succeeded', 'messages': [{{'role': 'assistant', 'content': 'complete'}}], 'usages': []}}}})\n\
+             finish()\n\
+             print('late stderr', file=sys.stderr)\n\
+             sys.exit(1)\n"
+        );
+        write_runner(&exe, &live_manifest(), &batch_and_exit1);
+
+        let hub = ChatHub::open(ChatHubConfig::new(
+            exe.clone(),
+            ChatOptions {
+                database_path: db_path.clone(),
+                profile: "default".into(),
+                run: RunOptions::default(),
+            },
+        ))
+        .unwrap();
+        let s = hub
+            .create_session(CreateSessionRequest {
+                title: Some("Streaming".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let (_, mut rx) = hub.subscribe_session(&s.id, None).unwrap();
+
+        hub.submit_turn(
+            &s.id,
+            SubmitTurnRequest {
+                prompt: "batch test".into(),
+                expected_revision: None,
+                queue_if_busy: false,
+                client_id: None,
+            },
+        )
+        .unwrap();
+        wait_for_event(&mut rx, |e| {
+            matches!(
+                e,
+                SessionEvent::TurnFinished {
+                    phase: SessionPhase::Unsaved,
+                    ..
+                }
+            )
+        });
+        assert_eq!(wait_idle(&hub, &s.id).phase, SessionPhase::Unsaved);
+        let saved = hub
+            .recover_session(
+                &s.id,
+                RecoveryRequest {
+                    action: RecoveryAction::Save,
+                    expected_revision: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(saved.phase, SessionPhase::Succeeded);
+
+        // B. Preview cancellation inside preview consumer closure.
+        write_script(
+            &exe,
+            &format!(
+                "{HOSTED_RUNNER}\nfor i in range(400):\n    try:\n        emit({{'answer': {{'model_call_id': 'c2', 'text': 'p'}}}})\n    except OSError:\n        break\n    time.sleep(0.01)\n"
+            ),
+        );
+        hub.submit_turn(
+            &s.id,
+            SubmitTurnRequest {
+                prompt: "cancel preview".into(),
+                expected_revision: None,
+                queue_if_busy: false,
+                client_id: None,
+            },
+        )
+        .unwrap();
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::PreviewDelta { .. }));
+        hub.cancel_session(&s.id).unwrap();
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::TurnFinished { .. }));
+        assert_eq!(wait_idle(&hub, &s.id).phase, SessionPhase::Cancelled);
+
+        // C. Protocol failure during streaming decoder.accept -> flushes batch & sets protocol_failure.
+        write_script(
+            &exe,
+            &format!(
+                "{HOSTED_RUNNER}\n\
+                 emit({{'answer': {{'model_call_id': 'c3', 'text': 'ok'}}}})\n\
+                 emit({{'answer': 'not-an-object'}})\n\
+                 finish()\n"
+            ),
+        );
+        hub.submit_turn(
+            &s.id,
+            SubmitTurnRequest {
+                prompt: "protocol error".into(),
+                expected_revision: None,
+                queue_if_busy: false,
+                client_id: None,
+            },
+        )
+        .unwrap();
+        wait_for_event(&mut rx, |e| {
+            matches!(
+                e,
+                SessionEvent::TurnFinished {
+                    phase: SessionPhase::Failed,
+                    ..
+                }
+            )
+        });
+        assert_eq!(wait_idle(&hub, &s.id).phase, SessionPhase::Failed);
+
+        // D. Process killed by SIGKILL after emitting valid reply -> TurnExit::Interrupted.
+        write_script(
+            &exe,
+            &format!(
+                "{HOSTED_RUNNER}\n\
+                 emit({{'append': {{'status': 'succeeded', 'messages': [{{'role': 'assistant', 'content': 'before sigkill'}}], 'usages': []}}}})\n\
+                 finish()\n\
+                 os.kill(os.getpid(), signal.SIGKILL)\n"
+            ),
+        );
+        hub.submit_turn(
+            &s.id,
+            SubmitTurnRequest {
+                prompt: "sigkill test".into(),
+                expected_revision: None,
+                queue_if_busy: false,
+                client_id: None,
+            },
+        )
+        .unwrap();
+        wait_for_event(&mut rx, |e| {
+            matches!(
+                e,
+                SessionEvent::TurnFinished {
+                    phase: SessionPhase::Unsaved,
+                    ..
+                }
+            )
+        });
+        assert_eq!(wait_idle(&hub, &s.id).phase, SessionPhase::Unsaved);
+        let discarded = hub
+            .recover_session(
+                &s.id,
+                RecoveryRequest {
+                    action: RecoveryAction::Discard,
+                    expected_revision: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(discarded.phase, SessionPhase::Cancelled);
+
+        // E1. SQLite trigger fails reconciliation without reply -> RetainedInner::Exited.
+        let _ = fs::remove_file(&gate);
+        write_script(
+            &exe,
+            &format!(
+                "{HOSTED_RUNNER}\nwhile not Path({gate:?}).exists(): time.sleep(0.01)\nprint('fatal err', file=sys.stderr)\nfinish()\nsys.exit(1)\n"
+            ),
+        );
+        hub.submit_turn(
+            &s.id,
+            SubmitTurnRequest {
+                prompt: "trigger fail no reply".into(),
+                expected_revision: None,
+                queue_if_busy: false,
+                client_id: None,
+            },
+        )
+        .unwrap();
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::Submitted { .. }));
+        {
+            let mut conn = SqliteConnection::establish(db_path.to_str().unwrap()).unwrap();
+            conn.batch_execute(
+                "PRAGMA busy_timeout = 5000;\
+                 CREATE TRIGGER fail_turn_write BEFORE UPDATE ON turns \
+                 BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;",
+            )
+            .unwrap();
+        }
+        fs::write(&gate, "go").unwrap();
+        wait_for_event(&mut rx, |e| {
+            matches!(
+                e,
+                SessionEvent::TurnFinished {
+                    phase: SessionPhase::Failed,
+                    retained: Some(_),
+                    ..
+                }
+            )
+        });
+        let failed_retained = wait_idle(&hub, &s.id);
+        assert!(
+            failed_retained
+                .retained
+                .as_ref()
+                .is_some_and(|r| !r.can_save)
+        );
+        {
+            let mut conn = SqliteConnection::establish(db_path.to_str().unwrap()).unwrap();
+            conn.batch_execute("PRAGMA busy_timeout = 5000; DROP TRIGGER fail_turn_write;")
+                .unwrap();
+        }
+        let recovered_failed = hub
+            .recover_session(
+                &s.id,
+                RecoveryRequest {
+                    action: RecoveryAction::Discard,
+                    expected_revision: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(recovered_failed.phase, SessionPhase::Failed);
+
+        // E2. DB moved offline while runner completes -> hits Err(error) with captured reply.
+        let _ = fs::remove_file(&gate);
+        write_script(
+            &exe,
+            &format!(
+                "{HOSTED_RUNNER}\n\
+                 while not Path({gate:?}).exists(): time.sleep(0.01)\n\
+                 emit({{'append': {{'status': 'succeeded', 'messages': [{{'role': 'assistant', 'content': 'captured reply'}}], 'usages': []}}}})\n\
+                 finish()\n"
+            ),
+        );
+        hub.submit_turn(
+            &s.id,
+            SubmitTurnRequest {
+                prompt: "offline db with reply".into(),
+                expected_revision: None,
+                queue_if_busy: false,
+                client_id: None,
+            },
+        )
+        .unwrap();
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::Submitted { .. }));
+        fs::rename(&state_dir, &offline_dir).unwrap();
+        fs::write(&state_dir, "unavailable").unwrap();
+        fs::write(&gate, "go").unwrap();
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::TurnFinished { .. }));
+        fs::remove_file(&state_dir).unwrap();
+        fs::rename(&offline_dir, &state_dir).unwrap();
+        let _ = wait_idle(&hub, &s.id);
+
+        // F. ServerExternalBackend::invoke directly with preview=None and pre-cancelled context.
+        write_script(
+            &exe,
+            &format!(
+                "{HOSTED_RUNNER}\n\
+                 emit({{'answer': {{'model_call_id': 'c4', 'text': 'ignored preview'}}}})\n\
+                 emit({{'append': {{'status': 'succeeded', 'messages': [{{'role': 'assistant', 'content': 'direct invoke'}}], 'usages': []}}}})\n\
+                 finish()\n"
+            ),
+        );
+        let (launch, description_json) = {
+            let rt = hub.runtime.read().unwrap();
+            (Arc::clone(&rt.launch), rt.description_json.clone())
+        };
+        let obs_run_id = RunId::new();
+        let backend = ServerExternalBackend {
+            launch: Arc::clone(&launch),
+            parameters: WorkflowArguments::default(),
+            cancellation: StreamCancellation::default(),
+            closed: Arc::new(AtomicBool::new(false)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            slot: hub.slot_for(&s.id),
+            obs_run_id,
+            obs_buffer: ObservationBuffer::new(
+                ObservationTarget::Session {
+                    session_id: s.id.clone(),
+                },
+                obs_run_id.to_string(),
+                launch.runner.description().workflow_id.to_string(),
+                description_json,
+                DEFAULT_MAX_OBSERVATION_BYTES,
+            ),
+            draft_writer: Arc::new(Mutex::new(None)),
+            captured: Arc::new(Mutex::new(None)),
+        };
+        let req = mf_chat::ConversationInputs {
+            messages: vec![ChatMessage::User {
+                content: "hello".into(),
+                metadata: None,
+            }],
+            context: None,
+        };
+        let args = launch
+            .contract
+            .arguments(req.clone(), &WorkflowArguments::default())
+            .unwrap();
+        let mut ctx = mf_runtime::ExecutionContext::default();
+        ctx.set_workflow_arguments(args.clone());
+        let direct = backend
+            .invoke(&Invocation::new(&s.id), req.clone(), &mut ctx, None, None)
+            .unwrap();
+        assert_eq!(direct.final_text(), Some("direct invoke"));
+
+        let pre_cancelled = StreamCancellation::default();
+        pre_cancelled.cancel(
+            mf_runtime::StreamExecutionSnafu {
+                message: "already cancelled",
+            }
+            .build(),
+        );
+        let mut cancelled_ctx = mf_runtime::ExecutionContext::default();
+        cancelled_ctx.set_workflow_arguments(args);
+        cancelled_ctx.set_cancellation(pre_cancelled);
+        let cancel_err = backend
+            .invoke(&Invocation::new(&s.id), req, &mut cancelled_ctx, None, None)
+            .unwrap_err();
+        assert!(matches!(
+            cancel_err,
+            ChatError::Backend {
+                outcome: TurnExit::Cancelled,
+                ..
+            }
+        ));
+
+        hub.shutdown();
     }
 }

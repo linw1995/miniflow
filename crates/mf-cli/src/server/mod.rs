@@ -117,23 +117,17 @@ impl RunningServer {
                 .map_err(|reason| ConfigSnafu { reason }.build())?;
         }
 
-        let std_tcp = match bind.tcp {
+        let (std_tcp, tcp_addr) = match bind.tcp {
             Some(addr) => {
                 let listener = std::net::TcpListener::bind(addr).context(BindTcpSnafu { addr })?;
                 listener
                     .set_nonblocking(true)
                     .context(BindTcpSnafu { addr })?;
-                Some(listener)
+                let local = listener.local_addr().context(BindTcpSnafu { addr })?;
+                (Some(listener), Some(local))
             }
-            None => None,
+            None => (None, None),
         };
-        let tcp_addr = std_tcp
-            .as_ref()
-            .map(|l| l.local_addr())
-            .transpose()
-            .with_context(|_| BindTcpSnafu {
-                addr: bind.tcp.unwrap(),
-            })?;
 
         let std_unix = match &bind.unix {
             Some(path) => Some(bind_unix_socket(path)?),
@@ -275,4 +269,218 @@ fn bind_unix_socket(path: &Path) -> Result<std::os::unix::net::UnixListener, Ser
         path: path.to_path_buf(),
     })?;
     Ok(listener)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mf_runtime::{CompiledGraph, ValueType, WorkflowManifest};
+    use mf_tui::{chat::ChatOptions, run::RunOptions};
+    use serde_json::json;
+    use std::os::unix::net::UnixListener;
+
+    fn elf_with_manifest(payload: &[u8]) -> Vec<u8> {
+        let names = b"\0.shstrtab\0.mf_manifest\0";
+        let count = 3usize;
+        let table_end = 64 + count * 64;
+        let payload_offset = table_end + names.len();
+        let mut bytes = vec![0u8; payload_offset + payload.len()];
+        bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        bytes[16..18].copy_from_slice(&2u16.to_le_bytes());
+        bytes[18..20].copy_from_slice(&62u16.to_le_bytes());
+        bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
+        bytes[40..48].copy_from_slice(&64u64.to_le_bytes());
+        bytes[52..54].copy_from_slice(&64u16.to_le_bytes());
+        bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
+        bytes[58..60].copy_from_slice(&64u16.to_le_bytes());
+        bytes[60..62].copy_from_slice(&(count as u16).to_le_bytes());
+        bytes[62..64].copy_from_slice(&1u16.to_le_bytes());
+        bytes[128..132].copy_from_slice(&1u32.to_le_bytes());
+        bytes[132..136].copy_from_slice(&3u32.to_le_bytes());
+        bytes[152..160].copy_from_slice(&(table_end as u64).to_le_bytes());
+        bytes[160..168].copy_from_slice(&(names.len() as u64).to_le_bytes());
+        bytes[192..196].copy_from_slice(&11u32.to_le_bytes());
+        bytes[196..200].copy_from_slice(&1u32.to_le_bytes());
+        bytes[216..224].copy_from_slice(&(payload_offset as u64).to_le_bytes());
+        bytes[224..232].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        bytes[table_end..payload_offset].copy_from_slice(names);
+        bytes[payload_offset..].copy_from_slice(payload);
+        bytes
+    }
+
+    fn write_workflow_elf(path: &Path) {
+        let manifest = WorkflowManifest::from_graph(
+            &CompiledGraph {
+                definition: serde_json::from_value(json!({
+                    "version": "2026-10-03",
+                    "dependencies": {},
+                    "nodes": [{"id": "params", "kind": "test.params"}]
+                }))
+                .unwrap(),
+                execution_order: vec!["params".into()],
+                relations: Default::default(),
+                children: Default::default(),
+            },
+            serde_json::from_value(json!({
+                "inputs": { "params": {} },
+                "stdin": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(path, elf_with_manifest(&manifest.to_bytes().unwrap())).unwrap();
+    }
+
+    fn write_chat_elf(path: &Path) {
+        let manifest = WorkflowManifest::from_graph(
+            &CompiledGraph {
+                definition: serde_json::from_value(json!({
+                    "version": "2026-10-03",
+                    "dependencies": {},
+                    "nodes": [{"id": "start", "kind": "builtin.llm", "config": {"model": "fixture"}}],
+                    "outputs": [{"name": "append", "node": "start", "port": "append"}]
+                }))
+                .unwrap(),
+                execution_order: vec!["start".into()],
+                relations: Default::default(),
+                children: Default::default(),
+            },
+            serde_json::from_value(json!({
+                "inputs": {
+                    "start": {
+                        "messages": {
+                            "type": ValueType::List(Box::new(ValueType::Object)),
+                            "required": true
+                        }
+                    }
+                },
+                "stdin": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(path, elf_with_manifest(&manifest.to_bytes().unwrap())).unwrap();
+    }
+
+    #[test]
+    fn bind_unix_socket_handles_nested_dirs_stale_files_active_listeners_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Creates nested parent directories and enforces 0600 permissions.
+        let nested = dir.path().join("a/b/server.sock");
+        let listener = bind_unix_socket(&nested).unwrap();
+        let mode = fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Refuses to clobber an active Unix listener.
+        let err = bind_unix_socket(&nested).unwrap_err();
+        assert!(
+            matches!(err, ServerError::Config { ref reason } if reason.contains("already active"))
+        );
+        drop(listener);
+
+        // Removes a stale socket file left behind after the listener closed.
+        let rebound = bind_unix_socket(&nested).unwrap();
+        drop(rebound);
+        let _ = fs::remove_file(&nested);
+
+        // Fails cleanly when parent path is a regular file.
+        let blocker = dir.path().join("not-a-dir");
+        fs::write(&blocker, "file").unwrap();
+        let invalid = blocker.join("child.sock");
+        assert!(matches!(
+            bind_unix_socket(&invalid),
+            Err(ServerError::BindUnix { .. })
+        ));
+
+        // Also rejects binding when a stale socket exists as a non-listening listener path.
+        let stale = dir.path().join("stale.sock");
+        let temp_listener = UnixListener::bind(&stale).unwrap();
+        drop(temp_listener);
+        assert!(stale.exists());
+        let replaced = bind_unix_socket(&stale).unwrap();
+        drop(replaced);
+    }
+
+    #[test]
+    fn start_chat_validates_bind_config_and_serves_loopback_with_extra_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("chat.elf");
+        write_chat_elf(&exe);
+
+        let config = ChatHubConfig::new(
+            exe.clone(),
+            ChatOptions {
+                database_path: dir.path().join("chat-err.sqlite"),
+                profile: "default".into(),
+                run: RunOptions::default(),
+            },
+        );
+        let err =
+            RunningServer::start_chat(config, BindConfig::default(), AuthConfig::Disabled, None)
+                .err()
+                .expect("empty bind config must fail");
+        assert!(matches!(err, ServerError::Config { .. }));
+
+        let config = ChatHubConfig::new(
+            exe,
+            ChatOptions {
+                database_path: dir.path().join("chat-ok.sqlite"),
+                profile: "default".into(),
+                run: RunOptions::default(),
+            },
+        );
+        let (server, _hub) = RunningServer::start_chat(
+            config,
+            BindConfig::ephemeral_loopback(),
+            AuthConfig::Disabled,
+            Some(axum::Router::new()),
+        )
+        .unwrap();
+        assert!(server.tcp_addr().is_some());
+        assert!(server.unix_path().is_none());
+        assert!(server.token().is_none());
+        assert!(server.endpoint_uri().starts_with("http://127.0.0.1:"));
+        server.shutdown();
+    }
+
+    #[test]
+    fn start_workflow_supports_unix_socket_accessors_and_rejects_unauthenticated_public_tcp() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("wf.elf");
+        write_workflow_elf(&exe);
+
+        let bad_bind = BindConfig {
+            tcp: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)),
+            unix: None,
+        };
+        let err = RunningServer::start_workflow(
+            WorkflowHubConfig::new(exe.clone(), RunOptions::default()),
+            bad_bind,
+            AuthConfig::Disabled,
+        )
+        .err()
+        .expect("unauthenticated non-loopback TCP must fail");
+        assert!(matches!(err, ServerError::Config { .. }));
+
+        let sock = dir.path().join("wf.sock");
+        let (server, _hub) = RunningServer::start_workflow(
+            WorkflowHubConfig::new(exe, RunOptions::default()),
+            BindConfig {
+                tcp: None,
+                unix: Some(sock.clone()),
+            },
+            AuthConfig::Token("unit-test-token".into()),
+        )
+        .unwrap();
+        assert!(server.tcp_addr().is_none());
+        assert_eq!(server.unix_path(), Some(sock.as_path()));
+        assert_eq!(server.token(), Some("unit-test-token"));
+        assert_eq!(server.endpoint_uri(), format!("unix://{}", sock.display()));
+        drop(server);
+        assert!(
+            !sock.exists(),
+            "dropping RunningServer cleans up unix socket"
+        );
+    }
 }
