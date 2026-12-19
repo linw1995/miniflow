@@ -1646,4 +1646,113 @@ mod tests {
         assert!(info.autostart);
         assert_eq!(info.restart_policy, RestartPolicy::Always);
     }
+
+    #[test]
+    fn autostart_supervisor_handles_idempotency_backoff_reset_capacity_retry_and_early_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("supervisor-bin");
+        std::fs::write(&exe, elf_with_manifest(&sample_manifest())).unwrap();
+
+        let mut cfg = WorkflowHubConfig::new(exe, RunOptions::default());
+        cfg.max_concurrent_runs = 1;
+        cfg.autostart = true;
+        cfg.restart_policy = RestartPolicy::OnFailure;
+        cfg.restart_initial_backoff = Duration::from_secs(30);
+        cfg.restart_max_backoff = Duration::from_secs(60);
+        cfg.restart_backoff_reset_after = Duration::ZERO;
+        let hub = WorkflowHub::open(cfg).unwrap();
+
+        // Simulate an already-active managed run: start_autostart() must be a no-op.
+        let slot = make_slot("managed-1", RunState::Running);
+        {
+            let mut state = hub.state.lock().unwrap();
+            state.runs.insert("managed-1".into(), Arc::clone(&slot));
+            state.order.push_back("managed-1".into());
+            state.supervisor.generation = 1;
+            state.supervisor.active_run_id = Some("managed-1".into());
+            state.supervisor.consecutive_restarts = 3;
+        }
+        assert!(hub.start_autostart().unwrap().is_none());
+
+        // Trigger handle_managed_run_exit on a failed run with a long 30s backoff:
+        // backoff resets because restart_backoff_reset_after == 0, then shutdown wakes it immediately.
+        let mut failed_summary = slot.summary_snapshot();
+        failed_summary.state = RunState::Failed;
+        let hub_bg = Arc::clone(&hub);
+        let slot_bg = Arc::clone(&slot);
+        let waiter = thread::spawn(move || {
+            handle_managed_run_exit(&hub_bg, "managed-1", &slot_bg, &failed_summary, 1);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if hub.state.lock().unwrap().supervisor.restart_pending {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(hub.state.lock().unwrap().supervisor.restart_pending);
+        // Consecutive restarts was reset from 3 -> 0 before incrementing to 1 for the pending wait.
+        assert_eq!(hub.state.lock().unwrap().supervisor.consecutive_restarts, 1);
+
+        // Shutdown interrupts the 30s backoff sleep immediately.
+        let started_shutdown = Instant::now();
+        hub.shutdown();
+        waiter.join().unwrap();
+        assert!(
+            started_shutdown.elapsed() < Duration::from_secs(2),
+            "shutdown must wake backoff sleep immediately"
+        );
+    }
+
+    #[test]
+    fn autostart_backoff_retries_when_restart_attempt_fails_transiently() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("retry-bin");
+        std::fs::write(&exe, elf_with_manifest(&sample_manifest())).unwrap();
+
+        let mut cfg = WorkflowHubConfig::new(exe, RunOptions::default());
+        cfg.max_concurrent_runs = 1;
+        cfg.autostart = true;
+        cfg.restart_policy = RestartPolicy::OnFailure;
+        cfg.restart_initial_backoff = Duration::from_millis(10);
+        cfg.restart_max_backoff = Duration::from_millis(20);
+        let hub = WorkflowHub::open(cfg).unwrap();
+
+        // Fill capacity with an unrelated active run so restart attempts fail with Capacity and retry.
+        let blocker = make_slot("blocker", RunState::Running);
+        let managed = make_slot("managed-fail", RunState::Running);
+        {
+            let mut state = hub.state.lock().unwrap();
+            state.runs.insert("blocker".into(), blocker);
+            state.order.push_back("blocker".into());
+            state
+                .runs
+                .insert("managed-fail".into(), Arc::clone(&managed));
+            state.order.push_back("managed-fail".into());
+            state.supervisor.generation = 1;
+            state.supervisor.active_run_id = Some("managed-fail".into());
+        }
+        let mut failed_summary = managed.summary_snapshot();
+        failed_summary.state = RunState::Failed;
+        let hub_bg = Arc::clone(&hub);
+        let managed_bg = Arc::clone(&managed);
+        let waiter = thread::spawn(move || {
+            handle_managed_run_exit(&hub_bg, "managed-fail", &managed_bg, &failed_summary, 1);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if hub.state.lock().unwrap().supervisor.consecutive_restarts >= 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            hub.state.lock().unwrap().supervisor.consecutive_restarts >= 2,
+            "failed restart attempt should back off and retry"
+        );
+        hub.shutdown();
+        waiter.join().unwrap();
+    }
 }

@@ -2715,5 +2715,84 @@ mod server_cli_tests {
                 .is_err(),
             "--autostart conflicts with --chat"
         );
+        assert_eq!(
+            mf_protocol::workflow::RestartPolicy::from(CliRestartPolicy::Never),
+            mf_protocol::workflow::RestartPolicy::Never
+        );
+        assert_eq!(
+            mf_protocol::workflow::RestartPolicy::from(CliRestartPolicy::OnFailure),
+            mf_protocol::workflow::RestartPolicy::OnFailure
+        );
+        assert_eq!(
+            mf_protocol::workflow::RestartPolicy::from(CliRestartPolicy::Always),
+            mf_protocol::workflow::RestartPolicy::Always
+        );
+
+        // Exercise autostart startup banners in both single-flow and multi-flow serve launchers.
+        let autostart_exe = dir.path().join("autostart-runner");
+        let manifest_file = dir.path().join("autostart.manifest");
+        let source_file = dir.path().join("autostart.rs");
+        std::fs::write(&manifest_file, workflow_manifest().to_bytes().unwrap()).unwrap();
+        std::fs::write(
+            &source_file,
+            format!(
+                r#"#[used]
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".mf_manifest"))]
+#[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mf_manifest"))]
+static MANIFEST: [u8; include_bytes!({manifest_file:?}).len()] = *include_bytes!({manifest_file:?});
+fn main() {{ std::hint::black_box(&MANIFEST); }}
+"#
+            ),
+        )
+        .unwrap();
+        let compile_status = std::process::Command::new("rustc")
+            .arg(&source_file)
+            .args(["--crate-name", "autostart_fixture", "-o"])
+            .arg(&autostart_exe)
+            .status()
+            .unwrap();
+        assert!(compile_status.success());
+
+        assert_eq!(
+            run_workflow_serve_with(
+                autostart_exe.clone(),
+                RunOptions::default(),
+                true,
+                mf_protocol::workflow::RestartPolicy::Never,
+                BindConfig::ephemeral_loopback(),
+                AuthConfig::Disabled,
+                false,
+                || Ok(()),
+            )
+            .unwrap(),
+            0
+        );
+        let autostart_hub_cfg = MultiFlowHubConfig {
+            state_dir: None,
+            initial_flows: vec![InitialFlowSpec {
+                name: "resident".into(),
+                kind: FlowKind::Workflow,
+                executable: autostart_exe,
+                run_options: RunOptions::default(),
+                chat_db: None,
+                chat_profile: None,
+                max_concurrent_runs: None,
+                max_active_sessions: None,
+                autostart: true,
+                restart_policy: mf_protocol::workflow::RestartPolicy::Never,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            run_multi_flow_serve_with(
+                autostart_hub_cfg,
+                BindConfig::ephemeral_loopback(),
+                AuthConfig::Disabled,
+                false,
+                || Ok(()),
+            )
+            .unwrap(),
+            0
+        );
     }
 }

@@ -2399,4 +2399,98 @@ mod tests {
             Err(MultiFlowHubError::InvalidRequest { .. })
         ));
     }
+
+    #[test]
+    fn autostart_persisted_skip_cli_failure_and_install_rollback_cover_error_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let non_exec = dir.path().join("non-exec.elf");
+        write_workflow_elf(&non_exec);
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let chat_elf = dir.path().join("chat.elf");
+        write_chat_elf(&chat_elf);
+
+        // Seed flows.json with:
+        // 1. invalid autostart chat flow (skipped during open)
+        // 2. persisted autostart workflow whose binary is not executable (warns on start_autostart_flows)
+        let seeded = serde_json::json!({
+            "version": 1,
+            "flows": [
+                {
+                    "name": "bad-chat-autostart",
+                    "kind": "chat",
+                    "executable": chat_elf,
+                    "autostart": true,
+                    "restart_policy": "on_failure",
+                    "registered_at_ms": 1
+                },
+                {
+                    "name": "persisted-non-exec",
+                    "kind": "workflow",
+                    "executable": non_exec,
+                    "autostart": true,
+                    "restart_policy": "on_failure",
+                    "registered_at_ms": 2
+                }
+            ]
+        });
+        fs::write(
+            state_dir.join("flows.json"),
+            serde_json::to_vec_pretty(&seeded).unwrap(),
+        )
+        .unwrap();
+
+        let hub = MultiFlowHub::open(MultiFlowHubConfig {
+            state_dir: Some(state_dir.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        // Invalid chat autostart entry was skipped; persisted workflow entry was restored.
+        assert_eq!(hub.list_flows().len(), 1);
+        assert_eq!(hub.list_flows()[0].name, "persisted-non-exec");
+        // Persisted autostart launch failure warns rather than aborting startup.
+        hub.start_autostart_flows().unwrap();
+
+        // Registering a new autostart flow whose executable cannot spawn rolls back cleanly.
+        let mut bad_reg = reg_req("rollback-new", FlowKind::Workflow, &non_exec, false);
+        bad_reg.autostart = true;
+        bad_reg.restart_policy = Some(RestartPolicy::OnFailure);
+        assert!(hub.register_flow(bad_reg).is_err());
+        assert!(matches!(
+            hub.get_flow("rollback-new"),
+            Err(MultiFlowHubError::FlowNotFound { .. })
+        ));
+
+        // Replacing an existing flow with a non-executable autostart flow rolls back to the prior entry.
+        let mut bad_replace = reg_req("persisted-non-exec", FlowKind::Workflow, &non_exec, true);
+        bad_replace.autostart = true;
+        assert!(hub.register_flow(bad_replace).is_err());
+        assert!(hub.get_flow("persisted-non-exec").is_ok());
+
+        hub.shutdown();
+        drop(hub);
+
+        // CLI-supplied autostart flow with non-executable binary fails start_autostart_flows().
+        let cli_hub = MultiFlowHub::open(MultiFlowHubConfig {
+            initial_flows: vec![InitialFlowSpec {
+                name: "cli-non-exec".into(),
+                kind: FlowKind::Workflow,
+                executable: non_exec,
+                run_options: RunOptions::default(),
+                chat_db: None,
+                chat_profile: None,
+                max_concurrent_runs: None,
+                max_active_sessions: None,
+                autostart: true,
+                restart_policy: RestartPolicy::OnFailure,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(cli_hub.start_autostart_flows().is_err());
+        cli_hub.shutdown();
+    }
 }
