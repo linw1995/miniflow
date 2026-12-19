@@ -4,7 +4,10 @@ use crate::server::{
     chat_hub::{ChatHub, ChatHubConfig, ChatHubError},
     observation::{DEFAULT_MAX_OBSERVATION_BYTES, ObservationBuffer, unix_ms},
     observation_store::{DEFAULT_MAX_RETAINED_STORE_RUNS, ObservationStore, ObservationStoreError},
-    workflow_hub::{WorkflowHub, WorkflowHubConfig, WorkflowHubError},
+    workflow_hub::{
+        DEFAULT_RESTART_BACKOFF_RESET_AFTER, DEFAULT_RESTART_INITIAL_BACKOFF,
+        DEFAULT_RESTART_MAX_BACKOFF, WorkflowHub, WorkflowHubConfig, WorkflowHubError,
+    },
 };
 use axum::http::StatusCode;
 use fs2::FileExt;
@@ -18,7 +21,9 @@ use mf_protocol::{
         CompileFlowRequest, FlowInfo, FlowKind, FlowReloadReply, RegisterFlowRequest,
         UnregisterFlowReply,
     },
-    workflow::{RunLogsReply, RunOutputReply, RunSpansReply, RunSummary, StartRunRequest},
+    workflow::{
+        RestartPolicy, RunLogsReply, RunOutputReply, RunSpansReply, RunSummary, StartRunRequest,
+    },
 };
 use mf_tui::{chat::ChatOptions, run::RunOptions};
 use serde::{Deserialize, Serialize};
@@ -31,6 +36,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
+    time::Duration,
 };
 use tempfile::{NamedTempFile, TempDir};
 use tokio::sync::broadcast;
@@ -170,6 +176,8 @@ pub struct InitialFlowSpec {
     pub chat_profile: Option<String>,
     pub max_concurrent_runs: Option<usize>,
     pub max_active_sessions: Option<usize>,
+    pub autostart: bool,
+    pub restart_policy: RestartPolicy,
 }
 
 /// Configuration for a multi-flow server (`mf serve`).
@@ -184,6 +192,9 @@ pub struct MultiFlowHubConfig {
     pub default_max_active_sessions: usize,
     pub max_observation_bytes: usize,
     pub max_retained_observation_runs: usize,
+    pub restart_initial_backoff: Duration,
+    pub restart_max_backoff: Duration,
+    pub restart_backoff_reset_after: Duration,
     pub support_packages: SupportPackages,
 }
 
@@ -196,6 +207,9 @@ impl Default for MultiFlowHubConfig {
             default_max_active_sessions: DEFAULT_MAX_ACTIVE_SESSIONS,
             max_observation_bytes: DEFAULT_MAX_OBSERVATION_BYTES,
             max_retained_observation_runs: DEFAULT_MAX_RETAINED_STORE_RUNS,
+            restart_initial_backoff: DEFAULT_RESTART_INITIAL_BACKOFF,
+            restart_max_backoff: DEFAULT_RESTART_MAX_BACKOFF,
+            restart_backoff_reset_after: DEFAULT_RESTART_BACKOFF_RESET_AFTER,
             support_packages: crate::support_packages(),
         }
     }
@@ -236,6 +250,10 @@ struct PersistedFlow {
     max_concurrent_runs: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_active_sessions: Option<usize>,
+    #[serde(default)]
+    autostart: bool,
+    #[serde(default)]
+    restart_policy: RestartPolicy,
     registered_at_ms: i64,
 }
 
@@ -350,6 +368,10 @@ pub struct MultiFlowHub {
     default_max_concurrent_runs: usize,
     default_max_active_sessions: usize,
     max_observation_bytes: usize,
+    restart_initial_backoff: Duration,
+    restart_max_backoff: Duration,
+    restart_backoff_reset_after: Duration,
+    startup_cli_flows: BTreeSet<String>,
     support_packages: SupportPackages,
     storage: StorageBacking,
     observation_store: Option<Arc<ObservationStore>>,
@@ -375,6 +397,12 @@ impl MultiFlowHub {
         let (global_tx, _) = broadcast::channel(256);
         let (runs_tx, _) = broadcast::channel(256);
 
+        let startup_cli_flows: BTreeSet<String> = config
+            .initial_flows
+            .iter()
+            .map(|spec| spec.name.clone())
+            .collect();
+
         let hub = Arc::new(Self {
             mode: ServerMode::MultiFlow,
             allow_dynamic_flows: true,
@@ -382,6 +410,10 @@ impl MultiFlowHub {
             default_max_concurrent_runs: config.default_max_concurrent_runs.max(1),
             default_max_active_sessions: config.default_max_active_sessions.max(1),
             max_observation_bytes: config.max_observation_bytes,
+            restart_initial_backoff: config.restart_initial_backoff,
+            restart_max_backoff: config.restart_max_backoff,
+            restart_backoff_reset_after: config.restart_backoff_reset_after,
+            startup_cli_flows,
             support_packages: config.support_packages,
             storage,
             observation_store,
@@ -406,10 +438,29 @@ impl MultiFlowHub {
                     path: flows_path.clone(),
                 })?;
             let mut restored = BTreeMap::new();
-            for record in persisted.flows {
+            for mut record in persisted.flows {
                 if let Err(err) = validate_flow_name(&record.name) {
                     eprintln!("warning: skipping persisted flow with invalid name: {err}");
                     continue;
+                }
+                let persisted_policy =
+                    if record.autostart || record.restart_policy != RestartPolicy::Never {
+                        Some(record.restart_policy)
+                    } else {
+                        None
+                    };
+                match resolve_autostart_policy(record.kind, record.autostart, persisted_policy) {
+                    Ok((autostart, restart_policy)) => {
+                        record.autostart = autostart;
+                        record.restart_policy = restart_policy;
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "warning: skipping persisted flow `{}` with invalid autostart configuration: {err}",
+                            record.name
+                        );
+                        continue;
+                    }
                 }
                 match hub.open_flow_backend(&record) {
                     Ok(backend) => {
@@ -430,6 +481,14 @@ impl MultiFlowHub {
         let mut changed = false;
         for spec in config.initial_flows {
             validate_flow_name(&spec.name)?;
+            let requested_policy = if spec.autostart || spec.restart_policy != RestartPolicy::Never
+            {
+                Some(spec.restart_policy)
+            } else {
+                None
+            };
+            let (autostart, restart_policy) =
+                resolve_autostart_policy(spec.kind, spec.autostart, requested_policy)?;
             let arguments = spec
                 .run_options
                 .arguments
@@ -452,6 +511,8 @@ impl MultiFlowHub {
                 chat_profile: spec.chat_profile,
                 max_concurrent_runs: spec.max_concurrent_runs,
                 max_active_sessions: spec.max_active_sessions,
+                autostart,
+                restart_policy,
                 registered_at_ms: unix_ms(),
             };
             let backend = hub.open_flow_backend(&record)?;
@@ -497,6 +558,8 @@ impl MultiFlowHub {
             chat_profile: None,
             max_concurrent_runs: None,
             max_active_sessions: None,
+            autostart: hub.autostart(),
+            restart_policy: hub.restart_policy(),
             registered_at_ms: unix_ms(),
         };
         let mut flows = BTreeMap::new();
@@ -514,6 +577,10 @@ impl MultiFlowHub {
             default_max_concurrent_runs: DEFAULT_MAX_CONCURRENT_RUNS,
             default_max_active_sessions: DEFAULT_MAX_ACTIVE_SESSIONS,
             max_observation_bytes: DEFAULT_MAX_OBSERVATION_BYTES,
+            restart_initial_backoff: DEFAULT_RESTART_INITIAL_BACKOFF,
+            restart_max_backoff: DEFAULT_RESTART_MAX_BACKOFF,
+            restart_backoff_reset_after: DEFAULT_RESTART_BACKOFF_RESET_AFTER,
+            startup_cli_flows: BTreeSet::new(),
             support_packages: crate::support_packages(),
             storage: StorageBacking {
                 persist_dir: None,
@@ -553,6 +620,8 @@ impl MultiFlowHub {
             chat_profile: None,
             max_concurrent_runs: None,
             max_active_sessions: None,
+            autostart: false,
+            restart_policy: RestartPolicy::Never,
             registered_at_ms: unix_ms(),
         };
         let mut flows = BTreeMap::new();
@@ -570,6 +639,10 @@ impl MultiFlowHub {
             default_max_concurrent_runs: DEFAULT_MAX_CONCURRENT_RUNS,
             default_max_active_sessions: DEFAULT_MAX_ACTIVE_SESSIONS,
             max_observation_bytes: DEFAULT_MAX_OBSERVATION_BYTES,
+            restart_initial_backoff: DEFAULT_RESTART_INITIAL_BACKOFF,
+            restart_max_backoff: DEFAULT_RESTART_MAX_BACKOFF,
+            restart_backoff_reset_after: DEFAULT_RESTART_BACKOFF_RESET_AFTER,
+            startup_cli_flows: BTreeSet::new(),
             support_packages: crate::support_packages(),
             storage: StorageBacking {
                 persist_dir: None,
@@ -589,6 +662,40 @@ impl MultiFlowHub {
 
     pub fn mode(&self) -> ServerMode {
         self.mode
+    }
+
+    /// Launch supervised runs for all registered workflow flows with `autostart: true`.
+    ///
+    /// Called by `RunningServer::start_multi_flow` after listeners are bound. Failures for
+    /// flows supplied on the startup CLI fail startup; failures for persisted flows warn and
+    /// leave the flow registered so the rest of the server stays available.
+    pub fn start_autostart_flows(&self) -> Result<(), MultiFlowHubError> {
+        let targets: Vec<(String, Arc<WorkflowHub>)> = {
+            let state = self.state.read().expect("registry read lock");
+            ensure!(!state.closed, ClosedSnafu);
+            state
+                .flows
+                .iter()
+                .filter_map(|(name, entry)| {
+                    if !entry.record.autostart {
+                        return None;
+                    }
+                    match &entry.backend {
+                        FlowBackend::Workflow(hub) => Some((name.clone(), Arc::clone(hub))),
+                        FlowBackend::Chat(_) => None,
+                    }
+                })
+                .collect()
+        };
+        for (name, wf_hub) in targets {
+            if let Err(err) = wf_hub.start_autostart() {
+                if self.startup_cli_flows.contains(&name) {
+                    return Err(err.into());
+                }
+                eprintln!("warning: could not autostart persisted flow `{name}`: {err}");
+            }
+        }
+        Ok(())
     }
 
     pub fn subscribe_global(&self) -> broadcast::Receiver<WsServerMessage> {
@@ -1006,6 +1113,9 @@ impl MultiFlowHub {
             }
         );
 
+        let (autostart, restart_policy) =
+            resolve_autostart_policy(request.kind, request.autostart, request.restart_policy)?;
+
         let _guard = self.begin_flow_mutation(&request.name, request.replace)?;
 
         let record = PersistedFlow {
@@ -1024,6 +1134,8 @@ impl MultiFlowHub {
             chat_profile: request.chat_profile,
             max_concurrent_runs: request.max_concurrent_runs,
             max_active_sessions: request.max_active_sessions,
+            autostart,
+            restart_policy,
             registered_at_ms: unix_ms(),
         };
 
@@ -1036,6 +1148,8 @@ impl MultiFlowHub {
     ) -> Result<FlowInfo, MultiFlowHubError> {
         ensure!(self.allow_dynamic_flows, DynamicFlowsDisabledSnafu);
         validate_flow_name(&request.name)?;
+        let (autostart, restart_policy) =
+            resolve_autostart_policy(request.kind, request.autostart, request.restart_policy)?;
         match (&request.definition_path, &request.definition) {
             (Some(_), Some(_)) | (None, None) => {
                 return InvalidRequestSnafu {
@@ -1122,6 +1236,8 @@ impl MultiFlowHub {
             chat_profile: request.chat_profile,
             max_concurrent_runs: request.max_concurrent_runs,
             max_active_sessions: request.max_active_sessions,
+            autostart,
+            restart_policy,
             registered_at_ms: unix_ms(),
         };
 
@@ -1300,24 +1416,21 @@ impl MultiFlowHub {
             Ok(backend) => backend,
             Err(err) => {
                 // Roll back the removed flow if re-opening the replacement failed.
-                if let Some(old) = existing_for_replace
-                    && let Ok(restored) = self.open_flow_backend(&old.record)
-                {
-                    let mut state = self.state.write().expect("registry write lock");
-                    if !state.closed {
-                        state.flows.insert(
-                            old.record.name.clone(),
-                            RegisteredFlow {
-                                record: old.record,
-                                backend: restored,
-                            },
-                        );
-                    }
+                if let Some(old) = existing_for_replace {
+                    self.restore_rolled_back_flow(old.record);
                 }
                 return Err(err);
             }
         };
 
+        let autostart_hub = if record.autostart {
+            match &backend {
+                FlowBackend::Workflow(hub) => Some(Arc::clone(hub)),
+                FlowBackend::Chat(_) => None,
+            }
+        } else {
+            None
+        };
         let entry = RegisteredFlow { record, backend };
         let info = entry.info();
         {
@@ -1336,6 +1449,23 @@ impl MultiFlowHub {
             state.flows.insert(info.name.clone(), entry);
         }
 
+        if let Some(wf_hub) = autostart_hub
+            && let Err(err) = wf_hub.start_autostart()
+        {
+            let failed = {
+                let mut state = self.state.write().expect("registry write lock");
+                state.flows.remove(&info.name)
+            };
+            if let Some(failed) = failed {
+                failed.backend.shutdown();
+            }
+            if let Some(old) = existing_for_replace {
+                self.restore_rolled_back_flow(old.record);
+            }
+            let _ = self.persist_registry();
+            return Err(err.into());
+        }
+
         self.persist_registry()?;
         let _ = self.global_tx.send(WsServerMessage::GlobalEvent {
             event: GlobalEvent::FlowRegistered {
@@ -1343,6 +1473,37 @@ impl MultiFlowHub {
             },
         });
         Ok(info)
+    }
+
+    fn restore_rolled_back_flow(&self, record: PersistedFlow) {
+        if let Ok(restored) = self.open_flow_backend(&record) {
+            let autostart_hub = if record.autostart {
+                match &restored {
+                    FlowBackend::Workflow(hub) => Some(Arc::clone(hub)),
+                    FlowBackend::Chat(_) => None,
+                }
+            } else {
+                None
+            };
+            let inserted = {
+                let mut state = self.state.write().expect("registry write lock");
+                if state.closed {
+                    false
+                } else {
+                    state.flows.insert(
+                        record.name.clone(),
+                        RegisteredFlow {
+                            record,
+                            backend: restored,
+                        },
+                    );
+                    true
+                }
+            };
+            if inserted && let Some(wf_hub) = autostart_hub {
+                let _ = wf_hub.start_autostart();
+            }
+        }
     }
 
     fn open_flow_backend(&self, record: &PersistedFlow) -> Result<FlowBackend, MultiFlowHubError> {
@@ -1355,6 +1516,11 @@ impl MultiFlowHub {
                     .unwrap_or(self.default_max_concurrent_runs)
                     .max(1);
                 config.max_observation_bytes = self.max_observation_bytes;
+                config.autostart = record.autostart;
+                config.restart_policy = record.restart_policy;
+                config.restart_initial_backoff = self.restart_initial_backoff;
+                config.restart_max_backoff = self.restart_max_backoff;
+                config.restart_backoff_reset_after = self.restart_backoff_reset_after;
                 config.flow_name = Some(record.name.clone());
                 config.event_sink = Some(self.runs_tx.clone());
                 config.observation_store = self.observation_store.clone();
@@ -1490,6 +1656,40 @@ fn write_private_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<(), Mul
         .into_error(err.error)
     })?;
     Ok(())
+}
+
+/// Validate and resolve `(autostart, restart_policy)` for a flow registration.
+pub fn resolve_autostart_policy(
+    kind: FlowKind,
+    autostart: bool,
+    restart_policy: Option<RestartPolicy>,
+) -> Result<(bool, RestartPolicy), MultiFlowHubError> {
+    match kind {
+        FlowKind::Chat => {
+            ensure!(
+                !autostart && restart_policy.is_none(),
+                InvalidRequestSnafu {
+                    reason: "autostart and restart_policy are only supported for workflow flows"
+                        .to_owned(),
+                }
+            );
+            Ok((false, RestartPolicy::Never))
+        }
+        FlowKind::Workflow => {
+            if autostart {
+                Ok((true, restart_policy.unwrap_or(RestartPolicy::OnFailure)))
+            } else {
+                ensure!(
+                    matches!(restart_policy, None | Some(RestartPolicy::Never)),
+                    InvalidRequestSnafu {
+                        reason: "restart_policy other than `never` requires `autostart: true`"
+                            .to_owned(),
+                    }
+                );
+                Ok((false, RestartPolicy::Never))
+            }
+        }
+    }
 }
 
 /// Validate a URL-safe, filesystem-safe flow name.
@@ -1704,6 +1904,8 @@ mod tests {
             chat_profile: None,
             max_concurrent_runs: None,
             max_active_sessions: None,
+            autostart: false,
+            restart_policy: None,
             replace,
         }
     }
@@ -1843,6 +2045,8 @@ mod tests {
                 chat_profile: None,
                 max_concurrent_runs: Some(2),
                 max_active_sessions: None,
+                autostart: false,
+                restart_policy: RestartPolicy::Never,
             }],
             ..Default::default()
         })
@@ -1962,6 +2166,8 @@ mod tests {
             chat_profile: None,
             max_concurrent_runs: None,
             max_active_sessions: None,
+            autostart: false,
+            restart_policy: None,
             replace: false,
         };
         assert!(matches!(
@@ -2150,5 +2356,47 @@ mod tests {
         ));
 
         hub.shutdown();
+    }
+
+    #[test]
+    fn resolve_autostart_policy_validates_kind_and_policy_combinations() {
+        assert_eq!(
+            resolve_autostart_policy(FlowKind::Workflow, false, None).unwrap(),
+            (false, RestartPolicy::Never)
+        );
+        assert_eq!(
+            resolve_autostart_policy(FlowKind::Workflow, false, Some(RestartPolicy::Never))
+                .unwrap(),
+            (false, RestartPolicy::Never)
+        );
+        assert_eq!(
+            resolve_autostart_policy(FlowKind::Workflow, true, None).unwrap(),
+            (true, RestartPolicy::OnFailure)
+        );
+        assert_eq!(
+            resolve_autostart_policy(FlowKind::Workflow, true, Some(RestartPolicy::Never)).unwrap(),
+            (true, RestartPolicy::Never)
+        );
+        assert_eq!(
+            resolve_autostart_policy(FlowKind::Workflow, true, Some(RestartPolicy::Always))
+                .unwrap(),
+            (true, RestartPolicy::Always)
+        );
+        assert!(matches!(
+            resolve_autostart_policy(FlowKind::Workflow, false, Some(RestartPolicy::OnFailure)),
+            Err(MultiFlowHubError::InvalidRequest { .. })
+        ));
+        assert!(matches!(
+            resolve_autostart_policy(FlowKind::Workflow, false, Some(RestartPolicy::Always)),
+            Err(MultiFlowHubError::InvalidRequest { .. })
+        ));
+        assert!(matches!(
+            resolve_autostart_policy(FlowKind::Chat, true, None),
+            Err(MultiFlowHubError::InvalidRequest { .. })
+        ));
+        assert!(matches!(
+            resolve_autostart_policy(FlowKind::Chat, false, Some(RestartPolicy::Never)),
+            Err(MultiFlowHubError::InvalidRequest { .. })
+        ));
     }
 }

@@ -1,6 +1,10 @@
 //! Wire types for multi-flow server management (`mf serve` and `/api/v1/flows/*`).
 
-use crate::{chat::ChatServerInfo, common::ReloadDisposition, workflow::WorkflowServerInfo};
+use crate::{
+    chat::ChatServerInfo,
+    common::ReloadDisposition,
+    workflow::{RestartPolicy, WorkflowServerInfo},
+};
 use serde::{Deserialize, Serialize};
 
 /// Execution mode of a registered flow hosted on a miniflow server.
@@ -57,6 +61,13 @@ pub struct RegisterFlowRequest {
     pub max_concurrent_runs: Option<usize>,
     #[serde(default)]
     pub max_active_sessions: Option<usize>,
+    /// Automatically start and supervise a resident run of this workflow flow.
+    #[serde(default)]
+    pub autostart: bool,
+    /// Restart policy for autostart runs (`never`, `on_failure`, or `always`).
+    /// Defaults to `on_failure` when `autostart` is true and omitted.
+    #[serde(default)]
+    pub restart_policy: Option<RestartPolicy>,
     #[serde(default)]
     pub replace: bool,
 }
@@ -103,6 +114,13 @@ pub struct CompileFlowRequest {
     pub max_concurrent_runs: Option<usize>,
     #[serde(default)]
     pub max_active_sessions: Option<usize>,
+    /// Automatically start and supervise a resident run of this workflow flow.
+    #[serde(default)]
+    pub autostart: bool,
+    /// Restart policy for autostart runs (`never`, `on_failure`, or `always`).
+    /// Defaults to `on_failure` when `autostart` is true and omitted.
+    #[serde(default)]
+    pub restart_policy: Option<RestartPolicy>,
     #[serde(default)]
     pub replace: bool,
 }
@@ -138,8 +156,33 @@ mod tests {
         .unwrap();
         assert!(req.telemetry);
         assert!(!req.locked);
+        assert!(!req.autostart);
+        assert_eq!(req.restart_policy, None);
         assert!(!req.replace);
         assert_eq!(req.kind, FlowKind::Workflow);
+    }
+
+    #[test]
+    fn autostart_and_restart_policy_round_trip() {
+        let req: RegisterFlowRequest = serde_json::from_value(json!({
+            "name": "resident",
+            "kind": "workflow",
+            "executable": "/tmp/resident",
+            "autostart": true,
+            "restart_policy": "always"
+        }))
+        .unwrap();
+        assert!(req.autostart);
+        assert_eq!(req.restart_policy, Some(RestartPolicy::Always));
+
+        let info: WorkflowServerInfo = serde_json::from_value(json!({
+            "input_schema": {},
+            "max_concurrent_runs": 2,
+            "streaming": false
+        }))
+        .unwrap();
+        assert!(!info.autostart);
+        assert_eq!(info.restart_policy, RestartPolicy::Never);
     }
 
     #[test]

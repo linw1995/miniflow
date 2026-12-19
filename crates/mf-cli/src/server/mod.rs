@@ -89,6 +89,10 @@ impl RunningServer {
         let hub = WorkflowHub::open(hub_config)?;
         let server =
             Self::start_with_backend(ServerBackend::workflow(Arc::clone(&hub)), bind, auth, None)?;
+        if let Err(err) = hub.start_autostart() {
+            server.shutdown();
+            return Err(err.into());
+        }
         Ok((server, hub))
     }
 
@@ -122,6 +126,10 @@ impl RunningServer {
             auth,
             None,
         )?;
+        if let Err(err) = hub.start_autostart_flows() {
+            server.shutdown();
+            return Err(err.into());
+        }
         Ok((server, hub))
     }
 

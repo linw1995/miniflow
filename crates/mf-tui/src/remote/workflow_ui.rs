@@ -1057,6 +1057,8 @@ mod tests {
                 configured_ports,
                 max_concurrent_runs: 4,
                 streaming: false,
+                autostart: false,
+                restart_policy: mf_protocol::workflow::RestartPolicy::Never,
             }),
             chat: None,
             flows: None,

@@ -13,6 +13,19 @@ pub struct ConfiguredPort {
     pub value: Option<serde_json::Value>,
 }
 
+/// Restart behavior for an autostart (resident) workflow run after it exits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestartPolicy {
+    /// Do not automatically restart after exit.
+    #[default]
+    Never,
+    /// Restart with exponential backoff after a failed exit (non-zero status or runtime error).
+    OnFailure,
+    /// Restart with exponential backoff after any natural exit (succeeded or failed).
+    Always,
+}
+
 /// Workflow-specific server capabilities and input schema returned in `ServerInfo`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkflowServerInfo {
@@ -23,6 +36,12 @@ pub struct WorkflowServerInfo {
     pub configured_ports: Vec<ConfiguredPort>,
     pub max_concurrent_runs: usize,
     pub streaming: bool,
+    /// Whether the server automatically starts and supervises a resident run of this workflow.
+    #[serde(default)]
+    pub autostart: bool,
+    /// Restart policy applied when a supervised autostart run exits naturally.
+    #[serde(default)]
+    pub restart_policy: RestartPolicy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

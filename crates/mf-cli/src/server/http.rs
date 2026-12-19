@@ -2857,6 +2857,8 @@ mod tests {
                     chat_profile: None,
                     max_concurrent_runs: Some(1),
                     max_active_sessions: None,
+                    autostart: false,
+                    restart_policy: mf_protocol::workflow::RestartPolicy::Never,
                 },
                 InitialFlowSpec {
                     name: "chat".into(),
@@ -2867,6 +2869,8 @@ mod tests {
                     chat_profile: None,
                     max_concurrent_runs: None,
                     max_active_sessions: Some(1),
+                    autostart: false,
+                    restart_policy: mf_protocol::workflow::RestartPolicy::Never,
                 },
             ],
             ..Default::default()

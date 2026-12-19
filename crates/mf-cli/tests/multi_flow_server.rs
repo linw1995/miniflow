@@ -9,7 +9,7 @@ mod runner_fixture;
 use mf_cli::server::{
     BindConfig, RunningServer,
     auth::AuthConfig,
-    multi_flow_hub::{MultiFlowHub, MultiFlowHubConfig},
+    multi_flow_hub::{InitialFlowSpec, MultiFlowHub, MultiFlowHubConfig},
 };
 use mf_compiler::{CompileRequest, SupportPackages, compile_project};
 use mf_protocol::{
@@ -17,8 +17,8 @@ use mf_protocol::{
     ServerMode, WsServerMessage,
     flows::{CompileFlowRequest, FlowInfo, FlowKind, FlowsListReply, RegisterFlowRequest},
     workflow::{
-        RunEvent, RunLogsReply, RunOutputReply, RunSpansReply, RunState, RunSummary, RunsListReply,
-        StartRunReply,
+        RestartPolicy, RunEvent, RunLogsReply, RunOutputReply, RunSpansReply, RunState, RunSummary,
+        RunsListReply, StartRunReply,
     },
 };
 use mf_runtime::{
@@ -293,6 +293,8 @@ fn multi_flow_server_hosts_mixed_flows_events_and_builtin_management_nodes() {
             chat_profile: None,
             max_concurrent_runs: None,
             max_active_sessions: None,
+            autostart: false,
+            restart_policy: None,
             replace: false,
         };
         let resp = runtime
@@ -760,6 +762,8 @@ fn multi_flow_server_persists_flows_locks_state_dir_and_works_over_unix_socket()
         chat_profile: None,
         max_concurrent_runs: None,
         max_active_sessions: None,
+        autostart: false,
+        restart_policy: None,
         replace: false,
     })
     .unwrap();
@@ -775,6 +779,8 @@ fn multi_flow_server_persists_flows_locks_state_dir_and_works_over_unix_socket()
         chat_profile: None,
         max_concurrent_runs: None,
         max_active_sessions: None,
+        autostart: false,
+        restart_policy: None,
         replace: false,
     })
     .unwrap();
@@ -946,6 +952,8 @@ fn multi_flow_server_compiles_inline_definition_and_executes_runs() {
         chat_profile: None,
         max_concurrent_runs: None,
         max_active_sessions: None,
+        autostart: false,
+        restart_policy: None,
         replace: false,
     };
 
@@ -1264,6 +1272,469 @@ fn multi_flow_server_compiles_inline_definition_and_executes_runs() {
     );
 
     drop(ws);
+    restarted.shutdown();
+}
+
+fn write_resident_script_runner(path: &Path, script: &str) {
+    let manifest = WorkflowManifest::from_graph(
+        &CompiledGraph {
+            definition: serde_json::from_value(json!({
+                "version": "2026-10-03",
+                "dependencies": {},
+                "nodes": [{"id": "params", "kind": "test.params"}]
+            }))
+            .unwrap(),
+            execution_order: vec!["params".into()],
+            relations: Default::default(),
+            children: Default::default(),
+        },
+        serde_json::from_value(json!({
+            "inputs": {
+                "params": {
+                    "mode": { "type": "string", "required": false }
+                }
+            },
+            "stdin": {}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    runner_fixture::write(path, Some(&manifest.to_bytes().unwrap()), script);
+}
+
+#[test]
+fn multi_flow_server_autostart_persists_restarts_reloads_and_compiles() {
+    let root = tempfile::tempdir().unwrap();
+    let state_dir = root.path().join("state");
+    let always_exe = root.path().join("always-resident");
+    let dynamic_exe = root.path().join("dynamic-resident");
+    let required_exe = root.path().join("required-wf");
+    let chat_exe = root.path().join("chat-wf");
+
+    // Exits cleanly right away so `Always` restart policy cycles multiple times quickly.
+    write_resident_script_runner(
+        &always_exe,
+        r#"
+python3 - <<'PY'
+import json
+print(json.dumps({"ok": True}))
+PY
+"#,
+    );
+    // Sleeps so we can test live reload and manual cancel.
+    write_resident_script_runner(
+        &dynamic_exe,
+        r#"
+python3 - "$@" <<'PY'
+import json, sys, time
+print("dynamic-v1", file=sys.stderr, flush=True)
+time.sleep(30)
+PY
+"#,
+    );
+    write_workflow_runner(&required_exe, "REQ");
+    write_chat_runner(&chat_exe, "chat");
+
+    let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let core_path = crates_dir.join("builtin-nodes/core");
+
+    let cfg = MultiFlowHubConfig {
+        state_dir: Some(state_dir.clone()),
+        initial_flows: vec![InitialFlowSpec {
+            name: "heartbeat".into(),
+            kind: FlowKind::Workflow,
+            executable: always_exe.clone(),
+            run_options: Default::default(),
+            chat_db: None,
+            chat_profile: None,
+            max_concurrent_runs: Some(1),
+            max_active_sessions: None,
+            autostart: true,
+            restart_policy: RestartPolicy::Always,
+        }],
+        restart_initial_backoff: Duration::from_millis(20),
+        restart_max_backoff: Duration::from_millis(60),
+        restart_backoff_reset_after: Duration::from_secs(60),
+        support_packages: local_support_packages(),
+        ..Default::default()
+    };
+
+    let (server, hub) = RunningServer::start_multi_flow(
+        cfg,
+        BindConfig::ephemeral_loopback(),
+        AuthConfig::Disabled,
+    )
+    .unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base = server.endpoint_uri();
+
+    // 1. CLI startup autostart flow reports autostart=true, restart_policy=always and restarts on exit 0.
+    let info: FlowInfo = runtime.block_on(async {
+        http.get(format!("{base}/api/v1/flows/heartbeat"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    });
+    let wf_meta = info.workflow.expect("workflow metadata");
+    assert!(wf_meta.autostart);
+    assert_eq!(wf_meta.restart_policy, RestartPolicy::Always);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let runs: RunsListReply = runtime.block_on(async {
+            http.get(format!("{base}/api/v1/flows/heartbeat/runs"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap()
+        });
+        let succeeded = runs
+            .runs
+            .iter()
+            .filter(|r| r.state == RunState::Succeeded)
+            .count();
+        if succeeded >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected >=2 succeeded runs for Always policy; got: {:?}",
+            runs.runs
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // 2. Validation rejects invalid autostart combinations with 400 Bad Request.
+    for invalid_body in [
+        json!({
+            "name": "bad-chat",
+            "kind": "chat",
+            "executable": chat_exe.display().to_string(),
+            "autostart": true
+        }),
+        json!({
+            "name": "bad-policy",
+            "kind": "workflow",
+            "executable": dynamic_exe.display().to_string(),
+            "autostart": false,
+            "restart_policy": "always"
+        }),
+        json!({
+            "name": "missing-required-input",
+            "kind": "workflow",
+            "executable": required_exe.display().to_string(),
+            "autostart": true
+        }),
+    ] {
+        let status = runtime.block_on(async {
+            http.post(format!("{base}/api/v1/flows"))
+                .json(&invalid_body)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        });
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {invalid_body}");
+    }
+
+    // 3. Dynamic registration via POST /api/v1/flows launches immediately, supports reload & manual cancel.
+    let dyn_resp = runtime.block_on(async {
+        http.post(format!("{base}/api/v1/flows"))
+            .json(&json!({
+                "name": "daemon",
+                "kind": "workflow",
+                "executable": dynamic_exe.display().to_string(),
+                "max_concurrent_runs": 1,
+                "autostart": true,
+                "restart_policy": "always"
+            }))
+            .send()
+            .await
+            .unwrap()
+    });
+    assert_eq!(dyn_resp.status(), StatusCode::CREATED);
+    let dyn_info: FlowInfo = runtime.block_on(dyn_resp.json()).unwrap();
+    let dyn_wf = dyn_info.workflow.expect("daemon workflow metadata");
+    assert!(dyn_wf.autostart);
+    assert_eq!(dyn_wf.restart_policy, RestartPolicy::Always);
+
+    let first_run_id = {
+        let runs: RunsListReply = runtime.block_on(async {
+            http.get(format!("{base}/api/v1/flows/daemon/runs"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap()
+        });
+        assert_eq!(runs.runs.len(), 1);
+        assert_eq!(runs.runs[0].state, RunState::Running);
+        runs.runs[0].run_id.clone()
+    };
+
+    // Update executable on disk and reload -> cancels first run and immediately starts v2.
+    write_resident_script_runner(
+        &dynamic_exe,
+        r#"
+python3 - <<'PY'
+import sys, time
+print("dynamic-v2", file=sys.stderr, flush=True)
+time.sleep(30)
+PY
+"#,
+    );
+    let reload_status = runtime.block_on(async {
+        http.post(format!("{base}/api/v1/flows/daemon/reload"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    });
+    assert_eq!(reload_status, StatusCode::OK);
+
+    let second_run_id = {
+        let runs: RunsListReply = runtime.block_on(async {
+            http.get(format!("{base}/api/v1/flows/daemon/runs"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap()
+        });
+        let first = runs
+            .runs
+            .iter()
+            .find(|r| r.run_id == first_run_id)
+            .expect("first run present");
+        assert_eq!(first.state, RunState::Cancelled);
+        let active: Vec<_> = runs
+            .runs
+            .iter()
+            .filter(|r| r.state == RunState::Running)
+            .collect();
+        assert_eq!(active.len(), 1);
+        assert_ne!(active[0].run_id, first_run_id);
+        active[0].run_id.clone()
+    };
+
+    // Manual cancel stops the resident run and suppresses Always auto-restart.
+    let cancel_status = runtime.block_on(async {
+        http.post(format!(
+            "{base}/api/v1/flows/daemon/runs/{second_run_id}/cancel"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .status()
+    });
+    assert_eq!(cancel_status, StatusCode::OK);
+    let cancel_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let run: RunSummary = runtime.block_on(async {
+            http.get(format!("{base}/api/v1/flows/daemon/runs/{second_run_id}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap()
+        });
+        if run.state == RunState::Cancelled {
+            break;
+        }
+        assert!(Instant::now() < cancel_deadline);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    std::thread::sleep(Duration::from_millis(120));
+    let runs_after_cancel: RunsListReply = runtime.block_on(async {
+        http.get(format!("{base}/api/v1/flows/daemon/runs"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    });
+    assert_eq!(
+        runs_after_cancel.runs.len(),
+        2,
+        "manual cancel must not trigger restart under Always policy"
+    );
+
+    // 4. Dynamic compile + autostart (RestartPolicy::Never) runs once automatically.
+    let inline_def = json!({
+        "version": "2026-10-03",
+        "dependencies": {
+            "core": {
+                "package": "mfn-core",
+                "path": core_path
+            }
+        },
+        "nodes": [
+            {
+                "id": "params",
+                "kind": "builtin.parameters",
+                "config": {
+                    "parameters": {
+                        "tag": { "type": "string" }
+                    }
+                }
+            }
+        ],
+        "outputs": [
+            { "name": "tag", "node": "params", "port": "tag" }
+        ]
+    });
+    let compile_resp = runtime.block_on(async {
+        http.post(format!("{base}/api/v1/flows/compile"))
+            .json(&json!({
+                "name": "oneshot-boot",
+                "kind": "workflow",
+                "definition": inline_def,
+                "inputs": "{\"params.tag\":\"boot-once\"}",
+                "autostart": true,
+                "restart_policy": "never"
+            }))
+            .send()
+            .await
+            .unwrap()
+    });
+    assert_eq!(compile_resp.status(), StatusCode::CREATED);
+    let compiled_info: FlowInfo = runtime.block_on(compile_resp.json()).unwrap();
+    let compiled_wf = compiled_info.workflow.expect("compiled workflow info");
+    assert!(compiled_wf.autostart);
+    assert_eq!(compiled_wf.restart_policy, RestartPolicy::Never);
+
+    let boot_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let runs: RunsListReply = runtime.block_on(async {
+            http.get(format!("{base}/api/v1/flows/oneshot-boot/runs"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap()
+        });
+        if runs.runs.len() == 1 && runs.runs[0].state == RunState::Succeeded {
+            break;
+        }
+        assert!(
+            Instant::now() < boot_deadline,
+            "expected compiled autostart flow to succeed once; got: {:?}",
+            runs.runs
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(120));
+    let oneshot_runs: RunsListReply = runtime.block_on(async {
+        http.get(format!("{base}/api/v1/flows/oneshot-boot/runs"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    });
+    assert_eq!(oneshot_runs.runs.len(), 1);
+
+    // Unregister heartbeat while active/in backoff shuts down cleanly.
+    let del_status = runtime.block_on(async {
+        http.delete(format!("{base}/api/v1/flows/heartbeat"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    });
+    assert_eq!(del_status, StatusCode::OK);
+
+    server.shutdown();
+    drop(hub);
+
+    // 5. Restart server from persisted state_dir: `daemon` and `oneshot-boot` are restored & autostarted!
+    let restart_cfg = MultiFlowHubConfig {
+        state_dir: Some(state_dir),
+        initial_flows: vec![],
+        restart_initial_backoff: Duration::from_millis(20),
+        restart_max_backoff: Duration::from_millis(60),
+        restart_backoff_reset_after: Duration::from_secs(60),
+        support_packages: local_support_packages(),
+        ..Default::default()
+    };
+    let (restarted, _restarted_hub) = RunningServer::start_multi_flow(
+        restart_cfg,
+        BindConfig::ephemeral_loopback(),
+        AuthConfig::Disabled,
+    )
+    .unwrap();
+    let base2 = restarted.endpoint_uri();
+
+    // `daemon` must have a brand-new Running run automatically started after server restart.
+    let restart_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let runs: RunsListReply = runtime.block_on(async {
+            http.get(format!("{base2}/api/v1/flows/daemon/runs"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap()
+        });
+        if runs.runs.iter().any(|r| r.state == RunState::Running) {
+            break;
+        }
+        assert!(
+            Instant::now() < restart_deadline,
+            "expected persisted autostart flow `daemon` to launch on server restart; got: {:?}",
+            runs.runs
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // `oneshot-boot` also launches once automatically on restart (bringing total runs to 2).
+    let oneshot_restart_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let runs: RunsListReply = runtime.block_on(async {
+            http.get(format!("{base2}/api/v1/flows/oneshot-boot/runs"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap()
+        });
+        let succeeded = runs
+            .runs
+            .iter()
+            .filter(|r| r.state == RunState::Succeeded)
+            .count();
+        if succeeded >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < oneshot_restart_deadline,
+            "expected persisted `oneshot-boot` to run again on restart; got: {:?}",
+            runs.runs
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
     restarted.shutdown();
 }
 

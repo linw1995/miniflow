@@ -8,7 +8,7 @@ use mf_cli::server::{
 };
 use mf_protocol::{
     ErrorCode, GlobalEvent, ObservationFrameKind, ObservationTarget, ServerMode, WsServerMessage,
-    workflow::{RunEvent, RunState, StartRunRequest},
+    workflow::{RestartPolicy, RunEvent, RunState, StartRunRequest},
 };
 use mf_runtime::{CompiledGraph, WorkflowManifest};
 use mf_telemetry::{description::WorkflowDescription, identity::RunId};
@@ -283,4 +283,182 @@ fn non_loopback_bind_rejects_disabled_auth() {
     };
     let err = RunningServer::start_workflow(config, bind, AuthConfig::Disabled).err();
     assert!(err.is_some(), "non-loopback without auth must be rejected");
+}
+
+fn write_autostart_runner(path: &Path, script: &str) {
+    let manifest = WorkflowManifest::from_graph(
+        &CompiledGraph {
+            definition: serde_json::from_value(json!({
+                "version": "2026-10-03",
+                "dependencies": {},
+                "nodes": [{"id": "params", "kind": "test.params"}]
+            }))
+            .unwrap(),
+            execution_order: vec!["params".into()],
+            relations: Default::default(),
+            children: Default::default(),
+        },
+        serde_json::from_value(json!({
+            "inputs": { "params": {} },
+            "stdin": {}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    runner_fixture::write(path, Some(&manifest.to_bytes().unwrap()), script);
+}
+
+#[test]
+fn workflow_server_autostart_restarts_on_failure_reloads_and_respects_manual_cancel() {
+    let root = tempfile::tempdir().unwrap();
+    let runner = root.path().join("resident-runner");
+    let counter_file = root.path().join("attempts.txt");
+
+    // Fails twice, then succeeds on attempt 3.
+    write_autostart_runner(
+        &runner,
+        &format!(
+            r#"
+python3 - <<'PY'
+import json, pathlib, sys
+counter = pathlib.Path({counter:?})
+count = int(counter.read_text().strip()) + 1 if counter.exists() else 1
+counter.write_text(str(count))
+print(json.dumps({{"attempt": count}}))
+sys.exit(0 if count >= 3 else 1)
+PY
+"#,
+            counter = counter_file.display().to_string()
+        ),
+    );
+
+    let mut config = WorkflowHubConfig::new(runner.clone(), RunOptions::default());
+    config.max_concurrent_runs = 1;
+    config.autostart = true;
+    config.restart_policy = RestartPolicy::OnFailure;
+    config.restart_initial_backoff = Duration::from_millis(25);
+    config.restart_max_backoff = Duration::from_millis(80);
+    config.restart_backoff_reset_after = Duration::from_secs(60);
+
+    let (server, _hub) = RunningServer::start_workflow(
+        config,
+        BindConfig::ephemeral_loopback(),
+        AuthConfig::Disabled,
+    )
+    .unwrap();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let endpoint = RemoteEndpoint::parse(&server.endpoint_uri()).unwrap();
+    let client = HttpClient::new(endpoint, None).unwrap();
+
+    let info = runtime.block_on(client.server_info()).unwrap();
+    let wf_info = info.workflow.expect("workflow info");
+    assert!(wf_info.autostart);
+    assert_eq!(wf_info.restart_policy, RestartPolicy::OnFailure);
+
+    // Wait until the 3rd attempt succeeds automatically via exponential backoff restarts.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let runs = loop {
+        let listed = runtime.block_on(client.list_runs()).unwrap().runs;
+        if listed.len() >= 3 && listed.iter().any(|r| r.state == RunState::Succeeded) {
+            break listed;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for autostart retries; got: {listed:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(runs.len(), 3);
+    let failed_count = runs.iter().filter(|r| r.state == RunState::Failed).count();
+    let succeeded_count = runs
+        .iter()
+        .filter(|r| r.state == RunState::Succeeded)
+        .count();
+    assert_eq!(failed_count, 2);
+    assert_eq!(succeeded_count, 1);
+
+    // Under OnFailure, succeeding must not trigger a 4th run.
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(runtime.block_on(client.list_runs()).unwrap().runs.len(), 3);
+
+    // Replace binary with a long-lived resident script and reload: starts immediately.
+    write_autostart_runner(
+        &runner,
+        r#"
+python3 - <<'PY'
+import sys, time
+print("resident-v2", file=sys.stderr, flush=True)
+time.sleep(30)
+PY
+"#,
+    );
+    let reloaded = runtime.block_on(client.reload()).unwrap();
+    assert!(reloaded.warning.is_none());
+
+    let active_v2 = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let listed = runtime.block_on(client.list_runs()).unwrap().runs;
+            if let Some(running) = listed.iter().find(|r| r.state == RunState::Running) {
+                break running.run_id.clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected running v2 after reload"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    };
+
+    // Reloading again while v2 is active (with max_concurrent_runs = 1) cancels v2 and starts v3.
+    write_autostart_runner(
+        &runner,
+        r#"
+python3 - <<'PY'
+import sys, time
+print("resident-v3", file=sys.stderr, flush=True)
+time.sleep(30)
+PY
+"#,
+    );
+    runtime.block_on(client.reload()).unwrap();
+    let v2_after = runtime.block_on(client.get_run(&active_v2)).unwrap();
+    assert_eq!(v2_after.state, RunState::Cancelled);
+
+    let active_v3 = {
+        let listed = runtime.block_on(client.list_runs()).unwrap().runs;
+        let running: Vec<_> = listed
+            .iter()
+            .filter(|r| r.state == RunState::Running)
+            .collect();
+        assert_eq!(running.len(), 1);
+        assert_ne!(running[0].run_id, active_v2);
+        running[0].run_id.clone()
+    };
+
+    // Manually cancelling v3 must NOT trigger an automatic restart.
+    runtime.block_on(client.cancel_run(&active_v3)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = runtime.block_on(client.get_run(&active_v3)).unwrap().state;
+        if state == RunState::Cancelled {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out cancelling v3");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let count_after_cancel = runtime.block_on(client.list_runs()).unwrap().runs.len();
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        runtime.block_on(client.list_runs()).unwrap().runs.len(),
+        count_after_cancel,
+        "manual cancel must not trigger autostart restart"
+    );
+
+    server.shutdown();
 }
