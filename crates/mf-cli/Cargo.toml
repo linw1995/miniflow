@@ -31,7 +31,8 @@ mf-protocol.workspace = true
 mf-web.workspace = true
 axum = { workspace = true, features = ["json", "query", "ws"] }
 bytes.workspace = true
-diesel = { workspace = true, features = ["sqlite"] }
+diesel = { workspace = true, features = ["sqlite", "32-column-tables"] }
+diesel_migrations.workspace = true
 fs2.workspace = true
 futures = { workspace = true, features = ["std"] }
 getrandom.workspace = true

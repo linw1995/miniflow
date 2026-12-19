@@ -1,12 +1,16 @@
 //! SQLite WAL persistence for workflow run history, raw OTLP frames, and indexed spans/logs.
 
-use crate::server::observation::unix_ms;
-use diesel::{
-    Connection, QueryableByName, RunQueryDsl, SqliteConnection,
-    connection::SimpleConnection,
-    sql_query,
-    sql_types::{BigInt, Binary, Integer, Nullable as SqlNullable, Text},
+use crate::server::{
+    observation::unix_ms,
+    observation_schema::{
+        observation_frames, observation_logs, observation_runs, observation_spans,
+    },
 };
+use diesel::{
+    Connection, ExpressionMethods, Insertable, OptionalExtension, QueryDsl, Queryable, RunQueryDsl,
+    Selectable, SelectableHelper, SqliteConnection, connection::SimpleConnection, sqlite::Sqlite,
+};
+use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
 use mf_protocol::{
     BinaryObservationFrame, ObservationFrameKind, ObservationTarget,
     workflow::{ConfiguredPort, LogRecord, RunOutputReply, RunState, RunSummary, SpanRecord},
@@ -18,6 +22,7 @@ use opentelemetry_proto::tonic::{
 use prost::Message;
 use snafu::{ResultExt, Snafu};
 use std::{
+    error::Error,
     fs, io,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -27,81 +32,8 @@ use std::{
 /// Default maximum number of completed runs retained in `observations.sqlite`.
 pub const DEFAULT_MAX_RETAINED_STORE_RUNS: usize = 500;
 
-const SCHEMA_SQL: &str = r#"
-PRAGMA busy_timeout = 5000;
-PRAGMA foreign_keys = ON;
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
-
-CREATE TABLE IF NOT EXISTS observation_runs (
-    run_id           TEXT PRIMARY KEY NOT NULL,
-    target_kind      TEXT NOT NULL,
-    target_id        TEXT NOT NULL,
-    flow             TEXT,
-    workflow_id      TEXT NOT NULL,
-    description_json TEXT NOT NULL,
-    state            TEXT NOT NULL,
-    started_at_ms    INTEGER NOT NULL,
-    finished_at_ms   INTEGER,
-    elapsed_ms       INTEGER NOT NULL DEFAULT 0,
-    exit_code        INTEGER,
-    signal           INTEGER,
-    inputs_json      TEXT NOT NULL DEFAULT '[]',
-    stdout           TEXT NOT NULL DEFAULT '',
-    stderr           TEXT NOT NULL DEFAULT '',
-    error            TEXT,
-    capture_error    TEXT,
-    truncated        INTEGER NOT NULL DEFAULT 0,
-    last_obs_seq     INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_obs_runs_started ON observation_runs(started_at_ms DESC);
-CREATE INDEX IF NOT EXISTS idx_obs_runs_flow ON observation_runs(flow, started_at_ms DESC);
-CREATE INDEX IF NOT EXISTS idx_obs_runs_target ON observation_runs(target_kind, target_id, started_at_ms DESC);
-
-CREATE TABLE IF NOT EXISTS observation_frames (
-    run_id         TEXT NOT NULL REFERENCES observation_runs(run_id) ON DELETE CASCADE,
-    obs_seq        INTEGER NOT NULL,
-    kind           TEXT NOT NULL,
-    payload        BLOB NOT NULL,
-    recorded_at_ms INTEGER NOT NULL,
-    PRIMARY KEY (run_id, obs_seq)
-);
-
-CREATE TABLE IF NOT EXISTS observation_spans (
-    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id             TEXT NOT NULL REFERENCES observation_runs(run_id) ON DELETE CASCADE,
-    obs_seq            INTEGER NOT NULL,
-    trace_id           TEXT NOT NULL,
-    span_id            TEXT NOT NULL,
-    parent_span_id     TEXT,
-    name               TEXT NOT NULL,
-    kind               INTEGER NOT NULL,
-    start_time_unix_ns INTEGER NOT NULL,
-    end_time_unix_ns   INTEGER NOT NULL,
-    duration_ns        INTEGER NOT NULL,
-    status_code        INTEGER NOT NULL,
-    status_message     TEXT,
-    attributes_json    TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_obs_spans_run ON observation_spans(run_id, start_time_unix_ns);
-CREATE INDEX IF NOT EXISTS idx_obs_spans_trace ON observation_spans(trace_id);
-CREATE INDEX IF NOT EXISTS idx_obs_spans_name ON observation_spans(name);
-
-CREATE TABLE IF NOT EXISTS observation_logs (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id          TEXT NOT NULL REFERENCES observation_runs(run_id) ON DELETE CASCADE,
-    obs_seq         INTEGER NOT NULL,
-    trace_id        TEXT,
-    span_id         TEXT,
-    time_unix_ns    INTEGER NOT NULL,
-    severity_number INTEGER NOT NULL,
-    severity_text   TEXT,
-    body_json       TEXT,
-    attributes_json TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_obs_logs_run ON observation_logs(run_id, time_unix_ns);
-CREATE INDEX IF NOT EXISTS idx_obs_logs_trace ON observation_logs(trace_id);
-"#;
+pub const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
+const CONNECTION_PRAGMAS: &str = "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;";
 
 #[derive(Debug, Snafu)]
 pub enum ObservationStoreError {
@@ -111,6 +43,10 @@ pub enum ObservationStoreError {
     Connect {
         path: PathBuf,
         source: diesel::ConnectionError,
+    },
+    #[snafu(display("could not migrate observation database: {source}"))]
+    Migration {
+        source: Box<dyn Error + Send + Sync>,
     },
     #[snafu(transparent)]
     Query { source: diesel::result::Error },
@@ -181,6 +117,7 @@ impl ObservationStore {
     pub fn max_retained_runs(&self) -> usize {
         self.max_retained_runs
     }
+
     pub fn open(path: &Path, max_retained_runs: usize) -> Result<Arc<Self>, ObservationStoreError> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -189,28 +126,24 @@ impl ObservationStore {
                 path: parent.to_path_buf(),
             })?;
         }
-        let location = path.to_string_lossy();
-        let mut conn = SqliteConnection::establish(&location).context(ConnectSnafu {
-            path: path.to_path_buf(),
-        })?;
+        let mut conn = connect(path)?;
         if path.exists() {
             fs::set_permissions(path, fs::Permissions::from_mode(0o600)).context(IoSnafu {
                 path: path.to_path_buf(),
             })?;
         }
-        conn.batch_execute(SCHEMA_SQL)?;
+        conn.run_pending_migrations(MIGRATIONS)
+            .context(MigrationSnafu)?;
 
         // Reconcile any runs left active by a previous unclean shutdown.
         let now = unix_ms();
-        sql_query(
-            "UPDATE observation_runs
-             SET state = 'cancelled',
-                 finished_at_ms = COALESCE(finished_at_ms, ?1),
-                 error = COALESCE(error, 'server restarted while run was active')
-             WHERE state = 'running'",
-        )
-        .bind::<BigInt, _>(now)
-        .execute(&mut conn)?;
+        diesel::update(observation_runs::table.filter(observation_runs::state.eq("running")))
+            .set((
+                observation_runs::state.eq("cancelled"),
+                observation_runs::finished_at_ms.eq(Some(now)),
+                observation_runs::error.eq(Some("server restarted while run was active")),
+            ))
+            .execute(&mut conn)?;
 
         Ok(Arc::new(Self {
             conn: Mutex::new(conn),
@@ -225,22 +158,21 @@ impl ObservationStore {
         let (target_kind, target_id) = target_columns(&run.target);
         let description_json = serde_json::to_string(&run.description).context(JsonSnafu)?;
         let inputs_json = serde_json::to_string(&run.inputs).context(JsonSnafu)?;
+        let row = NewObservationRun {
+            run_id: &run.run_id,
+            target_kind,
+            target_id,
+            flow: run.flow.as_deref(),
+            workflow_id: &run.workflow_id,
+            description_json: &description_json,
+            state: "running",
+            started_at_ms: run.started_at_ms,
+            inputs_json: &inputs_json,
+        };
         let mut conn = self.conn.lock().expect("observation store lock");
-        sql_query(
-            "INSERT OR REPLACE INTO observation_runs (
-                run_id, target_kind, target_id, flow, workflow_id, description_json,
-                state, started_at_ms, inputs_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7, ?8)",
-        )
-        .bind::<Text, _>(&run.run_id)
-        .bind::<Text, _>(target_kind)
-        .bind::<Text, _>(target_id)
-        .bind::<SqlNullable<Text>, _>(run.flow.as_deref())
-        .bind::<Text, _>(&run.workflow_id)
-        .bind::<Text, _>(&description_json)
-        .bind::<BigInt, _>(run.started_at_ms)
-        .bind::<Text, _>(&inputs_json)
-        .execute(&mut *conn)?;
+        diesel::replace_into(observation_runs::table)
+            .values(&row)
+            .execute(&mut *conn)?;
         Ok(())
     }
 
@@ -250,34 +182,30 @@ impl ObservationStore {
     ) -> Result<(), ObservationStoreError> {
         let mut conn = self.conn.lock().expect("observation store lock");
         conn.transaction::<(), ObservationStoreError, _>(|conn| {
-            sql_query(
-                "UPDATE observation_runs
-                 SET state = ?1,
-                     finished_at_ms = ?2,
-                     elapsed_ms = ?3,
-                     exit_code = ?4,
-                     signal = ?5,
-                     stdout = ?6,
-                     stderr = ?7,
-                     error = ?8,
-                     capture_error = ?9,
-                     truncated = MAX(truncated, ?10),
-                     last_obs_seq = MAX(last_obs_seq, ?11)
-                 WHERE run_id = ?12",
-            )
-            .bind::<Text, _>(run_state_to_str(finished.state))
-            .bind::<BigInt, _>(finished.finished_at_ms)
-            .bind::<BigInt, _>(finished.elapsed_ms as i64)
-            .bind::<SqlNullable<Integer>, _>(finished.exit_code)
-            .bind::<SqlNullable<Integer>, _>(finished.signal)
-            .bind::<Text, _>(&finished.stdout)
-            .bind::<Text, _>(&finished.stderr)
-            .bind::<SqlNullable<Text>, _>(finished.error.as_deref())
-            .bind::<SqlNullable<Text>, _>(finished.capture_error.as_deref())
-            .bind::<Integer, _>(i32::from(finished.truncated))
-            .bind::<BigInt, _>(finished.last_obs_seq as i64)
-            .bind::<Text, _>(&finished.run_id)
-            .execute(conn)?;
+            let (prev_truncated, prev_seq) = observation_runs::table
+                .find(&finished.run_id)
+                .select((observation_runs::truncated, observation_runs::last_obs_seq))
+                .first::<(bool, i64)>(conn)
+                .optional()?
+                .unwrap_or((false, 0));
+            let truncated = prev_truncated || finished.truncated;
+            let last_obs_seq = prev_seq.max(finished.last_obs_seq as i64);
+
+            diesel::update(observation_runs::table.find(&finished.run_id))
+                .set((
+                    observation_runs::state.eq(run_state_to_str(finished.state)),
+                    observation_runs::finished_at_ms.eq(Some(finished.finished_at_ms)),
+                    observation_runs::elapsed_ms.eq(finished.elapsed_ms as i64),
+                    observation_runs::exit_code.eq(finished.exit_code),
+                    observation_runs::signal.eq(finished.signal),
+                    observation_runs::stdout.eq(&finished.stdout),
+                    observation_runs::stderr.eq(&finished.stderr),
+                    observation_runs::error.eq(finished.error.as_deref()),
+                    observation_runs::capture_error.eq(finished.capture_error.as_deref()),
+                    observation_runs::truncated.eq(truncated),
+                    observation_runs::last_obs_seq.eq(last_obs_seq),
+                ))
+                .execute(conn)?;
 
             prune_retained_runs(conn, self.max_retained_runs)?;
             Ok(())
@@ -288,7 +216,7 @@ impl ObservationStore {
     pub fn record_frame(
         &self,
         frame: &BinaryObservationFrame,
-        truncated: bool,
+        frame_truncated: bool,
     ) -> Result<(), ObservationStoreError> {
         let now = unix_ms();
         let kind_str = frame_kind_to_str(frame.kind);
@@ -305,52 +233,50 @@ impl ObservationStore {
 
         let mut conn = self.conn.lock().expect("observation store lock");
         conn.transaction::<(), ObservationStoreError, _>(|conn| {
-            sql_query(
-                "INSERT OR REPLACE INTO observation_frames
-                 (run_id, obs_seq, kind, payload, recorded_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-            )
-            .bind::<Text, _>(&frame.run_id)
-            .bind::<BigInt, _>(frame.obs_seq as i64)
-            .bind::<Text, _>(kind_str)
-            .bind::<Binary, _>(frame.payload.as_slice())
-            .bind::<BigInt, _>(now)
-            .execute(conn)?;
+            let frame_row = NewObservationFrame {
+                run_id: &frame.run_id,
+                obs_seq: frame.obs_seq as i64,
+                kind: kind_str,
+                payload: frame.payload.as_slice(),
+                recorded_at_ms: now,
+            };
+            diesel::replace_into(observation_frames::table)
+                .values(&frame_row)
+                .execute(conn)?;
 
-            sql_query(
-                "UPDATE observation_runs
-                 SET last_obs_seq = MAX(last_obs_seq, ?1),
-                     truncated = MAX(truncated, ?2)
-                 WHERE run_id = ?3",
-            )
-            .bind::<BigInt, _>(frame.obs_seq as i64)
-            .bind::<Integer, _>(i32::from(truncated))
-            .bind::<Text, _>(&frame.run_id)
-            .execute(conn)?;
+            let (prev_truncated, prev_seq) = observation_runs::table
+                .find(&frame.run_id)
+                .select((observation_runs::truncated, observation_runs::last_obs_seq))
+                .first::<(bool, i64)>(conn)
+                .optional()?
+                .unwrap_or((false, 0));
+            diesel::update(observation_runs::table.find(&frame.run_id))
+                .set((
+                    observation_runs::truncated.eq(prev_truncated || frame_truncated),
+                    observation_runs::last_obs_seq.eq(prev_seq.max(frame.obs_seq as i64)),
+                ))
+                .execute(conn)?;
 
             for span in &spans {
                 let attrs = serde_json::to_string(&span.attributes).context(JsonSnafu)?;
-                sql_query(
-                    "INSERT INTO observation_spans (
-                        run_id, obs_seq, trace_id, span_id, parent_span_id,
-                        name, kind, start_time_unix_ns, end_time_unix_ns, duration_ns,
-                        status_code, status_message, attributes_json
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                )
-                .bind::<Text, _>(&span.run_id)
-                .bind::<BigInt, _>(span.obs_seq as i64)
-                .bind::<Text, _>(&span.trace_id)
-                .bind::<Text, _>(&span.span_id)
-                .bind::<SqlNullable<Text>, _>(span.parent_span_id.as_deref())
-                .bind::<Text, _>(&span.name)
-                .bind::<Integer, _>(span.kind)
-                .bind::<BigInt, _>(span.start_time_unix_ns)
-                .bind::<BigInt, _>(span.end_time_unix_ns)
-                .bind::<BigInt, _>(span.duration_ns)
-                .bind::<Integer, _>(span.status_code)
-                .bind::<SqlNullable<Text>, _>(span.status_message.as_deref())
-                .bind::<Text, _>(&attrs)
-                .execute(conn)?;
+                let span_row = NewObservationSpan {
+                    run_id: &span.run_id,
+                    obs_seq: span.obs_seq as i64,
+                    trace_id: &span.trace_id,
+                    span_id: &span.span_id,
+                    parent_span_id: span.parent_span_id.as_deref(),
+                    name: &span.name,
+                    kind: span.kind,
+                    start_time_unix_ns: span.start_time_unix_ns,
+                    end_time_unix_ns: span.end_time_unix_ns,
+                    duration_ns: span.duration_ns,
+                    status_code: span.status_code,
+                    status_message: span.status_message.as_deref(),
+                    attributes_json: &attrs,
+                };
+                diesel::insert_into(observation_spans::table)
+                    .values(&span_row)
+                    .execute(conn)?;
             }
 
             for log in &logs {
@@ -361,22 +287,20 @@ impl ObservationStore {
                     .transpose()
                     .context(JsonSnafu)?;
                 let attrs = serde_json::to_string(&log.attributes).context(JsonSnafu)?;
-                sql_query(
-                    "INSERT INTO observation_logs (
-                        run_id, obs_seq, trace_id, span_id, time_unix_ns,
-                        severity_number, severity_text, body_json, attributes_json
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                )
-                .bind::<Text, _>(&log.run_id)
-                .bind::<BigInt, _>(log.obs_seq as i64)
-                .bind::<SqlNullable<Text>, _>(log.trace_id.as_deref())
-                .bind::<SqlNullable<Text>, _>(log.span_id.as_deref())
-                .bind::<BigInt, _>(log.time_unix_ns)
-                .bind::<Integer, _>(log.severity_number)
-                .bind::<SqlNullable<Text>, _>(log.severity_text.as_deref())
-                .bind::<SqlNullable<Text>, _>(body_json.as_deref())
-                .bind::<Text, _>(&attrs)
-                .execute(conn)?;
+                let log_row = NewObservationLog {
+                    run_id: &log.run_id,
+                    obs_seq: log.obs_seq as i64,
+                    trace_id: log.trace_id.as_deref(),
+                    span_id: log.span_id.as_deref(),
+                    time_unix_ns: log.time_unix_ns,
+                    severity_number: log.severity_number,
+                    severity_text: log.severity_text.as_deref(),
+                    body_json: body_json.as_deref(),
+                    attributes_json: &attrs,
+                };
+                diesel::insert_into(observation_logs::table)
+                    .values(&log_row)
+                    .execute(conn)?;
             }
 
             Ok(())
@@ -389,29 +313,20 @@ impl ObservationStore {
         limit: usize,
     ) -> Result<Vec<RunSummary>, ObservationStoreError> {
         let mut conn = self.conn.lock().expect("observation store lock");
-        let rows: Vec<RunSummaryRow> = match flow {
-            Some(flow) => sql_query(
-                "SELECT run_id, flow, workflow_id, state, started_at_ms, finished_at_ms,
-                        elapsed_ms, exit_code, signal, inputs_json, error, capture_error
-                 FROM observation_runs
-                 WHERE target_kind = 'run' AND flow = ?1
-                 ORDER BY started_at_ms DESC, run_id ASC
-                 LIMIT ?2",
-            )
-            .bind::<Text, _>(flow)
-            .bind::<BigInt, _>(limit as i64)
-            .load(&mut *conn)?,
-            None => sql_query(
-                "SELECT run_id, flow, workflow_id, state, started_at_ms, finished_at_ms,
-                        elapsed_ms, exit_code, signal, inputs_json, error, capture_error
-                 FROM observation_runs
-                 WHERE target_kind = 'run'
-                 ORDER BY started_at_ms DESC, run_id ASC
-                 LIMIT ?1",
-            )
-            .bind::<BigInt, _>(limit as i64)
-            .load(&mut *conn)?,
-        };
+        let mut query = observation_runs::table
+            .select(RunSummaryRow::as_select())
+            .filter(observation_runs::target_kind.eq("run"))
+            .into_boxed::<Sqlite>();
+        if let Some(flow) = flow {
+            query = query.filter(observation_runs::flow.eq(flow));
+        }
+        let rows: Vec<RunSummaryRow> = query
+            .order((
+                observation_runs::started_at_ms.desc(),
+                observation_runs::run_id.asc(),
+            ))
+            .limit(limit as i64)
+            .load(&mut *conn)?;
         rows.into_iter().map(RunSummaryRow::into_summary).collect()
     }
 
@@ -421,29 +336,16 @@ impl ObservationStore {
         flow: Option<&str>,
     ) -> Result<Option<RunSummary>, ObservationStoreError> {
         let mut conn = self.conn.lock().expect("observation store lock");
-        let rows: Vec<RunSummaryRow> = match flow {
-            Some(flow) => sql_query(
-                "SELECT run_id, flow, workflow_id, state, started_at_ms, finished_at_ms,
-                        elapsed_ms, exit_code, signal, inputs_json, error, capture_error
-                 FROM observation_runs
-                 WHERE target_kind = 'run' AND run_id = ?1 AND flow = ?2",
-            )
-            .bind::<Text, _>(run_id)
-            .bind::<Text, _>(flow)
-            .load(&mut *conn)?,
-            None => sql_query(
-                "SELECT run_id, flow, workflow_id, state, started_at_ms, finished_at_ms,
-                        elapsed_ms, exit_code, signal, inputs_json, error, capture_error
-                 FROM observation_runs
-                 WHERE target_kind = 'run' AND run_id = ?1",
-            )
-            .bind::<Text, _>(run_id)
-            .load(&mut *conn)?,
-        };
-        rows.into_iter()
-            .next()
-            .map(RunSummaryRow::into_summary)
-            .transpose()
+        let mut query = observation_runs::table
+            .select(RunSummaryRow::as_select())
+            .filter(observation_runs::target_kind.eq("run"))
+            .filter(observation_runs::run_id.eq(run_id))
+            .into_boxed::<Sqlite>();
+        if let Some(flow) = flow {
+            query = query.filter(observation_runs::flow.eq(flow));
+        }
+        let row: Option<RunSummaryRow> = query.first(&mut *conn).optional()?;
+        row.map(RunSummaryRow::into_summary).transpose()
     }
 
     pub fn get_workflow_run_output(
@@ -452,24 +354,16 @@ impl ObservationStore {
         flow: Option<&str>,
     ) -> Result<Option<RunOutputReply>, ObservationStoreError> {
         let mut conn = self.conn.lock().expect("observation store lock");
-        let rows: Vec<RunOutputRow> = match flow {
-            Some(flow) => sql_query(
-                "SELECT run_id, stdout, stderr, capture_error
-                 FROM observation_runs
-                 WHERE target_kind = 'run' AND run_id = ?1 AND flow = ?2",
-            )
-            .bind::<Text, _>(run_id)
-            .bind::<Text, _>(flow)
-            .load(&mut *conn)?,
-            None => sql_query(
-                "SELECT run_id, stdout, stderr, capture_error
-                 FROM observation_runs
-                 WHERE target_kind = 'run' AND run_id = ?1",
-            )
-            .bind::<Text, _>(run_id)
-            .load(&mut *conn)?,
-        };
-        Ok(rows.into_iter().next().map(|row| RunOutputReply {
+        let mut query = observation_runs::table
+            .select(RunOutputRow::as_select())
+            .filter(observation_runs::target_kind.eq("run"))
+            .filter(observation_runs::run_id.eq(run_id))
+            .into_boxed::<Sqlite>();
+        if let Some(flow) = flow {
+            query = query.filter(observation_runs::flow.eq(flow));
+        }
+        let row: Option<RunOutputRow> = query.first(&mut *conn).optional()?;
+        Ok(row.map(|row| RunOutputReply {
             run_id: row.run_id,
             stdout: row.stdout,
             stderr: row.stderr,
@@ -482,17 +376,12 @@ impl ObservationStore {
         run_id: &str,
     ) -> Result<Option<PersistedReplayData>, ObservationStoreError> {
         let mut conn = self.conn.lock().expect("observation store lock");
-        let Some(meta) = sql_query(
-            "SELECT run_id, target_kind, target_id, workflow_id, description_json,
-                    started_at_ms, finished_at_ms, elapsed_ms, exit_code, signal,
-                    stderr, capture_error, truncated, last_obs_seq
-             FROM observation_runs
-             WHERE run_id = ?1",
-        )
-        .bind::<Text, _>(run_id)
-        .load::<ReplayMetaRow>(&mut *conn)?
-        .into_iter()
-        .next() else {
+        let Some(meta) = observation_runs::table
+            .find(run_id)
+            .select(ReplayMetaRow::as_select())
+            .first::<ReplayMetaRow>(&mut *conn)
+            .optional()?
+        else {
             return Ok(None);
         };
 
@@ -507,14 +396,11 @@ impl ObservationStore {
         let description: serde_json::Value =
             serde_json::from_str(&meta.description_json).context(JsonSnafu)?;
 
-        let frame_rows: Vec<FrameRow> = sql_query(
-            "SELECT obs_seq, kind, payload
-             FROM observation_frames
-             WHERE run_id = ?1
-             ORDER BY obs_seq ASC",
-        )
-        .bind::<Text, _>(run_id)
-        .load(&mut *conn)?;
+        let frame_rows: Vec<FrameRow> = observation_frames::table
+            .filter(observation_frames::run_id.eq(run_id))
+            .order(observation_frames::obs_seq.asc())
+            .select(FrameRow::as_select())
+            .load(&mut *conn)?;
 
         let frames = frame_rows
             .into_iter()
@@ -543,7 +429,7 @@ impl ObservationStore {
             elapsed_ms: meta.elapsed_ms.max(0) as u64,
             stderr: meta.stderr,
             capture_error: meta.capture_error,
-            truncated: meta.truncated != 0,
+            truncated: meta.truncated,
             last_obs_seq: meta.last_obs_seq.max(0) as u64,
             frames,
         }))
@@ -560,33 +446,20 @@ impl ObservationStore {
         if !run_exists(&mut conn, run_id, flow)? {
             return Ok(None);
         }
-        let rows: Vec<SpanRow> = match name {
-            Some(name) => sql_query(
-                "SELECT run_id, obs_seq, trace_id, span_id, parent_span_id, name, kind,
-                        start_time_unix_ns, end_time_unix_ns, duration_ns,
-                        status_code, status_message, attributes_json
-                 FROM observation_spans
-                 WHERE run_id = ?1 AND name = ?2
-                 ORDER BY start_time_unix_ns ASC, id ASC
-                 LIMIT ?3",
-            )
-            .bind::<Text, _>(run_id)
-            .bind::<Text, _>(name)
-            .bind::<BigInt, _>(limit as i64)
-            .load(&mut *conn)?,
-            None => sql_query(
-                "SELECT run_id, obs_seq, trace_id, span_id, parent_span_id, name, kind,
-                        start_time_unix_ns, end_time_unix_ns, duration_ns,
-                        status_code, status_message, attributes_json
-                 FROM observation_spans
-                 WHERE run_id = ?1
-                 ORDER BY start_time_unix_ns ASC, id ASC
-                 LIMIT ?2",
-            )
-            .bind::<Text, _>(run_id)
-            .bind::<BigInt, _>(limit as i64)
-            .load(&mut *conn)?,
-        };
+        let mut query = observation_spans::table
+            .select(SpanRow::as_select())
+            .filter(observation_spans::run_id.eq(run_id))
+            .into_boxed::<Sqlite>();
+        if let Some(name) = name {
+            query = query.filter(observation_spans::name.eq(name));
+        }
+        let rows: Vec<SpanRow> = query
+            .order((
+                observation_spans::start_time_unix_ns.asc(),
+                observation_spans::id.asc(),
+            ))
+            .limit(limit as i64)
+            .load(&mut *conn)?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let attributes = serde_json::from_str(&row.attributes_json).context(JsonSnafu)?;
@@ -620,31 +493,20 @@ impl ObservationStore {
         if !run_exists(&mut conn, run_id, flow)? {
             return Ok(None);
         }
-        let rows: Vec<LogRow> = match min_severity {
-            Some(min_sev) => sql_query(
-                "SELECT run_id, obs_seq, trace_id, span_id, time_unix_ns,
-                        severity_number, severity_text, body_json, attributes_json
-                 FROM observation_logs
-                 WHERE run_id = ?1 AND severity_number >= ?2
-                 ORDER BY time_unix_ns ASC, id ASC
-                 LIMIT ?3",
-            )
-            .bind::<Text, _>(run_id)
-            .bind::<Integer, _>(min_sev)
-            .bind::<BigInt, _>(limit as i64)
-            .load(&mut *conn)?,
-            None => sql_query(
-                "SELECT run_id, obs_seq, trace_id, span_id, time_unix_ns,
-                        severity_number, severity_text, body_json, attributes_json
-                 FROM observation_logs
-                 WHERE run_id = ?1
-                 ORDER BY time_unix_ns ASC, id ASC
-                 LIMIT ?2",
-            )
-            .bind::<Text, _>(run_id)
-            .bind::<BigInt, _>(limit as i64)
-            .load(&mut *conn)?,
-        };
+        let mut query = observation_logs::table
+            .select(LogRow::as_select())
+            .filter(observation_logs::run_id.eq(run_id))
+            .into_boxed::<Sqlite>();
+        if let Some(min_sev) = min_severity {
+            query = query.filter(observation_logs::severity_number.ge(min_sev));
+        }
+        let rows: Vec<LogRow> = query
+            .order((
+                observation_logs::time_unix_ns.asc(),
+                observation_logs::id.asc(),
+            ))
+            .limit(limit as i64)
+            .load(&mut *conn)?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let body = row
@@ -670,40 +532,49 @@ impl ObservationStore {
     }
 }
 
+fn connect(path: &Path) -> Result<SqliteConnection, ObservationStoreError> {
+    let location = path.to_string_lossy();
+    let mut conn = SqliteConnection::establish(&location).context(ConnectSnafu {
+        path: path.to_path_buf(),
+    })?;
+    conn.batch_execute(CONNECTION_PRAGMAS)?;
+    Ok(conn)
+}
+
 fn run_exists(
     conn: &mut SqliteConnection,
     run_id: &str,
     flow: Option<&str>,
 ) -> Result<bool, ObservationStoreError> {
-    let rows: Vec<ExistsRow> = match flow {
-        Some(flow) => sql_query(
-            "SELECT 1 AS found FROM observation_runs WHERE run_id = ?1 AND flow = ?2 LIMIT 1",
-        )
-        .bind::<Text, _>(run_id)
-        .bind::<Text, _>(flow)
-        .load(conn)?,
-        None => sql_query("SELECT 1 AS found FROM observation_runs WHERE run_id = ?1 LIMIT 1")
-            .bind::<Text, _>(run_id)
-            .load(conn)?,
-    };
-    Ok(!rows.is_empty())
+    let mut query = observation_runs::table
+        .select(observation_runs::run_id)
+        .filter(observation_runs::run_id.eq(run_id))
+        .into_boxed::<Sqlite>();
+    if let Some(flow) = flow {
+        query = query.filter(observation_runs::flow.eq(flow));
+    }
+    let found: Option<String> = query.first(conn).optional()?;
+    Ok(found.is_some())
 }
 
 fn prune_retained_runs(
     conn: &mut SqliteConnection,
     max_retained: usize,
 ) -> Result<(), ObservationStoreError> {
-    sql_query(
-        "DELETE FROM observation_runs
-         WHERE run_id IN (
-             SELECT run_id FROM observation_runs
-             WHERE state != 'running'
-             ORDER BY started_at_ms DESC, run_id ASC
-             LIMIT -1 OFFSET ?1
-         )",
-    )
-    .bind::<BigInt, _>(max_retained as i64)
-    .execute(conn)?;
+    let stale_ids: Vec<String> = observation_runs::table
+        .filter(observation_runs::state.ne("running"))
+        .order((
+            observation_runs::started_at_ms.desc(),
+            observation_runs::run_id.asc(),
+        ))
+        .limit(i64::MAX)
+        .offset(max_retained as i64)
+        .select(observation_runs::run_id)
+        .load(conn)?;
+    if !stale_ids.is_empty() {
+        diesel::delete(observation_runs::table.filter(observation_runs::run_id.eq_any(stale_ids)))
+            .execute(conn)?;
+    }
     Ok(())
 }
 
@@ -852,38 +723,77 @@ fn decode_logs(run_id: &str, obs_seq: u64, payload: &[u8]) -> Vec<LogRecord> {
     logs
 }
 
-#[derive(QueryableByName)]
-struct ExistsRow {
-    #[diesel(sql_type = Integer)]
-    #[allow(dead_code)]
-    found: i32,
+#[derive(Insertable)]
+#[diesel(table_name = observation_runs)]
+struct NewObservationRun<'a> {
+    run_id: &'a str,
+    target_kind: &'a str,
+    target_id: &'a str,
+    flow: Option<&'a str>,
+    workflow_id: &'a str,
+    description_json: &'a str,
+    state: &'a str,
+    started_at_ms: i64,
+    inputs_json: &'a str,
 }
 
-#[derive(QueryableByName)]
+#[derive(Insertable)]
+#[diesel(table_name = observation_frames)]
+struct NewObservationFrame<'a> {
+    run_id: &'a str,
+    obs_seq: i64,
+    kind: &'a str,
+    payload: &'a [u8],
+    recorded_at_ms: i64,
+}
+
+#[derive(Insertable)]
+#[diesel(table_name = observation_spans)]
+struct NewObservationSpan<'a> {
+    run_id: &'a str,
+    obs_seq: i64,
+    trace_id: &'a str,
+    span_id: &'a str,
+    parent_span_id: Option<&'a str>,
+    name: &'a str,
+    kind: i32,
+    start_time_unix_ns: i64,
+    end_time_unix_ns: i64,
+    duration_ns: i64,
+    status_code: i32,
+    status_message: Option<&'a str>,
+    attributes_json: &'a str,
+}
+
+#[derive(Insertable)]
+#[diesel(table_name = observation_logs)]
+struct NewObservationLog<'a> {
+    run_id: &'a str,
+    obs_seq: i64,
+    trace_id: Option<&'a str>,
+    span_id: Option<&'a str>,
+    time_unix_ns: i64,
+    severity_number: i32,
+    severity_text: Option<&'a str>,
+    body_json: Option<&'a str>,
+    attributes_json: &'a str,
+}
+
+#[derive(Queryable, Selectable)]
+#[diesel(table_name = observation_runs)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct RunSummaryRow {
-    #[diesel(sql_type = Text)]
     run_id: String,
-    #[diesel(sql_type = SqlNullable<Text>)]
     flow: Option<String>,
-    #[diesel(sql_type = Text)]
     workflow_id: String,
-    #[diesel(sql_type = Text)]
     state: String,
-    #[diesel(sql_type = BigInt)]
     started_at_ms: i64,
-    #[diesel(sql_type = SqlNullable<BigInt>)]
     finished_at_ms: Option<i64>,
-    #[diesel(sql_type = BigInt)]
     elapsed_ms: i64,
-    #[diesel(sql_type = SqlNullable<Integer>)]
     exit_code: Option<i32>,
-    #[diesel(sql_type = SqlNullable<Integer>)]
     signal: Option<i32>,
-    #[diesel(sql_type = Text)]
     inputs_json: String,
-    #[diesel(sql_type = SqlNullable<Text>)]
     error: Option<String>,
-    #[diesel(sql_type = SqlNullable<Text>)]
     capture_error: Option<String>,
 }
 
@@ -908,109 +818,76 @@ impl RunSummaryRow {
     }
 }
 
-#[derive(QueryableByName)]
+#[derive(Queryable, Selectable)]
+#[diesel(table_name = observation_runs)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct RunOutputRow {
-    #[diesel(sql_type = Text)]
     run_id: String,
-    #[diesel(sql_type = Text)]
     stdout: String,
-    #[diesel(sql_type = Text)]
     stderr: String,
-    #[diesel(sql_type = SqlNullable<Text>)]
     capture_error: Option<String>,
 }
 
-#[derive(QueryableByName)]
+#[derive(Queryable, Selectable)]
+#[diesel(table_name = observation_runs)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct ReplayMetaRow {
-    #[diesel(sql_type = Text)]
     run_id: String,
-    #[diesel(sql_type = Text)]
     target_kind: String,
-    #[diesel(sql_type = Text)]
     target_id: String,
-    #[diesel(sql_type = Text)]
     workflow_id: String,
-    #[diesel(sql_type = Text)]
     description_json: String,
-    #[diesel(sql_type = BigInt)]
     started_at_ms: i64,
-    #[diesel(sql_type = SqlNullable<BigInt>)]
     finished_at_ms: Option<i64>,
-    #[diesel(sql_type = BigInt)]
     elapsed_ms: i64,
-    #[diesel(sql_type = SqlNullable<Integer>)]
     exit_code: Option<i32>,
-    #[diesel(sql_type = SqlNullable<Integer>)]
     signal: Option<i32>,
-    #[diesel(sql_type = Text)]
     stderr: String,
-    #[diesel(sql_type = SqlNullable<Text>)]
     capture_error: Option<String>,
-    #[diesel(sql_type = Integer)]
-    truncated: i32,
-    #[diesel(sql_type = BigInt)]
+    truncated: bool,
     last_obs_seq: i64,
 }
 
-#[derive(QueryableByName)]
+#[derive(Queryable, Selectable)]
+#[diesel(table_name = observation_frames)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct FrameRow {
-    #[diesel(sql_type = BigInt)]
     obs_seq: i64,
-    #[diesel(sql_type = Text)]
     kind: String,
-    #[diesel(sql_type = Binary)]
     payload: Vec<u8>,
 }
 
-#[derive(QueryableByName)]
+#[derive(Queryable, Selectable)]
+#[diesel(table_name = observation_spans)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct SpanRow {
-    #[diesel(sql_type = Text)]
     run_id: String,
-    #[diesel(sql_type = BigInt)]
     obs_seq: i64,
-    #[diesel(sql_type = Text)]
     trace_id: String,
-    #[diesel(sql_type = Text)]
     span_id: String,
-    #[diesel(sql_type = SqlNullable<Text>)]
     parent_span_id: Option<String>,
-    #[diesel(sql_type = Text)]
     name: String,
-    #[diesel(sql_type = Integer)]
     kind: i32,
-    #[diesel(sql_type = BigInt)]
     start_time_unix_ns: i64,
-    #[diesel(sql_type = BigInt)]
     end_time_unix_ns: i64,
-    #[diesel(sql_type = BigInt)]
     duration_ns: i64,
-    #[diesel(sql_type = Integer)]
     status_code: i32,
-    #[diesel(sql_type = SqlNullable<Text>)]
     status_message: Option<String>,
-    #[diesel(sql_type = Text)]
     attributes_json: String,
 }
 
-#[derive(QueryableByName)]
+#[derive(Queryable, Selectable)]
+#[diesel(table_name = observation_logs)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct LogRow {
-    #[diesel(sql_type = Text)]
     run_id: String,
-    #[diesel(sql_type = BigInt)]
     obs_seq: i64,
-    #[diesel(sql_type = SqlNullable<Text>)]
     trace_id: Option<String>,
-    #[diesel(sql_type = SqlNullable<Text>)]
     span_id: Option<String>,
-    #[diesel(sql_type = BigInt)]
     time_unix_ns: i64,
-    #[diesel(sql_type = Integer)]
     severity_number: i32,
-    #[diesel(sql_type = SqlNullable<Text>)]
     severity_text: Option<String>,
-    #[diesel(sql_type = SqlNullable<Text>)]
     body_json: Option<String>,
-    #[diesel(sql_type = Text)]
     attributes_json: String,
 }
 
@@ -1132,6 +1009,16 @@ mod tests {
             }],
         };
         req.encode_to_vec()
+    }
+
+    #[test]
+    fn migrations_round_trip_down_and_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("observations.sqlite");
+        let _store = ObservationStore::open(&db, 10).unwrap();
+        let mut conn = connect(&db).unwrap();
+        conn.revert_all_migrations(MIGRATIONS).unwrap();
+        conn.run_pending_migrations(MIGRATIONS).unwrap();
     }
 
     #[test]
@@ -1313,8 +1200,7 @@ mod tests {
                 .is_none()
         );
 
-        // Record a session run (left running) and two more finished runs to exercise
-        // startup reconciliation and max_retained_runs=2 pruning (cascading frames/spans/logs).
+        // Record two more finished runs to exercise max_retained_runs=2 pruning (cascading rows).
         for (id, started, state) in [
             ("r2", 200, RunState::Failed),
             ("r3", 300, RunState::Cancelled),
