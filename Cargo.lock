@@ -4490,7 +4490,7 @@ dependencies = [
 
 [[package]]
 name = "mf-chat"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "diesel",
  "diesel_migrations",
@@ -4515,7 +4515,7 @@ dependencies = [
 
 [[package]]
 name = "mf-cli"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "axum",
  "bytes",
@@ -4555,7 +4555,7 @@ dependencies = [
 
 [[package]]
 name = "mf-compiler"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "inventory",
  "mf-runtime",
@@ -4580,7 +4580,7 @@ dependencies = [
 
 [[package]]
 name = "mf-protocol"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -4588,7 +4588,7 @@ dependencies = [
 
 [[package]]
 name = "mf-runtime"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "clap",
  "futures",
@@ -4611,7 +4611,7 @@ dependencies = [
 
 [[package]]
 name = "mf-runtime-derive"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4621,7 +4621,7 @@ dependencies = [
 
 [[package]]
 name = "mf-telemetry"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
@@ -4638,7 +4638,7 @@ dependencies = [
 
 [[package]]
 name = "mf-tui"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "chrono",
  "crossterm",
@@ -4681,7 +4681,7 @@ dependencies = [
 
 [[package]]
 name = "mf-web"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "axum",
  "hyper",
@@ -4694,7 +4694,7 @@ dependencies = [
 
 [[package]]
 name = "mfn-code"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "cel-core",
  "inventory",
@@ -4706,7 +4706,7 @@ dependencies = [
 
 [[package]]
 name = "mfn-coding"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "inventory",
  "mf-runtime",
@@ -4720,7 +4720,7 @@ dependencies = [
 
 [[package]]
 name = "mfn-core"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "inventory",
  "libc",
@@ -4733,7 +4733,7 @@ dependencies = [
 
 [[package]]
 name = "mfn-deepseek"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "inventory",
  "mf-runtime",
@@ -4747,7 +4747,7 @@ dependencies = [
 
 [[package]]
 name = "mfn-llm"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "bytes",
  "futures",
@@ -4766,7 +4766,7 @@ dependencies = [
 
 [[package]]
 name = "mfn-server"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "bytes",
  "http-body-util",
@@ -4855,7 +4855,7 @@ dependencies = [
 
 [[package]]
 name = "miniflow-chat-ui"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "ely-gpui-component",
  "gloo-net",
