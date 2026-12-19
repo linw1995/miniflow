@@ -53,6 +53,7 @@
               ./examples
               ./tools/test-affected
               ./crates/mf-chat/migrations
+              ./crates/mf-cli/migrations
               ./crates/mf-chat/workflows
               ./crates/mf-chat/tests/fixtures
               ./crates/mf-telemetry/tests/fixtures

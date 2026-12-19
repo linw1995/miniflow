@@ -13,9 +13,13 @@ use mf_cli::server::{
 };
 use mf_compiler::{CompileRequest, SupportPackages, compile_project};
 use mf_protocol::{
-    ErrorCode, ErrorReply, GlobalEvent, ServerInfo, ServerMode, WsServerMessage,
+    ErrorCode, ErrorReply, GlobalEvent, ObservationFrameKind, ObservationTarget, ServerInfo,
+    ServerMode, WsServerMessage,
     flows::{CompileFlowRequest, FlowInfo, FlowKind, FlowsListReply, RegisterFlowRequest},
-    workflow::{RunEvent, RunOutputReply, RunState, RunSummary, RunsListReply, StartRunReply},
+    workflow::{
+        RunEvent, RunLogsReply, RunOutputReply, RunSpansReply, RunState, RunSummary, RunsListReply,
+        StartRunReply,
+    },
 };
 use mf_runtime::{
     CompiledGraph, ExecutionContext, Inputs, NodeExecutionError, NodeMetadata, NodePorts,
@@ -886,7 +890,7 @@ fn multi_flow_server_compiles_inline_definition_and_executes_runs() {
         support_packages: local_support_packages(),
         ..Default::default()
     };
-    let (server, _hub) = RunningServer::start_multi_flow(
+    let (server, hub) = RunningServer::start_multi_flow(
         cfg,
         BindConfig::ephemeral_loopback(),
         AuthConfig::Disabled,
@@ -1053,7 +1057,214 @@ fn multi_flow_server_compiles_inline_definition_and_executes_runs() {
     });
     assert_eq!(recompiled.status(), StatusCode::OK);
 
+    // Verify observations.sqlite was created with 0600 permissions before restart.
+    let obs_db = state_dir.join("observations.sqlite");
+    let obs_mode = std::fs::metadata(&obs_db).unwrap().permissions().mode() & 0o777;
+    assert_eq!(obs_mode, 0o600);
+
+    // Shut down and restart the server against the same state_dir.
     server.shutdown();
+    drop(hub);
+
+    let (restarted, _restarted_hub) = RunningServer::start_multi_flow(
+        MultiFlowHubConfig {
+            state_dir: Some(state_dir),
+            support_packages: local_support_packages(),
+            ..Default::default()
+        },
+        BindConfig::ephemeral_loopback(),
+        AuthConfig::Disabled,
+    )
+    .unwrap();
+    let restarted_base = restarted.endpoint_uri();
+    let run_id = started.run.run_id.clone();
+
+    // Layer 1: Historical run metadata and output survive server restart.
+    let persisted_runs: RunsListReply = runtime.block_on(async {
+        http.get(format!("{restarted_base}/api/v1/runs"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    });
+    assert!(persisted_runs.runs.iter().any(|r| r.run_id == run_id));
+
+    let persisted_run: RunSummary = runtime.block_on(async {
+        http.get(format!("{restarted_base}/api/v1/runs/{run_id}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    });
+    assert_eq!(persisted_run.state, RunState::Succeeded);
+
+    let persisted_output: RunOutputReply = runtime.block_on(async {
+        http.get(format!("{restarted_base}/api/v1/runs/{run_id}/output"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    });
+    let persisted_payload: serde_json::Value =
+        serde_json::from_str(persisted_output.stdout.trim()).unwrap();
+    assert_eq!(persisted_payload, json!({"greeting": "compiled-on-server"}));
+
+    // Layer 2: Structured SQL-indexed spans and logs are queryable after restart.
+    let spans_reply: RunSpansReply = runtime.block_on(async {
+        http.get(format!("{restarted_base}/api/v1/runs/{run_id}/spans"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    });
+    assert_eq!(spans_reply.run_id, run_id);
+    assert!(
+        !spans_reply.spans.is_empty(),
+        "expected persisted OTLP spans from telemetry-enabled runner"
+    );
+    let wf_spans: RunSpansReply = runtime.block_on(async {
+        http.get(format!(
+            "{restarted_base}/api/v1/flows/greeter/runs/{run_id}/spans?name=mf.workflow&limit=10"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+    });
+    assert_eq!(wf_spans.spans.len(), 1);
+    assert_eq!(wf_spans.spans[0].name, "mf.workflow");
+
+    let logs_reply: RunLogsReply = runtime.block_on(async {
+        http.get(format!(
+            "{restarted_base}/api/v1/flows/greeter/runs/{run_id}/logs?limit=100"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+    });
+    assert_eq!(logs_reply.run_id, run_id);
+    assert!(
+        !logs_reply.logs.is_empty(),
+        "expected persisted OTLP lifecycle logs from telemetry-enabled runner"
+    );
+    let top_logs: RunLogsReply = runtime.block_on(async {
+        http.get(format!("{restarted_base}/api/v1/runs/{run_id}/logs"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    });
+    assert_eq!(top_logs.logs.len(), logs_reply.logs.len());
+
+    // Layer 1 lossless WebSocket OTLP replay after server restart.
+    let ws_endpoint = RemoteEndpoint::parse(&restarted_base).unwrap();
+    let ws = WsClientHandle::spawn(runtime.handle(), ws_endpoint, None);
+    ws.subscribe_observation(
+        ObservationTarget::Run {
+            run_id: run_id.clone(),
+        },
+        true,
+        None,
+    );
+    let mut reader: Option<mf_tui::receiver::ObservationReader> = None;
+    let mut replayed_frames = 0usize;
+    let mut saw_finished = false;
+    let ws_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < ws_deadline && !saw_finished {
+        if let Some(event) = ws.try_recv() {
+            match event {
+                RemoteEvent::Message(msg) => match *msg {
+                    WsServerMessage::ObservationStarted {
+                        run, description, ..
+                    } => {
+                        assert_eq!(run.run_id, run_id);
+                        let desc: mf_telemetry::description::WorkflowDescription =
+                            serde_json::from_value(
+                                description.expect("ObservationStarted should include description"),
+                            )
+                            .unwrap();
+                        let parsed_id =
+                            mf_telemetry::identity::RunId::try_from(run.run_id.clone()).unwrap();
+                        reader = Some(
+                            mf_tui::receiver::ObservationReader::detached(desc, parsed_id).unwrap(),
+                        );
+                    }
+                    WsServerMessage::ObservationFinished {
+                        run_id: finished_id,
+                        exit_code,
+                        ..
+                    } => {
+                        assert_eq!(finished_id, run_id);
+                        assert_eq!(exit_code, Some(0));
+                        saw_finished = true;
+                    }
+                    _ => {}
+                },
+                RemoteEvent::ObservationFrame(frame) => {
+                    replayed_frames += 1;
+                    if let Some(obs) = &reader {
+                        match frame.kind {
+                            ObservationFrameKind::Logs => {
+                                obs.ingest_logs_protobuf(&frame.payload).unwrap();
+                            }
+                            ObservationFrameKind::Traces => {
+                                obs.ingest_traces_protobuf(&frame.payload).unwrap();
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert!(
+        saw_finished,
+        "did not receive ObservationFinished during post-restart replay"
+    );
+    assert!(
+        replayed_frames > 0,
+        "expected replayed raw OTLP binary frames after restart"
+    );
+    let reader = reader.expect("ObservationStarted should initialize ObservationReader");
+    reader.finish_with_interruption(false);
+    assert!(
+        !reader.trace_snapshot().rows.is_empty(),
+        "detached ObservationReader should decode replayed OTLP spans"
+    );
+
+    drop(ws);
+    restarted.shutdown();
 }
 
 trait FutureExt: Sized {

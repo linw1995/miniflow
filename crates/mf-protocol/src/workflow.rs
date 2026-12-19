@@ -112,3 +112,53 @@ pub enum RunEvent {
         run: RunSummary,
     },
 }
+
+/// Indexed OTLP span record persisted in the server's observation store.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpanRecord {
+    pub run_id: String,
+    pub obs_seq: u64,
+    pub trace_id: String,
+    pub span_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_span_id: Option<String>,
+    pub name: String,
+    pub kind: i32,
+    pub start_time_unix_ns: i64,
+    pub end_time_unix_ns: i64,
+    pub duration_ns: i64,
+    pub status_code: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_message: Option<String>,
+    pub attributes: serde_json::Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunSpansReply {
+    pub run_id: String,
+    pub spans: Vec<SpanRecord>,
+}
+
+/// Indexed OTLP log record persisted in the server's observation store.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LogRecord {
+    pub run_id: String,
+    pub obs_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span_id: Option<String>,
+    pub time_unix_ns: i64,
+    pub severity_number: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<serde_json::Value>,
+    pub attributes: serde_json::Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunLogsReply {
+    pub run_id: String,
+    pub logs: Vec<LogRecord>,
+}

@@ -1,6 +1,9 @@
 //! Multi-run workflow service coordinator for `mf run <exe> --serve` and `--tui`.
 
-use crate::server::observation::{DEFAULT_MAX_OBSERVATION_BYTES, ObservationBuffer, unix_ms};
+use crate::server::{
+    observation::{DEFAULT_MAX_OBSERVATION_BYTES, ObservationBuffer, unix_ms},
+    observation_store::{FinishedObservationRun, ObservationStore, StartedObservationRun},
+};
 use mf_protocol::{
     ErrorCode, ErrorReply, GlobalEvent, ObservationRunInfo, ObservationStream, ObservationTarget,
     PROTOCOL_VERSION, ReloadDisposition, ReloadReply, ServerInfo, ServerMode, WsServerMessage,
@@ -90,6 +93,7 @@ pub struct WorkflowHubConfig {
     pub max_observation_bytes: usize,
     pub flow_name: Option<String>,
     pub event_sink: Option<broadcast::Sender<WsServerMessage>>,
+    pub observation_store: Option<Arc<ObservationStore>>,
 }
 
 impl WorkflowHubConfig {
@@ -102,6 +106,7 @@ impl WorkflowHubConfig {
             max_observation_bytes: DEFAULT_MAX_OBSERVATION_BYTES,
             flow_name: None,
             event_sink: None,
+            observation_store: None,
         }
     }
 }
@@ -186,6 +191,10 @@ impl WorkflowHub {
         &self.config.executable
     }
 
+    pub fn observation_store(&self) -> Option<&Arc<ObservationStore>> {
+        self.config.observation_store.as_ref()
+    }
+
     pub fn subscribe_events(&self) -> broadcast::Receiver<WsServerMessage> {
         self.events.subscribe()
     }
@@ -227,47 +236,92 @@ impl WorkflowHub {
     }
 
     pub fn list_runs(&self) -> Vec<RunSummary> {
-        let state = self.state.lock().expect("runs state lock");
-        state
-            .order
-            .iter()
-            .rev()
-            .filter_map(|id| state.runs.get(id))
-            .map(|slot| slot.summary_snapshot())
-            .collect()
+        let mut runs: Vec<RunSummary> = {
+            let state = self.state.lock().expect("runs state lock");
+            state
+                .order
+                .iter()
+                .rev()
+                .filter_map(|id| state.runs.get(id))
+                .map(|slot| slot.summary_snapshot())
+                .collect()
+        };
+        if let Some(store) = &self.config.observation_store
+            && let Ok(persisted) = store
+                .list_workflow_runs(self.config.flow_name.as_deref(), store.max_retained_runs())
+        {
+            let seen: std::collections::BTreeSet<String> =
+                runs.iter().map(|run| run.run_id.clone()).collect();
+            for run in persisted {
+                if !seen.contains(&run.run_id) {
+                    runs.push(run);
+                }
+            }
+            runs.sort_by(|a, b| {
+                b.created_at_ms
+                    .cmp(&a.created_at_ms)
+                    .then_with(|| a.run_id.cmp(&b.run_id))
+            });
+        }
+        runs
     }
 
     pub fn get_run(&self, run_id: &str) -> Result<RunSummary, WorkflowHubError> {
-        let state = self.state.lock().expect("runs state lock");
-        let slot = state.runs.get(run_id).ok_or_else(|| {
-            RunNotFoundSnafu {
-                run_id: run_id.to_owned(),
+        {
+            let state = self.state.lock().expect("runs state lock");
+            if let Some(slot) = state.runs.get(run_id) {
+                return Ok(slot.summary_snapshot());
             }
-            .build()
-        })?;
-        Ok(slot.summary_snapshot())
+        }
+        if let Some(store) = &self.config.observation_store
+            && let Ok(Some(summary)) =
+                store.get_workflow_run(run_id, self.config.flow_name.as_deref())
+        {
+            return Ok(summary);
+        }
+        RunNotFoundSnafu {
+            run_id: run_id.to_owned(),
+        }
+        .fail()
     }
 
     pub fn get_run_output(&self, run_id: &str) -> Result<RunOutputReply, WorkflowHubError> {
-        let state = self.state.lock().expect("runs state lock");
-        let slot = state.runs.get(run_id).ok_or_else(|| {
-            RunNotFoundSnafu {
-                run_id: run_id.to_owned(),
+        {
+            let state = self.state.lock().expect("runs state lock");
+            if let Some(slot) = state.runs.get(run_id) {
+                let output = slot.output.lock().expect("run output lock");
+                return Ok(RunOutputReply {
+                    run_id: run_id.to_owned(),
+                    stdout: output.stdout.clone(),
+                    stderr: output.stderr.clone(),
+                    capture_error: output.capture_error.clone(),
+                });
             }
-            .build()
-        })?;
-        let output = slot.output.lock().expect("run output lock");
-        Ok(RunOutputReply {
+        }
+        if let Some(store) = &self.config.observation_store
+            && let Ok(Some(output)) =
+                store.get_workflow_run_output(run_id, self.config.flow_name.as_deref())
+        {
+            return Ok(output);
+        }
+        RunNotFoundSnafu {
             run_id: run_id.to_owned(),
-            stdout: output.stdout.clone(),
-            stderr: output.stderr.clone(),
-            capture_error: output.capture_error.clone(),
-        })
+        }
+        .fail()
     }
 
     pub fn observation_buffer(&self, run_id: &str) -> Option<ObservationBuffer> {
-        let state = self.state.lock().expect("runs state lock");
-        state.runs.get(run_id).map(|slot| slot.observation.clone())
+        {
+            let state = self.state.lock().expect("runs state lock");
+            if let Some(slot) = state.runs.get(run_id) {
+                return Some(slot.observation.clone());
+            }
+        }
+        self.config
+            .observation_store
+            .as_ref()
+            .and_then(|store| store.load_replay_data(run_id).ok().flatten())
+            .map(|data| ObservationBuffer::from_persisted(data, self.config.max_observation_bytes))
     }
 
     pub fn observation_info(&self, run_id: &str) -> Option<ObservationRunInfo> {
@@ -305,7 +359,7 @@ impl WorkflowHub {
         let run_id_str = run_id.to_string();
         let redacted_inputs = redacted_ports(schema, &merged, false);
 
-        let observation = ObservationBuffer::new(
+        let observation = ObservationBuffer::new_with_store(
             ObservationTarget::Run {
                 run_id: run_id_str.clone(),
             },
@@ -313,6 +367,7 @@ impl WorkflowHub {
             loaded.runner.description().workflow_id.to_string(),
             loaded.description_json.clone(),
             self.config.max_observation_bytes,
+            self.config.observation_store.clone(),
         );
 
         let mut command = Command::new(loaded.runner.executable());
@@ -368,6 +423,20 @@ impl WorkflowHub {
                     limit: self.config.max_concurrent_runs
                 }
             );
+            // Persist the run row before starting the child so incoming OTLP frames satisfy FKs.
+            if let Some(store) = &self.config.observation_store {
+                let _ = store.record_run_started(&StartedObservationRun {
+                    run_id: summary.run_id.clone(),
+                    target: ObservationTarget::Run {
+                        run_id: summary.run_id.clone(),
+                    },
+                    flow: summary.flow.clone(),
+                    workflow_id: summary.workflow_id.clone(),
+                    description: loaded.description_json.clone(),
+                    started_at_ms: summary.created_at_ms,
+                    inputs: summary.inputs.clone(),
+                });
+            }
             let local_run = LocalRun::start_with_tap(
                 command,
                 loaded.runner.description().clone(),
@@ -578,6 +647,24 @@ fn finalize_run_outcome(
             summary.clone()
         }
     };
+
+    if let Some(store) = &hub.config.observation_store {
+        let (stdout, stderr) = {
+            let out = slot.output.lock().expect("run output lock");
+            (out.stdout.clone(), out.stderr.clone())
+        };
+        let _ = store.record_run_finished(&FinishedObservationRun {
+            run_id: run_id.to_owned(),
+            state: final_summary.state,
+            finished_at_ms: finished_at,
+            exit_code: final_summary.exit_code,
+            signal: final_summary.signal,
+            stdout,
+            stderr,
+            error: final_summary.error.clone(),
+            capture_error: final_summary.capture_error.clone(),
+        });
+    }
 
     hub.emit_event(WsServerMessage::RunEvent {
         event: RunEvent::Finished { run: final_summary },
@@ -1119,5 +1206,90 @@ mod tests {
 
         std::fs::remove_file(dir.path().join("workflow-bin")).unwrap();
         assert!(matches!(hub.reload(), Err(WorkflowHubError::Runner { .. })));
+    }
+
+    #[test]
+    fn observation_store_persists_finalized_runs_and_serves_history_after_memory_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ObservationStore::open(&dir.path().join("observations.sqlite"), 10).unwrap();
+        let exe = dir.path().join("workflow-bin");
+        std::fs::write(&exe, elf_with_manifest(&sample_manifest())).unwrap();
+
+        let mut config = WorkflowHubConfig::new(exe.clone(), RunOptions::default());
+        config.flow_name = Some("alpha".into());
+        config.observation_store = Some(Arc::clone(&store));
+        let hub = WorkflowHub::open(config).unwrap();
+        assert!(hub.observation_store().is_some());
+
+        store
+            .record_run_started(&StartedObservationRun {
+                run_id: "persisted-run".into(),
+                target: ObservationTarget::Run {
+                    run_id: "persisted-run".into(),
+                },
+                flow: Some("alpha".into()),
+                workflow_id: "wf-test".into(),
+                description: serde_json::json!({ "workflow_id": "wf-test" }),
+                started_at_ms: 100,
+                inputs: vec![],
+            })
+            .unwrap();
+        let slot = make_slot("persisted-run", RunState::Running);
+        slot.observation
+            .push_frame(mf_protocol::ObservationFrameKind::Logs, b"raw-otlp");
+        store
+            .record_frame(&mf_protocol::BinaryObservationFrame {
+                kind: mf_protocol::ObservationFrameKind::Logs,
+                target: ObservationTarget::Run {
+                    run_id: "persisted-run".into(),
+                },
+                run_id: "persisted-run".into(),
+                obs_seq: 1,
+                payload: b"raw-otlp".to_vec(),
+            })
+            .unwrap();
+        let outcome = LocalOutcome {
+            status: ExitStatus::from_raw(0),
+            stdout: b"persisted-stdout".to_vec(),
+            stderr: "persisted-stderr".into(),
+            capture_error: None,
+            capture_failure: None,
+            call_events: mf_chat::CallEventCollector::default(),
+            interrupted: false,
+        };
+        finalize_run_outcome(&hub, "persisted-run", &slot, Ok(outcome), 0, false);
+
+        // Fresh hub pointing at the same SQLite store has an empty in-memory map,
+        // so list_runs/get_run/get_run_output/observation_buffer all fall back to SQLite.
+        let mut fresh_cfg = WorkflowHubConfig::new(exe, RunOptions::default());
+        fresh_cfg.flow_name = Some("alpha".into());
+        fresh_cfg.observation_store = Some(store);
+        let fresh = WorkflowHub::open(fresh_cfg).unwrap();
+
+        let listed = fresh.list_runs();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].run_id, "persisted-run");
+        assert_eq!(
+            fresh.get_run("persisted-run").unwrap().state,
+            RunState::Succeeded
+        );
+        let out = fresh.get_run_output("persisted-run").unwrap();
+        assert_eq!(out.stdout, "persisted-stdout");
+        assert_eq!(out.stderr, "persisted-stderr");
+        let replay = fresh
+            .observation_buffer("persisted-run")
+            .unwrap()
+            .replay_and_subscribe(None)
+            .0;
+        assert_eq!(replay.frames.len(), 1);
+        assert_eq!(replay.frames[0].payload, b"raw-otlp");
+        assert!(matches!(
+            fresh.get_run("absent"),
+            Err(WorkflowHubError::RunNotFound { .. })
+        ));
+        assert!(matches!(
+            fresh.get_run_output("absent"),
+            Err(WorkflowHubError::RunNotFound { .. })
+        ));
     }
 }

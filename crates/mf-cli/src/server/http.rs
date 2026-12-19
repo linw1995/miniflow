@@ -40,7 +40,7 @@ use mf_protocol::{
         CompileFlowRequest, FlowInfo, FlowReloadReply, FlowsListReply, RegisterFlowRequest,
         UnregisterFlowReply,
     },
-    workflow::{RunsListReply, StartRunReply, StartRunRequest},
+    workflow::{RunLogsReply, RunSpansReply, RunsListReply, StartRunReply, StartRunRequest},
 };
 use serde::Deserialize;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -235,6 +235,14 @@ pub fn build_router(state: Arc<AppState>, extra: Option<Router>) -> Router {
             get(get_flow_run_output),
         )
         .route(
+            "/api/v1/flows/{flow}/runs/{run_id}/spans",
+            get(get_flow_run_spans),
+        )
+        .route(
+            "/api/v1/flows/{flow}/runs/{run_id}/logs",
+            get(get_flow_run_logs),
+        )
+        .route(
             "/api/v1/flows/{flow}/runs/{run_id}/cancel",
             post(cancel_flow_run),
         )
@@ -292,6 +300,8 @@ pub fn build_router(state: Arc<AppState>, extra: Option<Router>) -> Router {
         .route("/api/v1/runs", get(list_runs).post(start_run))
         .route("/api/v1/runs/{run_id}", get(get_run))
         .route("/api/v1/runs/{run_id}/output", get(get_run_output))
+        .route("/api/v1/runs/{run_id}/spans", get(get_run_spans))
+        .route("/api/v1/runs/{run_id}/logs", get(get_run_logs))
         .route("/api/v1/runs/{run_id}/cancel", post(cancel_run))
         // Top-level chat routes (single-flow compatibility & session-by-id lookup)
         .route("/api/v1/sessions", get(list_sessions).post(create_session))
@@ -665,6 +675,58 @@ async fn get_flow_run_output(
     })
 }
 
+#[derive(Deserialize)]
+struct SpansQuery {
+    name: Option<String>,
+    #[serde(default = "default_trace_limit")]
+    limit: usize,
+}
+
+#[derive(Deserialize)]
+struct LogsQuery {
+    severity_min: Option<i32>,
+    #[serde(default = "default_trace_limit")]
+    limit: usize,
+}
+
+fn default_trace_limit() -> usize {
+    200
+}
+
+async fn get_flow_run_spans(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((flow, run_id)): Path<(String, String)>,
+    Query(query): Query<SpansQuery>,
+) -> Result<Json<RunSpansReply>, ApiError> {
+    require_auth(&state, &headers)?;
+    let hub = Arc::clone(state.backend.hub());
+    let limit = query.limit.clamp(1, 2_000);
+    let reply = run_blocking(
+        move || hub.query_run_spans(&run_id, Some(&flow), query.name.as_deref(), limit),
+        map_multi_flow_error,
+    )
+    .await?;
+    Ok(Json(reply))
+}
+
+async fn get_flow_run_logs(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((flow, run_id)): Path<(String, String)>,
+    Query(query): Query<LogsQuery>,
+) -> Result<Json<RunLogsReply>, ApiError> {
+    require_auth(&state, &headers)?;
+    let hub = Arc::clone(state.backend.hub());
+    let limit = query.limit.clamp(1, 2_000);
+    let reply = run_blocking(
+        move || hub.query_run_logs(&run_id, Some(&flow), query.severity_min, limit),
+        map_multi_flow_error,
+    )
+    .await?;
+    Ok(Json(reply))
+}
+
 async fn cancel_flow_run(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -721,13 +783,10 @@ async fn get_run(
 ) -> Result<Json<mf_protocol::workflow::RunSummary>, ApiError> {
     require_auth(&state, &headers)?;
     let multi = require_workflow_or_multi(&state)?;
-    let hub = multi
-        .find_workflow_hub_for_run(&run_id)
-        .map_err(map_multi_flow_error)?;
-    hub.get_run(&run_id).map(Json).map_err(|e| {
-        let (s, r) = e.to_reply();
-        (s, Json(r))
-    })
+    multi
+        .get_run(&run_id)
+        .map(Json)
+        .map_err(map_multi_flow_error)
 }
 
 async fn get_run_output(
@@ -737,13 +796,44 @@ async fn get_run_output(
 ) -> Result<Json<mf_protocol::workflow::RunOutputReply>, ApiError> {
     require_auth(&state, &headers)?;
     let multi = require_workflow_or_multi(&state)?;
-    let hub = multi
-        .find_workflow_hub_for_run(&run_id)
-        .map_err(map_multi_flow_error)?;
-    hub.get_run_output(&run_id).map(Json).map_err(|e| {
-        let (s, r) = e.to_reply();
-        (s, Json(r))
-    })
+    multi
+        .get_run_output(&run_id)
+        .map(Json)
+        .map_err(map_multi_flow_error)
+}
+
+async fn get_run_spans(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+    Query(query): Query<SpansQuery>,
+) -> Result<Json<RunSpansReply>, ApiError> {
+    require_auth(&state, &headers)?;
+    let multi = require_workflow_or_multi(&state)?;
+    let limit = query.limit.clamp(1, 2_000);
+    let reply = run_blocking(
+        move || multi.query_run_spans(&run_id, None, query.name.as_deref(), limit),
+        map_multi_flow_error,
+    )
+    .await?;
+    Ok(Json(reply))
+}
+
+async fn get_run_logs(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+    Query(query): Query<LogsQuery>,
+) -> Result<Json<RunLogsReply>, ApiError> {
+    require_auth(&state, &headers)?;
+    let multi = require_workflow_or_multi(&state)?;
+    let limit = query.limit.clamp(1, 2_000);
+    let reply = run_blocking(
+        move || multi.query_run_logs(&run_id, None, query.severity_min, limit),
+        map_multi_flow_error,
+    )
+    .await?;
+    Ok(Json(reply))
 }
 
 async fn cancel_run(
@@ -2860,6 +2950,23 @@ mod tests {
                 .status(),
             StatusCode::NOT_FOUND
         );
+        // Spans & logs query endpoints (top-level & flow-scoped) map missing runs to 404.
+        for path in [
+            "/api/v1/runs/missing/spans",
+            "/api/v1/runs/missing/logs",
+            "/api/v1/flows/wf/runs/missing/spans?name=mf.workflow&limit=5",
+            "/api/v1/flows/wf/runs/missing/logs?severity_min=9&limit=5",
+        ] {
+            assert_eq!(
+                client
+                    .get(format!("{base}{path}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+        }
 
         // Flow-scoped chat endpoints (create, update, state, messages, agent-runs, models,
         // select model, queue/withdraw, steer/withdraw, retry, recovery) + top-level session lookup.

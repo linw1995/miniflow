@@ -4521,6 +4521,7 @@ dependencies = [
  "bytes",
  "clap",
  "diesel",
+ "diesel_migrations",
  "flate2",
  "fs2",
  "futures",

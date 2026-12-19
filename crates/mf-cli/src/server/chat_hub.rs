@@ -1,6 +1,9 @@
 //! Multi-client, multi-session Chat Service hub hosted inside `mf-cli`.
 
-use crate::server::observation::{DEFAULT_MAX_OBSERVATION_BYTES, ObservationBuffer};
+use crate::server::{
+    observation::{DEFAULT_MAX_OBSERVATION_BYTES, ObservationBuffer, unix_ms},
+    observation_store::{FinishedObservationRun, ObservationStore, StartedObservationRun},
+};
 use mf_chat::{
     AgentCallFrame, AgentRunSummary, CallUsage, ChatDatabase, ChatError, ConversationResult,
     Invocation, ModelIdentity, ModelSelection, NextTurnQueue, PendingMessageId, PreviewDelta,
@@ -117,7 +120,9 @@ pub struct ChatHubConfig {
     pub options: ChatOptions,
     pub max_active_sessions: usize,
     pub max_observation_bytes: usize,
+    pub flow_name: Option<String>,
     pub global_sink: Option<broadcast::Sender<WsServerMessage>>,
+    pub observation_store: Option<Arc<ObservationStore>>,
 }
 
 impl ChatHubConfig {
@@ -127,7 +132,9 @@ impl ChatHubConfig {
             options,
             max_active_sessions: DEFAULT_MAX_ACTIVE_SESSIONS,
             max_observation_bytes: DEFAULT_MAX_OBSERVATION_BYTES,
+            flow_name: None,
             global_sink: None,
+            observation_store: None,
         }
     }
 }
@@ -1920,14 +1927,30 @@ impl ChatHub {
         }
 
         let obs_run_id = RunId::new();
-        let obs_buffer = ObservationBuffer::new(
+        let obs_run_id_str = obs_run_id.to_string();
+        let obs_workflow_id = launch.runner.description().workflow_id.to_string();
+        if let Some(store) = &self.config.observation_store {
+            let _ = store.record_run_started(&StartedObservationRun {
+                run_id: obs_run_id_str.clone(),
+                target: ObservationTarget::Session {
+                    session_id: session.id.clone(),
+                },
+                flow: self.config.flow_name.clone(),
+                workflow_id: obs_workflow_id.clone(),
+                description: description_json.clone(),
+                started_at_ms: unix_ms(),
+                inputs: Vec::new(),
+            });
+        }
+        let obs_buffer = ObservationBuffer::new_with_store(
             ObservationTarget::Session {
                 session_id: session.id.clone(),
             },
-            obs_run_id.to_string(),
-            launch.runner.description().workflow_id.to_string(),
+            obs_run_id_str.clone(),
+            obs_workflow_id,
             description_json,
             self.config.max_observation_bytes,
+            self.config.observation_store.clone(),
         );
 
         let backend = ServerExternalBackend {
@@ -2178,6 +2201,34 @@ impl ChatHub {
             elapsed_ms.unwrap_or(0),
             capture_error.clone(),
         );
+        if let Some(store) = &self.config.observation_store {
+            let run_state = match &resolution {
+                Ok(ReconciledCompletion {
+                    state: CompletionState::Committed(saved),
+                    ..
+                }) if saved.result.status == "succeeded" => {
+                    mf_protocol::workflow::RunState::Succeeded
+                }
+                Ok(ReconciledCompletion {
+                    state: CompletionState::Committed(saved),
+                    ..
+                }) if saved.result.status == "cancelled" => {
+                    mf_protocol::workflow::RunState::Cancelled
+                }
+                _ => mf_protocol::workflow::RunState::Failed,
+            };
+            let _ = store.record_run_finished(&FinishedObservationRun {
+                run_id: obs_run_id_str,
+                state: run_state,
+                finished_at_ms: unix_ms(),
+                exit_code,
+                signal,
+                stdout: String::new(),
+                stderr: stderr.clone(),
+                error: resolution.as_ref().err().map(ToString::to_string),
+                capture_error: capture_error.clone(),
+            });
+        }
 
         let (
             committed_opt,
