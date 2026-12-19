@@ -2202,7 +2202,6 @@ impl ChatHub {
             capture_error.clone(),
         );
         if let Some(store) = &self.config.observation_store {
-            let (truncated, last_obs_seq) = obs_buffer.stats();
             let run_state = match &resolution {
                 Ok(ReconciledCompletion {
                     state: CompletionState::Committed(saved),
@@ -2222,15 +2221,12 @@ impl ChatHub {
                 run_id: obs_run_id_str,
                 state: run_state,
                 finished_at_ms: unix_ms(),
-                elapsed_ms: elapsed_ms.unwrap_or(0),
                 exit_code,
                 signal,
                 stdout: String::new(),
                 stderr: stderr.clone(),
                 error: resolution.as_ref().err().map(ToString::to_string),
                 capture_error: capture_error.clone(),
-                truncated,
-                last_obs_seq,
             });
         }
 

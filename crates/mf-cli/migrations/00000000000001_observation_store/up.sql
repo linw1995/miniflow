@@ -1,35 +1,30 @@
 CREATE TABLE observation_runs (
     run_id TEXT NOT NULL PRIMARY KEY,
-    target_kind TEXT NOT NULL CHECK (target_kind IN ('run', 'session')),
-    target_id TEXT NOT NULL,
+    session_id TEXT,
     flow TEXT,
     workflow_id TEXT NOT NULL,
     description_json TEXT NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('running', 'succeeded', 'failed', 'cancelled')),
     started_at_ms BIGINT NOT NULL,
     finished_at_ms BIGINT,
-    elapsed_ms BIGINT NOT NULL DEFAULT 0 CHECK (elapsed_ms >= 0),
     exit_code INTEGER,
     signal INTEGER,
     inputs_json TEXT NOT NULL DEFAULT '[]',
     stdout TEXT NOT NULL DEFAULT '',
     stderr TEXT NOT NULL DEFAULT '',
     error TEXT,
-    capture_error TEXT,
-    truncated BOOLEAN NOT NULL DEFAULT 0 CHECK (truncated IN (0, 1)),
-    last_obs_seq BIGINT NOT NULL DEFAULT 0 CHECK (last_obs_seq >= 0)
+    capture_error TEXT
 );
 
 CREATE INDEX idx_obs_runs_started ON observation_runs(started_at_ms DESC, run_id ASC);
 CREATE INDEX idx_obs_runs_flow ON observation_runs(flow, started_at_ms DESC, run_id ASC);
-CREATE INDEX idx_obs_runs_target ON observation_runs(target_kind, target_id, started_at_ms DESC);
+CREATE INDEX idx_obs_runs_session ON observation_runs(session_id, started_at_ms DESC);
 
 CREATE TABLE observation_frames (
     run_id TEXT NOT NULL REFERENCES observation_runs(run_id) ON DELETE CASCADE,
     obs_seq BIGINT NOT NULL CHECK (obs_seq >= 0),
     kind TEXT NOT NULL CHECK (kind IN ('logs', 'traces')),
     payload BLOB NOT NULL,
-    recorded_at_ms BIGINT NOT NULL,
     PRIMARY KEY (run_id, obs_seq)
 );
 
@@ -44,7 +39,6 @@ CREATE TABLE observation_spans (
     kind INTEGER NOT NULL,
     start_time_unix_ns BIGINT NOT NULL,
     end_time_unix_ns BIGINT NOT NULL,
-    duration_ns BIGINT NOT NULL,
     status_code INTEGER NOT NULL,
     status_message TEXT,
     attributes_json TEXT NOT NULL

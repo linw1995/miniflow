@@ -2068,15 +2068,12 @@ mod tests {
                 run_id: "hist-1".into(),
                 state: RunState::Succeeded,
                 finished_at_ms: 150,
-                elapsed_ms: 50,
                 exit_code: Some(0),
                 signal: None,
                 stdout: "done".into(),
                 stderr: String::new(),
                 error: None,
                 capture_error: None,
-                truncated: false,
-                last_obs_seq: 0,
             })
             .unwrap();
 

@@ -150,7 +150,7 @@ impl ObservationBuffer {
                 frames: data.frames.into(),
                 total_bytes,
                 max_bytes: max_bytes.max(total_bytes),
-                truncated: data.truncated,
+                truncated: false,
                 last_obs_seq: data.last_obs_seq,
             })),
             tx,
@@ -171,7 +171,7 @@ impl ObservationBuffer {
     }
 
     pub fn push_frame(&self, kind: ObservationFrameKind, payload: &[u8]) {
-        let (frame, truncated) = {
+        let frame = {
             let mut inner = self.inner.lock().expect("observation buffer lock");
             inner.last_obs_seq = inner.last_obs_seq.saturating_add(1);
             let frame = BinaryObservationFrame {
@@ -194,10 +194,10 @@ impl ObservationBuffer {
             } else {
                 inner.truncated = true;
             }
-            (frame, inner.truncated)
+            frame
         };
         if let Some(store) = &self.store {
-            let _ = store.record_frame(&frame, truncated);
+            let _ = store.record_frame(&frame);
         }
         let _ = self.tx.send(ObservationUpdate::Frame(frame));
     }
@@ -251,11 +251,6 @@ impl ObservationBuffer {
     pub fn info(&self) -> ObservationRunInfo {
         let inner = self.inner.lock().expect("observation buffer lock");
         inner.info()
-    }
-
-    pub fn stats(&self) -> (bool, u64) {
-        let inner = self.inner.lock().expect("observation buffer lock");
-        (inner.truncated, inner.last_obs_seq)
     }
 
     pub fn replay_and_subscribe(
@@ -478,21 +473,17 @@ mod tests {
             Some(Arc::clone(&store)),
         );
         buffer.push_frame(ObservationFrameKind::Logs, b"frame-1");
-        assert_eq!(buffer.stats(), (false, 1));
         store
             .record_run_finished(&FinishedObservationRun {
                 run_id: "run-p1".into(),
                 state: RunState::Succeeded,
                 finished_at_ms: 1050,
-                elapsed_ms: 50,
                 exit_code: Some(0),
                 signal: None,
                 stdout: "ok".into(),
                 stderr: "diag".into(),
                 error: None,
                 capture_error: None,
-                truncated: false,
-                last_obs_seq: 1,
             })
             .unwrap();
 

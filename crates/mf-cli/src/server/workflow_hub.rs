@@ -653,20 +653,16 @@ fn finalize_run_outcome(
             let out = slot.output.lock().expect("run output lock");
             (out.stdout.clone(), out.stderr.clone())
         };
-        let (truncated, last_obs_seq) = slot.observation.stats();
         let _ = store.record_run_finished(&FinishedObservationRun {
             run_id: run_id.to_owned(),
             state: final_summary.state,
             finished_at_ms: finished_at,
-            elapsed_ms,
             exit_code: final_summary.exit_code,
             signal: final_summary.signal,
             stdout,
             stderr,
             error: final_summary.error.clone(),
             capture_error: final_summary.capture_error.clone(),
-            truncated,
-            last_obs_seq,
         });
     }
 
@@ -1242,18 +1238,15 @@ mod tests {
         slot.observation
             .push_frame(mf_protocol::ObservationFrameKind::Logs, b"raw-otlp");
         store
-            .record_frame(
-                &mf_protocol::BinaryObservationFrame {
-                    kind: mf_protocol::ObservationFrameKind::Logs,
-                    target: ObservationTarget::Run {
-                        run_id: "persisted-run".into(),
-                    },
+            .record_frame(&mf_protocol::BinaryObservationFrame {
+                kind: mf_protocol::ObservationFrameKind::Logs,
+                target: ObservationTarget::Run {
                     run_id: "persisted-run".into(),
-                    obs_seq: 1,
-                    payload: b"raw-otlp".to_vec(),
                 },
-                false,
-            )
+                run_id: "persisted-run".into(),
+                obs_seq: 1,
+                payload: b"raw-otlp".to_vec(),
+            })
             .unwrap();
         let outcome = LocalOutcome {
             status: ExitStatus::from_raw(0),

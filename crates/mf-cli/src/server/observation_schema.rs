@@ -3,15 +3,13 @@
 diesel::table! {
     observation_runs (run_id) {
         run_id -> Text,
-        target_kind -> Text,
-        target_id -> Text,
+        session_id -> Nullable<Text>,
         flow -> Nullable<Text>,
         workflow_id -> Text,
         description_json -> Text,
         state -> Text,
         started_at_ms -> BigInt,
         finished_at_ms -> Nullable<BigInt>,
-        elapsed_ms -> BigInt,
         exit_code -> Nullable<Integer>,
         signal -> Nullable<Integer>,
         inputs_json -> Text,
@@ -19,8 +17,6 @@ diesel::table! {
         stderr -> Text,
         error -> Nullable<Text>,
         capture_error -> Nullable<Text>,
-        truncated -> Bool,
-        last_obs_seq -> BigInt,
     }
 }
 
@@ -30,7 +26,6 @@ diesel::table! {
         obs_seq -> BigInt,
         kind -> Text,
         payload -> Binary,
-        recorded_at_ms -> BigInt,
     }
 }
 
@@ -46,7 +41,6 @@ diesel::table! {
         kind -> Integer,
         start_time_unix_ns -> BigInt,
         end_time_unix_ns -> BigInt,
-        duration_ns -> BigInt,
         status_code -> Integer,
         status_message -> Nullable<Text>,
         attributes_json -> Text,

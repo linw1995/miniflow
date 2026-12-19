@@ -70,15 +70,12 @@ pub struct FinishedObservationRun {
     pub run_id: String,
     pub state: RunState,
     pub finished_at_ms: i64,
-    pub elapsed_ms: u64,
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
     pub stdout: String,
     pub stderr: String,
     pub error: Option<String>,
     pub capture_error: Option<String>,
-    pub truncated: bool,
-    pub last_obs_seq: u64,
 }
 
 /// Complete persisted replay payload for reconstructing an `ObservationBuffer`.
@@ -94,7 +91,6 @@ pub struct PersistedReplayData {
     pub elapsed_ms: u64,
     pub stderr: String,
     pub capture_error: Option<String>,
-    pub truncated: bool,
     pub last_obs_seq: u64,
     pub frames: Vec<BinaryObservationFrame>,
 }
@@ -155,13 +151,15 @@ impl ObservationStore {
         &self,
         run: &StartedObservationRun,
     ) -> Result<(), ObservationStoreError> {
-        let (target_kind, target_id) = target_columns(&run.target);
+        let session_id = match &run.target {
+            ObservationTarget::Run { .. } => None,
+            ObservationTarget::Session { session_id } => Some(session_id.as_str()),
+        };
         let description_json = serde_json::to_string(&run.description).context(JsonSnafu)?;
         let inputs_json = serde_json::to_string(&run.inputs).context(JsonSnafu)?;
         let row = NewObservationRun {
             run_id: &run.run_id,
-            target_kind,
-            target_id,
+            session_id,
             flow: run.flow.as_deref(),
             workflow_id: &run.workflow_id,
             description_json: &description_json,
@@ -182,28 +180,16 @@ impl ObservationStore {
     ) -> Result<(), ObservationStoreError> {
         let mut conn = self.conn.lock().expect("observation store lock");
         conn.transaction::<(), ObservationStoreError, _>(|conn| {
-            let (prev_truncated, prev_seq) = observation_runs::table
-                .find(&finished.run_id)
-                .select((observation_runs::truncated, observation_runs::last_obs_seq))
-                .first::<(bool, i64)>(conn)
-                .optional()?
-                .unwrap_or((false, 0));
-            let truncated = prev_truncated || finished.truncated;
-            let last_obs_seq = prev_seq.max(finished.last_obs_seq as i64);
-
             diesel::update(observation_runs::table.find(&finished.run_id))
                 .set((
                     observation_runs::state.eq(run_state_to_str(finished.state)),
                     observation_runs::finished_at_ms.eq(Some(finished.finished_at_ms)),
-                    observation_runs::elapsed_ms.eq(finished.elapsed_ms as i64),
                     observation_runs::exit_code.eq(finished.exit_code),
                     observation_runs::signal.eq(finished.signal),
                     observation_runs::stdout.eq(&finished.stdout),
                     observation_runs::stderr.eq(&finished.stderr),
                     observation_runs::error.eq(finished.error.as_deref()),
                     observation_runs::capture_error.eq(finished.capture_error.as_deref()),
-                    observation_runs::truncated.eq(truncated),
-                    observation_runs::last_obs_seq.eq(last_obs_seq),
                 ))
                 .execute(conn)?;
 
@@ -216,9 +202,7 @@ impl ObservationStore {
     pub fn record_frame(
         &self,
         frame: &BinaryObservationFrame,
-        frame_truncated: bool,
     ) -> Result<(), ObservationStoreError> {
-        let now = unix_ms();
         let kind_str = frame_kind_to_str(frame.kind);
         let spans = if frame.kind == ObservationFrameKind::Traces {
             decode_spans(&frame.run_id, frame.obs_seq, &frame.payload)
@@ -238,23 +222,9 @@ impl ObservationStore {
                 obs_seq: frame.obs_seq as i64,
                 kind: kind_str,
                 payload: frame.payload.as_slice(),
-                recorded_at_ms: now,
             };
             diesel::replace_into(observation_frames::table)
                 .values(&frame_row)
-                .execute(conn)?;
-
-            let (prev_truncated, prev_seq) = observation_runs::table
-                .find(&frame.run_id)
-                .select((observation_runs::truncated, observation_runs::last_obs_seq))
-                .first::<(bool, i64)>(conn)
-                .optional()?
-                .unwrap_or((false, 0));
-            diesel::update(observation_runs::table.find(&frame.run_id))
-                .set((
-                    observation_runs::truncated.eq(prev_truncated || frame_truncated),
-                    observation_runs::last_obs_seq.eq(prev_seq.max(frame.obs_seq as i64)),
-                ))
                 .execute(conn)?;
 
             for span in &spans {
@@ -269,7 +239,6 @@ impl ObservationStore {
                     kind: span.kind,
                     start_time_unix_ns: span.start_time_unix_ns,
                     end_time_unix_ns: span.end_time_unix_ns,
-                    duration_ns: span.duration_ns,
                     status_code: span.status_code,
                     status_message: span.status_message.as_deref(),
                     attributes_json: &attrs,
@@ -315,7 +284,7 @@ impl ObservationStore {
         let mut conn = self.conn.lock().expect("observation store lock");
         let mut query = observation_runs::table
             .select(RunSummaryRow::as_select())
-            .filter(observation_runs::target_kind.eq("run"))
+            .filter(observation_runs::session_id.is_null())
             .into_boxed::<Sqlite>();
         if let Some(flow) = flow {
             query = query.filter(observation_runs::flow.eq(flow));
@@ -338,7 +307,7 @@ impl ObservationStore {
         let mut conn = self.conn.lock().expect("observation store lock");
         let mut query = observation_runs::table
             .select(RunSummaryRow::as_select())
-            .filter(observation_runs::target_kind.eq("run"))
+            .filter(observation_runs::session_id.is_null())
             .filter(observation_runs::run_id.eq(run_id))
             .into_boxed::<Sqlite>();
         if let Some(flow) = flow {
@@ -356,7 +325,7 @@ impl ObservationStore {
         let mut conn = self.conn.lock().expect("observation store lock");
         let mut query = observation_runs::table
             .select(RunOutputRow::as_select())
-            .filter(observation_runs::target_kind.eq("run"))
+            .filter(observation_runs::session_id.is_null())
             .filter(observation_runs::run_id.eq(run_id))
             .into_boxed::<Sqlite>();
         if let Some(flow) = flow {
@@ -385,12 +354,10 @@ impl ObservationStore {
             return Ok(None);
         };
 
-        let target = match meta.target_kind.as_str() {
-            "session" => ObservationTarget::Session {
-                session_id: meta.target_id,
-            },
-            _ => ObservationTarget::Run {
-                run_id: meta.target_id,
+        let target = match meta.session_id {
+            Some(session_id) => ObservationTarget::Session { session_id },
+            None => ObservationTarget::Run {
+                run_id: meta.run_id.clone(),
             },
         };
         let description: serde_json::Value =
@@ -402,7 +369,7 @@ impl ObservationStore {
             .select(FrameRow::as_select())
             .load(&mut *conn)?;
 
-        let frames = frame_rows
+        let frames: Vec<BinaryObservationFrame> = frame_rows
             .into_iter()
             .map(|row| BinaryObservationFrame {
                 kind: if row.kind == "traces" {
@@ -416,6 +383,8 @@ impl ObservationStore {
                 payload: row.payload,
             })
             .collect();
+        let last_obs_seq = frames.last().map_or(0, |frame| frame.obs_seq);
+        let elapsed_ms = elapsed_ms_between(meta.started_at_ms, meta.finished_at_ms);
 
         Ok(Some(PersistedReplayData {
             target,
@@ -426,11 +395,10 @@ impl ObservationStore {
             finished_at_ms: meta.finished_at_ms,
             exit_code: meta.exit_code,
             signal: meta.signal,
-            elapsed_ms: meta.elapsed_ms.max(0) as u64,
+            elapsed_ms,
             stderr: meta.stderr,
             capture_error: meta.capture_error,
-            truncated: meta.truncated,
-            last_obs_seq: meta.last_obs_seq.max(0) as u64,
+            last_obs_seq,
             frames,
         }))
     }
@@ -473,7 +441,7 @@ impl ObservationStore {
                 kind: row.kind,
                 start_time_unix_ns: row.start_time_unix_ns,
                 end_time_unix_ns: row.end_time_unix_ns,
-                duration_ns: row.duration_ns,
+                duration_ns: row.end_time_unix_ns.saturating_sub(row.start_time_unix_ns),
                 status_code: row.status_code,
                 status_message: row.status_message,
                 attributes,
@@ -578,11 +546,8 @@ fn prune_retained_runs(
     Ok(())
 }
 
-fn target_columns(target: &ObservationTarget) -> (&'static str, &str) {
-    match target {
-        ObservationTarget::Run { run_id } => ("run", run_id.as_str()),
-        ObservationTarget::Session { session_id } => ("session", session_id.as_str()),
-    }
+fn elapsed_ms_between(started_at_ms: i64, finished_at_ms: Option<i64>) -> u64 {
+    finished_at_ms.map_or(0, |end| end.saturating_sub(started_at_ms).max(0) as u64)
 }
 
 fn frame_kind_to_str(kind: ObservationFrameKind) -> &'static str {
@@ -727,8 +692,7 @@ fn decode_logs(run_id: &str, obs_seq: u64, payload: &[u8]) -> Vec<LogRecord> {
 #[diesel(table_name = observation_runs)]
 struct NewObservationRun<'a> {
     run_id: &'a str,
-    target_kind: &'a str,
-    target_id: &'a str,
+    session_id: Option<&'a str>,
     flow: Option<&'a str>,
     workflow_id: &'a str,
     description_json: &'a str,
@@ -744,7 +708,6 @@ struct NewObservationFrame<'a> {
     obs_seq: i64,
     kind: &'a str,
     payload: &'a [u8],
-    recorded_at_ms: i64,
 }
 
 #[derive(Insertable)]
@@ -759,7 +722,6 @@ struct NewObservationSpan<'a> {
     kind: i32,
     start_time_unix_ns: i64,
     end_time_unix_ns: i64,
-    duration_ns: i64,
     status_code: i32,
     status_message: Option<&'a str>,
     attributes_json: &'a str,
@@ -789,7 +751,6 @@ struct RunSummaryRow {
     state: String,
     started_at_ms: i64,
     finished_at_ms: Option<i64>,
-    elapsed_ms: i64,
     exit_code: Option<i32>,
     signal: Option<i32>,
     inputs_json: String,
@@ -801,6 +762,7 @@ impl RunSummaryRow {
     fn into_summary(self) -> Result<RunSummary, ObservationStoreError> {
         let inputs: Vec<ConfiguredPort> =
             serde_json::from_str(&self.inputs_json).context(JsonSnafu)?;
+        let elapsed_ms = elapsed_ms_between(self.started_at_ms, self.finished_at_ms);
         Ok(RunSummary {
             run_id: self.run_id,
             flow: self.flow,
@@ -808,7 +770,7 @@ impl RunSummaryRow {
             state: str_to_run_state(&self.state),
             created_at_ms: self.started_at_ms,
             finished_at_ms: self.finished_at_ms,
-            elapsed_ms: self.elapsed_ms.max(0) as u64,
+            elapsed_ms,
             exit_code: self.exit_code,
             signal: self.signal,
             inputs,
@@ -833,19 +795,15 @@ struct RunOutputRow {
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
 struct ReplayMetaRow {
     run_id: String,
-    target_kind: String,
-    target_id: String,
+    session_id: Option<String>,
     workflow_id: String,
     description_json: String,
     started_at_ms: i64,
     finished_at_ms: Option<i64>,
-    elapsed_ms: i64,
     exit_code: Option<i32>,
     signal: Option<i32>,
     stderr: String,
     capture_error: Option<String>,
-    truncated: bool,
-    last_obs_seq: i64,
 }
 
 #[derive(Queryable, Selectable)]
@@ -870,7 +828,6 @@ struct SpanRow {
     kind: i32,
     start_time_unix_ns: i64,
     end_time_unix_ns: i64,
-    duration_ns: i64,
     status_code: i32,
     status_message: Option<String>,
     attributes_json: String,
@@ -1051,61 +1008,49 @@ mod tests {
         let trace_bytes = sample_trace_payload();
         let log_bytes = sample_logs_payload();
         store
-            .record_frame(
-                &BinaryObservationFrame {
-                    kind: ObservationFrameKind::Traces,
-                    target: ObservationTarget::Run {
-                        run_id: "r1".into(),
-                    },
+            .record_frame(&BinaryObservationFrame {
+                kind: ObservationFrameKind::Traces,
+                target: ObservationTarget::Run {
                     run_id: "r1".into(),
-                    obs_seq: 1,
-                    payload: trace_bytes.clone(),
                 },
-                false,
-            )
+                run_id: "r1".into(),
+                obs_seq: 1,
+                payload: trace_bytes.clone(),
+            })
             .unwrap();
         store
-            .record_frame(
-                &BinaryObservationFrame {
-                    kind: ObservationFrameKind::Logs,
-                    target: ObservationTarget::Run {
-                        run_id: "r1".into(),
-                    },
+            .record_frame(&BinaryObservationFrame {
+                kind: ObservationFrameKind::Logs,
+                target: ObservationTarget::Run {
                     run_id: "r1".into(),
-                    obs_seq: 2,
-                    payload: log_bytes.clone(),
                 },
-                false,
-            )
+                run_id: "r1".into(),
+                obs_seq: 2,
+                payload: log_bytes.clone(),
+            })
             .unwrap();
         // Corrupt protobuf bytes are still stored as a raw frame without failing indexing.
         store
-            .record_frame(
-                &BinaryObservationFrame {
-                    kind: ObservationFrameKind::Traces,
-                    target: ObservationTarget::Run {
-                        run_id: "r1".into(),
-                    },
+            .record_frame(&BinaryObservationFrame {
+                kind: ObservationFrameKind::Traces,
+                target: ObservationTarget::Run {
                     run_id: "r1".into(),
-                    obs_seq: 3,
-                    payload: vec![0xff, 0xff, 0xff],
                 },
-                true,
-            )
+                run_id: "r1".into(),
+                obs_seq: 3,
+                payload: vec![0xff, 0xff, 0xff],
+            })
             .unwrap();
         store
-            .record_frame(
-                &BinaryObservationFrame {
-                    kind: ObservationFrameKind::Logs,
-                    target: ObservationTarget::Run {
-                        run_id: "r1".into(),
-                    },
+            .record_frame(&BinaryObservationFrame {
+                kind: ObservationFrameKind::Logs,
+                target: ObservationTarget::Run {
                     run_id: "r1".into(),
-                    obs_seq: 4,
-                    payload: vec![0xff, 0xff, 0xff],
                 },
-                true,
-            )
+                run_id: "r1".into(),
+                obs_seq: 4,
+                payload: vec![0xff, 0xff, 0xff],
+            })
             .unwrap();
 
         store
@@ -1113,15 +1058,12 @@ mod tests {
                 run_id: "r1".into(),
                 state: RunState::Succeeded,
                 finished_at_ms: 150,
-                elapsed_ms: 50,
                 exit_code: Some(0),
                 signal: None,
                 stdout: "{\"ok\":true}\n".into(),
                 stderr: "stderr-line\n".into(),
                 error: None,
                 capture_error: None,
-                truncated: false,
-                last_obs_seq: 4,
             })
             .unwrap();
 
@@ -1131,6 +1073,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(summary.state, RunState::Succeeded);
+        assert_eq!(summary.elapsed_ms, 50);
         assert_eq!(summary.exit_code, Some(0));
         assert!(
             store
@@ -1153,7 +1096,7 @@ mod tests {
         assert!(store.get_workflow_run_output("r1", None).unwrap().is_some());
 
         let replay = store.load_replay_data("r1").unwrap().unwrap();
-        assert!(replay.truncated);
+        assert_eq!(replay.elapsed_ms, 50);
         assert_eq!(replay.last_obs_seq, 4);
         assert_eq!(replay.frames.len(), 4);
         assert_eq!(replay.frames[0].payload, trace_bytes);
@@ -1221,15 +1164,12 @@ mod tests {
                     run_id: id.into(),
                     state,
                     finished_at_ms: started + 10,
-                    elapsed_ms: 10,
                     exit_code: Some(1),
                     signal: None,
                     stdout: String::new(),
                     stderr: String::new(),
                     error: Some("err".into()),
                     capture_error: None,
-                    truncated: false,
-                    last_obs_seq: 0,
                 })
                 .unwrap();
         }
