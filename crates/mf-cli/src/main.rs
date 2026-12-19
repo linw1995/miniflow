@@ -1,13 +1,9 @@
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use mf_chat as _;
-use mf_compiler::{
-    CompileRequest, PipelineError, RunnerOptions, SupportPackages, compile_project_with_options,
-};
+use mf_compiler::{CompileRequest, PipelineError, RunnerOptions, compile_project_with_options};
 #[cfg(unix)]
 use snafu::OptionExt;
 use snafu::{ResultExt, Snafu};
-#[cfg(feature = "development-support")]
-use std::env;
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -29,7 +25,7 @@ impl Cli {
         let local = match &self.command {
             Command::Compile(options) => options.verbose,
             Command::Flows { .. } | Command::Attach { .. } => 0,
-            Command::Run { verbose, .. } => *verbose,
+            Command::Run { verbose, .. } | Command::Serve { verbose, .. } => *verbose,
         };
         self.verbose.saturating_add(local).min(3)
     }
@@ -133,6 +129,62 @@ enum Command {
         #[arg(long)]
         no_observe: bool,
     },
+    /// Run a unified multi-flow HTTP + WebSocket server hosting workflow and chat flows.
+    Serve {
+        /// Increase execution detail for hosted workflows: -v summaries, -vv metadata, -vvv full records.
+        #[arg(short, long, action = clap::ArgAction::Count)]
+        verbose: u8,
+        /// Register a compiled workflow executable at startup (`NAME=PATH` or `PATH`).
+        #[arg(long = "flow", value_name = "SPEC")]
+        flows: Vec<String>,
+        /// Register a compiled chat executable at startup (`NAME=PATH` or `PATH`).
+        #[arg(long = "chat-flow", value_name = "SPEC")]
+        chat_flows: Vec<String>,
+        /// Directory for persisted flow registrations, compiled artifacts, and per-flow chat DBs.
+        #[arg(long, value_name = "PATH", conflicts_with = "no_persist")]
+        state_dir: Option<PathBuf>,
+        /// Run in ephemeral in-memory mode without reading or writing persisted flow registrations.
+        #[arg(long, conflicts_with = "state_dir")]
+        no_persist: bool,
+        /// Maximum concurrent runs allowed per registered workflow flow.
+        #[arg(long, value_name = "N")]
+        max_concurrent_runs: Option<usize>,
+        /// Maximum concurrent active sessions allowed per registered chat flow.
+        #[arg(long, value_name = "N")]
+        max_active_sessions: Option<usize>,
+        /// Bind a TCP address for remote/local attachment (e.g. 127.0.0.1:8787).
+        #[arg(long, value_name = "ADDR")]
+        listen: Option<String>,
+        /// Bind a Unix domain socket path (mode 0600) for local attachment.
+        #[arg(long, value_name = "PATH")]
+        socket: Option<PathBuf>,
+        /// Bearer token required to access the hosted server (or set MF_TOKEN).
+        #[arg(
+            long,
+            value_name = "TOKEN",
+            conflicts_with_all = ["token_file", "no_auth", "generate_token"]
+        )]
+        token: Option<String>,
+        /// Read the server bearer token from a file.
+        #[arg(
+            long,
+            value_name = "PATH",
+            conflicts_with_all = ["token", "no_auth", "generate_token"]
+        )]
+        token_file: Option<PathBuf>,
+        /// Generate and print a random 256-bit bearer token on startup.
+        #[arg(
+            long,
+            conflicts_with_all = ["token", "token_file", "no_auth"]
+        )]
+        generate_token: bool,
+        /// Disable bearer authentication (allowed only on loopback TCP or Unix sockets).
+        #[arg(
+            long,
+            conflicts_with_all = ["token", "token_file", "generate_token"]
+        )]
+        no_auth: bool,
+    },
 }
 
 #[derive(Debug, Snafu)]
@@ -168,6 +220,11 @@ enum CliError {
     #[snafu(transparent)]
     WorkflowHub {
         source: mf_cli::server::workflow_hub::WorkflowHubError,
+    },
+    #[cfg(unix)]
+    #[snafu(transparent)]
+    MultiFlowHub {
+        source: mf_cli::server::multi_flow_hub::MultiFlowHubError,
     },
     #[cfg(unix)]
     #[snafu(transparent)]
@@ -352,6 +409,104 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             Ok(0)
         }
         Command::Flows { name } => flows(name),
+        Command::Serve {
+            flows,
+            chat_flows,
+            state_dir,
+            no_persist,
+            max_concurrent_runs,
+            max_active_sessions,
+            listen,
+            socket,
+            token,
+            token_file,
+            generate_token,
+            no_auth,
+            ..
+        } => {
+            #[cfg(unix)]
+            {
+                let bind = parse_bind_config(listen.as_deref(), socket, true)?;
+                let (auth, printed_token) =
+                    resolve_server_auth(&bind, token, token_file, generate_token, no_auth, true)?;
+                let resolved_state_dir = if no_persist {
+                    None
+                } else if let Some(dir) = state_dir {
+                    Some(dir)
+                } else {
+                    Some(default_server_state_dir(
+                        std::env::var_os("HOME"),
+                        std::env::var_os("XDG_DATA_HOME"),
+                    )?)
+                };
+                let mut initial_flows = Vec::new();
+                for spec in flows {
+                    let (name, executable) =
+                        mf_cli::server::multi_flow_hub::parse_flow_spec(&spec)?;
+                    initial_flows.push(mf_cli::server::multi_flow_hub::InitialFlowSpec {
+                        name,
+                        kind: mf_protocol::flows::FlowKind::Workflow,
+                        executable,
+                        run_options: mf_tui::run::RunOptions {
+                            verbose,
+                            ..Default::default()
+                        },
+                        chat_db: None,
+                        chat_profile: None,
+                        max_concurrent_runs,
+                        max_active_sessions: None,
+                    });
+                }
+                for spec in chat_flows {
+                    let (name, executable) =
+                        mf_cli::server::multi_flow_hub::parse_flow_spec(&spec)?;
+                    initial_flows.push(mf_cli::server::multi_flow_hub::InitialFlowSpec {
+                        name,
+                        kind: mf_protocol::flows::FlowKind::Chat,
+                        executable,
+                        run_options: mf_tui::run::RunOptions {
+                            verbose,
+                            ..Default::default()
+                        },
+                        chat_db: None,
+                        chat_profile: None,
+                        max_concurrent_runs: None,
+                        max_active_sessions,
+                    });
+                }
+                let mut hub_config = mf_cli::server::multi_flow_hub::MultiFlowHubConfig {
+                    state_dir: resolved_state_dir,
+                    initial_flows,
+                    ..Default::default()
+                };
+                if let Some(limit) = max_concurrent_runs {
+                    hub_config.default_max_concurrent_runs = limit.max(1);
+                }
+                if let Some(limit) = max_active_sessions {
+                    hub_config.default_max_active_sessions = limit.max(1);
+                }
+                run_multi_flow_serve(hub_config, bind, auth, printed_token)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (
+                    verbose,
+                    flows,
+                    chat_flows,
+                    state_dir,
+                    no_persist,
+                    max_concurrent_runs,
+                    max_active_sessions,
+                    listen,
+                    socket,
+                    token,
+                    token_file,
+                    generate_token,
+                    no_auth,
+                );
+                UnsupportedTuiSnafu.fail()
+            }
+        }
         Command::Attach {
             target,
             token,
@@ -845,6 +1000,64 @@ fn run_chat_tui_hosted(
 }
 
 #[cfg(unix)]
+fn run_multi_flow_serve(
+    hub_config: mf_cli::server::multi_flow_hub::MultiFlowHubConfig,
+    bind: mf_cli::server::BindConfig,
+    auth: mf_cli::server::auth::AuthConfig,
+    print_token: bool,
+) -> Result<u8, CliError> {
+    run_multi_flow_serve_with(
+        hub_config,
+        bind,
+        auth,
+        print_token,
+        wait_for_shutdown_signal,
+    )
+}
+
+#[cfg(unix)]
+fn run_multi_flow_serve_with(
+    hub_config: mf_cli::server::multi_flow_hub::MultiFlowHubConfig,
+    bind: mf_cli::server::BindConfig,
+    auth: mf_cli::server::auth::AuthConfig,
+    print_token: bool,
+    wait: impl FnOnce() -> Result<(), CliError>,
+) -> Result<u8, CliError> {
+    let (server, hub) = mf_cli::server::RunningServer::start_multi_flow(hub_config, bind, auth)?;
+    let mut stderr = io::stderr().lock();
+    if let Some(addr) = server.tcp_addr() {
+        let _ = writeln!(stderr, "Multi-flow server listening on http://{addr}");
+    }
+    if let Some(path) = server.unix_path() {
+        let _ = writeln!(
+            stderr,
+            "Multi-flow server listening on unix://{}",
+            path.display()
+        );
+    }
+    if print_token && let Some(token) = server.token() {
+        let _ = writeln!(stderr, "Bearer token: {token}");
+    }
+    let flows = hub.list_flows();
+    if flows.is_empty() {
+        let _ = writeln!(stderr, "Registered flows: (none)");
+    } else {
+        let summary: Vec<String> = flows
+            .iter()
+            .map(|f| format!("{} ({:?})", f.name, f.kind))
+            .collect();
+        let _ = writeln!(stderr, "Registered flows: {}", summary.join(", "));
+    }
+    let _ = stderr.flush();
+    drop(stderr);
+
+    wait()?;
+    server.shutdown();
+    drop(hub);
+    Ok(0)
+}
+
+#[cfg(unix)]
 fn run_workflow_serve(
     executable: PathBuf,
     options: mf_tui::run::RunOptions,
@@ -1049,6 +1262,27 @@ fn describe_builtin(
 }
 
 #[cfg(unix)]
+fn default_server_state_dir(
+    home: Option<OsString>,
+    data_home: Option<OsString>,
+) -> Result<PathBuf, CliError> {
+    let home = home.map(PathBuf::from).filter(|path| path.is_absolute());
+    #[cfg(target_os = "macos")]
+    let directory = {
+        let _ = data_home;
+        home.map(|home| home.join("Library/Application Support"))
+    };
+    #[cfg(not(target_os = "macos"))]
+    let directory = data_home
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| home.map(|home| home.join(".local/share")));
+    Ok(directory
+        .context(ChatDataDirectorySnafu)?
+        .join("miniflow/server"))
+}
+
+#[cfg(unix)]
 fn default_chat_database(
     home: Option<OsString>,
     data_home: Option<OsString>,
@@ -1081,7 +1315,7 @@ fn chat_database_help() -> String {
 }
 
 fn compile(options: CompileOptions, verbose: bool) -> Result<(), CliError> {
-    let support = support_packages();
+    let support = mf_cli::support_packages();
     let started = std::time::Instant::now();
     if verbose {
         eprintln!(
@@ -1109,18 +1343,6 @@ fn compile(options: CompileOptions, verbose: bool) -> Result<(), CliError> {
         );
     }
     Ok(())
-}
-
-fn support_packages() -> SupportPackages {
-    #[cfg(feature = "development-support")]
-    {
-        let crates_dir = env::var_os("MF_DEV_SUPPORT_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
-        SupportPackages::Local { crates_dir }
-    }
-    #[cfg(not(feature = "development-support"))]
-    SupportPackages::Registry
 }
 
 #[cfg(test)]
@@ -2082,6 +2304,109 @@ mod server_cli_tests {
                 AuthConfig::generate(),
                 true,
                 axum::Router::new(),
+                || Ok(()),
+            )
+            .unwrap(),
+            0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serve_subcommand_parses_options_and_starts_multi_flow_server() {
+        use mf_cli::server::{
+            BindConfig,
+            auth::AuthConfig,
+            multi_flow_hub::{InitialFlowSpec, MultiFlowHubConfig},
+        };
+        use mf_protocol::flows::FlowKind;
+        use mf_tui::run::RunOptions;
+
+        let cli = Cli::try_parse_from([
+            "mf",
+            "serve",
+            "--flow",
+            "a=/tmp/a",
+            "--chat-flow",
+            "b=/tmp/b",
+            "--no-persist",
+            "--listen",
+            "127.0.0.1:8787",
+            "--generate-token",
+            "--max-concurrent-runs",
+            "8",
+            "--max-active-sessions",
+            "6",
+            "-vv",
+        ])
+        .unwrap();
+        assert_eq!(cli.verbosity(), 2);
+        let Command::Serve {
+            flows,
+            chat_flows,
+            no_persist,
+            state_dir,
+            max_concurrent_runs,
+            max_active_sessions,
+            listen,
+            generate_token,
+            ..
+        } = cli.command
+        else {
+            panic!("expected serve command");
+        };
+        assert_eq!(flows, vec!["a=/tmp/a"]);
+        assert_eq!(chat_flows, vec!["b=/tmp/b"]);
+        assert!(no_persist);
+        assert!(state_dir.is_none());
+        assert_eq!(max_concurrent_runs, Some(8));
+        assert_eq!(max_active_sessions, Some(6));
+        assert_eq!(listen.as_deref(), Some("127.0.0.1:8787"));
+        assert!(generate_token);
+
+        assert!(
+            Cli::try_parse_from(["mf", "serve", "--state-dir", "/tmp/state", "--no-persist"])
+                .is_err()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let wf_bin = dir.path().join("wf-serve");
+        std::fs::write(&wf_bin, elf_with_manifest(&workflow_manifest())).unwrap();
+        let chat_bin = dir.path().join("chat-serve");
+        std::fs::write(&chat_bin, elf_with_manifest(&chat_manifest())).unwrap();
+
+        let hub_config = MultiFlowHubConfig {
+            state_dir: Some(dir.path().join("state")),
+            initial_flows: vec![
+                InitialFlowSpec {
+                    name: "wf".into(),
+                    kind: FlowKind::Workflow,
+                    executable: wf_bin,
+                    run_options: RunOptions::default(),
+                    chat_db: None,
+                    chat_profile: None,
+                    max_concurrent_runs: None,
+                    max_active_sessions: None,
+                },
+                InitialFlowSpec {
+                    name: "chat".into(),
+                    kind: FlowKind::Chat,
+                    executable: chat_bin,
+                    run_options: RunOptions::default(),
+                    chat_db: None,
+                    chat_profile: None,
+                    max_concurrent_runs: None,
+                    max_active_sessions: None,
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            run_multi_flow_serve_with(
+                hub_config,
+                BindConfig::ephemeral_loopback(),
+                AuthConfig::generate(),
+                true,
                 || Ok(()),
             )
             .unwrap(),

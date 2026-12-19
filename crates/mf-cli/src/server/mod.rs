@@ -3,12 +3,14 @@
 pub mod auth;
 pub mod chat_hub;
 pub mod http;
+pub mod multi_flow_hub;
 pub mod observation;
 pub mod workflow_hub;
 
 use auth::{AuthConfig, WsTicketStore};
 use chat_hub::{ChatHub, ChatHubConfig, ChatHubError};
 use http::{AppState, ServerBackend, build_router, serve_listeners};
+use multi_flow_hub::{MultiFlowHub, MultiFlowHubConfig, MultiFlowHubError};
 use snafu::{ResultExt, Snafu, ensure};
 use std::{
     fs, io,
@@ -32,6 +34,11 @@ pub enum ServerError {
     Chat {
         #[snafu(source(from(ChatHubError, Box::new)))]
         source: Box<ChatHubError>,
+    },
+    #[snafu(transparent)]
+    MultiFlow {
+        #[snafu(source(from(MultiFlowHubError, Box::new)))]
+        source: Box<MultiFlowHubError>,
     },
     #[snafu(display("invalid server configuration: {reason}"))]
     Config { reason: String },
@@ -79,7 +86,7 @@ impl RunningServer {
     ) -> Result<(Self, Arc<WorkflowHub>), ServerError> {
         let hub = WorkflowHub::open(hub_config)?;
         let server =
-            Self::start_with_backend(ServerBackend::Workflow(Arc::clone(&hub)), bind, auth, None)?;
+            Self::start_with_backend(ServerBackend::workflow(Arc::clone(&hub)), bind, auth, None)?;
         Ok((server, hub))
     }
 
@@ -92,10 +99,26 @@ impl RunningServer {
     ) -> Result<(Self, Arc<ChatHub>), ServerError> {
         let hub = ChatHub::open(hub_config)?;
         let server = Self::start_with_backend(
-            ServerBackend::Chat(Arc::clone(&hub)),
+            ServerBackend::chat(Arc::clone(&hub)),
             bind,
             auth,
             extra_routes,
+        )?;
+        Ok((server, hub))
+    }
+
+    /// Start a unified multi-flow server (`mf serve`) hosting mixed workflow and chat flows.
+    pub fn start_multi_flow(
+        hub_config: MultiFlowHubConfig,
+        bind: BindConfig,
+        auth: AuthConfig,
+    ) -> Result<(Self, Arc<MultiFlowHub>), ServerError> {
+        let hub = MultiFlowHub::open(hub_config)?;
+        let server = Self::start_with_backend(
+            ServerBackend::multi_flow(Arc::clone(&hub)),
+            bind,
+            auth,
+            None,
         )?;
         Ok((server, hub))
     }

@@ -31,6 +31,7 @@ mf-protocol.workspace = true
 mf-web.workspace = true
 axum = { workspace = true, features = ["json", "query", "ws"] }
 bytes.workspace = true
+fs2.workspace = true
 futures = { workspace = true, features = ["std"] }
 getrandom.workspace = true
 hyper = { workspace = true, features = ["http1", "server"] }
@@ -51,6 +52,7 @@ mf-runtime = { workspace = true, features = ["callback-host"] }
 diesel = { workspace = true, features = ["sqlite"] }
 mfn-deepseek = { workspace = true, features = ["test-support"] }
 mfn-llm = { workspace = true, features = ["test-support"] }
+mfn-server.workspace = true
 
 # Package fixtures and artifact verification.
 flate2.workspace = true

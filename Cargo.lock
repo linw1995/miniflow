@@ -4522,6 +4522,7 @@ dependencies = [
  "clap",
  "diesel",
  "flate2",
+ "fs2",
  "futures",
  "getrandom 0.4.3",
  "hyper",
@@ -4535,6 +4536,7 @@ dependencies = [
  "mf-web",
  "mfn-deepseek",
  "mfn-llm",
+ "mfn-server",
  "nix 0.31.3",
  "opentelemetry-proto",
  "prost",
@@ -4759,6 +4761,25 @@ dependencies = [
  "snafu",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "mfn-server"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "inventory",
+ "mf-protocol",
+ "mf-runtime",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "snafu",
+ "tokio",
+ "url",
 ]
 
 [[package]]

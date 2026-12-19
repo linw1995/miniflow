@@ -1873,6 +1873,7 @@ mod remote_dispatch_tests {
                 active_context_window: Some(32_000),
                 loading_default_model: false,
             }),
+            flows: None,
         }
     }
 

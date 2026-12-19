@@ -944,6 +944,9 @@ fn handle_ws_message(shared: &Arc<RemoteShared>, msg: WsServerMessage) {
                     }
                 }
             }
+            GlobalEvent::FlowRegistered { .. }
+            | GlobalEvent::FlowUnregistered { .. }
+            | GlobalEvent::FlowReloaded { .. } => {}
         },
         WsServerMessage::SessionSnapshot { snapshot } => {
             apply_session_snapshot(shared, *snapshot);
@@ -1593,6 +1596,7 @@ mod tests {
                 active_context_window: Some(128_000),
                 loading_default_model: false,
             }),
+            flows: None,
         }
     }
 

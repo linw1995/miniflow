@@ -87,6 +87,7 @@ release_packages=(
   mfn-llm
   mfn-deepseek
   mfn-coding
+  mfn-server
   mf-chat
   mf-tui
   mf-protocol

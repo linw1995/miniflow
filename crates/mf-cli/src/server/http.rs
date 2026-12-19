@@ -3,6 +3,7 @@
 use crate::server::{
     auth::{AuthConfig, WS_TICKET_TTL, WsTicketStore},
     chat_hub::{ChatHub, ChatHubError, SessionSubscribeResult},
+    multi_flow_hub::{MultiFlowHub, MultiFlowHubError},
     observation::{ObservationBuffer, ObservationUpdate},
     workflow_hub::WorkflowHub,
 };
@@ -35,6 +36,10 @@ use mf_protocol::{
         WithdrawRequest,
     },
     encode_observation_frame,
+    flows::{
+        CompileFlowRequest, FlowInfo, FlowReloadReply, FlowsListReply, RegisterFlowRequest,
+        UnregisterFlowReply,
+    },
     workflow::{RunsListReply, StartRunReply, StartRunRequest},
 };
 use serde::Deserialize;
@@ -50,24 +55,31 @@ const MAX_ACTIVE_CONNECTIONS: usize = 128;
 const WS_OUTBOUND_CAPACITY: usize = 256;
 
 #[derive(Clone)]
-pub enum ServerBackend {
-    Workflow(Arc<WorkflowHub>),
-    Chat(Arc<ChatHub>),
-}
+pub struct ServerBackend(Arc<MultiFlowHub>);
 
 impl ServerBackend {
+    pub fn workflow(hub: Arc<WorkflowHub>) -> Self {
+        Self(MultiFlowHub::single_workflow(hub))
+    }
+
+    pub fn chat(hub: Arc<ChatHub>) -> Self {
+        Self(MultiFlowHub::single_chat(hub))
+    }
+
+    pub fn multi_flow(hub: Arc<MultiFlowHub>) -> Self {
+        Self(hub)
+    }
+
+    pub fn hub(&self) -> &Arc<MultiFlowHub> {
+        &self.0
+    }
+
     pub fn mode(&self) -> ServerMode {
-        match self {
-            Self::Workflow(_) => ServerMode::Workflow,
-            Self::Chat(_) => ServerMode::Chat,
-        }
+        self.0.mode()
     }
 
     pub fn shutdown(&self) {
-        match self {
-            Self::Workflow(hub) => hub.shutdown(),
-            Self::Chat(hub) => hub.shutdown(),
-        }
+        self.0.shutdown();
     }
 }
 
@@ -92,6 +104,11 @@ fn api_error(status: StatusCode, code: ErrorCode, message: impl Into<String>) ->
 }
 
 fn map_chat_error(error: ChatHubError) -> ApiError {
+    let (status, reply) = error.to_reply();
+    (status, Json(reply))
+}
+
+fn map_multi_flow_error(error: MultiFlowHubError) -> ApiError {
     let (status, reply) = error.to_reply();
     (status, Json(reply))
 }
@@ -127,21 +144,62 @@ fn parse_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
     }
 }
 
-fn require_workflow(state: &AppState) -> Result<Arc<WorkflowHub>, ApiError> {
-    match &state.backend {
-        ServerBackend::Workflow(hub) => Ok(Arc::clone(hub)),
-        ServerBackend::Chat(_) => Err(api_error(
+fn require_single_workflow(state: &AppState) -> Result<Arc<WorkflowHub>, ApiError> {
+    state.backend.hub().primary_workflow_hub().ok_or_else(|| {
+        api_error(
             StatusCode::BAD_REQUEST,
             ErrorCode::BadRequest,
             "workflow run endpoints are only available in workflow mode",
+        )
+    })
+}
+
+fn require_workflow_or_multi(state: &AppState) -> Result<Arc<MultiFlowHub>, ApiError> {
+    match state.backend.mode() {
+        ServerMode::Workflow | ServerMode::MultiFlow => Ok(Arc::clone(state.backend.hub())),
+        ServerMode::Chat => Err(api_error(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::BadRequest,
+            "workflow run endpoints are only available in workflow or multi-flow mode",
         )),
     }
 }
 
 fn require_chat(state: &AppState) -> Result<Arc<ChatHub>, ApiError> {
-    match &state.backend {
-        ServerBackend::Chat(hub) => Ok(Arc::clone(hub)),
-        ServerBackend::Workflow(_) => Err(api_error(
+    state.backend.hub().primary_chat_hub().ok_or_else(|| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::BadRequest,
+            "chat endpoints are only available in chat mode",
+        )
+    })
+}
+
+fn require_flow_workflow(state: &AppState, flow: &str) -> Result<Arc<WorkflowHub>, ApiError> {
+    state
+        .backend
+        .hub()
+        .workflow_hub(flow)
+        .map_err(map_multi_flow_error)
+}
+
+fn require_flow_chat(state: &AppState, flow: &str) -> Result<Arc<ChatHub>, ApiError> {
+    state
+        .backend
+        .hub()
+        .chat_hub(flow)
+        .map_err(map_multi_flow_error)
+}
+
+fn require_chat_for_session(state: &AppState, session_id: &str) -> Result<Arc<ChatHub>, ApiError> {
+    match state.backend.mode() {
+        ServerMode::Chat => require_chat(state),
+        ServerMode::MultiFlow => state
+            .backend
+            .hub()
+            .find_chat_hub_for_session(session_id)
+            .map_err(map_multi_flow_error),
+        ServerMode::Workflow => Err(api_error(
             StatusCode::BAD_REQUEST,
             ErrorCode::BadRequest,
             "chat endpoints are only available in chat mode",
@@ -158,12 +216,84 @@ pub fn build_router(state: Arc<AppState>, extra: Option<Router>) -> Router {
         .route("/api/v1/reload", post(reload))
         .route("/api/v1/ws-ticket", post(ws_ticket))
         .route("/api/v1/ws", get(ws_upgrade))
-        // Workflow routes
+        // Multi-flow registry routes
+        .route("/api/v1/flows", get(list_flows).post(register_flow))
+        .route("/api/v1/flows/compile", post(compile_flow))
+        .route(
+            "/api/v1/flows/{flow}",
+            get(get_flow).delete(unregister_flow),
+        )
+        .route("/api/v1/flows/{flow}/reload", post(reload_flow))
+        // Flow-scoped workflow routes
+        .route(
+            "/api/v1/flows/{flow}/runs",
+            get(list_flow_runs).post(start_flow_run),
+        )
+        .route("/api/v1/flows/{flow}/runs/{run_id}", get(get_flow_run))
+        .route(
+            "/api/v1/flows/{flow}/runs/{run_id}/output",
+            get(get_flow_run_output),
+        )
+        .route(
+            "/api/v1/flows/{flow}/runs/{run_id}/cancel",
+            post(cancel_flow_run),
+        )
+        // Flow-scoped chat routes
+        .route(
+            "/api/v1/flows/{flow}/sessions",
+            get(list_flow_sessions).post(create_flow_session),
+        )
+        .route(
+            "/api/v1/flows/{flow}/sessions/{id}",
+            axum::routing::patch(update_flow_session),
+        )
+        .route(
+            "/api/v1/flows/{flow}/sessions/{id}/state",
+            get(flow_session_state),
+        )
+        .route(
+            "/api/v1/flows/{flow}/sessions/{id}/messages",
+            get(flow_display_page),
+        )
+        .route(
+            "/api/v1/flows/{flow}/agent-runs/{run_id}",
+            get(flow_agent_run_page),
+        )
+        .route("/api/v1/flows/{flow}/models", get(list_flow_models))
+        .route(
+            "/api/v1/flows/{flow}/models/select",
+            post(select_flow_model),
+        )
+        .route(
+            "/api/v1/flows/{flow}/sessions/{id}/turns",
+            post(submit_flow_turn),
+        )
+        .route(
+            "/api/v1/flows/{flow}/sessions/{id}/queue",
+            post(queue_flow_input).delete(withdraw_flow_queue),
+        )
+        .route(
+            "/api/v1/flows/{flow}/sessions/{id}/steer",
+            post(steer_flow_input).delete(withdraw_flow_steer),
+        )
+        .route(
+            "/api/v1/flows/{flow}/sessions/{id}/cancel",
+            post(cancel_flow_session),
+        )
+        .route(
+            "/api/v1/flows/{flow}/sessions/{id}/retry",
+            post(retry_flow_turn),
+        )
+        .route(
+            "/api/v1/flows/{flow}/sessions/{id}/recovery",
+            post(recover_flow_session),
+        )
+        // Top-level workflow routes (single-flow & aggregated multi-flow)
         .route("/api/v1/runs", get(list_runs).post(start_run))
         .route("/api/v1/runs/{run_id}", get(get_run))
         .route("/api/v1/runs/{run_id}/output", get(get_run_output))
         .route("/api/v1/runs/{run_id}/cancel", post(cancel_run))
-        // Chat routes
+        // Top-level chat routes (single-flow compatibility & session-by-id lookup)
         .route("/api/v1/sessions", get(list_sessions).post(create_session))
         .route(
             "/api/v1/sessions/{id}",
@@ -340,15 +470,14 @@ async fn server_info(
     headers: HeaderMap,
 ) -> Result<Json<mf_protocol::ServerInfo>, ApiError> {
     require_auth(&state, &headers)?;
-    match &state.backend {
-        ServerBackend::Workflow(hub) => Ok(Json(hub.server_info())),
-        ServerBackend::Chat(hub) => Ok(Json(hub.server_info())),
-    }
+    Ok(Json(state.backend.hub().server_info()))
 }
 
 #[derive(Deserialize, Default)]
 struct ReloadQuery {
     session_id: Option<String>,
+    #[serde(default)]
+    recompile: bool,
 }
 
 async fn reload(
@@ -357,9 +486,9 @@ async fn reload(
     Query(query): Query<ReloadQuery>,
 ) -> Result<Json<mf_protocol::ReloadReply>, ApiError> {
     require_auth(&state, &headers)?;
-    match &state.backend {
-        ServerBackend::Workflow(hub) => {
-            let hub = Arc::clone(hub);
+    match state.backend.mode() {
+        ServerMode::Workflow => {
+            let hub = require_single_workflow(&state)?;
             let reply = run_blocking(
                 move || hub.reload(),
                 |e| {
@@ -370,13 +499,18 @@ async fn reload(
             .await?;
             Ok(Json(reply))
         }
-        ServerBackend::Chat(hub) => {
-            let hub = Arc::clone(hub);
+        ServerMode::Chat => {
+            let hub = require_chat(&state)?;
             let session_id = query.session_id;
             let reply =
                 run_blocking(move || hub.reload(session_id.as_deref()), map_chat_error).await?;
             Ok(Json(reply))
         }
+        ServerMode::MultiFlow => Err(api_error(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::BadRequest,
+            "use POST /api/v1/flows/{flow}/reload in multi-flow mode",
+        )),
     }
 }
 
@@ -391,6 +525,159 @@ async fn ws_ticket(
     }))
 }
 
+// --- Multi-flow registry endpoints ---
+
+async fn list_flows(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<FlowsListReply>, ApiError> {
+    require_auth(&state, &headers)?;
+    Ok(Json(FlowsListReply {
+        flows: state.backend.hub().list_flows(),
+    }))
+}
+
+async fn get_flow(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(flow): Path<String>,
+) -> Result<Json<FlowInfo>, ApiError> {
+    require_auth(&state, &headers)?;
+    state
+        .backend
+        .hub()
+        .get_flow(&flow)
+        .map(Json)
+        .map_err(map_multi_flow_error)
+}
+
+async fn register_flow(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Result<Json<RegisterFlowRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<FlowInfo>), ApiError> {
+    require_auth(&state, &headers)?;
+    let request = parse_body(body)?;
+    let hub = Arc::clone(state.backend.hub());
+    let info = run_blocking(move || hub.register_flow(request), map_multi_flow_error).await?;
+    Ok((StatusCode::CREATED, Json(info)))
+}
+
+async fn compile_flow(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Result<Json<CompileFlowRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<FlowInfo>), ApiError> {
+    require_auth(&state, &headers)?;
+    let request = parse_body(body)?;
+    let hub = Arc::clone(state.backend.hub());
+    let info = run_blocking(
+        move || hub.compile_and_register_flow(request),
+        map_multi_flow_error,
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(info)))
+}
+
+async fn unregister_flow(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(flow): Path<String>,
+) -> Result<Json<UnregisterFlowReply>, ApiError> {
+    require_auth(&state, &headers)?;
+    let hub = Arc::clone(state.backend.hub());
+    let reply = run_blocking(move || hub.unregister_flow(&flow), map_multi_flow_error).await?;
+    Ok(Json(reply))
+}
+
+async fn reload_flow(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(flow): Path<String>,
+    Query(query): Query<ReloadQuery>,
+) -> Result<Json<FlowReloadReply>, ApiError> {
+    require_auth(&state, &headers)?;
+    let hub = Arc::clone(state.backend.hub());
+    let session_id = query.session_id;
+    let recompile = query.recompile;
+    let reply = run_blocking(
+        move || hub.reload_flow(&flow, session_id.as_deref(), recompile),
+        map_multi_flow_error,
+    )
+    .await?;
+    Ok(Json(reply))
+}
+
+// --- Flow-scoped workflow endpoints ---
+
+async fn list_flow_runs(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(flow): Path<String>,
+) -> Result<Json<RunsListReply>, ApiError> {
+    require_auth(&state, &headers)?;
+    let hub = require_flow_workflow(&state, &flow)?;
+    Ok(Json(RunsListReply {
+        runs: hub.list_runs(),
+    }))
+}
+
+async fn start_flow_run(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(flow): Path<String>,
+    body: Result<Json<StartRunRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<StartRunReply>), ApiError> {
+    require_auth(&state, &headers)?;
+    let request = parse_body(body)?;
+    let hub = Arc::clone(state.backend.hub());
+    let run = run_blocking(
+        move || hub.start_flow_run(&flow, request),
+        map_multi_flow_error,
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(StartRunReply { run })))
+}
+
+async fn get_flow_run(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((flow, run_id)): Path<(String, String)>,
+) -> Result<Json<mf_protocol::workflow::RunSummary>, ApiError> {
+    require_auth(&state, &headers)?;
+    let hub = require_flow_workflow(&state, &flow)?;
+    hub.get_run(&run_id).map(Json).map_err(|e| {
+        let (s, r) = e.to_reply();
+        (s, Json(r))
+    })
+}
+
+async fn get_flow_run_output(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((flow, run_id)): Path<(String, String)>,
+) -> Result<Json<mf_protocol::workflow::RunOutputReply>, ApiError> {
+    require_auth(&state, &headers)?;
+    let hub = require_flow_workflow(&state, &flow)?;
+    hub.get_run_output(&run_id).map(Json).map_err(|e| {
+        let (s, r) = e.to_reply();
+        (s, Json(r))
+    })
+}
+
+async fn cancel_flow_run(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((flow, run_id)): Path<(String, String)>,
+) -> Result<Json<mf_protocol::workflow::RunSummary>, ApiError> {
+    require_auth(&state, &headers)?;
+    let hub = require_flow_workflow(&state, &flow)?;
+    hub.cancel_run(&run_id).map(Json).map_err(|e| {
+        let (s, r) = e.to_reply();
+        (s, Json(r))
+    })
+}
+
 // --- Workflow endpoints ---
 
 async fn list_runs(
@@ -398,9 +685,9 @@ async fn list_runs(
     headers: HeaderMap,
 ) -> Result<Json<RunsListReply>, ApiError> {
     require_auth(&state, &headers)?;
-    let hub = require_workflow(&state)?;
+    let hub = require_workflow_or_multi(&state)?;
     Ok(Json(RunsListReply {
-        runs: hub.list_runs(),
+        runs: hub.list_all_runs(),
     }))
 }
 
@@ -410,8 +697,12 @@ async fn start_run(
     body: Result<Json<StartRunRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<StartRunReply>), ApiError> {
     require_auth(&state, &headers)?;
-    let request = parse_body(body)?;
-    let hub = require_workflow(&state)?;
+    let mut request = parse_body(body)?;
+    let multi = require_workflow_or_multi(&state)?;
+    let flow = request.flow.take();
+    let hub = multi
+        .resolve_workflow_for_start(flow.as_deref())
+        .map_err(map_multi_flow_error)?;
     let run = run_blocking(
         move || hub.start_run(request, false),
         |e| {
@@ -429,7 +720,10 @@ async fn get_run(
     Path(run_id): Path<String>,
 ) -> Result<Json<mf_protocol::workflow::RunSummary>, ApiError> {
     require_auth(&state, &headers)?;
-    let hub = require_workflow(&state)?;
+    let multi = require_workflow_or_multi(&state)?;
+    let hub = multi
+        .find_workflow_hub_for_run(&run_id)
+        .map_err(map_multi_flow_error)?;
     hub.get_run(&run_id).map(Json).map_err(|e| {
         let (s, r) = e.to_reply();
         (s, Json(r))
@@ -442,7 +736,10 @@ async fn get_run_output(
     Path(run_id): Path<String>,
 ) -> Result<Json<mf_protocol::workflow::RunOutputReply>, ApiError> {
     require_auth(&state, &headers)?;
-    let hub = require_workflow(&state)?;
+    let multi = require_workflow_or_multi(&state)?;
+    let hub = multi
+        .find_workflow_hub_for_run(&run_id)
+        .map_err(map_multi_flow_error)?;
     hub.get_run_output(&run_id).map(Json).map_err(|e| {
         let (s, r) = e.to_reply();
         (s, Json(r))
@@ -455,11 +752,227 @@ async fn cancel_run(
     Path(run_id): Path<String>,
 ) -> Result<Json<mf_protocol::workflow::RunSummary>, ApiError> {
     require_auth(&state, &headers)?;
-    let hub = require_workflow(&state)?;
+    let multi = require_workflow_or_multi(&state)?;
+    let hub = multi
+        .find_workflow_hub_for_run(&run_id)
+        .map_err(map_multi_flow_error)?;
     hub.cancel_run(&run_id).map(Json).map_err(|e| {
         let (s, r) = e.to_reply();
         (s, Json(r))
     })
+}
+
+// --- Flow-scoped chat endpoints ---
+
+async fn list_flow_sessions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(flow): Path<String>,
+    Query(q): Query<ListSessionsQuery>,
+) -> Result<Json<SessionListReply>, ApiError> {
+    require_auth(&state, &headers)?;
+    let hub = require_flow_chat(&state, &flow)?;
+    let reply = run_blocking(
+        move || hub.list_sessions(q.archived, q.limit, q.after),
+        map_chat_error,
+    )
+    .await?;
+    Ok(Json(reply))
+}
+
+async fn create_flow_session(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(flow): Path<String>,
+    body: Result<Json<CreateSessionRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<SessionInfo>), ApiError> {
+    require_auth(&state, &headers)?;
+    let req = parse_body(body)?;
+    let hub = require_flow_chat(&state, &flow)?;
+    let session = run_blocking(move || hub.create_session(req), map_chat_error).await?;
+    Ok((StatusCode::CREATED, Json(session)))
+}
+
+async fn update_flow_session(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((flow, id)): Path<(String, String)>,
+    body: Result<Json<UpdateSessionRequest>, JsonRejection>,
+) -> Result<Json<SessionInfo>, ApiError> {
+    require_auth(&state, &headers)?;
+    let req = parse_body(body)?;
+    let hub = require_flow_chat(&state, &flow)?;
+    let session = run_blocking(move || hub.update_session(&id, req), map_chat_error).await?;
+    Ok(Json(session))
+}
+
+async fn flow_session_state(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((flow, id)): Path<(String, String)>,
+) -> Result<Json<SessionSnapshot>, ApiError> {
+    require_auth(&state, &headers)?;
+    let hub = require_flow_chat(&state, &flow)?;
+    let snap = run_blocking(move || hub.session_state(&id), map_chat_error).await?;
+    Ok(Json(snap))
+}
+
+async fn flow_display_page(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((flow, id)): Path<(String, String)>,
+    Query(q): Query<RangeQuery>,
+) -> Result<Json<DisplayPageReply>, ApiError> {
+    require_auth(&state, &headers)?;
+    let hub = require_flow_chat(&state, &flow)?;
+    let page = run_blocking(
+        move || hub.display_page(&id, q.start, q.end),
+        map_chat_error,
+    )
+    .await?;
+    Ok(Json(page))
+}
+
+async fn flow_agent_run_page(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((flow, run_id)): Path<(String, String)>,
+    Query(q): Query<RangeQuery>,
+) -> Result<Json<AgentRunPageReply>, ApiError> {
+    require_auth(&state, &headers)?;
+    let hub = require_flow_chat(&state, &flow)?;
+    let page = run_blocking(
+        move || hub.agent_run_page(&run_id, q.start, q.end),
+        map_chat_error,
+    )
+    .await?;
+    Ok(Json(page))
+}
+
+async fn list_flow_models(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(flow): Path<String>,
+) -> Result<Json<ModelsListReply>, ApiError> {
+    require_auth(&state, &headers)?;
+    let hub = require_flow_chat(&state, &flow)?;
+    let models = run_blocking(move || hub.list_models(), map_chat_error).await?;
+    Ok(Json(models))
+}
+
+async fn select_flow_model(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(flow): Path<String>,
+    body: Result<Json<SelectModelRequest>, JsonRejection>,
+) -> Result<Json<SelectModelReply>, ApiError> {
+    require_auth(&state, &headers)?;
+    let req = parse_body(body)?;
+    let hub = require_flow_chat(&state, &flow)?;
+    let reply = run_blocking(move || hub.select_model(req), map_chat_error).await?;
+    Ok(Json(reply))
+}
+
+async fn submit_flow_turn(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((flow, id)): Path<(String, String)>,
+    body: Result<Json<SubmitTurnRequest>, JsonRejection>,
+) -> Result<Json<SubmitTurnReply>, ApiError> {
+    require_auth(&state, &headers)?;
+    let req = parse_body(body)?;
+    let hub = require_flow_chat(&state, &flow)?;
+    let reply = run_blocking(move || hub.submit_turn(&id, req), map_chat_error).await?;
+    Ok(Json(reply))
+}
+
+async fn queue_flow_input(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((flow, id)): Path<(String, String)>,
+    body: Result<Json<QueueInputRequest>, JsonRejection>,
+) -> Result<Json<QueueInputReply>, ApiError> {
+    require_auth(&state, &headers)?;
+    let req = parse_body(body)?;
+    let hub = require_flow_chat(&state, &flow)?;
+    let reply = run_blocking(move || hub.queue_input(&id, req), map_chat_error).await?;
+    Ok(Json(reply))
+}
+
+async fn withdraw_flow_queue(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((flow, id)): Path<(String, String)>,
+    body: Result<Json<WithdrawRequest>, JsonRejection>,
+) -> Result<Json<WithdrawReply>, ApiError> {
+    require_auth(&state, &headers)?;
+    let req = parse_body(body)?;
+    let hub = require_flow_chat(&state, &flow)?;
+    let reply = run_blocking(move || hub.withdraw_queue(&id, req), map_chat_error).await?;
+    Ok(Json(reply))
+}
+
+async fn steer_flow_input(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((flow, id)): Path<(String, String)>,
+    body: Result<Json<SteerInputRequest>, JsonRejection>,
+) -> Result<Json<SteerInputReply>, ApiError> {
+    require_auth(&state, &headers)?;
+    let req = parse_body(body)?;
+    let hub = require_flow_chat(&state, &flow)?;
+    let reply = run_blocking(move || hub.steer_input(&id, req), map_chat_error).await?;
+    Ok(Json(reply))
+}
+
+async fn withdraw_flow_steer(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((flow, id)): Path<(String, String)>,
+    body: Result<Json<WithdrawRequest>, JsonRejection>,
+) -> Result<Json<WithdrawReply>, ApiError> {
+    require_auth(&state, &headers)?;
+    let req = parse_body(body)?;
+    let hub = require_flow_chat(&state, &flow)?;
+    let reply = run_blocking(move || hub.withdraw_steer(&id, req), map_chat_error).await?;
+    Ok(Json(reply))
+}
+
+async fn cancel_flow_session(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((flow, id)): Path<(String, String)>,
+) -> Result<Json<SessionSnapshot>, ApiError> {
+    require_auth(&state, &headers)?;
+    let hub = require_flow_chat(&state, &flow)?;
+    let snap = run_blocking(move || hub.cancel_session(&id), map_chat_error).await?;
+    Ok(Json(snap))
+}
+
+async fn retry_flow_turn(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((flow, id)): Path<(String, String)>,
+    body: Result<Json<RetryTurnRequest>, JsonRejection>,
+) -> Result<Json<SubmitTurnReply>, ApiError> {
+    require_auth(&state, &headers)?;
+    let req = parse_body(body)?;
+    let hub = require_flow_chat(&state, &flow)?;
+    let reply = run_blocking(move || hub.retry_turn(&id, req), map_chat_error).await?;
+    Ok(Json(reply))
+}
+
+async fn recover_flow_session(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((flow, id)): Path<(String, String)>,
+    body: Result<Json<RecoveryRequest>, JsonRejection>,
+) -> Result<Json<SessionSnapshot>, ApiError> {
+    require_auth(&state, &headers)?;
+    let req = parse_body(body)?;
+    let hub = require_flow_chat(&state, &flow)?;
+    let snap = run_blocking(move || hub.recover_session(&id, req), map_chat_error).await?;
+    Ok(Json(snap))
 }
 
 // --- Chat endpoints ---
@@ -512,7 +1025,7 @@ async fn update_session(
 ) -> Result<Json<SessionInfo>, ApiError> {
     require_auth(&state, &headers)?;
     let req = parse_body(body)?;
-    let hub = require_chat(&state)?;
+    let hub = require_chat_for_session(&state, &id)?;
     let session = run_blocking(move || hub.update_session(&id, req), map_chat_error).await?;
     Ok(Json(session))
 }
@@ -523,7 +1036,7 @@ async fn session_state(
     Path(id): Path<String>,
 ) -> Result<Json<SessionSnapshot>, ApiError> {
     require_auth(&state, &headers)?;
-    let hub = require_chat(&state)?;
+    let hub = require_chat_for_session(&state, &id)?;
     let snap = run_blocking(move || hub.session_state(&id), map_chat_error).await?;
     Ok(Json(snap))
 }
@@ -547,7 +1060,7 @@ async fn display_page(
     Query(q): Query<RangeQuery>,
 ) -> Result<Json<DisplayPageReply>, ApiError> {
     require_auth(&state, &headers)?;
-    let hub = require_chat(&state)?;
+    let hub = require_chat_for_session(&state, &id)?;
     let page = run_blocking(
         move || hub.display_page(&id, q.start, q.end),
         map_chat_error,
@@ -602,7 +1115,7 @@ async fn submit_turn(
 ) -> Result<Json<SubmitTurnReply>, ApiError> {
     require_auth(&state, &headers)?;
     let req = parse_body(body)?;
-    let hub = require_chat(&state)?;
+    let hub = require_chat_for_session(&state, &id)?;
     let reply = run_blocking(move || hub.submit_turn(&id, req), map_chat_error).await?;
     Ok(Json(reply))
 }
@@ -615,7 +1128,7 @@ async fn queue_input(
 ) -> Result<Json<QueueInputReply>, ApiError> {
     require_auth(&state, &headers)?;
     let req = parse_body(body)?;
-    let hub = require_chat(&state)?;
+    let hub = require_chat_for_session(&state, &id)?;
     let reply = run_blocking(move || hub.queue_input(&id, req), map_chat_error).await?;
     Ok(Json(reply))
 }
@@ -628,7 +1141,7 @@ async fn withdraw_queue(
 ) -> Result<Json<WithdrawReply>, ApiError> {
     require_auth(&state, &headers)?;
     let req = parse_body(body)?;
-    let hub = require_chat(&state)?;
+    let hub = require_chat_for_session(&state, &id)?;
     let reply = run_blocking(move || hub.withdraw_queue(&id, req), map_chat_error).await?;
     Ok(Json(reply))
 }
@@ -641,7 +1154,7 @@ async fn steer_input(
 ) -> Result<Json<SteerInputReply>, ApiError> {
     require_auth(&state, &headers)?;
     let req = parse_body(body)?;
-    let hub = require_chat(&state)?;
+    let hub = require_chat_for_session(&state, &id)?;
     let reply = run_blocking(move || hub.steer_input(&id, req), map_chat_error).await?;
     Ok(Json(reply))
 }
@@ -654,7 +1167,7 @@ async fn withdraw_steer(
 ) -> Result<Json<WithdrawReply>, ApiError> {
     require_auth(&state, &headers)?;
     let req = parse_body(body)?;
-    let hub = require_chat(&state)?;
+    let hub = require_chat_for_session(&state, &id)?;
     let reply = run_blocking(move || hub.withdraw_steer(&id, req), map_chat_error).await?;
     Ok(Json(reply))
 }
@@ -665,7 +1178,7 @@ async fn cancel_session(
     Path(id): Path<String>,
 ) -> Result<Json<SessionSnapshot>, ApiError> {
     require_auth(&state, &headers)?;
-    let hub = require_chat(&state)?;
+    let hub = require_chat_for_session(&state, &id)?;
     let snap = run_blocking(move || hub.cancel_session(&id), map_chat_error).await?;
     Ok(Json(snap))
 }
@@ -678,7 +1191,7 @@ async fn retry_turn(
 ) -> Result<Json<SubmitTurnReply>, ApiError> {
     require_auth(&state, &headers)?;
     let req = parse_body(body)?;
-    let hub = require_chat(&state)?;
+    let hub = require_chat_for_session(&state, &id)?;
     let reply = run_blocking(move || hub.retry_turn(&id, req), map_chat_error).await?;
     Ok(Json(reply))
 }
@@ -691,7 +1204,7 @@ async fn recover_session(
 ) -> Result<Json<SessionSnapshot>, ApiError> {
     require_auth(&state, &headers)?;
     let req = parse_body(body)?;
-    let hub = require_chat(&state)?;
+    let hub = require_chat_for_session(&state, &id)?;
     let snap = run_blocking(move || hub.recover_session(&id, req), map_chat_error).await?;
     Ok(Json(snap))
 }
@@ -752,10 +1265,10 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
         }
     });
 
-    // Forward global chat events (ModelSelected, ContextWindowUpdated, WorkflowReloaded).
-    let global_task: Option<JoinHandle<()>> = match &state.backend {
-        ServerBackend::Chat(hub) => {
-            let mut rx = hub.subscribe_global();
+    // Forward global events (chat model/reload updates and multi-flow registry updates).
+    let global_task: Option<JoinHandle<()>> = match state.backend.mode() {
+        ServerMode::Chat | ServerMode::MultiFlow => {
+            let mut rx = state.backend.hub().subscribe_global();
             let tx = out_tx.clone();
             Some(tokio::spawn(async move {
                 while let Ok(msg) = rx.recv().await {
@@ -765,7 +1278,7 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
                 }
             }))
         }
-        ServerBackend::Workflow(_) => None,
+        ServerMode::Workflow => None,
     };
 
     let mut runs_task: Option<JoinHandle<()>> = None;
@@ -821,13 +1334,14 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
                     WsClientMessage::Ping { nonce } => {
                         let _ = send_json(&out_tx, WsServerMessage::Pong { nonce }).await;
                     }
-                    WsClientMessage::SubscribeRuns => match &state.backend {
-                        ServerBackend::Workflow(hub) => {
+                    WsClientMessage::SubscribeRuns => match state.backend.mode() {
+                        ServerMode::Workflow | ServerMode::MultiFlow => {
                             if let Some(old) = runs_task.take() {
                                 old.abort();
                             }
-                            let mut rx = hub.subscribe_events();
-                            let runs = hub.list_runs();
+                            let hub = state.backend.hub();
+                            let mut rx = hub.subscribe_runs();
+                            let runs = hub.list_all_runs();
                             if send_json(&out_tx, WsServerMessage::RunsSnapshot { runs })
                                 .await
                                 .is_err()
@@ -843,7 +1357,7 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
                                 }
                             }));
                         }
-                        ServerBackend::Chat(_) => {
+                        ServerMode::Chat => {
                             let _ = send_json(
                                 &out_tx,
                                 WsServerMessage::Error(ErrorReply {
@@ -862,8 +1376,28 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
                     WsClientMessage::SubscribeSession {
                         session_id,
                         after_seq,
-                    } => match &state.backend {
-                        ServerBackend::Chat(hub) => {
+                    } => match state.backend.mode() {
+                        ServerMode::Chat | ServerMode::MultiFlow => {
+                            let hub = match state.backend.mode() {
+                                ServerMode::Chat => state.backend.hub().primary_chat_hub(),
+                                ServerMode::MultiFlow => state
+                                    .backend
+                                    .hub()
+                                    .find_chat_hub_for_session(&session_id)
+                                    .ok(),
+                                ServerMode::Workflow => None,
+                            };
+                            let Some(hub) = hub else {
+                                let _ = send_json(
+                                    &out_tx,
+                                    WsServerMessage::Error(ErrorReply {
+                                        code: ErrorCode::NotFound,
+                                        message: format!("session `{session_id}` not found"),
+                                    }),
+                                )
+                                .await;
+                                continue;
+                            };
                             if let Some(old) = session_tasks.remove(&session_id) {
                                 old.abort();
                             }
@@ -950,7 +1484,7 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
                                 }
                             }
                         }
-                        ServerBackend::Workflow(_) => {
+                        ServerMode::Workflow => {
                             let _ = send_json(
                                 &out_tx,
                                 WsServerMessage::Error(ErrorReply {
@@ -970,7 +1504,8 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
                         session_id,
                         returned_id,
                     } => {
-                        if let ServerBackend::Chat(hub) = &state.backend {
+                        if let Ok(hub) = state.backend.hub().find_chat_hub_for_session(&session_id)
+                        {
                             hub.ack_returned(&session_id, returned_id);
                         }
                     }
@@ -985,9 +1520,14 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
                         if !enabled {
                             continue;
                         }
-                        match (&state.backend, &target) {
-                            (ServerBackend::Workflow(hub), ObservationTarget::Run { run_id }) => {
-                                let Some(buffer) = hub.observation_buffer(run_id) else {
+                        match (state.backend.mode(), &target) {
+                            (
+                                ServerMode::Workflow | ServerMode::MultiFlow,
+                                ObservationTarget::Run { run_id },
+                            ) => {
+                                let Some(buffer) =
+                                    state.backend.hub().observation_buffer_for_run(run_id)
+                                else {
                                     let _ = send_json(
                                         &out_tx,
                                         WsServerMessage::Error(ErrorReply {
@@ -1007,11 +1547,24 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
                                 obs_tasks.insert(target, handle);
                             }
                             (
-                                ServerBackend::Chat(hub),
+                                ServerMode::Chat | ServerMode::MultiFlow,
                                 ObservationTarget::Session { session_id },
                             ) => {
-                                let (initial, mut obs_rx) =
-                                    hub.subscribe_session_observation(session_id);
+                                let Some((initial, mut obs_rx)) = state
+                                    .backend
+                                    .hub()
+                                    .subscribe_session_observation(session_id)
+                                else {
+                                    let _ = send_json(
+                                        &out_tx,
+                                        WsServerMessage::Error(ErrorReply {
+                                            code: ErrorCode::NotFound,
+                                            message: "observation target not found".into(),
+                                        }),
+                                    )
+                                    .await;
+                                    continue;
+                                };
                                 let target_clone = target.clone();
                                 let tx_clone = out_tx.clone();
                                 let handle = tokio::spawn(async move {
@@ -1502,7 +2055,7 @@ mod tests {
         let hub = open_workflow_hub(dir.path(), 0);
         let token = "secret-workflow-token-0123456789";
         let state = Arc::new(AppState {
-            backend: ServerBackend::Workflow(Arc::clone(&hub)),
+            backend: ServerBackend::workflow(Arc::clone(&hub)),
             auth: AuthConfig::Token(token.into()),
             tickets: WsTicketStore::default(),
             loopback_web_authority: None,
@@ -1673,7 +2226,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hub = open_chat_hub(dir.path());
         let state = Arc::new(AppState {
-            backend: ServerBackend::Chat(Arc::clone(&hub)),
+            backend: ServerBackend::chat(Arc::clone(&hub)),
             auth: AuthConfig::Disabled,
             tickets: WsTicketStore::default(),
             loopback_web_authority: None,
@@ -1772,7 +2325,7 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let state = Arc::new(AppState {
-            backend: ServerBackend::Workflow(Arc::clone(&hub)),
+            backend: ServerBackend::workflow(Arc::clone(&hub)),
             auth: AuthConfig::Disabled,
             tickets: WsTicketStore::default(),
             loopback_web_authority: Some(addr.to_string()),
@@ -1830,7 +2383,7 @@ mod tests {
         let sock_path = dir.path().join("mf-http-test.sock");
         let unix = UnixListener::bind(&sock_path).unwrap();
         let state = Arc::new(AppState {
-            backend: ServerBackend::Workflow(Arc::clone(&hub)),
+            backend: ServerBackend::workflow(Arc::clone(&hub)),
             auth: AuthConfig::Disabled,
             tickets: WsTicketStore::default(),
             loopback_web_authority: None,
@@ -1862,7 +2415,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hub = open_workflow_hub(dir.path(), 1);
         let state = Arc::new(AppState {
-            backend: ServerBackend::Workflow(Arc::clone(&hub)),
+            backend: ServerBackend::workflow(Arc::clone(&hub)),
             auth: AuthConfig::Disabled,
             tickets: WsTicketStore::default(),
             loopback_web_authority: None,
@@ -1987,7 +2540,7 @@ mod tests {
         .unwrap();
 
         let state = Arc::new(AppState {
-            backend: ServerBackend::Chat(Arc::clone(&hub)),
+            backend: ServerBackend::chat(Arc::clone(&hub)),
             auth: AuthConfig::Token("chat-token-0123456789abcdef".into()),
             tickets: WsTicketStore::default(),
             loopback_web_authority: None,

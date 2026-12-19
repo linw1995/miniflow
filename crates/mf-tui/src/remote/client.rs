@@ -972,6 +972,7 @@ mod tests {
     fn sample_run() -> RunSummary {
         RunSummary {
             run_id: "run-1".into(),
+            flow: None,
             workflow_id: "wf-1".into(),
             state: RunState::Running,
             created_at_ms: 1,
@@ -1110,6 +1111,7 @@ mod tests {
                     description: serde_json::json!({}),
                     workflow: None,
                     chat: None,
+                    flows: None,
                 },
             ),
             ("POST", "/api/v1/reload") => {
@@ -1628,6 +1630,7 @@ mod tests {
                                     description: serde_json::json!({}),
                                     workflow: None,
                                     chat: None,
+                                    flows: None,
                                 },
                             ))
                         }),

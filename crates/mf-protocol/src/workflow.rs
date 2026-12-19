@@ -43,6 +43,8 @@ impl RunState {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunSummary {
     pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<String>,
     pub workflow_id: String,
     pub state: RunState,
     pub created_at_ms: i64,
@@ -70,6 +72,9 @@ pub struct RunsListReply {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StartRunRequest {
+    /// Target registered flow name (optional when targeting a flow-scoped route or single-flow server).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<String>,
     /// Qualified `node.port` parameter overrides merged over server defaults.
     #[serde(default)]
     pub inputs: serde_json::Map<String, serde_json::Value>,

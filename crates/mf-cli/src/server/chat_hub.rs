@@ -117,6 +117,7 @@ pub struct ChatHubConfig {
     pub options: ChatOptions,
     pub max_active_sessions: usize,
     pub max_observation_bytes: usize,
+    pub global_sink: Option<broadcast::Sender<WsServerMessage>>,
 }
 
 impl ChatHubConfig {
@@ -126,6 +127,7 @@ impl ChatHubConfig {
             options,
             max_active_sessions: DEFAULT_MAX_ACTIVE_SESSIONS,
             max_observation_bytes: DEFAULT_MAX_OBSERVATION_BYTES,
+            global_sink: None,
         }
     }
 }
@@ -556,7 +558,7 @@ impl ChatHub {
                 rt.active_model.clone_from(&update.model);
                 rt.active_context_window = update.context_window;
             }
-            let _ = self.global_tx.send(WsServerMessage::GlobalEvent {
+            self.emit_global(WsServerMessage::GlobalEvent {
                 event: GlobalEvent::ModelSelected {
                     model: update.model,
                     context_window: update.context_window,
@@ -581,7 +583,7 @@ impl ChatHub {
                             rt.active_context_window = Some(window);
                         }
                     }
-                    let _ = self.global_tx.send(WsServerMessage::GlobalEvent {
+                    self.emit_global(WsServerMessage::GlobalEvent {
                         event: GlobalEvent::ContextWindowUpdated {
                             model,
                             context_window: Some(window),
@@ -596,12 +598,23 @@ impl ChatHub {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    pub fn executable(&self) -> &std::path::Path {
+        &self.config.executable
+    }
+
     pub fn database(&self) -> &Arc<ChatDatabase> {
         &self.database
     }
 
     pub fn subscribe_global(&self) -> broadcast::Receiver<WsServerMessage> {
         self.global_tx.subscribe()
+    }
+
+    fn emit_global(&self, message: WsServerMessage) {
+        if let Some(sink) = &self.config.global_sink {
+            let _ = sink.send(message.clone());
+        }
+        let _ = self.global_tx.send(message);
     }
 
     pub fn server_info(&self) -> ServerInfo {
@@ -626,6 +639,7 @@ impl ChatHub {
                 active_context_window: rt.active_context_window,
                 loading_default_model: rt.loading_default_model,
             }),
+            flows: None,
         }
     }
 
@@ -860,7 +874,7 @@ impl ChatHub {
             rt.active_model.clone_from(&update.model);
             rt.active_context_window = update.context_window;
         }
-        let _ = self.global_tx.send(WsServerMessage::GlobalEvent {
+        self.emit_global(WsServerMessage::GlobalEvent {
             event: GlobalEvent::ModelSelected {
                 model: update.model.clone(),
                 context_window: update.context_window,
@@ -888,7 +902,7 @@ impl ChatHub {
                                 rt.active_context_window = Some(window);
                             }
                         }
-                        let _ = hub.global_tx.send(WsServerMessage::GlobalEvent {
+                        hub.emit_global(WsServerMessage::GlobalEvent {
                             event: GlobalEvent::ContextWindowUpdated {
                                 model,
                                 context_window: Some(window),
@@ -1502,7 +1516,7 @@ impl ChatHub {
             rt.loading_default_model = loading_default_model;
         }
         let server = self.server_info();
-        let _ = self.global_tx.send(WsServerMessage::GlobalEvent {
+        self.emit_global(WsServerMessage::GlobalEvent {
             event: GlobalEvent::WorkflowReloaded {
                 server: Box::new(server.clone()),
                 warning: warning.clone(),

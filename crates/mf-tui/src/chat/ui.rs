@@ -11234,6 +11234,7 @@ mod tests {
                 active_context_window: Some(64_000),
                 loading_default_model: false,
             }),
+            flows: None,
         };
         let config = crate::remote::RemoteConfig {
             endpoint: crate::remote::RemoteEndpoint::parse("http://127.0.0.1:1").unwrap(),
@@ -11425,6 +11426,7 @@ mod tests {
             description: serde_json::json!("not-a-description"),
             workflow: None,
             chat: None,
+            flows: None,
         };
         let config = crate::remote::RemoteConfig {
             endpoint: crate::remote::RemoteEndpoint::parse("http://127.0.0.1:1").unwrap(),

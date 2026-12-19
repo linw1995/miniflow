@@ -5,6 +5,7 @@
 
 pub mod chat;
 pub mod common;
+pub mod flows;
 pub mod workflow;
 
 pub use common::*;
