@@ -1073,10 +1073,20 @@ mf serve --socket /tmp/mf-server.sock --no-persist
 - **Flow-scoped execution:** workflow runs are served under `/api/v1/flows/{flow}/runs*` (and
   aggregated under `/api/v1/runs*`), while chat sessions are served under
   `/api/v1/flows/{flow}/sessions*` and `/api/v1/flows/{flow}/models*`.
-- **Persistence:** unless `--no-persist` is passed, registered flows are atomically persisted to
-  `<state-dir>/flows.json` (mode `0600`, guarded by an exclusive `server.lock`) and automatically
-  restored on restart, alongside managed compiled artifacts, build caches, and per-flow chat
-  SQLite databases.
+- **Persistence and SQLite observation store:** unless `--no-persist` is passed, registered flows
+  are atomically persisted to `<state-dir>/flows.json` (mode `0600`, guarded by an exclusive
+  `server.lock`) and automatically restored on restart, alongside managed compiled artifacts, build
+  caches, and per-flow chat SQLite databases. Workflow run history, outputs, raw OTLP protobuf
+  frames (Layer 1 lossless replay), and decoded structured `observation_spans` / `observation_logs`
+  indexes (Layer 2 SQL query) are persisted in `<state-dir>/observations.sqlite` (SQLite WAL mode,
+  mode `0600`, foreign-key cascading retention bounded to `500` completed runs by default, and
+  automatic startup reconciliation of interrupted runs). Historical runs, outputs, and full
+  WebSocket OTLP observation replays remain available after server restarts and in-memory buffer
+  eviction.
+- **Structured trace and log queries:** `GET /api/v1/runs/{run_id}/spans` (`?name=&limit=`),
+  `GET /api/v1/runs/{run_id}/logs` (`?severity_min=&limit=`), and flow-scoped
+  `/api/v1/flows/{flow}/runs/{run_id}/{spans,logs}` query indexed OTLP spans and log records
+  directly from `observations.sqlite`.
 - **Built-in management nodes (`mfn-server`):** workflows can manage server workflow runs and chat
   sessions natively using `builtin.server.run_start`, `run_list`, `run_get` (fast query when
   `wait=false`; optional blocking `wait=true` and `include_output`), `run_cancel`,

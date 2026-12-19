@@ -3,6 +3,7 @@
 use crate::server::{
     chat_hub::{ChatHub, ChatHubConfig, ChatHubError},
     observation::{DEFAULT_MAX_OBSERVATION_BYTES, ObservationBuffer, unix_ms},
+    observation_store::{DEFAULT_MAX_RETAINED_STORE_RUNS, ObservationStore, ObservationStoreError},
     workflow_hub::{WorkflowHub, WorkflowHubConfig, WorkflowHubError},
 };
 use axum::http::StatusCode;
@@ -17,7 +18,7 @@ use mf_protocol::{
         CompileFlowRequest, FlowInfo, FlowKind, FlowReloadReply, RegisterFlowRequest,
         UnregisterFlowReply,
     },
-    workflow::{RunSummary, StartRunRequest},
+    workflow::{RunLogsReply, RunOutputReply, RunSpansReply, RunSummary, StartRunRequest},
 };
 use mf_tui::{chat::ChatOptions, run::RunOptions};
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,8 @@ pub enum MultiFlowHubError {
         #[snafu(source(from(ChatHubError, Box::new)))]
         source: Box<ChatHubError>,
     },
+    #[snafu(transparent)]
+    ObservationStore { source: ObservationStoreError },
     #[snafu(display("could not compile flow `{name}`: {source}"))]
     Compile {
         name: String,
@@ -143,7 +146,9 @@ impl MultiFlowHubError {
                     message: self.to_string(),
                 },
             ),
-            Self::PersistenceIo { .. } | Self::PersistenceJson { .. } => (
+            Self::PersistenceIo { .. }
+            | Self::PersistenceJson { .. }
+            | Self::ObservationStore { .. } => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 ErrorReply {
                     code: ErrorCode::Internal,
@@ -178,6 +183,7 @@ pub struct MultiFlowHubConfig {
     pub default_max_concurrent_runs: usize,
     pub default_max_active_sessions: usize,
     pub max_observation_bytes: usize,
+    pub max_retained_observation_runs: usize,
     pub support_packages: SupportPackages,
 }
 
@@ -189,6 +195,7 @@ impl Default for MultiFlowHubConfig {
             default_max_concurrent_runs: DEFAULT_MAX_CONCURRENT_RUNS,
             default_max_active_sessions: DEFAULT_MAX_ACTIVE_SESSIONS,
             max_observation_bytes: DEFAULT_MAX_OBSERVATION_BYTES,
+            max_retained_observation_runs: DEFAULT_MAX_RETAINED_STORE_RUNS,
             support_packages: crate::support_packages(),
         }
     }
@@ -345,6 +352,7 @@ pub struct MultiFlowHub {
     max_observation_bytes: usize,
     support_packages: SupportPackages,
     storage: StorageBacking,
+    observation_store: Option<Arc<ObservationStore>>,
     state: RwLock<RegistryState>,
     in_progress: Arc<Mutex<BTreeSet<String>>>,
     global_tx: broadcast::Sender<WsServerMessage>,
@@ -355,6 +363,15 @@ impl MultiFlowHub {
     /// Open a native multi-flow server, restoring persisted flows (if any) and registering CLI flows.
     pub fn open(config: MultiFlowHubConfig) -> Result<Arc<Self>, MultiFlowHubError> {
         let storage = open_storage(config.state_dir.as_deref())?;
+        let observation_store = storage
+            .work_root()
+            .map(|root| {
+                ObservationStore::open(
+                    &root.join("observations.sqlite"),
+                    config.max_retained_observation_runs,
+                )
+            })
+            .transpose()?;
         let (global_tx, _) = broadcast::channel(256);
         let (runs_tx, _) = broadcast::channel(256);
 
@@ -367,6 +384,7 @@ impl MultiFlowHub {
             max_observation_bytes: config.max_observation_bytes,
             support_packages: config.support_packages,
             storage,
+            observation_store,
             state: RwLock::new(RegistryState {
                 closed: false,
                 flows: BTreeMap::new(),
@@ -459,6 +477,7 @@ impl MultiFlowHub {
     /// Wrap a single `WorkflowHub` so `mf run <exe> --serve/--tui` shares the unified server stack.
     pub fn single_workflow(hub: Arc<WorkflowHub>) -> Arc<Self> {
         let executable = hub.executable().to_path_buf();
+        let observation_store = hub.observation_store().cloned();
         let name = derive_flow_name(&executable);
         let (global_tx, _) = broadcast::channel(64);
         let (runs_tx, _) = broadcast::channel(64);
@@ -501,6 +520,7 @@ impl MultiFlowHub {
                 ephemeral_dir: None,
                 _lock_file: None,
             },
+            observation_store,
             state: RwLock::new(RegistryState {
                 closed: false,
                 flows,
@@ -556,6 +576,7 @@ impl MultiFlowHub {
                 ephemeral_dir: None,
                 _lock_file: None,
             },
+            observation_store: None,
             state: RwLock::new(RegistryState {
                 closed: false,
                 flows,
@@ -752,8 +773,22 @@ impl MultiFlowHub {
                 .collect()
         };
         let mut runs = Vec::new();
+        let mut seen = BTreeSet::new();
         for hub in hubs {
-            runs.extend(hub.list_runs());
+            for run in hub.list_runs() {
+                if seen.insert(run.run_id.clone()) {
+                    runs.push(run);
+                }
+            }
+        }
+        if let Some(store) = &self.observation_store
+            && let Ok(persisted) = store.list_workflow_runs(None, store.max_retained_runs())
+        {
+            for run in persisted {
+                if seen.insert(run.run_id.clone()) {
+                    runs.push(run);
+                }
+            }
         }
         runs.sort_by(|a, b| {
             b.created_at_ms
@@ -761,6 +796,106 @@ impl MultiFlowHub {
                 .then_with(|| a.run_id.cmp(&b.run_id))
         });
         runs
+    }
+
+    pub fn get_run(&self, run_id: &str) -> Result<RunSummary, MultiFlowHubError> {
+        if let Ok(hub) = self.find_workflow_hub_for_run(run_id) {
+            return Ok(hub.get_run(run_id)?);
+        }
+        if let Some(store) = &self.observation_store
+            && let Some(summary) = store.get_workflow_run(run_id, None)?
+        {
+            return Ok(summary);
+        }
+        RunNotFoundSnafu {
+            run_id: run_id.to_owned(),
+        }
+        .fail()
+    }
+
+    pub fn get_run_output(&self, run_id: &str) -> Result<RunOutputReply, MultiFlowHubError> {
+        if let Ok(hub) = self.find_workflow_hub_for_run(run_id) {
+            return Ok(hub.get_run_output(run_id)?);
+        }
+        if let Some(store) = &self.observation_store
+            && let Some(output) = store.get_workflow_run_output(run_id, None)?
+        {
+            return Ok(output);
+        }
+        RunNotFoundSnafu {
+            run_id: run_id.to_owned(),
+        }
+        .fail()
+    }
+
+    pub fn query_run_spans(
+        &self,
+        run_id: &str,
+        flow: Option<&str>,
+        name: Option<&str>,
+        limit: usize,
+    ) -> Result<RunSpansReply, MultiFlowHubError> {
+        if let Some(flow_name) = flow {
+            self.workflow_hub(flow_name)?;
+        }
+        if let Some(store) = &self.observation_store {
+            let spans = store
+                .query_spans(run_id, flow, name, limit)?
+                .ok_or_else(|| {
+                    RunNotFoundSnafu {
+                        run_id: run_id.to_owned(),
+                    }
+                    .build()
+                })?;
+            return Ok(RunSpansReply {
+                run_id: run_id.to_owned(),
+                spans,
+            });
+        }
+        if let Some(flow_name) = flow {
+            self.workflow_hub(flow_name)?.get_run(run_id)?;
+        } else {
+            self.get_run(run_id)?;
+        }
+        Ok(RunSpansReply {
+            run_id: run_id.to_owned(),
+            spans: Vec::new(),
+        })
+    }
+
+    pub fn query_run_logs(
+        &self,
+        run_id: &str,
+        flow: Option<&str>,
+        min_severity: Option<i32>,
+        limit: usize,
+    ) -> Result<RunLogsReply, MultiFlowHubError> {
+        if let Some(flow_name) = flow {
+            self.workflow_hub(flow_name)?;
+        }
+        if let Some(store) = &self.observation_store {
+            let logs = store
+                .query_logs(run_id, flow, min_severity, limit)?
+                .ok_or_else(|| {
+                    RunNotFoundSnafu {
+                        run_id: run_id.to_owned(),
+                    }
+                    .build()
+                })?;
+            return Ok(RunLogsReply {
+                run_id: run_id.to_owned(),
+                logs,
+            });
+        }
+        if let Some(flow_name) = flow {
+            self.workflow_hub(flow_name)?.get_run(run_id)?;
+        } else {
+            self.get_run(run_id)?;
+        }
+        Ok(RunLogsReply {
+            run_id: run_id.to_owned(),
+            logs: Vec::new(),
+        })
     }
 
     pub fn find_workflow_hub_for_run(
@@ -838,7 +973,10 @@ impl MultiFlowHub {
                 return Some(buf);
             }
         }
-        None
+        self.observation_store
+            .as_ref()
+            .and_then(|store| store.load_replay_data(run_id).ok().flatten())
+            .map(|data| ObservationBuffer::from_persisted(data, self.max_observation_bytes))
     }
 
     pub fn subscribe_session_observation(
@@ -1219,6 +1357,7 @@ impl MultiFlowHub {
                 config.max_observation_bytes = self.max_observation_bytes;
                 config.flow_name = Some(record.name.clone());
                 config.event_sink = Some(self.runs_tx.clone());
+                config.observation_store = self.observation_store.clone();
                 let hub = WorkflowHub::open(config)?;
                 Ok(FlowBackend::Workflow(hub))
             }
@@ -1252,7 +1391,9 @@ impl MultiFlowHub {
                     .unwrap_or(self.default_max_active_sessions)
                     .max(1);
                 config.max_observation_bytes = self.max_observation_bytes;
+                config.flow_name = Some(record.name.clone());
                 config.global_sink = Some(self.global_tx.clone());
+                config.observation_store = self.observation_store.clone();
                 let hub = ChatHub::open(config)?;
                 Ok(FlowBackend::Chat(hub))
             }
@@ -1638,6 +1779,12 @@ mod tests {
             .code,
             ErrorCode::Internal
         );
+        let obs_err: MultiFlowHubError = ObservationStoreError::Io {
+            path: PathBuf::from("obs.sqlite"),
+            source: io::Error::other("obs"),
+        }
+        .into();
+        assert_eq!(obs_err.to_reply().1.code, ErrorCode::Internal);
     }
 
     #[test]
@@ -1881,5 +2028,130 @@ mod tests {
             hub.unregister_flow("chat1"),
             Err(MultiFlowHubError::Closed)
         ));
+    }
+
+    #[test]
+    fn observation_store_fallback_queries_and_single_workflow_without_store() {
+        use crate::server::observation_store::{FinishedObservationRun, StartedObservationRun};
+        use mf_protocol::{ObservationTarget, workflow::RunState};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let wf = dir.path().join("wf.elf");
+        write_workflow_elf(&wf);
+
+        let hub = MultiFlowHub::open(MultiFlowHubConfig {
+            state_dir: Some(state_dir.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        hub.register_flow(reg_req("alpha", FlowKind::Workflow, &wf, false))
+            .unwrap();
+
+        // Seed a persisted run for a flow that is later unregistered so top-level fallbacks run.
+        let store = hub.observation_store.as_ref().unwrap();
+        store
+            .record_run_started(&StartedObservationRun {
+                run_id: "hist-1".into(),
+                target: ObservationTarget::Run {
+                    run_id: "hist-1".into(),
+                },
+                flow: Some("retired".into()),
+                workflow_id: "wf-1".into(),
+                description: serde_json::json!({ "workflow_id": "wf-1" }),
+                started_at_ms: 100,
+                inputs: vec![],
+            })
+            .unwrap();
+        store
+            .record_run_finished(&FinishedObservationRun {
+                run_id: "hist-1".into(),
+                state: RunState::Succeeded,
+                finished_at_ms: 150,
+                elapsed_ms: 50,
+                exit_code: Some(0),
+                signal: None,
+                stdout: "done".into(),
+                stderr: String::new(),
+                error: None,
+                capture_error: None,
+                truncated: false,
+                last_obs_seq: 0,
+            })
+            .unwrap();
+
+        assert_eq!(hub.list_all_runs().len(), 1);
+        assert_eq!(hub.get_run("hist-1").unwrap().run_id, "hist-1");
+        assert_eq!(hub.get_run_output("hist-1").unwrap().stdout, "done");
+        assert!(hub.observation_buffer_for_run("hist-1").is_some());
+        assert_eq!(
+            hub.query_run_spans("hist-1", None, None, 10)
+                .unwrap()
+                .spans
+                .len(),
+            0
+        );
+        assert_eq!(
+            hub.query_run_logs("hist-1", None, None, 10)
+                .unwrap()
+                .logs
+                .len(),
+            0
+        );
+        assert!(matches!(
+            hub.get_run("missing"),
+            Err(MultiFlowHubError::RunNotFound { .. })
+        ));
+        assert!(matches!(
+            hub.get_run_output("missing"),
+            Err(MultiFlowHubError::RunNotFound { .. })
+        ));
+        assert!(matches!(
+            hub.query_run_spans("missing", None, None, 10),
+            Err(MultiFlowHubError::RunNotFound { .. })
+        ));
+        assert!(matches!(
+            hub.query_run_logs("missing", None, None, 10),
+            Err(MultiFlowHubError::RunNotFound { .. })
+        ));
+        assert!(matches!(
+            hub.query_run_spans("hist-1", Some("alpha"), None, 10),
+            Err(MultiFlowHubError::RunNotFound { .. })
+        ));
+        assert!(matches!(
+            hub.query_run_logs("hist-1", Some("alpha"), None, 10),
+            Err(MultiFlowHubError::RunNotFound { .. })
+        ));
+        assert!(matches!(
+            hub.query_run_spans("hist-1", Some("missing-flow"), None, 10),
+            Err(MultiFlowHubError::FlowNotFound { .. })
+        ));
+        assert!(matches!(
+            hub.query_run_logs("hist-1", Some("missing-flow"), None, 10),
+            Err(MultiFlowHubError::FlowNotFound { .. })
+        ));
+
+        // Single-workflow wrapper without an observation_store still validates run existence cleanly.
+        let wf_hub = WorkflowHub::open(WorkflowHubConfig::new(wf, RunOptions::default())).unwrap();
+        let single_wf = MultiFlowHub::single_workflow(wf_hub);
+        assert!(matches!(
+            single_wf.query_run_spans("missing", None, None, 10),
+            Err(MultiFlowHubError::Workflow { .. })
+        ));
+        assert!(matches!(
+            single_wf.query_run_logs("missing", None, None, 10),
+            Err(MultiFlowHubError::Workflow { .. })
+        ));
+        let flow_name = single_wf.list_flows()[0].name.clone();
+        assert!(matches!(
+            single_wf.query_run_spans("missing", Some(&flow_name), None, 10),
+            Err(MultiFlowHubError::Workflow { .. })
+        ));
+        assert!(matches!(
+            single_wf.query_run_logs("missing", Some(&flow_name), None, 10),
+            Err(MultiFlowHubError::Workflow { .. })
+        ));
+
+        hub.shutdown();
     }
 }

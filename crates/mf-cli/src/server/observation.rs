@@ -1,5 +1,6 @@
 //! Bounded raw OTLP protobuf frame buffering and broadcast for remote observation.
 
+use crate::server::observation_store::{ObservationStore, PersistedReplayData};
 use mf_protocol::{
     BinaryObservationFrame, ObservationFrameKind, ObservationRunInfo, ObservationStream,
     ObservationTarget,
@@ -78,6 +79,7 @@ pub struct ObservationReplay {
 pub struct ObservationBuffer {
     inner: Arc<Mutex<BufferInner>>,
     tx: broadcast::Sender<ObservationUpdate>,
+    store: Option<Arc<ObservationStore>>,
 }
 
 impl ObservationBuffer {
@@ -87,6 +89,17 @@ impl ObservationBuffer {
         workflow_id: String,
         description: serde_json::Value,
         max_bytes: usize,
+    ) -> Self {
+        Self::new_with_store(target, run_id, workflow_id, description, max_bytes, None)
+    }
+
+    pub fn new_with_store(
+        target: ObservationTarget,
+        run_id: String,
+        workflow_id: String,
+        description: serde_json::Value,
+        max_bytes: usize,
+        store: Option<Arc<ObservationStore>>,
     ) -> Self {
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         Self {
@@ -111,6 +124,37 @@ impl ObservationBuffer {
                 last_obs_seq: 0,
             })),
             tx,
+            store,
+        }
+    }
+
+    /// Reconstruct a read-only observation buffer from SQLite-persisted frames for replay.
+    pub fn from_persisted(data: PersistedReplayData, max_bytes: usize) -> Self {
+        let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let total_bytes: usize = data.frames.iter().map(|frame| frame.payload.len()).sum();
+        Self {
+            inner: Arc::new(Mutex::new(BufferInner {
+                target: data.target,
+                run_id: data.run_id,
+                workflow_id: data.workflow_id,
+                description: data.description,
+                started_at_ms: data.started_at_ms,
+                started_instant: Instant::now(),
+                finished_at_ms: Some(data.finished_at_ms.unwrap_or(data.started_at_ms)),
+                exit_code: data.exit_code,
+                signal: data.signal,
+                elapsed_ms: Some(data.elapsed_ms),
+                capture_error: data.capture_error,
+                stderr_history: data.stderr,
+                stdout_preview: String::new(),
+                frames: data.frames.into(),
+                total_bytes,
+                max_bytes: max_bytes.max(total_bytes),
+                truncated: data.truncated,
+                last_obs_seq: data.last_obs_seq,
+            })),
+            tx,
+            store: None,
         }
     }
 
@@ -127,7 +171,7 @@ impl ObservationBuffer {
     }
 
     pub fn push_frame(&self, kind: ObservationFrameKind, payload: &[u8]) {
-        let frame = {
+        let (frame, truncated) = {
             let mut inner = self.inner.lock().expect("observation buffer lock");
             inner.last_obs_seq = inner.last_obs_seq.saturating_add(1);
             let frame = BinaryObservationFrame {
@@ -150,8 +194,11 @@ impl ObservationBuffer {
             } else {
                 inner.truncated = true;
             }
-            frame
+            (frame, inner.truncated)
         };
+        if let Some(store) = &self.store {
+            let _ = store.record_frame(&frame, truncated);
+        }
         let _ = self.tx.send(ObservationUpdate::Frame(frame));
     }
 
@@ -204,6 +251,11 @@ impl ObservationBuffer {
     pub fn info(&self) -> ObservationRunInfo {
         let inner = self.inner.lock().expect("observation buffer lock");
         inner.info()
+    }
+
+    pub fn stats(&self) -> (bool, u64) {
+        let inner = self.inner.lock().expect("observation buffer lock");
+        (inner.truncated, inner.last_obs_seq)
     }
 
     pub fn replay_and_subscribe(
@@ -392,5 +444,64 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn persists_frames_to_store_and_reconstructs_buffer_from_persisted_data() {
+        use crate::server::observation_store::{FinishedObservationRun, StartedObservationRun};
+        use mf_protocol::workflow::RunState;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ObservationStore::open(&dir.path().join("obs.sqlite"), 10).unwrap();
+        store
+            .record_run_started(&StartedObservationRun {
+                run_id: "run-p1".into(),
+                target: ObservationTarget::Run {
+                    run_id: "run-p1".into(),
+                },
+                flow: Some("demo".into()),
+                workflow_id: "wf-p1".into(),
+                description: serde_json::json!({ "workflow_id": "wf-p1" }),
+                started_at_ms: 1000,
+                inputs: vec![],
+            })
+            .unwrap();
+
+        let buffer = ObservationBuffer::new_with_store(
+            ObservationTarget::Run {
+                run_id: "run-p1".into(),
+            },
+            "run-p1".into(),
+            "wf-p1".into(),
+            serde_json::json!({ "workflow_id": "wf-p1" }),
+            1024,
+            Some(Arc::clone(&store)),
+        );
+        buffer.push_frame(ObservationFrameKind::Logs, b"frame-1");
+        assert_eq!(buffer.stats(), (false, 1));
+        store
+            .record_run_finished(&FinishedObservationRun {
+                run_id: "run-p1".into(),
+                state: RunState::Succeeded,
+                finished_at_ms: 1050,
+                elapsed_ms: 50,
+                exit_code: Some(0),
+                signal: None,
+                stdout: "ok".into(),
+                stderr: "diag".into(),
+                error: None,
+                capture_error: None,
+                truncated: false,
+                last_obs_seq: 1,
+            })
+            .unwrap();
+
+        let persisted = store.load_replay_data("run-p1").unwrap().unwrap();
+        let restored = ObservationBuffer::from_persisted(persisted, 1024);
+        let (replay, _) = restored.replay_and_subscribe(None);
+        assert_eq!(replay.frames.len(), 1);
+        assert_eq!(replay.frames[0].payload, b"frame-1");
+        assert_eq!(replay.stderr, "diag");
+        assert_eq!(replay.finished.unwrap().exit_code, Some(0));
     }
 }

@@ -5,6 +5,7 @@ pub mod chat_hub;
 pub mod http;
 pub mod multi_flow_hub;
 pub mod observation;
+pub mod observation_store;
 pub mod workflow_hub;
 
 use auth::{AuthConfig, WsTicketStore};
