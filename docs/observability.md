@@ -1078,8 +1078,10 @@ mf serve --socket /tmp/mf-server.sock --no-persist
   restored on restart, alongside managed compiled artifacts, build caches, and per-flow chat
   SQLite databases.
 - **Built-in management nodes (`mfn-server`):** workflows can manage server workflow runs and chat
-  sessions natively using `builtin.server.run_start`, `run_list`, `run_get` (with optional `wait`
-  and `include_output`), `run_cancel`, `chat_list_sessions`, `chat_create_session`, `chat_get_state`
-  (with optional `wait`), `chat_submit_turn`, `chat_cancel_session`, and `chat_messages`. Each node
-  supports `http://`, `https://`, and `unix://` endpoints via `ConfigTemplate`, optional secret
-  bearer tokens (`token` template or `token_env`), timeouts, and runtime cancellation.
+  sessions natively using `builtin.server.run_start`, `run_list`, `run_get` (fast query when
+  `wait=false`; optional blocking `wait=true` and `include_output`), `run_cancel`,
+  `chat_list_sessions`, `chat_create_session`, `chat_get_state` (fast query when `wait=false`;
+  optional blocking `wait=true`), `chat_submit_turn`, `chat_cancel_session`, and `chat_messages`.
+  Each node supports `http://`, `https://`, and `unix://` endpoints via `ConfigTemplate`, optional
+  secret bearer tokens (`token` template or `token_env`), per-call `timeout_ms` overrides (with
+  separate 10s fast-query and 300s wait defaults), and runtime cancellation.

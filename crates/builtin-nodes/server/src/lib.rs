@@ -37,7 +37,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) const DEFAULT_TIMEOUT_MS: u64 = 60_000;
+pub(crate) const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 pub(crate) const DEFAULT_WAIT_TIMEOUT_MS: u64 = 300_000;
 
 #[derive(mf_runtime::NodeInputs)]
@@ -47,6 +47,7 @@ struct Config {
     token_env: Option<String>,
     flow: Option<String>,
     timeout_ms: Option<u64>,
+    wait_timeout_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -180,6 +181,7 @@ impl PreparedConfig {
             token_env: config.token_env,
             default_flow: config.flow,
             timeout_ms: config.timeout_ms,
+            wait_timeout_ms: config.wait_timeout_ms,
         })
     }
 }
@@ -190,15 +192,33 @@ pub(crate) struct ResolvedConfig {
     pub(crate) token_env: Option<String>,
     pub(crate) default_flow: Option<String>,
     pub(crate) timeout_ms: Option<u64>,
+    pub(crate) wait_timeout_ms: Option<u64>,
 }
 
 impl ResolvedConfig {
-    pub(crate) fn timeout_ms(&self, waiting: bool) -> u64 {
-        self.timeout_ms.unwrap_or(if waiting {
-            DEFAULT_WAIT_TIMEOUT_MS
+    pub(crate) fn timeout_ms(
+        &self,
+        waiting: bool,
+        input_timeout_ms: Option<u64>,
+    ) -> Result<u64, ServerExecutionError> {
+        if let Some(ms) = input_timeout_ms {
+            ensure!(
+                ms > 0,
+                InvalidInputSnafu {
+                    path: "/timeout_ms",
+                    requirement: "a positive integer",
+                }
+            );
+            return Ok(ms);
+        }
+        if waiting {
+            Ok(self
+                .wait_timeout_ms
+                .or(self.timeout_ms)
+                .unwrap_or(DEFAULT_WAIT_TIMEOUT_MS))
         } else {
-            DEFAULT_TIMEOUT_MS
-        })
+            Ok(self.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS))
+        }
     }
 
     pub(crate) fn resolve_token(&self) -> Result<Option<String>, ServerExecutionError> {
@@ -303,7 +323,7 @@ fn validate_field(field: &str, value: &ValueRef) -> Result<(), ServerConfigError
         {
             Some("a nonblank valid environment-variable name")
         }
-        "timeout_ms" if value.as_u64() == Some(0) => Some("a positive integer"),
+        "timeout_ms" | "wait_timeout_ms" if value.as_u64() == Some(0) => Some("a positive integer"),
         "flow" if !is_valid_segment(value.as_str().unwrap()) => {
             Some("a nonblank flow name without '/', '?', or '#'")
         }
@@ -447,6 +467,14 @@ pub(crate) struct ServerClient {
     inner: OnceLock<Result<reqwest::Client, Arc<reqwest::Error>>>,
 }
 
+pub(crate) struct JsonRequest<'a, Req> {
+    pub(crate) method: Method,
+    pub(crate) path_and_query: &'a str,
+    pub(crate) body: Option<&'a Req>,
+    pub(crate) operation: &'static str,
+    pub(crate) timeout_ms: Option<u64>,
+}
+
 impl ServerClient {
     fn http_client(&self) -> Result<reqwest::Client, ServerExecutionError> {
         self.inner
@@ -478,10 +506,7 @@ impl ServerClient {
     pub(crate) fn request_with_resolved<Req, Resp>(
         &self,
         resolved: &ResolvedConfig,
-        method: Method,
-        path_and_query: &str,
-        body: Option<&Req>,
-        operation: &'static str,
+        request: JsonRequest<'_, Req>,
         context: &ExecutionContext,
     ) -> Result<Resp, NodeExecutionError>
     where
@@ -489,16 +514,22 @@ impl ServerClient {
         Resp: DeserializeOwned,
     {
         let origin = Instant::now();
-        let timeout_ms = resolved.timeout_ms(false);
+        let timeout_ms = resolved.timeout_ms(false, request.timeout_ms)?;
         let deadline = origin
             .checked_add(Duration::from_millis(timeout_ms))
             .context(DeadlineRangeSnafu)?;
         self.execute_with_deadline(
             deadline,
             timeout_ms,
-            operation,
+            request.operation,
             context,
-            self.send_json_async(resolved, method, path_and_query, body, operation),
+            self.send_json_async(
+                resolved,
+                request.method,
+                request.path_and_query,
+                request.body,
+                request.operation,
+            ),
         )
     }
 
@@ -729,15 +760,34 @@ mod tests {
             ServerEndpoint::Http("http://127.0.0.1:8787".into())
         );
         assert_eq!(http.default_flow.as_deref(), Some("alpha"));
-        assert_eq!(http.timeout_ms(false), 5000);
-        assert_eq!(http.timeout_ms(true), 5000);
+        assert_eq!(http.timeout_ms(false, None).unwrap(), 5000);
+        assert_eq!(http.timeout_ms(true, None).unwrap(), 5000);
+        assert_eq!(http.timeout_ms(true, Some(1500)).unwrap(), 1500);
+        assert!(http.timeout_ms(false, Some(0)).is_err());
+
+        let split_timeouts = parse_config(json!({
+            "endpoint": "http://127.0.0.1:8787",
+            "wait_timeout_ms": 600_000
+        }))
+        .unwrap();
+        assert_eq!(
+            split_timeouts.timeout_ms(false, None).unwrap(),
+            DEFAULT_TIMEOUT_MS
+        );
+        assert_eq!(split_timeouts.timeout_ms(true, None).unwrap(), 600_000);
 
         let default_timeouts = parse_config(json!({
             "endpoint": "http://127.0.0.1:8787"
         }))
         .unwrap();
-        assert_eq!(default_timeouts.timeout_ms(false), DEFAULT_TIMEOUT_MS);
-        assert_eq!(default_timeouts.timeout_ms(true), DEFAULT_WAIT_TIMEOUT_MS);
+        assert_eq!(
+            default_timeouts.timeout_ms(false, None).unwrap(),
+            DEFAULT_TIMEOUT_MS
+        );
+        assert_eq!(
+            default_timeouts.timeout_ms(true, None).unwrap(),
+            DEFAULT_WAIT_TIMEOUT_MS
+        );
 
         #[cfg(unix)]
         {
@@ -769,6 +819,7 @@ mod tests {
             json!({"endpoint": "http://127.0.0.1:8787", "token_env": "BAD=NAME"}),
             json!({"endpoint": "http://127.0.0.1:8787", "token": {"$ref": "p.t"}, "token_env": "MF_TOKEN"}),
             json!({"endpoint": "http://127.0.0.1:8787", "timeout_ms": 0}),
+            json!({"endpoint": "http://127.0.0.1:8787", "wait_timeout_ms": 0}),
             json!({"endpoint": "http://127.0.0.1:8787", "flow": "../escape"}),
             json!({"endpoint": "http://127.0.0.1:8787", "unknown": true}),
         ] {

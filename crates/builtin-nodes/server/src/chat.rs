@@ -1,6 +1,6 @@
 use crate::{
-    DeadlineRangeSnafu, InvalidInputSnafu, PreparedConfig, ServerClient, ServerExecutionError,
-    nullable, to_value_ref, validate_path_segment,
+    DeadlineRangeSnafu, InvalidInputSnafu, JsonRequest, PreparedConfig, ServerClient,
+    ServerExecutionError, nullable, to_value_ref, validate_path_segment,
 };
 use mf_protocol::chat::{
     CreateSessionRequest, DisplayPageReply, SessionInfo, SessionListReply, SessionPhase,
@@ -22,6 +22,8 @@ pub const CHAT_SUBMIT_TURN_KIND: &str = "builtin.server.chat_submit_turn";
 pub const CHAT_CANCEL_SESSION_KIND: &str = "builtin.server.chat_cancel_session";
 pub const CHAT_MESSAGES_KIND: &str = "builtin.server.chat_messages";
 
+const DEFAULT_POLL_INTERVAL_MS: u64 = 100;
+
 fn phase_str(phase: SessionPhase) -> String {
     match phase {
         SessionPhase::Ready => "ready",
@@ -37,10 +39,6 @@ fn phase_str(phase: SessionPhase) -> String {
 
 fn default_limit() -> u64 {
     50
-}
-
-fn default_poll_interval_ms() -> u64 {
-    100
 }
 
 fn default_range_end() -> i64 {
@@ -81,6 +79,7 @@ pub struct ChatListSessionsInputs {
     #[value(default = "default_limit")]
     pub limit: u64,
     pub after: Option<String>,
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, NodeValue)]
@@ -120,10 +119,13 @@ impl TypedTaskNode for ChatListSessionsNode {
         }
         let reply: SessionListReply = self.client.request_with_resolved::<(), _>(
             &resolved,
-            Method::GET,
-            &path,
-            None,
-            "chat_list_sessions",
+            JsonRequest {
+                method: Method::GET,
+                path_and_query: &path,
+                body: None,
+                operation: "chat_list_sessions",
+                timeout_ms: inputs.timeout_ms,
+            },
             context,
         )?;
         let sessions = reply
@@ -163,6 +165,7 @@ pub struct ChatCreateSessionInputs {
     pub prompt_title: Option<String>,
     pub max_title_chars: Option<u64>,
     pub system: Option<String>,
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, NodeValue)]
@@ -208,10 +211,13 @@ impl TypedTaskNode for ChatCreateSessionNode {
         };
         let session: SessionInfo = self.client.request_with_resolved(
             &resolved,
-            Method::POST,
-            &path,
-            Some(&body),
-            "chat_create_session",
+            JsonRequest {
+                method: Method::POST,
+                path_and_query: &path,
+                body: Some(&body),
+                operation: "chat_create_session",
+                timeout_ms: inputs.timeout_ms,
+            },
             context,
         )?;
         let session_value = to_value_ref("chat_create_session", &session)?;
@@ -246,8 +252,8 @@ pub struct ChatGetStateInputs {
     pub flow: Option<String>,
     #[value(default)]
     pub wait: bool,
-    #[value(default = "default_poll_interval_ms")]
-    pub poll_interval_ms: u64,
+    pub poll_interval_ms: Option<u64>,
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, NodeValue)]
@@ -276,9 +282,19 @@ impl TypedTaskNode for ChatGetStateNode {
         context: &mut ExecutionContext,
     ) -> Result<TypedNodeResult<Self::Output>, NodeExecutionError> {
         validate_path_segment(&inputs.session_id, "/session_id")?;
+        if !inputs.wait {
+            ensure!(
+                inputs.poll_interval_ms.is_none(),
+                InvalidInputSnafu {
+                    path: "/poll_interval_ms",
+                    requirement: "wait=true (wait=false performs a single non-blocking query)",
+                }
+            );
+        }
+        let poll_interval_ms = inputs.poll_interval_ms.unwrap_or(DEFAULT_POLL_INTERVAL_MS);
         if inputs.wait {
             ensure!(
-                (10..=10_000).contains(&inputs.poll_interval_ms),
+                (10..=10_000).contains(&poll_interval_ms),
                 InvalidInputSnafu {
                     path: "/poll_interval_ms",
                     requirement: "an integer from 10 to 10000",
@@ -288,8 +304,7 @@ impl TypedTaskNode for ChatGetStateNode {
         let resolved = self.client.resolve_config(&self.config, context)?;
         let flow = resolved.resolve_flow(inputs.flow.as_deref())?;
         let state_path = format!("{}/state", session_item_path(flow, &inputs.session_id));
-        let poll_interval = Duration::from_millis(inputs.poll_interval_ms);
-        let timeout_ms = resolved.timeout_ms(inputs.wait);
+        let timeout_ms = resolved.timeout_ms(inputs.wait, inputs.timeout_ms)?;
         let deadline = Instant::now()
             .checked_add(Duration::from_millis(timeout_ms))
             .context(DeadlineRangeSnafu)?;
@@ -300,9 +315,26 @@ impl TypedTaskNode for ChatGetStateNode {
             "chat_get_state",
             context,
             async {
-                loop {
-                    let snap: SessionSnapshot = self
-                        .client
+                if inputs.wait {
+                    let poll_interval = Duration::from_millis(poll_interval_ms);
+                    loop {
+                        let snap: SessionSnapshot = self
+                            .client
+                            .send_json_async::<(), _>(
+                                &resolved,
+                                Method::GET,
+                                &state_path,
+                                None,
+                                "chat_get_state",
+                            )
+                            .await?;
+                        if !snap.phase.running() {
+                            return Ok::<_, ServerExecutionError>(snap);
+                        }
+                        tokio::time::sleep(poll_interval).await;
+                    }
+                } else {
+                    self.client
                         .send_json_async::<(), _>(
                             &resolved,
                             Method::GET,
@@ -310,11 +342,7 @@ impl TypedTaskNode for ChatGetStateNode {
                             None,
                             "chat_get_state",
                         )
-                        .await?;
-                    if !inputs.wait || !snap.phase.running() {
-                        return Ok::<_, ServerExecutionError>(snap);
-                    }
-                    tokio::time::sleep(poll_interval).await;
+                        .await
                 }
             },
         )?;
@@ -357,6 +385,7 @@ pub struct ChatSubmitTurnInputs {
     pub expected_revision: Option<u64>,
     #[value(default)]
     pub queue_if_busy: bool,
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, NodeValue)]
@@ -402,10 +431,13 @@ impl TypedTaskNode for ChatSubmitTurnNode {
         };
         let reply: SubmitTurnReply = self.client.request_with_resolved(
             &resolved,
-            Method::POST,
-            &path,
-            Some(&body),
-            "chat_submit_turn",
+            JsonRequest {
+                method: Method::POST,
+                path_and_query: &path,
+                body: Some(&body),
+                operation: "chat_submit_turn",
+                timeout_ms: inputs.timeout_ms,
+            },
             context,
         )?;
         match reply {
@@ -462,6 +494,7 @@ pub fn prepare_chat_submit_turn(value: Value) -> Result<PreparedNode, NodeBuildE
 pub struct ChatCancelSessionInputs {
     pub session_id: String,
     pub flow: Option<String>,
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, NodeValue)]
@@ -491,10 +524,13 @@ impl TypedTaskNode for ChatCancelSessionNode {
         let path = format!("{}/cancel", session_item_path(flow, &inputs.session_id));
         let snap: SessionSnapshot = self.client.request_with_resolved::<(), _>(
             &resolved,
-            Method::POST,
-            &path,
-            None,
-            "chat_cancel_session",
+            JsonRequest {
+                method: Method::POST,
+                path_and_query: &path,
+                body: None,
+                operation: "chat_cancel_session",
+                timeout_ms: inputs.timeout_ms,
+            },
             context,
         )?;
         let snapshot = to_value_ref("chat_cancel_session", &snap)?;
@@ -532,6 +568,7 @@ pub struct ChatMessagesInputs {
     pub start: i64,
     #[value(default = "default_range_end")]
     pub end: i64,
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, NodeValue)]
@@ -575,10 +612,13 @@ impl TypedTaskNode for ChatMessagesNode {
         );
         let page: DisplayPageReply = self.client.request_with_resolved::<(), _>(
             &resolved,
-            Method::GET,
-            &path,
-            None,
-            "chat_messages",
+            JsonRequest {
+                method: Method::GET,
+                path_and_query: &path,
+                body: None,
+                operation: "chat_messages",
+                timeout_ms: inputs.timeout_ms,
+            },
             context,
         )?;
         let messages = page

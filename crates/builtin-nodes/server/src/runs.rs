@@ -1,6 +1,6 @@
 use crate::{
-    DeadlineRangeSnafu, EncodeRequestSnafu, InvalidInputSnafu, PreparedConfig, ServerClient,
-    ServerExecutionError, nullable, to_value_ref, validate_path_segment,
+    DeadlineRangeSnafu, EncodeRequestSnafu, InvalidInputSnafu, JsonRequest, PreparedConfig,
+    ServerClient, ServerExecutionError, nullable, to_value_ref, validate_path_segment,
 };
 use mf_protocol::workflow::{
     RunOutputReply, RunState, RunSummary, RunsListReply, StartRunReply, StartRunRequest,
@@ -22,6 +22,8 @@ pub const RUN_LIST_KIND: &str = "builtin.server.run_list";
 pub const RUN_GET_KIND: &str = "builtin.server.run_get";
 pub const RUN_CANCEL_KIND: &str = "builtin.server.run_cancel";
 
+const DEFAULT_POLL_INTERVAL_MS: u64 = 100;
+
 fn run_state_str(state: RunState) -> String {
     match state {
         RunState::Running => "running",
@@ -30,10 +32,6 @@ fn run_state_str(state: RunState) -> String {
         RunState::Cancelled => "cancelled",
     }
     .to_owned()
-}
-
-fn default_poll_interval_ms() -> u64 {
-    100
 }
 
 fn runs_collection_path(flow: Option<&str>) -> String {
@@ -56,6 +54,7 @@ fn run_item_path(flow: Option<&str>, run_id: &str) -> String {
 pub struct RunStartInputs {
     pub flow: Option<String>,
     pub inputs: Option<BTreeMap<String, ValueRef>>,
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, NodeValue)]
@@ -99,10 +98,13 @@ impl TypedTaskNode for RunStartNode {
         let path = runs_collection_path(flow);
         let reply: StartRunReply = self.client.request_with_resolved(
             &resolved,
-            Method::POST,
-            &path,
-            Some(&body),
-            "run_start",
+            JsonRequest {
+                method: Method::POST,
+                path_and_query: &path,
+                body: Some(&body),
+                operation: "run_start",
+                timeout_ms: inputs.timeout_ms,
+            },
             context,
         )?;
         let run = to_value_ref("run_start", &reply.run)?;
@@ -137,6 +139,7 @@ pub fn prepare_run_start(value: Value) -> Result<PreparedNode, NodeBuildError> {
 #[derive(Debug, NodeValue)]
 pub struct RunListInputs {
     pub flow: Option<String>,
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, NodeValue)]
@@ -163,10 +166,13 @@ impl TypedTaskNode for RunListNode {
         let path = runs_collection_path(flow);
         let reply: RunsListReply = self.client.request_with_resolved::<(), _>(
             &resolved,
-            Method::GET,
-            &path,
-            None,
-            "run_list",
+            JsonRequest {
+                method: Method::GET,
+                path_and_query: &path,
+                body: None,
+                operation: "run_list",
+                timeout_ms: inputs.timeout_ms,
+            },
             context,
         )?;
         let runs = reply
@@ -203,8 +209,8 @@ pub struct RunGetInputs {
     pub wait: bool,
     #[value(default)]
     pub include_output: bool,
-    #[value(default = "default_poll_interval_ms")]
-    pub poll_interval_ms: u64,
+    pub poll_interval_ms: Option<u64>,
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, NodeValue)]
@@ -238,9 +244,19 @@ impl TypedTaskNode for RunGetNode {
         context: &mut ExecutionContext,
     ) -> Result<TypedNodeResult<Self::Output>, NodeExecutionError> {
         validate_path_segment(&inputs.run_id, "/run_id")?;
+        if !inputs.wait {
+            ensure!(
+                inputs.poll_interval_ms.is_none(),
+                InvalidInputSnafu {
+                    path: "/poll_interval_ms",
+                    requirement: "wait=true (wait=false performs a single non-blocking query)",
+                }
+            );
+        }
+        let poll_interval_ms = inputs.poll_interval_ms.unwrap_or(DEFAULT_POLL_INTERVAL_MS);
         if inputs.wait {
             ensure!(
-                (10..=10_000).contains(&inputs.poll_interval_ms),
+                (10..=10_000).contains(&poll_interval_ms),
                 InvalidInputSnafu {
                     path: "/poll_interval_ms",
                     requirement: "an integer from 10 to 10000",
@@ -251,8 +267,7 @@ impl TypedTaskNode for RunGetNode {
         let flow = resolved.resolve_flow(inputs.flow.as_deref())?;
         let item_path = run_item_path(flow, &inputs.run_id);
         let output_path = format!("{item_path}/output");
-        let poll_interval = Duration::from_millis(inputs.poll_interval_ms);
-        let timeout_ms = resolved.timeout_ms(inputs.wait);
+        let timeout_ms = resolved.timeout_ms(inputs.wait, inputs.timeout_ms)?;
         let deadline = Instant::now()
             .checked_add(Duration::from_millis(timeout_ms))
             .context(DeadlineRangeSnafu)?;
@@ -260,9 +275,26 @@ impl TypedTaskNode for RunGetNode {
         let (summary, output): (RunSummary, Option<RunOutputReply>) = self
             .client
             .execute_with_deadline(deadline, timeout_ms, "run_get", context, async {
-                let summary = loop {
-                    let summary: RunSummary = self
-                        .client
+                let summary = if inputs.wait {
+                    let poll_interval = Duration::from_millis(poll_interval_ms);
+                    loop {
+                        let summary: RunSummary = self
+                            .client
+                            .send_json_async::<(), _>(
+                                &resolved,
+                                Method::GET,
+                                &item_path,
+                                None,
+                                "run_get",
+                            )
+                            .await?;
+                        if summary.state.is_terminal() {
+                            break summary;
+                        }
+                        tokio::time::sleep(poll_interval).await;
+                    }
+                } else {
+                    self.client
                         .send_json_async::<(), _>(
                             &resolved,
                             Method::GET,
@@ -270,11 +302,7 @@ impl TypedTaskNode for RunGetNode {
                             None,
                             "run_get",
                         )
-                        .await?;
-                    if !inputs.wait || summary.state.is_terminal() {
-                        break summary;
-                    }
-                    tokio::time::sleep(poll_interval).await;
+                        .await?
                 };
                 let output = if inputs.include_output {
                     Some(
@@ -338,6 +366,7 @@ pub fn prepare_run_get(value: Value) -> Result<PreparedNode, NodeBuildError> {
 pub struct RunCancelInputs {
     pub run_id: String,
     pub flow: Option<String>,
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, NodeValue)]
@@ -368,10 +397,13 @@ impl TypedTaskNode for RunCancelNode {
         let path = format!("{}/cancel", run_item_path(flow, &inputs.run_id));
         let summary: RunSummary = self.client.request_with_resolved::<(), _>(
             &resolved,
-            Method::POST,
-            &path,
-            None,
-            "run_cancel",
+            JsonRequest {
+                method: Method::POST,
+                path_and_query: &path,
+                body: None,
+                operation: "run_cancel",
+                timeout_ms: inputs.timeout_ms,
+            },
             context,
         )?;
         let run = to_value_ref("run_cancel", &summary)?;

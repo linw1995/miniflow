@@ -195,13 +195,13 @@ fn seed_secret_token(ctx: &mut ExecutionContext, token: String) {
     execute_node_in_context(&node, &[], ctx).unwrap();
 }
 
-fn run_node(
+fn try_run_node(
     registry: &NodeRegistry,
     kind: &str,
     config: serde_json::Value,
     inputs: Inputs,
     context: &mut ExecutionContext,
-) -> BTreeMap<String, ValueRef> {
+) -> Result<BTreeMap<String, ValueRef>, NodeExecutionError> {
     let prepared = registry
         .get(kind)
         .unwrap_or_else(|| panic!("missing builtin node `{kind}`"))
@@ -212,8 +212,18 @@ fn run_node(
         .as_task_node()
         .expect("task node")
         .execute(inputs, context)
+        .map(|res| res.outputs)
+}
+
+fn run_node(
+    registry: &NodeRegistry,
+    kind: &str,
+    config: serde_json::Value,
+    inputs: Inputs,
+    context: &mut ExecutionContext,
+) -> BTreeMap<String, ValueRef> {
+    try_run_node(registry, kind, config, inputs, context)
         .unwrap_or_else(|e| panic!("node `{kind}` failed: {e}"))
-        .outputs
 }
 
 #[test]
@@ -457,7 +467,8 @@ fn multi_flow_server_hosts_mixed_flows_events_and_builtin_management_nodes() {
     );
     assert_eq!(all_runs["runs"].as_array().unwrap().len(), 2);
 
-    // Start a slower run and cancel it via builtin.server.run_cancel.
+    // Start a slower run, verify wait=false is an immediate fast query (rejecting poll_interval_ms),
+    // verify dynamic per-call timeout_ms bounds wait=true, then cancel via builtin.server.run_cancel.
     let slow = run_node(
         &registry,
         mfn_server::RUN_START_KIND,
@@ -472,6 +483,55 @@ fn multi_flow_server_hosts_mixed_flows_events_and_builtin_management_nodes() {
         &mut ctx,
     );
     let slow_id = slow["run_id"].as_str().unwrap().to_owned();
+    let fast_check = run_node(
+        &registry,
+        mfn_server::RUN_GET_KIND,
+        node_cfg.clone(),
+        Inputs::from([
+            ("flow".into(), ValueRef::from("alpha")),
+            ("run_id".into(), ValueRef::from(slow_id.clone())),
+            ("wait".into(), ValueRef::from(false)),
+        ]),
+        &mut ctx,
+    );
+    assert_eq!(fast_check["state"].as_str(), Some("running"));
+    assert_eq!(fast_check["finished"].as_bool(), Some(false));
+
+    // Passing poll_interval_ms with wait=false is rejected.
+    let invalid_poll = try_run_node(
+        &registry,
+        mfn_server::RUN_GET_KIND,
+        node_cfg.clone(),
+        Inputs::from([
+            ("flow".into(), ValueRef::from("alpha")),
+            ("run_id".into(), ValueRef::from(slow_id.clone())),
+            ("wait".into(), ValueRef::from(false)),
+            ("poll_interval_ms".into(), ValueRef::from(50_u64)),
+        ]),
+        &mut ctx,
+    );
+    assert!(invalid_poll.is_err());
+
+    // Dynamic input timeout_ms bounds wait=true and fails cleanly when exceeded.
+    let timed_out = try_run_node(
+        &registry,
+        mfn_server::RUN_GET_KIND,
+        node_cfg.clone(),
+        Inputs::from([
+            ("flow".into(), ValueRef::from("alpha")),
+            ("run_id".into(), ValueRef::from(slow_id.clone())),
+            ("wait".into(), ValueRef::from(true)),
+            ("poll_interval_ms".into(), ValueRef::from(20_u64)),
+            ("timeout_ms".into(), ValueRef::from(120_u64)),
+        ]),
+        &mut ctx,
+    );
+    let timeout_err = timed_out.expect_err("expected dynamic timeout_ms to expire");
+    assert!(
+        timeout_err.to_string().contains("timed out after 120 ms"),
+        "unexpected error: {timeout_err}"
+    );
+
     let _cancelled = run_node(
         &registry,
         mfn_server::RUN_CANCEL_KIND,
