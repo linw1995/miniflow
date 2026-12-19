@@ -89,6 +89,10 @@ impl RunningServer {
         let hub = WorkflowHub::open(hub_config)?;
         let server =
             Self::start_with_backend(ServerBackend::workflow(Arc::clone(&hub)), bind, auth, None)?;
+        if let Err(err) = hub.start_autostart() {
+            server.shutdown();
+            return Err(err.into());
+        }
         Ok((server, hub))
     }
 
@@ -122,6 +126,10 @@ impl RunningServer {
             auth,
             None,
         )?;
+        if let Err(err) = hub.start_autostart_flows() {
+            server.shutdown();
+            return Err(err.into());
+        }
         Ok((server, hub))
     }
 
@@ -507,5 +515,62 @@ mod tests {
             !sock.exists(),
             "dropping RunningServer cleans up unix socket"
         );
+    }
+
+    #[test]
+    fn start_workflow_and_multi_flow_shut_down_cleanly_when_autostart_launch_fails() {
+        use mf_protocol::{flows::FlowKind, workflow::RestartPolicy};
+        use multi_flow_hub::InitialFlowSpec;
+
+        let dir = tempfile::tempdir().unwrap();
+        let non_exec = dir.path().join("non-exec-wf");
+        write_workflow_elf(&non_exec);
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let wf_sock = dir.path().join("fail-wf.sock");
+        let mut wf_cfg = WorkflowHubConfig::new(non_exec.clone(), RunOptions::default());
+        wf_cfg.autostart = true;
+        wf_cfg.restart_policy = RestartPolicy::OnFailure;
+        let wf_err = RunningServer::start_workflow(
+            wf_cfg,
+            BindConfig {
+                tcp: None,
+                unix: Some(wf_sock.clone()),
+            },
+            AuthConfig::Disabled,
+        )
+        .err()
+        .expect("non-executable autostart workflow must fail");
+        assert!(matches!(wf_err, ServerError::Workflow { .. }));
+        assert!(!wf_sock.exists(), "failed autostart must clean up socket");
+
+        let mf_sock = dir.path().join("fail-mf.sock");
+        let mf_cfg = MultiFlowHubConfig {
+            initial_flows: vec![InitialFlowSpec {
+                name: "bad-cli".into(),
+                kind: FlowKind::Workflow,
+                executable: non_exec,
+                run_options: RunOptions::default(),
+                chat_db: None,
+                chat_profile: None,
+                max_concurrent_runs: None,
+                max_active_sessions: None,
+                autostart: true,
+                restart_policy: RestartPolicy::OnFailure,
+            }],
+            ..Default::default()
+        };
+        let mf_err = RunningServer::start_multi_flow(
+            mf_cfg,
+            BindConfig {
+                tcp: None,
+                unix: Some(mf_sock.clone()),
+            },
+            AuthConfig::Disabled,
+        )
+        .err()
+        .expect("non-executable CLI autostart flow must fail");
+        assert!(matches!(mf_err, ServerError::MultiFlow { .. }));
+        assert!(!mf_sock.exists(), "failed autostart must clean up socket");
     }
 }

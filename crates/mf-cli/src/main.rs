@@ -9,6 +9,25 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum CliRestartPolicy {
+    Never,
+    #[value(alias = "on_failure")]
+    OnFailure,
+    Always,
+}
+
+#[cfg(unix)]
+impl From<CliRestartPolicy> for mf_protocol::workflow::RestartPolicy {
+    fn from(policy: CliRestartPolicy) -> Self {
+        match policy {
+            CliRestartPolicy::Never => Self::Never,
+            CliRestartPolicy::OnFailure => Self::OnFailure,
+            CliRestartPolicy::Always => Self::Always,
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "mf", version, about)]
 struct Cli {
@@ -62,6 +81,12 @@ enum Command {
         /// Run headlessly as a multi-client HTTP + WebSocket server.
         #[arg(long, conflicts_with_all = ["tui", "preview"])]
         serve: bool,
+        /// Automatically start and supervise a resident run when `--serve` starts.
+        #[arg(long, requires = "serve", conflicts_with_all = ["chat", "tui", "preview"])]
+        autostart: bool,
+        /// Restart policy for `--autostart` runs (defaults to `on-failure`).
+        #[arg(long, value_enum, value_name = "POLICY", requires = "autostart")]
+        restart_policy: Option<CliRestartPolicy>,
         /// Bind a TCP address for remote/local attachment (e.g. 127.0.0.1:8787).
         #[arg(long, value_name = "ADDR", conflicts_with = "preview")]
         listen: Option<String>,
@@ -137,6 +162,12 @@ enum Command {
         /// Register a compiled workflow executable at startup (`NAME=PATH` or `PATH`).
         #[arg(long = "flow", value_name = "SPEC")]
         flows: Vec<String>,
+        /// Register a resident workflow executable that autostarts when the server starts (`NAME=PATH` or `PATH`).
+        #[arg(long = "autostart-flow", value_name = "SPEC")]
+        autostart_flows: Vec<String>,
+        /// Restart policy applied to `--autostart-flow` registrations (defaults to `on-failure`).
+        #[arg(long, value_enum, value_name = "POLICY", requires = "autostart_flows")]
+        restart_policy: Option<CliRestartPolicy>,
         /// Register a compiled chat executable at startup (`NAME=PATH` or `PATH`).
         #[arg(long = "chat-flow", value_name = "SPEC")]
         chat_flows: Vec<String>,
@@ -411,6 +442,8 @@ fn run(cli: Cli) -> Result<u8, CliError> {
         Command::Flows { name } => flows(name),
         Command::Serve {
             flows,
+            autostart_flows,
+            restart_policy,
             chat_flows,
             state_dir,
             no_persist,
@@ -429,6 +462,8 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                 let (hub_config, bind, auth, printed_token) = prepare_serve_config(
                     verbose,
                     flows,
+                    autostart_flows,
+                    restart_policy,
                     chat_flows,
                     state_dir,
                     no_persist,
@@ -448,6 +483,8 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                 let _ = (
                     verbose,
                     flows,
+                    autostart_flows,
+                    restart_policy,
                     chat_flows,
                     state_dir,
                     no_persist,
@@ -499,6 +536,8 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             chat,
             web,
             serve,
+            autostart,
+            restart_policy,
             listen,
             socket,
             token,
@@ -622,7 +661,22 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                         no_auth,
                         true,
                     )?;
-                    run_workflow_serve(executable, options, bind, auth, printed_token)
+                    let resolved_restart = if autostart {
+                        restart_policy
+                            .map(Into::into)
+                            .unwrap_or(mf_protocol::workflow::RestartPolicy::OnFailure)
+                    } else {
+                        mf_protocol::workflow::RestartPolicy::Never
+                    };
+                    run_workflow_serve(
+                        executable,
+                        options,
+                        autostart,
+                        resolved_restart,
+                        bind,
+                        auth,
+                        printed_token,
+                    )
                 } else {
                     let bind = parse_bind_config(listen.as_deref(), socket, false)?;
                     let (auth, _) = resolve_server_auth(
@@ -648,6 +702,8 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                     chat,
                     web,
                     serve,
+                    autostart,
+                    restart_policy,
                     listen,
                     socket,
                     token,
@@ -960,6 +1016,8 @@ fn run_chat_tui_hosted(
 fn prepare_serve_config(
     verbose: u8,
     flows: Vec<String>,
+    autostart_flows: Vec<String>,
+    restart_policy: Option<CliRestartPolicy>,
     chat_flows: Vec<String>,
     state_dir: Option<PathBuf>,
     no_persist: bool,
@@ -993,6 +1051,9 @@ fn prepare_serve_config(
             std::env::var_os("XDG_DATA_HOME"),
         )?)
     };
+    let autostart_restart_policy = restart_policy
+        .map(Into::into)
+        .unwrap_or(mf_protocol::workflow::RestartPolicy::OnFailure);
     let mut initial_flows = Vec::new();
     for spec in flows {
         let (name, executable) = mf_cli::server::multi_flow_hub::parse_flow_spec(&spec)?;
@@ -1008,6 +1069,26 @@ fn prepare_serve_config(
             chat_profile: None,
             max_concurrent_runs,
             max_active_sessions: None,
+            autostart: false,
+            restart_policy: mf_protocol::workflow::RestartPolicy::Never,
+        });
+    }
+    for spec in autostart_flows {
+        let (name, executable) = mf_cli::server::multi_flow_hub::parse_flow_spec(&spec)?;
+        initial_flows.push(mf_cli::server::multi_flow_hub::InitialFlowSpec {
+            name,
+            kind: mf_protocol::flows::FlowKind::Workflow,
+            executable,
+            run_options: mf_tui::run::RunOptions {
+                verbose,
+                ..Default::default()
+            },
+            chat_db: None,
+            chat_profile: None,
+            max_concurrent_runs,
+            max_active_sessions: None,
+            autostart: true,
+            restart_policy: autostart_restart_policy,
         });
     }
     for spec in chat_flows {
@@ -1024,6 +1105,8 @@ fn prepare_serve_config(
             chat_profile: None,
             max_concurrent_runs: None,
             max_active_sessions,
+            autostart: false,
+            restart_policy: mf_protocol::workflow::RestartPolicy::Never,
         });
     }
     let mut hub_config = mf_cli::server::multi_flow_hub::MultiFlowHubConfig {
@@ -1085,7 +1168,15 @@ fn run_multi_flow_serve_with(
     } else {
         let summary: Vec<String> = flows
             .iter()
-            .map(|f| format!("{} ({:?})", f.name, f.kind))
+            .map(|f| match &f.workflow {
+                Some(wf) if wf.autostart => {
+                    format!(
+                        "{} ({:?}, autostart: {:?})",
+                        f.name, f.kind, wf.restart_policy
+                    )
+                }
+                _ => format!("{} ({:?})", f.name, f.kind),
+            })
             .collect();
         let _ = writeln!(stderr, "Registered flows: {}", summary.join(", "));
     }
@@ -1102,6 +1193,8 @@ fn run_multi_flow_serve_with(
 fn run_workflow_serve(
     executable: PathBuf,
     options: mf_tui::run::RunOptions,
+    autostart: bool,
+    restart_policy: mf_protocol::workflow::RestartPolicy,
     bind: mf_cli::server::BindConfig,
     auth: mf_cli::server::auth::AuthConfig,
     print_token: bool,
@@ -1109,6 +1202,8 @@ fn run_workflow_serve(
     run_workflow_serve_with(
         executable,
         options,
+        autostart,
+        restart_policy,
         bind,
         auth,
         print_token,
@@ -1117,15 +1212,20 @@ fn run_workflow_serve(
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 fn run_workflow_serve_with(
     executable: PathBuf,
     options: mf_tui::run::RunOptions,
+    autostart: bool,
+    restart_policy: mf_protocol::workflow::RestartPolicy,
     bind: mf_cli::server::BindConfig,
     auth: mf_cli::server::auth::AuthConfig,
     print_token: bool,
     wait: impl FnOnce() -> Result<(), CliError>,
 ) -> Result<u8, CliError> {
-    let hub_config = mf_cli::server::workflow_hub::WorkflowHubConfig::new(executable, options);
+    let mut hub_config = mf_cli::server::workflow_hub::WorkflowHubConfig::new(executable, options);
+    hub_config.autostart = autostart;
+    hub_config.restart_policy = restart_policy;
     let (server, hub) = mf_cli::server::RunningServer::start_workflow(hub_config, bind, auth)?;
     let mut stderr = io::stderr().lock();
     if let Some(addr) = server.tcp_addr() {
@@ -1140,6 +1240,12 @@ fn run_workflow_serve_with(
     }
     if print_token && let Some(token) = server.token() {
         let _ = writeln!(stderr, "Bearer token: {token}");
+    }
+    if autostart {
+        let _ = writeln!(
+            stderr,
+            "Autostart enabled (restart policy: {restart_policy:?})"
+        );
     }
     let _ = stderr.flush();
     drop(stderr);
@@ -2300,6 +2406,8 @@ mod server_cli_tests {
             run_workflow_serve_with(
                 wf_bin,
                 RunOptions::default(),
+                false,
+                mf_protocol::workflow::RestartPolicy::Never,
                 wf_bind,
                 AuthConfig::generate(),
                 true,
@@ -2428,6 +2536,8 @@ mod server_cli_tests {
                     chat_profile: None,
                     max_concurrent_runs: None,
                     max_active_sessions: None,
+                    autostart: false,
+                    restart_policy: mf_protocol::workflow::RestartPolicy::Never,
                 },
                 InitialFlowSpec {
                     name: "chat".into(),
@@ -2438,6 +2548,8 @@ mod server_cli_tests {
                     chat_profile: None,
                     max_concurrent_runs: None,
                     max_active_sessions: None,
+                    autostart: false,
+                    restart_policy: mf_protocol::workflow::RestartPolicy::Never,
                 },
             ],
             ..Default::default()
@@ -2457,6 +2569,8 @@ mod server_cli_tests {
         let (prepared, bind, auth, printed) = prepare_serve_config(
             2,
             vec![format!("wf={}", wf_bin.display())],
+            vec![],
+            None,
             vec![format!("chat={}", chat_bin.display())],
             None,
             false,
@@ -2483,6 +2597,8 @@ mod server_cli_tests {
             vec![],
             vec![],
             None,
+            vec![],
+            None,
             true,
             None,
             None,
@@ -2503,6 +2619,8 @@ mod server_cli_tests {
         let (explicit_cfg, _, _, _) = prepare_serve_config(
             0,
             vec![],
+            vec![format!("resident={}", wf_bin.display())],
+            Some(CliRestartPolicy::Always),
             vec![],
             Some(dir.path().join("custom-state")),
             false,
@@ -2520,6 +2638,12 @@ mod server_cli_tests {
             explicit_cfg.state_dir,
             Some(dir.path().join("custom-state"))
         );
+        assert_eq!(explicit_cfg.initial_flows.len(), 1);
+        assert!(explicit_cfg.initial_flows[0].autostart);
+        assert_eq!(
+            explicit_cfg.initial_flows[0].restart_policy,
+            mf_protocol::workflow::RestartPolicy::Always
+        );
         let default_dir = default_server_state_dir(
             Some(OsString::from("/tmp/home")),
             Some(OsString::from("/tmp/xdg")),
@@ -2527,5 +2651,148 @@ mod server_cli_tests {
         .unwrap();
         assert!(default_dir.ends_with("miniflow/server"));
         assert!(default_server_state_dir(None, None).is_err());
+
+        // Autostart CLI flag validation for `mf serve` and `mf run --serve`.
+        let serve_autostart = Cli::try_parse_from([
+            "mf",
+            "serve",
+            "--autostart-flow",
+            "daemon=/tmp/daemon",
+            "--restart-policy",
+            "on_failure",
+        ])
+        .unwrap();
+        assert!(matches!(
+            serve_autostart.command,
+            Command::Serve {
+                ref autostart_flows,
+                restart_policy: Some(CliRestartPolicy::OnFailure),
+                ..
+            } if autostart_flows == &vec!["daemon=/tmp/daemon".to_owned()]
+        ));
+        assert!(
+            Cli::try_parse_from(["mf", "serve", "--restart-policy", "always"]).is_err(),
+            "--restart-policy requires --autostart-flow"
+        );
+
+        let run_autostart = Cli::try_parse_from([
+            "mf",
+            "run",
+            "/tmp/wf",
+            "--serve",
+            "--autostart",
+            "--restart-policy",
+            "always",
+        ])
+        .unwrap();
+        assert!(matches!(
+            run_autostart.command,
+            Command::Run {
+                serve: true,
+                autostart: true,
+                restart_policy: Some(CliRestartPolicy::Always),
+                ..
+            }
+        ));
+        assert!(
+            Cli::try_parse_from(["mf", "run", "/tmp/wf", "--autostart"]).is_err(),
+            "--autostart requires --serve"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "mf",
+                "run",
+                "/tmp/wf",
+                "--serve",
+                "--restart-policy",
+                "always"
+            ])
+            .is_err(),
+            "--restart-policy requires --autostart"
+        );
+        assert!(
+            Cli::try_parse_from(["mf", "run", "/tmp/wf", "--serve", "--chat", "--autostart"])
+                .is_err(),
+            "--autostart conflicts with --chat"
+        );
+        assert_eq!(
+            mf_protocol::workflow::RestartPolicy::from(CliRestartPolicy::Never),
+            mf_protocol::workflow::RestartPolicy::Never
+        );
+        assert_eq!(
+            mf_protocol::workflow::RestartPolicy::from(CliRestartPolicy::OnFailure),
+            mf_protocol::workflow::RestartPolicy::OnFailure
+        );
+        assert_eq!(
+            mf_protocol::workflow::RestartPolicy::from(CliRestartPolicy::Always),
+            mf_protocol::workflow::RestartPolicy::Always
+        );
+
+        // Exercise autostart startup banners in both single-flow and multi-flow serve launchers.
+        let autostart_exe = dir.path().join("autostart-runner");
+        let manifest_file = dir.path().join("autostart.manifest");
+        let source_file = dir.path().join("autostart.rs");
+        std::fs::write(&manifest_file, workflow_manifest().to_bytes().unwrap()).unwrap();
+        std::fs::write(
+            &source_file,
+            format!(
+                r#"#[used]
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".mf_manifest"))]
+#[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mf_manifest"))]
+static MANIFEST: [u8; include_bytes!({manifest_file:?}).len()] = *include_bytes!({manifest_file:?});
+fn main() {{ std::hint::black_box(&MANIFEST); }}
+"#
+            ),
+        )
+        .unwrap();
+        let compile_status = std::process::Command::new("rustc")
+            .arg(&source_file)
+            .args(["--crate-name", "autostart_fixture", "-o"])
+            .arg(&autostart_exe)
+            .status()
+            .unwrap();
+        assert!(compile_status.success());
+
+        assert_eq!(
+            run_workflow_serve_with(
+                autostart_exe.clone(),
+                RunOptions::default(),
+                true,
+                mf_protocol::workflow::RestartPolicy::Never,
+                BindConfig::ephemeral_loopback(),
+                AuthConfig::Disabled,
+                false,
+                || Ok(()),
+            )
+            .unwrap(),
+            0
+        );
+        let autostart_hub_cfg = MultiFlowHubConfig {
+            state_dir: None,
+            initial_flows: vec![InitialFlowSpec {
+                name: "resident".into(),
+                kind: FlowKind::Workflow,
+                executable: autostart_exe,
+                run_options: RunOptions::default(),
+                chat_db: None,
+                chat_profile: None,
+                max_concurrent_runs: None,
+                max_active_sessions: None,
+                autostart: true,
+                restart_policy: mf_protocol::workflow::RestartPolicy::Never,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            run_multi_flow_serve_with(
+                autostart_hub_cfg,
+                BindConfig::ephemeral_loopback(),
+                AuthConfig::Disabled,
+                false,
+                || Ok(()),
+            )
+            .unwrap(),
+            0
+        );
     }
 }

@@ -1029,6 +1029,9 @@ preserving the full local OTLP observation pipeline:
 mf run ./runner --serve --listen 127.0.0.1:8787 --generate-token [--node.port value...]
 mf run ./runner --serve --socket /tmp/mf-wf.sock
 
+# Resident (autostart) workflow service with automatic restart on failure
+mf run ./runner --serve --autostart [--restart-policy never|on-failure|always] --listen 127.0.0.1:8787
+
 # Attach the terminal UI to trigger, inspect, or cancel runs
 mf attach http://127.0.0.1:8787 --token <TOKEN> [--run <RUN_ID>] [--no-observe]
 mf attach unix:///tmp/mf-wf.sock
@@ -1054,9 +1057,10 @@ hosting multiple workflow and chat executables concurrently in a single process.
 `mf run <exe> --serve` / `--tui` / `--chat` runs on the same underlying hub locked to one flow.
 
 ```sh
-# Start a multi-flow server with initial workflow and chat flows
+# Start a multi-flow server with initial workflow, resident autostart, and chat flows
 mf serve \
   --flow echo=./echo-runner \
+  --autostart-flow watcher=./watcher-runner --restart-policy on-failure \
   --chat-flow assistant=./chat-runner \
   --state-dir ./server-state \
   --listen 127.0.0.1:8787 \
@@ -1070,6 +1074,13 @@ mf serve --socket /tmp/mf-server.sock --no-persist
   (register a compiled executable), `POST /api/v1/flows/compile` (compile a workflow JSON file or
   inline definition on the server via `mf-compiler` and register it), `DELETE /api/v1/flows/{flow}`,
   and `POST /api/v1/flows/{flow}/reload` (with optional `?recompile=true` for compiled flows).
+- **Resident (autostart) workflow flows:** Workflow flows can set `autostart: true` and an optional
+  `restart_policy` (`never`, `on_failure` by default, or `always`, with exponential backoff starting
+  at 1s up to 60s and resetting after 60s of healthy uptime) via `--autostart-flow` / `--restart-policy`,
+  single-flow `mf run <exe> --serve --autostart`, or `POST /api/v1/flows` / `POST /api/v1/flows/compile`.
+  Autostart flows launch automatically on server startup (including restored persisted entries) and on
+  dynamic registration, expose `autostart` and `restart_policy` in `WorkflowServerInfo`, cancel and
+  restart cleanly on `reload`, and stop restarting when manually cancelled via `cancel` or unregistered.
 - **Flow-scoped execution:** workflow runs are served under `/api/v1/flows/{flow}/runs*` (and
   aggregated under `/api/v1/runs*`), while chat sessions are served under
   `/api/v1/flows/{flow}/sessions*` and `/api/v1/flows/{flow}/models*`.

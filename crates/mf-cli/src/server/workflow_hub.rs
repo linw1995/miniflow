@@ -8,8 +8,8 @@ use mf_protocol::{
     ErrorCode, ErrorReply, GlobalEvent, ObservationRunInfo, ObservationStream, ObservationTarget,
     PROTOCOL_VERSION, ReloadDisposition, ReloadReply, ServerInfo, ServerMode, WsServerMessage,
     workflow::{
-        ConfiguredPort, RunEvent, RunOutputReply, RunState, RunSummary, StartRunRequest,
-        WorkflowServerInfo,
+        ConfiguredPort, RestartPolicy, RunEvent, RunOutputReply, RunState, RunSummary,
+        StartRunRequest, WorkflowServerInfo,
     },
 };
 use mf_runtime::{MAX_WORKFLOW_INPUT_BYTES, WorkflowArguments, WorkflowInputSchema};
@@ -26,7 +26,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Condvar, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -37,6 +37,9 @@ use tokio::sync::broadcast;
 const LOCAL_SPOOL_LIMIT: u64 = 256 * 1024 * 1024;
 const DEFAULT_MAX_CONCURRENT_RUNS: usize = 4;
 const DEFAULT_MAX_RETAINED_RUNS: usize = 32;
+pub const DEFAULT_RESTART_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+pub const DEFAULT_RESTART_MAX_BACKOFF: Duration = Duration::from_secs(60);
+pub const DEFAULT_RESTART_BACKOFF_RESET_AFTER: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Snafu)]
 pub enum WorkflowHubError {
@@ -91,6 +94,11 @@ pub struct WorkflowHubConfig {
     pub max_concurrent_runs: usize,
     pub max_retained_runs: usize,
     pub max_observation_bytes: usize,
+    pub autostart: bool,
+    pub restart_policy: RestartPolicy,
+    pub restart_initial_backoff: Duration,
+    pub restart_max_backoff: Duration,
+    pub restart_backoff_reset_after: Duration,
     pub flow_name: Option<String>,
     pub event_sink: Option<broadcast::Sender<WsServerMessage>>,
     pub observation_store: Option<Arc<ObservationStore>>,
@@ -104,6 +112,11 @@ impl WorkflowHubConfig {
             max_concurrent_runs: DEFAULT_MAX_CONCURRENT_RUNS,
             max_retained_runs: DEFAULT_MAX_RETAINED_RUNS,
             max_observation_bytes: DEFAULT_MAX_OBSERVATION_BYTES,
+            autostart: false,
+            restart_policy: RestartPolicy::Never,
+            restart_initial_backoff: DEFAULT_RESTART_INITIAL_BACKOFF,
+            restart_max_backoff: DEFAULT_RESTART_MAX_BACKOFF,
+            restart_backoff_reset_after: DEFAULT_RESTART_BACKOFF_RESET_AFTER,
             flow_name: None,
             event_sink: None,
             observation_store: None,
@@ -139,6 +152,19 @@ impl LoadedWorkflow {
             input_schema_json,
         })
     }
+
+    fn validate_default_run(&self) -> Result<(), WorkflowHubError> {
+        let schema = &self.runner.manifest().descriptor.input_schema;
+        schema.validate_values(&self.defaults)?;
+        let resolved = mf_runtime::resolve_workflow_inputs(schema, &self.defaults, |name| {
+            std::env::var_os(name)
+        })?;
+        ensure!(
+            schema.stdin_owner(&resolved)?.is_none(),
+            StdinUnsupportedSnafu
+        );
+        Ok(())
+    }
 }
 
 struct RunOutputData {
@@ -156,23 +182,36 @@ struct RunSlot {
     started: Instant,
 }
 
+#[derive(Default)]
+struct SupervisorState {
+    generation: u64,
+    active_run_id: Option<String>,
+    restart_pending: bool,
+    consecutive_restarts: u32,
+}
+
 struct RunsState {
     closed: bool,
     runs: BTreeMap<String, Arc<RunSlot>>,
     order: VecDeque<String>,
     workers: Vec<JoinHandle<()>>,
+    supervisor: SupervisorState,
 }
 
 pub struct WorkflowHub {
     config: WorkflowHubConfig,
     loaded: RwLock<Arc<LoadedWorkflow>>,
     state: Mutex<RunsState>,
+    supervisor_cv: Condvar,
     events: broadcast::Sender<WsServerMessage>,
 }
 
 impl WorkflowHub {
     pub fn open(config: WorkflowHubConfig) -> Result<Arc<Self>, WorkflowHubError> {
         let loaded = LoadedWorkflow::load(&config.executable, &config.run_options)?;
+        if config.autostart {
+            loaded.validate_default_run()?;
+        }
         let (events, _) = broadcast::channel(256);
         Ok(Arc::new(Self {
             config,
@@ -182,9 +221,23 @@ impl WorkflowHub {
                 runs: BTreeMap::new(),
                 order: VecDeque::new(),
                 workers: Vec::new(),
+                supervisor: SupervisorState::default(),
             }),
+            supervisor_cv: Condvar::new(),
             events,
         }))
+    }
+
+    pub fn autostart(&self) -> bool {
+        self.config.autostart
+    }
+
+    pub fn restart_policy(&self) -> RestartPolicy {
+        if self.config.autostart {
+            self.config.restart_policy
+        } else {
+            RestartPolicy::Never
+        }
     }
 
     pub fn executable(&self) -> &Path {
@@ -229,6 +282,8 @@ impl WorkflowHub {
                 configured_ports: redacted_ports(schema, &loaded.defaults, true),
                 max_concurrent_runs: self.config.max_concurrent_runs,
                 streaming: loaded.runner.is_streaming(),
+                autostart: self.config.autostart,
+                restart_policy: self.restart_policy(),
             }),
             chat: None,
             flows: None,
@@ -344,6 +399,34 @@ impl WorkflowHub {
         request: StartRunRequest,
         retain_full_outcome: bool,
     ) -> Result<RunSummary, WorkflowHubError> {
+        self.start_run_inner(request, retain_full_outcome, None)
+            .map(|summary| summary.expect("unmanaged run always produces a summary"))
+    }
+
+    /// Start the supervised resident run if `autostart` is enabled and no managed run is active.
+    pub fn start_autostart(self: &Arc<Self>) -> Result<Option<RunSummary>, WorkflowHubError> {
+        if !self.config.autostart {
+            return Ok(None);
+        }
+        let generation = {
+            let mut state = self.state.lock().expect("runs state lock");
+            ensure!(!state.closed, ClosedSnafu);
+            if state.supervisor.active_run_id.is_some() || state.supervisor.restart_pending {
+                return Ok(None);
+            }
+            state.supervisor.generation = state.supervisor.generation.saturating_add(1);
+            state.supervisor.consecutive_restarts = 0;
+            state.supervisor.generation
+        };
+        self.start_run_inner(StartRunRequest::default(), false, Some(generation))
+    }
+
+    fn start_run_inner(
+        self: &Arc<Self>,
+        request: StartRunRequest,
+        retain_full_outcome: bool,
+        managed_generation: Option<u64>,
+    ) -> Result<Option<RunSummary>, WorkflowHubError> {
         let loaded = Arc::clone(&self.loaded.read().expect("loaded workflow lock"));
         let schema = &loaded.runner.manifest().descriptor.input_schema;
         let merged = merge_arguments(&loaded.defaults, &request.inputs, schema)?;
@@ -409,6 +492,11 @@ impl WorkflowHub {
         {
             let mut state = self.state.lock().expect("runs state lock");
             ensure!(!state.closed, ClosedSnafu);
+            if let Some(generation) = managed_generation
+                && state.supervisor.generation != generation
+            {
+                return Ok(None);
+            }
             for handle in state.workers.extract_if(.., |h| h.is_finished()) {
                 let _ = handle.join();
             }
@@ -448,6 +536,10 @@ impl WorkflowHub {
             state.runs.insert(run_id_str.clone(), Arc::clone(&slot));
             state.order.push_back(run_id_str.clone());
             evict_retained_runs(&mut state, self.config.max_retained_runs);
+            if managed_generation.is_some() {
+                state.supervisor.active_run_id = Some(run_id_str.clone());
+                state.supervisor.restart_pending = false;
+            }
 
             let hub = Arc::clone(self);
             let worker_slot = Arc::clone(&slot);
@@ -457,7 +549,14 @@ impl WorkflowHub {
                 .spawn(move || {
                     // Keep the temporary input file alive until the child exits.
                     let _arg_file = arg_file;
-                    supervise_run(hub, worker_id, worker_slot, local_run, retain_full_outcome);
+                    supervise_run(
+                        hub,
+                        worker_id,
+                        worker_slot,
+                        local_run,
+                        retain_full_outcome,
+                        managed_generation,
+                    );
                 })
                 .context(InputFileSnafu)?;
             state.workers.push(handle);
@@ -468,26 +567,66 @@ impl WorkflowHub {
                 run: summary.clone(),
             },
         });
-        Ok(summary)
+        Ok(Some(summary))
     }
 
     pub fn cancel_run(&self, run_id: &str) -> Result<RunSummary, WorkflowHubError> {
         let slot = {
-            let state = self.state.lock().expect("runs state lock");
-            state.runs.get(run_id).cloned().ok_or_else(|| {
+            let mut state = self.state.lock().expect("runs state lock");
+            let slot = state.runs.get(run_id).cloned().ok_or_else(|| {
                 RunNotFoundSnafu {
                     run_id: run_id.to_owned(),
                 }
                 .build()
-            })?
+            })?;
+            slot.cancel.store(true, Ordering::Release);
+            if state.supervisor.active_run_id.as_deref() == Some(run_id) {
+                state.supervisor.generation = state.supervisor.generation.saturating_add(1);
+                state.supervisor.restart_pending = false;
+                self.supervisor_cv.notify_all();
+            }
+            slot
         };
-        slot.cancel.store(true, Ordering::Release);
         Ok(slot.summary_snapshot())
     }
 
-    pub fn reload(&self) -> Result<ReloadReply, WorkflowHubError> {
+    pub fn reload(self: &Arc<Self>) -> Result<ReloadReply, WorkflowHubError> {
         let loaded = LoadedWorkflow::load(&self.config.executable, &self.config.run_options)?;
+        if self.config.autostart {
+            loaded.validate_default_run()?;
+        }
         *self.loaded.write().expect("loaded workflow lock") = Arc::new(loaded);
+        if self.config.autostart {
+            let restart_gen = {
+                let mut state = self.state.lock().expect("runs state lock");
+                ensure!(!state.closed, ClosedSnafu);
+                state.supervisor.generation = state.supervisor.generation.saturating_add(1);
+                let new_gen = state.supervisor.generation;
+                state.supervisor.consecutive_restarts = 0;
+                state.supervisor.restart_pending = false;
+                if let Some(old_id) = state.supervisor.active_run_id.clone() {
+                    if let Some(old_slot) = state.runs.get(&old_id) {
+                        old_slot.cancel.store(true, Ordering::Release);
+                    }
+                    self.supervisor_cv.notify_all();
+                    state = self
+                        .supervisor_cv
+                        .wait_while(state, |s| {
+                            !s.closed
+                                && s.supervisor.generation == new_gen
+                                && s.supervisor.active_run_id.as_deref() == Some(old_id.as_str())
+                        })
+                        .expect("runs state lock");
+                } else {
+                    self.supervisor_cv.notify_all();
+                }
+                ensure!(!state.closed, ClosedSnafu);
+                (state.supervisor.generation == new_gen).then_some(new_gen)
+            };
+            if let Some(generation) = restart_gen {
+                self.start_run_inner(StartRunRequest::default(), false, Some(generation))?;
+            }
+        }
         let server = self.server_info();
         let _ = self.events.send(WsServerMessage::GlobalEvent {
             event: GlobalEvent::WorkflowReloaded {
@@ -509,9 +648,12 @@ impl WorkflowHub {
                 return;
             }
             state.closed = true;
+            state.supervisor.generation = state.supervisor.generation.saturating_add(1);
+            state.supervisor.restart_pending = false;
             for slot in state.runs.values() {
                 slot.cancel.store(true, Ordering::Release);
             }
+            self.supervisor_cv.notify_all();
             std::mem::take(&mut state.workers)
         };
         for worker in workers {
@@ -536,6 +678,7 @@ fn supervise_run(
     slot: Arc<RunSlot>,
     mut run: LocalRun,
     retain_full_outcome: bool,
+    managed_generation: Option<u64>,
 ) {
     let mut last_stderr_len = 0usize;
     let outcome = loop {
@@ -563,7 +706,7 @@ fn supervise_run(
         }
     };
 
-    finalize_run_outcome(
+    let final_summary = finalize_run_outcome(
         &hub,
         &run_id,
         &slot,
@@ -571,6 +714,108 @@ fn supervise_run(
         last_stderr_len,
         retain_full_outcome,
     );
+
+    if let Some(generation) = managed_generation {
+        handle_managed_run_exit(&hub, &run_id, &slot, &final_summary, generation);
+    }
+}
+
+fn handle_managed_run_exit(
+    hub: &Arc<WorkflowHub>,
+    run_id: &str,
+    slot: &RunSlot,
+    final_summary: &RunSummary,
+    generation: u64,
+) {
+    let run_duration = slot.started.elapsed();
+    let cancelled =
+        final_summary.state == RunState::Cancelled || slot.cancel.load(Ordering::Acquire);
+    let should_restart = !cancelled
+        && match hub.restart_policy() {
+            RestartPolicy::Never => false,
+            RestartPolicy::OnFailure => final_summary.state == RunState::Failed,
+            RestartPolicy::Always => {
+                matches!(final_summary.state, RunState::Succeeded | RunState::Failed)
+            }
+        };
+
+    let mut state = hub.state.lock().expect("runs state lock");
+    if state.supervisor.active_run_id.as_deref() == Some(run_id) {
+        state.supervisor.active_run_id = None;
+    }
+    hub.supervisor_cv.notify_all();
+
+    if !should_restart || state.closed || state.supervisor.generation != generation {
+        return;
+    }
+    if run_duration >= hub.config.restart_backoff_reset_after {
+        state.supervisor.consecutive_restarts = 0;
+    }
+
+    loop {
+        if state.closed || state.supervisor.generation != generation {
+            state.supervisor.restart_pending = false;
+            return;
+        }
+        let attempt = state.supervisor.consecutive_restarts;
+        let delay = compute_restart_backoff(
+            hub.config.restart_initial_backoff,
+            hub.config.restart_max_backoff,
+            attempt,
+        );
+        state.supervisor.consecutive_restarts = attempt.saturating_add(1);
+        state.supervisor.restart_pending = true;
+        let deadline = Instant::now() + delay;
+        loop {
+            if state.closed || state.supervisor.generation != generation {
+                state.supervisor.restart_pending = false;
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (guard, timeout_res) = hub
+                .supervisor_cv
+                .wait_timeout(state, remaining)
+                .expect("runs state lock");
+            state = guard;
+            if timeout_res.timed_out() {
+                break;
+            }
+        }
+        if state.closed || state.supervisor.generation != generation {
+            state.supervisor.restart_pending = false;
+            return;
+        }
+        drop(state);
+
+        match hub.start_run_inner(StartRunRequest::default(), false, Some(generation)) {
+            Ok(_) | Err(WorkflowHubError::Closed) => return,
+            Err(err) => {
+                eprintln!(
+                    "warning: failed to restart autostart workflow `{}`: {err}",
+                    hub.config.flow_name.as_deref().unwrap_or_else(|| {
+                        hub.config
+                            .executable
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("workflow")
+                    })
+                );
+                state = hub.state.lock().expect("runs state lock");
+            }
+        }
+    }
+}
+
+fn compute_restart_backoff(initial: Duration, max: Duration, attempt: u32) -> Duration {
+    let base = initial.min(max);
+    if base.is_zero() {
+        return Duration::ZERO;
+    }
+    let factor = 1u32.checked_shl(attempt.min(30)).unwrap_or(u32::MAX);
+    base.saturating_mul(factor).min(max)
 }
 
 fn finalize_run_outcome(
@@ -580,7 +825,7 @@ fn finalize_run_outcome(
     outcome: Result<LocalOutcome, RunError>,
     last_stderr_len: usize,
     retain_full_outcome: bool,
-) {
+) -> RunSummary {
     let elapsed_ms = slot.started.elapsed().as_millis() as u64;
     let finished_at = unix_ms();
 
@@ -667,8 +912,11 @@ fn finalize_run_outcome(
     }
 
     hub.emit_event(WsServerMessage::RunEvent {
-        event: RunEvent::Finished { run: final_summary },
+        event: RunEvent::Finished {
+            run: final_summary.clone(),
+        },
     });
+    final_summary
 }
 
 fn evict_retained_runs(state: &mut RunsState, limit: usize) {
@@ -1134,6 +1382,7 @@ mod tests {
             runs: BTreeMap::new(),
             order: VecDeque::new(),
             workers: Vec::new(),
+            supervisor: SupervisorState::default(),
         };
         for (id, run_state) in [
             ("running-1", RunState::Running),
@@ -1291,5 +1540,219 @@ mod tests {
             fresh.get_run_output("absent"),
             Err(WorkflowHubError::RunNotFound { .. })
         ));
+    }
+
+    #[test]
+    fn compute_restart_backoff_doubles_clamps_and_handles_zero_and_large_attempts() {
+        let initial = Duration::from_secs(1);
+        let max = Duration::from_secs(10);
+        assert_eq!(
+            compute_restart_backoff(initial, max, 0),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            compute_restart_backoff(initial, max, 1),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            compute_restart_backoff(initial, max, 2),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            compute_restart_backoff(initial, max, 3),
+            Duration::from_secs(8)
+        );
+        assert_eq!(
+            compute_restart_backoff(initial, max, 4),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            compute_restart_backoff(initial, max, u32::MAX),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            compute_restart_backoff(Duration::ZERO, max, 5),
+            Duration::ZERO
+        );
+        assert_eq!(
+            compute_restart_backoff(Duration::from_secs(20), max, 0),
+            Duration::from_secs(10)
+        );
+    }
+
+    #[test]
+    fn autostart_open_validates_required_defaults_and_reports_policy_in_server_info() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("required-bin");
+        let manifest = WorkflowManifest::from_graph(
+            &CompiledGraph {
+                definition: serde_json::from_value(serde_json::json!({
+                    "version": "2026-10-03",
+                    "dependencies": {},
+                    "nodes": [{"id": "params", "kind": "test.params"}]
+                }))
+                .unwrap(),
+                execution_order: vec!["params".into()],
+                relations: Default::default(),
+                children: Default::default(),
+            },
+            serde_json::from_value(serde_json::json!({
+                "inputs": {
+                    "params": {
+                        "topic": { "type": "string", "required": true }
+                    }
+                },
+                "stdin": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(&exe, elf_with_manifest(&manifest)).unwrap();
+
+        // Autostart fails fast when required inputs have no startup default.
+        let mut missing_cfg = WorkflowHubConfig::new(exe.clone(), RunOptions::default());
+        missing_cfg.autostart = true;
+        missing_cfg.restart_policy = RestartPolicy::OnFailure;
+        assert!(matches!(
+            WorkflowHub::open(missing_cfg),
+            Err(WorkflowHubError::Inputs { .. })
+        ));
+
+        // Non-autostart opens fine without required defaults and always reports Never policy.
+        let mut standby_cfg = WorkflowHubConfig::new(exe.clone(), RunOptions::default());
+        standby_cfg.restart_policy = RestartPolicy::Always;
+        let standby = WorkflowHub::open(standby_cfg).unwrap();
+        assert!(!standby.autostart());
+        assert_eq!(standby.restart_policy(), RestartPolicy::Never);
+        let standby_info = standby.server_info().workflow.unwrap();
+        assert!(!standby_info.autostart);
+        assert_eq!(standby_info.restart_policy, RestartPolicy::Never);
+        assert!(standby.start_autostart().unwrap().is_none());
+
+        // Autostart with required default succeeds and exposes policy in ServerInfo.
+        let mut ok_cfg = WorkflowHubConfig::new(
+            exe,
+            RunOptions {
+                inputs: Some(r#"{"params.topic":"events"}"#.into()),
+                ..Default::default()
+            },
+        );
+        ok_cfg.autostart = true;
+        ok_cfg.restart_policy = RestartPolicy::Always;
+        let hub = WorkflowHub::open(ok_cfg).unwrap();
+        assert!(hub.autostart());
+        assert_eq!(hub.restart_policy(), RestartPolicy::Always);
+        let info = hub.server_info().workflow.unwrap();
+        assert!(info.autostart);
+        assert_eq!(info.restart_policy, RestartPolicy::Always);
+    }
+
+    #[test]
+    fn autostart_supervisor_handles_idempotency_backoff_reset_capacity_retry_and_early_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("supervisor-bin");
+        std::fs::write(&exe, elf_with_manifest(&sample_manifest())).unwrap();
+
+        let mut cfg = WorkflowHubConfig::new(exe, RunOptions::default());
+        cfg.max_concurrent_runs = 1;
+        cfg.autostart = true;
+        cfg.restart_policy = RestartPolicy::OnFailure;
+        cfg.restart_initial_backoff = Duration::from_secs(30);
+        cfg.restart_max_backoff = Duration::from_secs(60);
+        cfg.restart_backoff_reset_after = Duration::ZERO;
+        let hub = WorkflowHub::open(cfg).unwrap();
+
+        // Simulate an already-active managed run: start_autostart() must be a no-op.
+        let slot = make_slot("managed-1", RunState::Running);
+        {
+            let mut state = hub.state.lock().unwrap();
+            state.runs.insert("managed-1".into(), Arc::clone(&slot));
+            state.order.push_back("managed-1".into());
+            state.supervisor.generation = 1;
+            state.supervisor.active_run_id = Some("managed-1".into());
+            state.supervisor.consecutive_restarts = 3;
+        }
+        assert!(hub.start_autostart().unwrap().is_none());
+
+        // Trigger handle_managed_run_exit on a failed run with a long 30s backoff:
+        // backoff resets because restart_backoff_reset_after == 0, then shutdown wakes it immediately.
+        let mut failed_summary = slot.summary_snapshot();
+        failed_summary.state = RunState::Failed;
+        let hub_bg = Arc::clone(&hub);
+        let slot_bg = Arc::clone(&slot);
+        let waiter = thread::spawn(move || {
+            handle_managed_run_exit(&hub_bg, "managed-1", &slot_bg, &failed_summary, 1);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if hub.state.lock().unwrap().supervisor.restart_pending {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(hub.state.lock().unwrap().supervisor.restart_pending);
+        // Consecutive restarts was reset from 3 -> 0 before incrementing to 1 for the pending wait.
+        assert_eq!(hub.state.lock().unwrap().supervisor.consecutive_restarts, 1);
+
+        // Shutdown interrupts the 30s backoff sleep immediately.
+        let started_shutdown = Instant::now();
+        hub.shutdown();
+        waiter.join().unwrap();
+        assert!(
+            started_shutdown.elapsed() < Duration::from_secs(2),
+            "shutdown must wake backoff sleep immediately"
+        );
+    }
+
+    #[test]
+    fn autostart_backoff_retries_when_restart_attempt_fails_transiently() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("retry-bin");
+        std::fs::write(&exe, elf_with_manifest(&sample_manifest())).unwrap();
+
+        let mut cfg = WorkflowHubConfig::new(exe, RunOptions::default());
+        cfg.max_concurrent_runs = 1;
+        cfg.autostart = true;
+        cfg.restart_policy = RestartPolicy::OnFailure;
+        cfg.restart_initial_backoff = Duration::from_millis(10);
+        cfg.restart_max_backoff = Duration::from_millis(20);
+        let hub = WorkflowHub::open(cfg).unwrap();
+
+        // Fill capacity with an unrelated active run so restart attempts fail with Capacity and retry.
+        let blocker = make_slot("blocker", RunState::Running);
+        let managed = make_slot("managed-fail", RunState::Running);
+        {
+            let mut state = hub.state.lock().unwrap();
+            state.runs.insert("blocker".into(), blocker);
+            state.order.push_back("blocker".into());
+            state
+                .runs
+                .insert("managed-fail".into(), Arc::clone(&managed));
+            state.order.push_back("managed-fail".into());
+            state.supervisor.generation = 1;
+            state.supervisor.active_run_id = Some("managed-fail".into());
+        }
+        let mut failed_summary = managed.summary_snapshot();
+        failed_summary.state = RunState::Failed;
+        let hub_bg = Arc::clone(&hub);
+        let managed_bg = Arc::clone(&managed);
+        let waiter = thread::spawn(move || {
+            handle_managed_run_exit(&hub_bg, "managed-fail", &managed_bg, &failed_summary, 1);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if hub.state.lock().unwrap().supervisor.consecutive_restarts >= 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            hub.state.lock().unwrap().supervisor.consecutive_restarts >= 2,
+            "failed restart attempt should back off and retry"
+        );
+        hub.shutdown();
+        waiter.join().unwrap();
     }
 }
