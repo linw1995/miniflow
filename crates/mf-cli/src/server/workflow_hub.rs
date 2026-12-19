@@ -88,6 +88,8 @@ pub struct WorkflowHubConfig {
     pub max_concurrent_runs: usize,
     pub max_retained_runs: usize,
     pub max_observation_bytes: usize,
+    pub flow_name: Option<String>,
+    pub event_sink: Option<broadcast::Sender<WsServerMessage>>,
 }
 
 impl WorkflowHubConfig {
@@ -98,6 +100,8 @@ impl WorkflowHubConfig {
             max_concurrent_runs: DEFAULT_MAX_CONCURRENT_RUNS,
             max_retained_runs: DEFAULT_MAX_RETAINED_RUNS,
             max_observation_bytes: DEFAULT_MAX_OBSERVATION_BYTES,
+            flow_name: None,
+            event_sink: None,
         }
     }
 }
@@ -178,8 +182,21 @@ impl WorkflowHub {
         }))
     }
 
+    pub fn executable(&self) -> &Path {
+        &self.config.executable
+    }
+
     pub fn subscribe_events(&self) -> broadcast::Receiver<WsServerMessage> {
         self.events.subscribe()
+    }
+
+    fn emit_event(&self, message: WsServerMessage) {
+        if let Some(sink) = &self.config.event_sink
+            && matches!(message, WsServerMessage::RunEvent { .. })
+        {
+            let _ = sink.send(message.clone());
+        }
+        let _ = self.events.send(message);
     }
 
     pub fn server_info(&self) -> ServerInfo {
@@ -205,6 +222,7 @@ impl WorkflowHub {
                 streaming: loaded.runner.is_streaming(),
             }),
             chat: None,
+            flows: None,
         }
     }
 
@@ -307,6 +325,7 @@ impl WorkflowHub {
 
         let summary = RunSummary {
             run_id: run_id_str.clone(),
+            flow: self.config.flow_name.clone(),
             workflow_id: loaded.runner.description().workflow_id.to_string(),
             state: RunState::Running,
             created_at_ms: unix_ms(),
@@ -375,7 +394,7 @@ impl WorkflowHub {
             state.workers.push(handle);
         }
 
-        let _ = self.events.send(WsServerMessage::RunEvent {
+        self.emit_event(WsServerMessage::RunEvent {
             event: RunEvent::Created {
                 run: summary.clone(),
             },
@@ -460,7 +479,7 @@ fn supervise_run(
             last_stderr_len = capture.stderr_tail.len();
             slot.observation
                 .push_output(ObservationStream::Stderr, delta.clone());
-            let _ = hub.events.send(WsServerMessage::RunEvent {
+            hub.emit_event(WsServerMessage::RunEvent {
                 event: RunEvent::Output {
                     run_id: run_id.clone(),
                     stream: ObservationStream::Stderr,
@@ -511,7 +530,7 @@ fn finalize_run_outcome(
                 let delta = outcome.stderr[last_stderr_len..].to_owned();
                 slot.observation
                     .push_output(ObservationStream::Stderr, delta.clone());
-                let _ = hub.events.send(WsServerMessage::RunEvent {
+                hub.emit_event(WsServerMessage::RunEvent {
                     event: RunEvent::Output {
                         run_id: run_id.to_owned(),
                         stream: ObservationStream::Stderr,
@@ -560,7 +579,7 @@ fn finalize_run_outcome(
         }
     };
 
-    let _ = hub.events.send(WsServerMessage::RunEvent {
+    hub.emit_event(WsServerMessage::RunEvent {
         event: RunEvent::Finished { run: final_summary },
     });
 }
@@ -744,6 +763,7 @@ mod tests {
         Arc::new(RunSlot {
             summary: Mutex::new(RunSummary {
                 run_id: run_id.to_owned(),
+                flow: None,
                 workflow_id: "wf-test".into(),
                 state,
                 created_at_ms: unix_ms(),

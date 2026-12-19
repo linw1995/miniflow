@@ -1046,3 +1046,42 @@ secret defaults redacted), launch new runs with `n`, switch between active and h
 `r`, cancel an active run with `x`, reload the executable on disk with `R`, or detach cleanly with
 `q` without stopping in-flight server work. Local `mf run ./runner --tui` runs the same architecture
 over an ephemeral private loopback server while retaining stdout spooling and the child's exit code.
+
+## Multi-flow server mode (`mf serve`) and `mfn-server` nodes
+
+`mf serve` starts a unified multi-flow HTTP + WebSocket server (`ServerMode::MultiFlow`) capable of
+hosting multiple workflow and chat executables concurrently in a single process. Single-flow
+`mf run <exe> --serve` / `--tui` / `--chat` runs on the same underlying hub locked to one flow.
+
+```sh
+# Start a multi-flow server with initial workflow and chat flows
+mf serve \
+  --flow echo=./echo-runner \
+  --chat-flow assistant=./chat-runner \
+  --state-dir ./server-state \
+  --listen 127.0.0.1:8787 \
+  --generate-token
+
+# Start empty and register or compile flows dynamically over HTTP
+mf serve --socket /tmp/mf-server.sock --no-persist
+```
+
+- **Flow registry API:** `GET /api/v1/flows`, `GET /api/v1/flows/{flow}`, `POST /api/v1/flows`
+  (register a compiled executable), `POST /api/v1/flows/compile` (compile a workflow JSON file or
+  inline definition on the server via `mf-compiler` and register it), `DELETE /api/v1/flows/{flow}`,
+  and `POST /api/v1/flows/{flow}/reload` (with optional `?recompile=true` for compiled flows).
+- **Flow-scoped execution:** workflow runs are served under `/api/v1/flows/{flow}/runs*` (and
+  aggregated under `/api/v1/runs*`), while chat sessions are served under
+  `/api/v1/flows/{flow}/sessions*` and `/api/v1/flows/{flow}/models*`.
+- **Persistence:** unless `--no-persist` is passed, registered flows are atomically persisted to
+  `<state-dir>/flows.json` (mode `0600`, guarded by an exclusive `server.lock`) and automatically
+  restored on restart, alongside managed compiled artifacts, build caches, and per-flow chat
+  SQLite databases.
+- **Built-in management nodes (`mfn-server`):** workflows can manage server workflow runs and chat
+  sessions natively using `builtin.server.run_start`, `run_list`, `run_get` (fast query when
+  `wait=false`; optional blocking `wait=true` and `include_output`), `run_cancel`,
+  `chat_list_sessions`, `chat_create_session`, `chat_get_state` (fast query when `wait=false`;
+  optional blocking `wait=true`), `chat_submit_turn`, `chat_cancel_session`, and `chat_messages`.
+  Each node supports `http://`, `https://`, and `unix://` endpoints via `ConfigTemplate`, optional
+  secret bearer tokens (`token` template or `token_env`), per-call `timeout_ms` overrides (with
+  separate 10s fast-query and 300s wait defaults), and runtime cancellation.

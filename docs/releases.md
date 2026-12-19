@@ -7,7 +7,7 @@ disabled while macOS runners are unavailable; restore the `macos-14` entry in th
 A distributed CLI resolves SemVer-compatible (`^<cli-version>`) `mf-runtime`, `mf-compiler`, and `mf-telemetry` packages from crates.io (for example, `^0.1.0` accepts compatible `0.1.x` releases without crossing into `0.2.0`).
 The runtime also requires `mf-telemetry` and `mf-runtime-derive`; publish them before packages
 depending on them. The bundled examples also require `mfn-core`, `mfn-code`, `mfn-deepseek`,
-`mfn-llm`, `mfn-coding`, and `mf-chat`. Prepare and publish these support packages before
+`mfn-llm`, `mfn-coding`, `mfn-server`, and `mf-chat`. Prepare and publish these support packages before
 publishing the matching CLI release. `mf-tui`, `mf-web`, and `mf-protocol` are CLI
 dependencies: runners do not resolve them, but `cargo install mf-cli` does, so they are published
 too.

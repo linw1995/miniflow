@@ -944,6 +944,9 @@ fn handle_ws_message(shared: &Arc<RemoteShared>, msg: WsServerMessage) {
                     }
                 }
             }
+            GlobalEvent::FlowRegistered { .. }
+            | GlobalEvent::FlowUnregistered { .. }
+            | GlobalEvent::FlowReloaded { .. } => {}
         },
         WsServerMessage::SessionSnapshot { snapshot } => {
             apply_session_snapshot(shared, *snapshot);
@@ -1593,6 +1596,7 @@ mod tests {
                 active_context_window: Some(128_000),
                 loading_default_model: false,
             }),
+            flows: None,
         }
     }
 
@@ -2964,6 +2968,16 @@ mod tests {
                 ..
             }
         ));
+
+        // Multi-flow registry global events are ignored gracefully by single-flow chat controller.
+        handle_ws_message(
+            shared,
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::FlowUnregistered {
+                    name: "other".into(),
+                },
+            },
+        );
 
         // SessionSnapshot: running + preview + compacting + retained + returned (matching + foreign client).
         let mut snap = sample_snapshot("s1", SessionPhase::Running);

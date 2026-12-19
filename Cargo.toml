@@ -27,6 +27,7 @@ mfn-coding = { path = "crates/builtin-nodes/coding", version = "0.1.0" }
 mfn-core = { path = "crates/builtin-nodes/core", version = "0.1.0" }
 mfn-deepseek = { path = "crates/builtin-nodes/deepseek", version = "0.1.0" }
 mfn-llm = { path = "crates/builtin-nodes/llm", version = "0.1.0" }
+mfn-server = { path = "crates/builtin-nodes/server", version = "0.1.0" }
 
 # Serialization and error reporting.
 serde = "1.0.229"

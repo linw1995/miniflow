@@ -128,7 +128,7 @@ impl NewRunForm {
             };
             inputs.insert(field.name.clone(), parsed);
         }
-        Ok(StartRunRequest { inputs })
+        Ok(StartRunRequest { flow: None, inputs })
     }
 }
 
@@ -1059,12 +1059,14 @@ mod tests {
                 streaming: false,
             }),
             chat: None,
+            flows: None,
         }
     }
 
     fn sample_run(id: &str, state: RunState) -> RunSummary {
         RunSummary {
             run_id: id.into(),
+            flow: None,
             workflow_id: format!("sha256:{}", "c".repeat(64)),
             state,
             created_at_ms: 1,

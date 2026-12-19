@@ -36,6 +36,10 @@ pub enum AttachError {
     Chat { source: crate::chat::ChatRunError },
     #[snafu(display("remote chat attach is not yet enabled"))]
     ChatUnsupported,
+    #[snafu(display(
+        "remote TUI attachment to multi-flow servers is not yet supported; use the HTTP/WebSocket API or single-flow `mf run --serve`"
+    ))]
+    MultiFlowUnsupported,
 }
 
 /// Handshake with a running `mf` server and launch the matching TUI surface (`workflow` or `chat`).
@@ -61,6 +65,7 @@ pub fn attach(config: RemoteConfig, options: AttachOptions) -> Result<u8, Attach
             AttachMode::RemoteAttach,
             options.session_id,
         )?),
+        ServerMode::MultiFlow => MultiFlowUnsupportedSnafu.fail(),
     }
 }
 
@@ -113,6 +118,7 @@ mod tests {
             description: serde_json::json!({}),
             workflow: None,
             chat: None,
+            flows: None,
         })
         .unwrap()
     }
@@ -198,5 +204,21 @@ mod tests {
         .unwrap_err();
         handle.join().unwrap();
         assert!(matches!(err, AttachError::Chat { .. }));
+
+        let (endpoint, handle) = spawn_json_server(
+            200,
+            server_info_json(ServerMode::MultiFlow, PROTOCOL_VERSION),
+        );
+        let err = attach(
+            RemoteConfig {
+                endpoint,
+                token: None,
+                observe: false,
+            },
+            AttachOptions::default(),
+        )
+        .unwrap_err();
+        handle.join().unwrap();
+        assert!(matches!(err, AttachError::MultiFlowUnsupported));
     }
 }

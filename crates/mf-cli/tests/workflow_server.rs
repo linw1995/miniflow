@@ -132,7 +132,7 @@ fn workflow_server_tcp_auth_redacts_secrets_runs_and_streams_events() {
     let mut inputs = serde_json::Map::new();
     inputs.insert("params.message".into(), json!("hello remote"));
     let started = runtime
-        .block_on(client.start_run(&StartRunRequest { inputs }))
+        .block_on(client.start_run(&StartRunRequest { flow: None, inputs }))
         .unwrap();
     let run_id = started.run.run_id.clone();
     ws.subscribe_observation(

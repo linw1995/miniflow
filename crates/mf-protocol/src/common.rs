@@ -1,6 +1,7 @@
 //! Shared handshake, error, reload, WebSocket, and binary OTLP observation framing types.
 
 use crate::chat::{ChatServerInfo, SessionEventEnvelope, SessionSnapshot};
+use crate::flows::FlowInfo;
 use crate::workflow::{RunEvent, RunSummary, WorkflowServerInfo};
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +20,7 @@ pub const MAX_OBSERVATION_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub enum ServerMode {
     Workflow,
     Chat,
+    MultiFlow,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +42,8 @@ pub struct ServerInfo {
     pub workflow: Option<WorkflowServerInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat: Option<ChatServerInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flows: Option<Vec<FlowInfo>>,
 }
 
 /// Machine-readable error classification paired with a human-readable message.
@@ -234,6 +238,17 @@ pub enum GlobalEvent {
         model: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context_window: Option<u64>,
+    },
+    FlowRegistered {
+        flow: Box<FlowInfo>,
+    },
+    FlowUnregistered {
+        name: String,
+    },
+    FlowReloaded {
+        flow: Box<FlowInfo>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
     },
 }
 
