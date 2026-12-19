@@ -2969,6 +2969,16 @@ mod tests {
             }
         ));
 
+        // Multi-flow registry global events are ignored gracefully by single-flow chat controller.
+        handle_ws_message(
+            shared,
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::FlowUnregistered {
+                    name: "other".into(),
+                },
+            },
+        );
+
         // SessionSnapshot: running + preview + compacting + retained + returned (matching + foreign client).
         let mut snap = sample_snapshot("s1", SessionPhase::Running);
         let inv_dto = sample_invocation_info("s1", "t-snap", "c-snap");

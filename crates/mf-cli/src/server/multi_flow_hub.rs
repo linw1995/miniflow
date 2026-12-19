@@ -1462,6 +1462,424 @@ mod tests {
             parse_flow_spec("/opt/mf/echo-runner").unwrap(),
             ("echo-runner".into(), PathBuf::from("/opt/mf/echo-runner"))
         );
+        assert_eq!(derive_flow_name(Path::new("/tmp/a b@c.bin")), "a-b-c");
+        assert!(parse_flow_spec("").is_err());
         assert!(parse_flow_spec("coder=").is_err());
+    }
+
+    fn elf_with_manifest(payload: &[u8]) -> Vec<u8> {
+        let names = b"\0.shstrtab\0.mf_manifest\0";
+        let count = 3usize;
+        let table_end = 64 + count * 64;
+        let payload_offset = table_end + names.len();
+        let mut bytes = vec![0u8; payload_offset + payload.len()];
+        bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        bytes[16..18].copy_from_slice(&2u16.to_le_bytes());
+        bytes[18..20].copy_from_slice(&62u16.to_le_bytes());
+        bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
+        bytes[40..48].copy_from_slice(&64u64.to_le_bytes());
+        bytes[52..54].copy_from_slice(&64u16.to_le_bytes());
+        bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
+        bytes[58..60].copy_from_slice(&64u16.to_le_bytes());
+        bytes[60..62].copy_from_slice(&(count as u16).to_le_bytes());
+        bytes[62..64].copy_from_slice(&1u16.to_le_bytes());
+        bytes[128..132].copy_from_slice(&1u32.to_le_bytes());
+        bytes[132..136].copy_from_slice(&3u32.to_le_bytes());
+        bytes[152..160].copy_from_slice(&(table_end as u64).to_le_bytes());
+        bytes[160..168].copy_from_slice(&(names.len() as u64).to_le_bytes());
+        bytes[192..196].copy_from_slice(&11u32.to_le_bytes());
+        bytes[196..200].copy_from_slice(&1u32.to_le_bytes());
+        bytes[216..224].copy_from_slice(&(payload_offset as u64).to_le_bytes());
+        bytes[224..232].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        bytes[table_end..payload_offset].copy_from_slice(names);
+        bytes[payload_offset..].copy_from_slice(payload);
+        bytes
+    }
+
+    fn write_workflow_elf(path: &Path) {
+        let manifest = mf_runtime::WorkflowManifest::from_graph(
+            &mf_runtime::CompiledGraph {
+                definition: serde_json::from_value(serde_json::json!({
+                    "version": "2026-10-03",
+                    "dependencies": {},
+                    "nodes": [{"id": "params", "kind": "test.params"}]
+                }))
+                .unwrap(),
+                execution_order: vec!["params".into()],
+                relations: Default::default(),
+                children: Default::default(),
+            },
+            serde_json::from_value(serde_json::json!({
+                "inputs": { "params": {} },
+                "stdin": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(path, elf_with_manifest(&manifest.to_bytes().unwrap())).unwrap();
+    }
+
+    fn write_chat_elf(path: &Path) {
+        let manifest = mf_runtime::WorkflowManifest::from_graph(
+            &mf_runtime::CompiledGraph {
+                definition: serde_json::from_value(serde_json::json!({
+                    "version": "2026-10-03",
+                    "dependencies": {},
+                    "nodes": [{"id": "start", "kind": "builtin.llm", "config": {"model": "fixture"}}],
+                    "outputs": [{"name": "append", "node": "start", "port": "append"}]
+                }))
+                .unwrap(),
+                execution_order: vec!["start".into()],
+                relations: Default::default(),
+                children: Default::default(),
+            },
+            serde_json::from_value(serde_json::json!({
+                "inputs": {
+                    "start": {
+                        "messages": {
+                            "type": mf_runtime::ValueType::List(Box::new(mf_runtime::ValueType::Object)),
+                            "required": true
+                        }
+                    }
+                },
+                "stdin": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(path, elf_with_manifest(&manifest.to_bytes().unwrap())).unwrap();
+    }
+
+    fn reg_req(name: &str, kind: FlowKind, exe: &Path, replace: bool) -> RegisterFlowRequest {
+        RegisterFlowRequest {
+            name: name.into(),
+            kind,
+            executable: exe.display().to_string(),
+            arguments: vec![],
+            inputs: None,
+            inputs_file: None,
+            verbose: 0,
+            chat_db: None,
+            chat_profile: None,
+            max_concurrent_runs: None,
+            max_active_sessions: None,
+            replace,
+        }
+    }
+
+    #[test]
+    fn error_to_reply_maps_every_variant_cleanly() {
+        let wf_err: MultiFlowHubError = WorkflowHubError::Closed.into();
+        assert_eq!(wf_err.to_reply().1.code, ErrorCode::Closed);
+        let chat_err: MultiFlowHubError = ChatHubError::Closed.into();
+        assert_eq!(chat_err.to_reply().1.code, ErrorCode::Closed);
+        assert_eq!(
+            MultiFlowHubError::InvalidName {
+                name: "x".into(),
+                reason: "bad"
+            }
+            .to_reply()
+            .1
+            .code,
+            ErrorCode::BadRequest
+        );
+        assert_eq!(
+            MultiFlowHubError::DynamicFlowsDisabled.to_reply().1.code,
+            ErrorCode::BadRequest
+        );
+        assert_eq!(
+            MultiFlowHubError::FlowNotFound { name: "x".into() }
+                .to_reply()
+                .1
+                .code,
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            MultiFlowHubError::RunNotFound { run_id: "r".into() }
+                .to_reply()
+                .1
+                .code,
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            MultiFlowHubError::SessionNotFound {
+                session_id: "s".into()
+            }
+            .to_reply()
+            .1
+            .code,
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            MultiFlowHubError::FlowAlreadyExists { name: "x".into() }
+                .to_reply()
+                .1
+                .code,
+            ErrorCode::Conflict
+        );
+        assert_eq!(
+            MultiFlowHubError::FlowInProgress { name: "x".into() }
+                .to_reply()
+                .1
+                .code,
+            ErrorCode::Busy
+        );
+        assert_eq!(
+            MultiFlowHubError::Closed.to_reply().1.code,
+            ErrorCode::Closed
+        );
+        assert_eq!(
+            MultiFlowHubError::PersistenceIo {
+                path: PathBuf::from("x"),
+                source: io::Error::other("io")
+            }
+            .to_reply()
+            .1
+            .code,
+            ErrorCode::Internal
+        );
+    }
+
+    #[test]
+    fn registry_lifecycle_errors_replacement_rollback_and_recovery_skip() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let wf1 = dir.path().join("wf1.elf");
+        let wf2 = dir.path().join("wf2.elf");
+        let chat1 = dir.path().join("chat1.elf");
+        let bad_exe = dir.path().join("broken.elf");
+        write_workflow_elf(&wf1);
+        write_workflow_elf(&wf2);
+        write_chat_elf(&chat1);
+        fs::write(&bad_exe, b"not-an-elf").unwrap();
+
+        // Seed flows.json with an invalid flow name and a missing executable to exercise startup skip.
+        let seeded = serde_json::json!({
+            "version": 1,
+            "flows": [
+                {
+                    "name": "compile",
+                    "kind": "workflow",
+                    "executable": wf1,
+                    "registered_at_ms": 1
+                },
+                {
+                    "name": "missing-bin",
+                    "kind": "workflow",
+                    "executable": dir.path().join("does-not-exist"),
+                    "registered_at_ms": 2
+                },
+                {
+                    "name": "seed-wf",
+                    "kind": "workflow",
+                    "executable": wf1,
+                    "registered_at_ms": 3
+                }
+            ]
+        });
+        fs::write(
+            state_dir.join("flows.json"),
+            serde_json::to_vec_pretty(&seeded).unwrap(),
+        )
+        .unwrap();
+
+        // Initial flow with matching name replaces the seeded entry.
+        let hub = MultiFlowHub::open(MultiFlowHubConfig {
+            state_dir: Some(state_dir.clone()),
+            initial_flows: vec![InitialFlowSpec {
+                name: "seed-wf".into(),
+                kind: FlowKind::Workflow,
+                executable: wf1.clone(),
+                run_options: RunOptions::default(),
+                chat_db: None,
+                chat_profile: None,
+                max_concurrent_runs: Some(2),
+                max_active_sessions: None,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(hub.list_flows().len(), 1);
+        assert_eq!(
+            FlowBackend::Workflow(hub.workflow_hub("seed-wf").unwrap()).kind(),
+            FlowKind::Workflow
+        );
+
+        // Single workflow resolves automatically for top-level start_run.
+        assert!(hub.resolve_workflow_for_start(None).is_ok());
+        assert!(hub.resolve_workflow_for_start(Some("seed-wf")).is_ok());
+        assert!(hub.resolve_workflow_for_start(Some("missing")).is_err());
+
+        // Not-found and kind-mismatch lookups.
+        assert!(matches!(
+            hub.get_flow("missing"),
+            Err(MultiFlowHubError::FlowNotFound { .. })
+        ));
+        assert!(matches!(
+            hub.workflow_hub("missing"),
+            Err(MultiFlowHubError::FlowNotFound { .. })
+        ));
+        assert!(matches!(
+            hub.chat_hub("missing"),
+            Err(MultiFlowHubError::FlowNotFound { .. })
+        ));
+        assert!(matches!(
+            hub.chat_hub("seed-wf"),
+            Err(MultiFlowHubError::FlowKindMismatch { .. })
+        ));
+        assert!(matches!(
+            hub.start_flow_run(
+                "seed-wf",
+                StartRunRequest {
+                    flow: Some("other".into()),
+                    inputs: Default::default()
+                }
+            ),
+            Err(MultiFlowHubError::InvalidRequest { .. })
+        ));
+        assert!(matches!(
+            hub.find_workflow_hub_for_run("no-such-run"),
+            Err(MultiFlowHubError::RunNotFound { .. })
+        ));
+        assert!(matches!(
+            hub.find_chat_hub_for_session("no-such-sess"),
+            Err(MultiFlowHubError::SessionNotFound { .. })
+        ));
+        assert!(hub.observation_buffer_for_run("no-such-run").is_none());
+        assert!(hub.subscribe_session_observation("no-such-sess").is_none());
+
+        // Register second workflow -> ambiguous top-level resolve_workflow_for_start(None).
+        hub.register_flow(reg_req("wf2", FlowKind::Workflow, &wf2, false))
+            .unwrap();
+        assert!(matches!(
+            hub.resolve_workflow_for_start(None),
+            Err(MultiFlowHubError::InvalidRequest { .. })
+        ));
+
+        // Register chat flow with explicit chat_db, verify FlowBackend::Chat & session lookup & reload.
+        let mut chat_req = reg_req("chat1", FlowKind::Chat, &chat1, false);
+        chat_req.chat_db = Some(
+            dir.path()
+                .join("explicit-chat.sqlite")
+                .display()
+                .to_string(),
+        );
+        hub.register_flow(chat_req).unwrap();
+        let chat_hub = hub.chat_hub("chat1").unwrap();
+        assert_eq!(
+            FlowBackend::Chat(Arc::clone(&chat_hub)).kind(),
+            FlowKind::Chat
+        );
+        let sess = chat_hub
+            .create_session(mf_protocol::chat::CreateSessionRequest::default())
+            .unwrap();
+        assert!(hub.find_chat_hub_for_session(&sess.id).is_ok());
+        assert!(hub.subscribe_session_observation(&sess.id).is_some());
+        assert!(hub.reload_flow("chat1", None, false).is_ok());
+
+        // Replacement with a broken executable rolls back to the previous flow.
+        assert!(
+            hub.register_flow(reg_req("wf2", FlowKind::Workflow, &bad_exe, true))
+                .is_err()
+        );
+        assert!(hub.get_flow("wf2").is_ok());
+
+        // Replacement with a valid executable succeeds.
+        assert!(
+            hub.register_flow(reg_req("wf2", FlowKind::Workflow, &wf1, true))
+                .is_ok()
+        );
+
+        // Blank executable rejected.
+        assert!(matches!(
+            hub.register_flow(reg_req("wf3", FlowKind::Workflow, Path::new("   "), false)),
+            Err(MultiFlowHubError::InvalidRequest { .. })
+        ));
+
+        // Compile request validation errors (neither / both / empty definition_path).
+        let base_compile = CompileFlowRequest {
+            name: "c1".into(),
+            kind: FlowKind::Workflow,
+            definition_path: None,
+            definition: None,
+            output: None,
+            build_dir: None,
+            locked: false,
+            telemetry: true,
+            arguments: vec![],
+            inputs: None,
+            inputs_file: None,
+            verbose: 0,
+            chat_db: None,
+            chat_profile: None,
+            max_concurrent_runs: None,
+            max_active_sessions: None,
+            replace: false,
+        };
+        assert!(matches!(
+            hub.compile_and_register_flow(base_compile.clone()),
+            Err(MultiFlowHubError::InvalidRequest { .. })
+        ));
+        let mut both_compile = base_compile.clone();
+        both_compile.definition_path = Some("a.json".into());
+        both_compile.definition = Some(serde_json::json!({}));
+        assert!(matches!(
+            hub.compile_and_register_flow(both_compile),
+            Err(MultiFlowHubError::InvalidRequest { .. })
+        ));
+        let mut blank_def_path = base_compile;
+        blank_def_path.definition_path = Some("   ".into());
+        assert!(matches!(
+            hub.compile_and_register_flow(blank_def_path),
+            Err(MultiFlowHubError::InvalidRequest { .. })
+        ));
+
+        // Reload & unregister error branches + recompile without definition.
+        assert!(matches!(
+            hub.reload_flow("missing", None, false),
+            Err(MultiFlowHubError::FlowNotFound { .. })
+        ));
+        assert!(matches!(
+            hub.reload_flow("seed-wf", None, true),
+            Err(MultiFlowHubError::InvalidRequest { .. })
+        ));
+        assert!(matches!(
+            hub.unregister_flow("missing"),
+            Err(MultiFlowHubError::FlowNotFound { .. })
+        ));
+
+        // In-progress busy guard rejects concurrent mutations on the same flow.
+        {
+            let _busy = hub.acquire_in_progress("wf2").unwrap();
+            assert!(matches!(
+                hub.unregister_flow("wf2"),
+                Err(MultiFlowHubError::FlowInProgress { .. })
+            ));
+        }
+
+        // Removing all workflow flows makes resolve_workflow_for_start(None) fail cleanly.
+        hub.unregister_flow("seed-wf").unwrap();
+        hub.unregister_flow("wf2").unwrap();
+        assert!(matches!(
+            hub.resolve_workflow_for_start(None),
+            Err(MultiFlowHubError::InvalidRequest { .. })
+        ));
+
+        // Single-flow wrapper disables dynamic mutations and handles primary_* lookups.
+        let single_chat = MultiFlowHub::single_chat(chat_hub);
+        assert!(single_chat.primary_workflow_hub().is_none());
+        assert!(matches!(
+            single_chat.register_flow(reg_req("x", FlowKind::Workflow, &wf1, false)),
+            Err(MultiFlowHubError::DynamicFlowsDisabled)
+        ));
+
+        // Shutdown marks closed and subsequent operations fail with Closed.
+        hub.shutdown();
+        hub.shutdown();
+        assert!(matches!(
+            hub.unregister_flow("chat1"),
+            Err(MultiFlowHubError::Closed)
+        ));
     }
 }

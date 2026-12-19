@@ -204,5 +204,21 @@ mod tests {
         .unwrap_err();
         handle.join().unwrap();
         assert!(matches!(err, AttachError::Chat { .. }));
+
+        let (endpoint, handle) = spawn_json_server(
+            200,
+            server_info_json(ServerMode::MultiFlow, PROTOCOL_VERSION),
+        );
+        let err = attach(
+            RemoteConfig {
+                endpoint,
+                token: None,
+                observe: false,
+            },
+            AttachOptions::default(),
+        )
+        .unwrap_err();
+        handle.join().unwrap();
+        assert!(matches!(err, AttachError::MultiFlowUnsupported));
     }
 }

@@ -840,5 +840,477 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(prepared.references().len(), 4);
+        assert!(
+            PreparedConfig::parse(json!({
+                "endpoint": "http://127.0.0.1:8787",
+                "token_env": {"$ref": "params.var"}
+            }))
+            .is_err()
+        );
+    }
+
+    fn spawn_mock_http(
+        responses: Vec<(u16, String)>,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                seen.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+            seen
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn sample_snapshot_json(phase: &str) -> Value {
+        json!({
+            "session": {
+                "id": "s1",
+                "profile": "default",
+                "title": "Demo",
+                "title_source": "manual",
+                "title_revision": 0,
+                "archived": false,
+                "created_at": 1,
+                "updated_at": 1,
+                "next_sequence": 1,
+                "context_revision": 2
+            },
+            "revision": 3,
+            "event_seq": 1,
+            "history_version": 1,
+            "phase": phase,
+            "preview": { "revision": 0, "segments": [], "incomplete": false, "subagents": [] }
+        })
+    }
+
+    #[test]
+    fn nodes_cover_edge_branches_errors_phases_and_unix_auth() {
+        use mf_runtime::{NodeRegistry, StreamCancellation};
+
+        let registry = NodeRegistry::from_inventory().unwrap();
+        let mut ctx = ExecutionContext::default();
+
+        // Exercise ServerExecutionError Debug, non-business conversion, and token_env branches.
+        let dbg_err = ServerExecutionError::EmptyCredentials {
+            variable: "MF_EMPTY".into(),
+        };
+        assert!(format!("{dbg_err:?}").contains("MF_EMPTY"));
+        let _exec_err: NodeExecutionError = dbg_err.into();
+
+        // Missing token_env returns Credentials error.
+        let missing_env_cfg = json!({
+            "endpoint": "http://127.0.0.1:1",
+            "token_env": "MFN_SERVER_DEFINITELY_UNSET_VAR_9981"
+        });
+        let node = registry
+            .get(RUN_LIST_KIND)
+            .unwrap()
+            .instantiate(missing_env_cfg)
+            .unwrap();
+        assert!(
+            node.execution
+                .as_task_node()
+                .unwrap()
+                .execute(Inputs::new(), &mut ctx)
+                .is_err()
+        );
+
+        // Pre-cancelled context propagates cancellation through FutureExecutionError.
+        let mut cancelled_ctx = ExecutionContext::default();
+        let cancel = StreamCancellation::default();
+        cancel.cancel(
+            mf_runtime::StreamExecutionSnafu {
+                message: "cancelled in test",
+            }
+            .build(),
+        );
+        cancelled_ctx.set_cancellation(cancel);
+        let node = registry
+            .get(RUN_LIST_KIND)
+            .unwrap()
+            .instantiate(json!({"endpoint": "http://127.0.0.1:1"}))
+            .unwrap();
+        assert!(
+            node.execution
+                .as_task_node()
+                .unwrap()
+                .execute(Inputs::new(), &mut cancelled_ctx)
+                .is_err()
+        );
+
+        // Mock HTTP server exercises ErrorReply (ServerApi), plain text error (ServerStatus),
+        // RunState::Failed, top-level chat paths (flow=None), after query encoding,
+        // max_title_chars, SubmitTurnReply::Queued, and all SessionPhase strings.
+        let responses = vec![
+            (
+                404,
+                json!({"code": "not_found", "message": "missing run"}).to_string(),
+            ),
+            (502, "bad gateway".to_owned()),
+            (
+                200,
+                json!({
+                    "run_id": "r1",
+                    "workflow_id": "wf",
+                    "state": "failed",
+                    "created_at_ms": 1,
+                    "elapsed_ms": 5,
+                    "error": "boom"
+                })
+                .to_string(),
+            ),
+            (
+                200,
+                json!({"sessions": [], "next_after": "cursor+1"}).to_string(),
+            ),
+            (
+                201,
+                json!({
+                    "id": "s1",
+                    "profile": "default",
+                    "title": "Demo",
+                    "title_source": "manual",
+                    "title_revision": 0,
+                    "archived": false,
+                    "created_at": 1,
+                    "updated_at": 1,
+                    "next_sequence": 1,
+                    "context_revision": 0
+                })
+                .to_string(),
+            ),
+            (
+                200,
+                json!({
+                    "kind": "queued",
+                    "id": 9,
+                    "snapshot": sample_snapshot_json("ready")
+                })
+                .to_string(),
+            ),
+            (200, sample_snapshot_json("running").to_string()),
+            (200, sample_snapshot_json("stopping").to_string()),
+            (200, sample_snapshot_json("failed").to_string()),
+            (200, sample_snapshot_json("cancelled").to_string()),
+            (200, sample_snapshot_json("unsaved").to_string()),
+        ];
+        let (base, handle) = spawn_mock_http(responses);
+        let cfg = json!({"endpoint": base});
+
+        // 1. Structured API error (404).
+        let err = registry
+            .get(RUN_GET_KIND)
+            .unwrap()
+            .instantiate(cfg.clone())
+            .unwrap()
+            .execution
+            .as_task_node()
+            .unwrap()
+            .execute(
+                Inputs::from([("run_id".into(), ValueRef::from("r1"))]),
+                &mut ctx,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("missing run"));
+
+        // 2. Non-JSON status error (502).
+        let err = registry
+            .get(RUN_LIST_KIND)
+            .unwrap()
+            .instantiate(cfg.clone())
+            .unwrap()
+            .execution
+            .as_task_node()
+            .unwrap()
+            .execute(Inputs::new(), &mut ctx)
+            .unwrap_err();
+        assert!(err.to_string().contains("HTTP 502"));
+
+        // 3. RunState::Failed.
+        let failed = registry
+            .get(RUN_GET_KIND)
+            .unwrap()
+            .instantiate(cfg.clone())
+            .unwrap()
+            .execution
+            .as_task_node()
+            .unwrap()
+            .execute(
+                Inputs::from([("run_id".into(), ValueRef::from("r1"))]),
+                &mut ctx,
+            )
+            .unwrap()
+            .outputs;
+        assert_eq!(failed["state"].as_str(), Some("failed"));
+        assert_eq!(failed["succeeded"].as_bool(), Some(false));
+
+        // 4. chat_list_sessions with flow=None and after query parameter.
+        let listed = registry
+            .get(CHAT_LIST_SESSIONS_KIND)
+            .unwrap()
+            .instantiate(cfg.clone())
+            .unwrap()
+            .execution
+            .as_task_node()
+            .unwrap()
+            .execute(
+                Inputs::from([("after".into(), ValueRef::from("a/b c"))]),
+                &mut ctx,
+            )
+            .unwrap()
+            .outputs;
+        assert_eq!(listed["next_after"].as_str(), Some("cursor+1"));
+
+        // 5. chat_create_session with max_title_chars.
+        let created = registry
+            .get(CHAT_CREATE_SESSION_KIND)
+            .unwrap()
+            .instantiate(cfg.clone())
+            .unwrap()
+            .execution
+            .as_task_node()
+            .unwrap()
+            .execute(
+                Inputs::from([("max_title_chars".into(), ValueRef::from(40_u64))]),
+                &mut ctx,
+            )
+            .unwrap()
+            .outputs;
+        assert_eq!(created["session_id"].as_str(), Some("s1"));
+
+        // 6. chat_submit_turn Queued variant (flow=None).
+        let queued = registry
+            .get(CHAT_SUBMIT_TURN_KIND)
+            .unwrap()
+            .instantiate(cfg.clone())
+            .unwrap()
+            .execution
+            .as_task_node()
+            .unwrap()
+            .execute(
+                Inputs::from([
+                    ("session_id".into(), ValueRef::from("s1")),
+                    ("prompt".into(), ValueRef::from("queued prompt")),
+                    ("queue_if_busy".into(), ValueRef::from(true)),
+                ]),
+                &mut ctx,
+            )
+            .unwrap()
+            .outputs;
+        assert_eq!(queued["kind"].as_str(), Some("queued"));
+        assert_eq!(queued["queued_id"].as_u64(), Some(9));
+
+        // 7-11. All remaining SessionPhase variants via chat_get_state.
+        for expected in ["running", "stopping", "failed", "cancelled", "unsaved"] {
+            let out = registry
+                .get(CHAT_GET_STATE_KIND)
+                .unwrap()
+                .instantiate(cfg.clone())
+                .unwrap()
+                .execution
+                .as_task_node()
+                .unwrap()
+                .execute(
+                    Inputs::from([("session_id".into(), ValueRef::from("s1"))]),
+                    &mut ctx,
+                )
+                .unwrap()
+                .outputs;
+            assert_eq!(out["phase"].as_str(), Some(expected));
+        }
+        let seen = handle.join().unwrap();
+        assert!(seen[3].contains("after=a%2Fb+c"));
+
+        // Input validation error branches across runs and chat nodes.
+        for (kind, inputs) in [
+            (
+                RUN_GET_KIND,
+                Inputs::from([("run_id".into(), ValueRef::from("../bad"))]),
+            ),
+            (
+                RUN_GET_KIND,
+                Inputs::from([
+                    ("run_id".into(), ValueRef::from("r1")),
+                    ("wait".into(), ValueRef::from(true)),
+                    ("poll_interval_ms".into(), ValueRef::from(1_u64)),
+                ]),
+            ),
+            (
+                CHAT_LIST_SESSIONS_KIND,
+                Inputs::from([("limit".into(), ValueRef::from(0_u64))]),
+            ),
+            (
+                CHAT_CREATE_SESSION_KIND,
+                Inputs::from([("max_title_chars".into(), ValueRef::from(0_u64))]),
+            ),
+            (
+                CHAT_GET_STATE_KIND,
+                Inputs::from([
+                    ("session_id".into(), ValueRef::from("s1")),
+                    ("poll_interval_ms".into(), ValueRef::from(50_u64)),
+                ]),
+            ),
+            (
+                CHAT_GET_STATE_KIND,
+                Inputs::from([
+                    ("session_id".into(), ValueRef::from("s1")),
+                    ("wait".into(), ValueRef::from(true)),
+                    ("poll_interval_ms".into(), ValueRef::from(5_u64)),
+                ]),
+            ),
+            (
+                CHAT_SUBMIT_TURN_KIND,
+                Inputs::from([
+                    ("session_id".into(), ValueRef::from("s1")),
+                    ("prompt".into(), ValueRef::from("   ")),
+                ]),
+            ),
+            (
+                CHAT_MESSAGES_KIND,
+                Inputs::from([
+                    ("session_id".into(), ValueRef::from("s1")),
+                    ("start".into(), ValueRef::from(10_i64)),
+                    ("end".into(), ValueRef::from(5_i64)),
+                ]),
+            ),
+        ] {
+            assert!(
+                registry
+                    .get(kind)
+                    .unwrap()
+                    .instantiate(cfg.clone())
+                    .unwrap()
+                    .execution
+                    .as_task_node()
+                    .unwrap()
+                    .execute(inputs, &mut ctx)
+                    .is_err(),
+                "expected validation error for {kind}"
+            );
+        }
+
+        // Connection-refused TCP + Unix socket failure branches & Unix Bearer header.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        assert!(
+            registry
+                .get(RUN_LIST_KIND)
+                .unwrap()
+                .instantiate(json!({"endpoint": format!("http://{closed_addr}")}))
+                .unwrap()
+                .execution
+                .as_task_node()
+                .unwrap()
+                .execute(Inputs::new(), &mut ctx)
+                .is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::io::{Read, Write};
+            use std::os::unix::net::UnixListener;
+
+            assert!(
+                registry
+                    .get(RUN_LIST_KIND)
+                    .unwrap()
+                    .instantiate(json!({"endpoint": "unix:///tmp/mf-nonexistent-998123.sock"}))
+                    .unwrap()
+                    .execution
+                    .as_task_node()
+                    .unwrap()
+                    .execute(Inputs::new(), &mut ctx)
+                    .is_err()
+            );
+
+            // Unix socket with Bearer token from token_env + abrupt close error path.
+            let sock_dir =
+                std::env::temp_dir().join(format!("mfn-server-test-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&sock_dir);
+            let sock_path = sock_dir.join("mock.sock");
+            let _ = std::fs::remove_file(&sock_path);
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            let sock_handle = std::thread::spawn(move || {
+                // First connection: verify Bearer header and return empty runs list.
+                let (mut s1, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = s1.read(&mut buf).unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let body = r#"{"runs":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s1.write_all(resp.as_bytes());
+                let _ = s1.flush();
+                // Second connection: immediately drop to exercise send/response failure.
+                let (s2, _) = listener.accept().unwrap();
+                drop(s2);
+                req_text
+            });
+
+            // Use an existing non-empty env var (`PATH`) to test token_env resolution without mutating env.
+            let unix_cfg = json!({
+                "endpoint": format!("unix://{}", sock_path.display()),
+                "token_env": "PATH"
+            });
+            let runs_out = registry
+                .get(RUN_LIST_KIND)
+                .unwrap()
+                .instantiate(unix_cfg.clone())
+                .unwrap()
+                .execution
+                .as_task_node()
+                .unwrap()
+                .execute(Inputs::new(), &mut ctx)
+                .unwrap()
+                .outputs;
+            assert!(runs_out["runs"].as_array().unwrap().is_empty());
+            assert!(
+                registry
+                    .get(RUN_LIST_KIND)
+                    .unwrap()
+                    .instantiate(unix_cfg)
+                    .unwrap()
+                    .execution
+                    .as_task_node()
+                    .unwrap()
+                    .execute(Inputs::new(), &mut ctx)
+                    .is_err()
+            );
+            let req_text = sock_handle.join().unwrap();
+            assert!(
+                req_text
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer ")
+            );
+            let _ = std::fs::remove_file(&sock_path);
+            let _ = std::fs::remove_dir(&sock_dir);
+
+            // Also test running inside an existing tokio runtime handle (`transport::context` Ok arm).
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _entered = rt.enter();
+            let bound = transport::bind(async { 42usize }).unwrap();
+            assert_eq!(rt.block_on(bound), 42);
+        }
     }
 }

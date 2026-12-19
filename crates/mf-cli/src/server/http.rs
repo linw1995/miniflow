@@ -2744,4 +2744,345 @@ mod tests {
         }
         handle.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn multi_flow_http_and_ws_endpoints_cover_flow_scoped_routes_and_errors() {
+        use crate::server::multi_flow_hub::{InitialFlowSpec, MultiFlowHubConfig};
+        use mf_protocol::flows::FlowKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let wf_exe = dir.path().join("wf-bin");
+        let chat_exe = dir.path().join("chat-bin");
+        std::fs::write(&wf_exe, elf_with_manifest(&workflow_manifest())).unwrap();
+        std::fs::write(&chat_exe, elf_with_manifest(&chat_manifest())).unwrap();
+
+        let hub = MultiFlowHub::open(MultiFlowHubConfig {
+            initial_flows: vec![
+                InitialFlowSpec {
+                    name: "wf".into(),
+                    kind: FlowKind::Workflow,
+                    executable: wf_exe,
+                    run_options: RunOptions::default(),
+                    chat_db: None,
+                    chat_profile: None,
+                    max_concurrent_runs: Some(1),
+                    max_active_sessions: None,
+                },
+                InitialFlowSpec {
+                    name: "chat".into(),
+                    kind: FlowKind::Chat,
+                    executable: chat_exe,
+                    run_options: RunOptions::default(),
+                    chat_db: None,
+                    chat_profile: None,
+                    max_concurrent_runs: None,
+                    max_active_sessions: Some(1),
+                },
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+
+        let state = Arc::new(AppState {
+            backend: ServerBackend::multi_flow(Arc::clone(&hub)),
+            auth: AuthConfig::Disabled,
+            tickets: WsTicketStore::default(),
+            loopback_web_authority: None,
+        });
+        let (addr, shutdown, server) = spawn_tcp_server(state).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // Top-level reload rejected in MultiFlow mode.
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/reload"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // GET /api/v1/flows/{flow} (found + not found) & GET /api/v1/flows/{flow}/runs.
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/flows/wf"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/flows/missing"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/flows/wf/runs"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        // Flow-scoped run not-found error mapping on get/output/cancel.
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/flows/wf/runs/missing"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/flows/wf/runs/missing/output"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/flows/wf/runs/missing/cancel"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // Flow-scoped chat endpoints (create, update, state, messages, agent-runs, models,
+        // select model, queue/withdraw, steer/withdraw, retry, recovery) + top-level session lookup.
+        let created: SessionInfo = client
+            .post(format!("{base}/api/v1/flows/chat/sessions"))
+            .json(&CreateSessionRequest {
+                title: Some("Initial".into()),
+                ..Default::default()
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sid = created.id;
+
+        assert_eq!(
+            client
+                .patch(format!("{base}/api/v1/flows/chat/sessions/{sid}"))
+                .json(&UpdateSessionRequest {
+                    title: Some("Renamed".into()),
+                    archived: None,
+                })
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/sessions/{sid}/state"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert!(
+            client
+                .get(format!("{base}/api/v1/flows/chat/agent-runs/missing"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_client_error()
+                || client
+                    .get(format!("{base}/api/v1/flows/chat/agent-runs/missing"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+                    .is_server_error()
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/flows/chat/models"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/flows/chat/models/select"))
+                .json(&SelectModelRequest { model: "m".into() })
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/flows/chat/sessions/{sid}/queue"))
+                .json(&QueueInputRequest {
+                    text: "next".into(),
+                    expected_revision: None,
+                    client_id: None,
+                })
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            client
+                .delete(format!("{base}/api/v1/flows/chat/sessions/{sid}/queue"))
+                .json(&WithdrawRequest {
+                    id: None,
+                    client_id: None,
+                })
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/flows/chat/sessions/{sid}/steer"))
+                .json(&SteerInputRequest {
+                    text: "steer".into(),
+                    expected_revision: None,
+                    client_id: None,
+                })
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            client
+                .delete(format!("{base}/api/v1/flows/chat/sessions/{sid}/steer"))
+                .json(&WithdrawRequest {
+                    id: None,
+                    client_id: None,
+                })
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/flows/chat/sessions/{sid}/retry"))
+                .json(&RetryTurnRequest {
+                    turn_id: None,
+                    expected_revision: None,
+                    client_id: None,
+                })
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/flows/chat/sessions/{sid}/recovery"))
+                .json(&RecoveryRequest {
+                    action: mf_protocol::chat::RecoveryAction::Discard,
+                    expected_revision: None,
+                })
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // WebSocket SubscribeSession and SubscribeObservation in MultiFlow mode (found & missing).
+        let mut ws = ws_connect(addr, "/api/v1/ws", None).await;
+        ws_send_json(
+            &mut ws,
+            &WsClientMessage::SubscribeSession {
+                session_id: "missing-sess".into(),
+                after_seq: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            ws_read_json(&mut ws).await,
+            WsServerMessage::Error(ErrorReply {
+                code: ErrorCode::NotFound,
+                ..
+            })
+        ));
+        ws_send_json(
+            &mut ws,
+            &WsClientMessage::SubscribeSession {
+                session_id: sid.clone(),
+                after_seq: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            ws_read_json(&mut ws).await,
+            WsServerMessage::SessionSnapshot { .. }
+        ));
+        ws_send_json(
+            &mut ws,
+            &WsClientMessage::SubscribeObservation {
+                target: ObservationTarget::Session {
+                    session_id: "missing-sess".into(),
+                },
+                enabled: true,
+                after_seq: None,
+            },
+        )
+        .await;
+        assert!(matches!(
+            ws_read_json(&mut ws).await,
+            WsServerMessage::Error(ErrorReply {
+                code: ErrorCode::NotFound,
+                ..
+            })
+        ));
+        ws_send_json(
+            &mut ws,
+            &WsClientMessage::SubscribeObservation {
+                target: ObservationTarget::Session { session_id: sid },
+                enabled: true,
+                after_seq: None,
+            },
+        )
+        .await;
+        ws_send_json(&mut ws, &WsClientMessage::Ping { nonce: 7 }).await;
+        assert!(matches!(
+            ws_read_json(&mut ws).await,
+            WsServerMessage::Pong { nonce: 7 }
+        ));
+
+        drop(ws);
+        let _ = shutdown.send(());
+        server.await.unwrap();
+        hub.shutdown();
+    }
 }

@@ -1044,6 +1044,15 @@ fn multi_flow_server_compiles_inline_definition_and_executes_runs() {
     });
     assert_eq!(runs.runs.len(), 1);
 
+    // Recompile and reload the server-compiled flow using its cached build directory.
+    let recompiled = runtime.block_on(async {
+        http.post(format!("{base}/api/v1/flows/greeter/reload?recompile=true"))
+            .send()
+            .await
+            .unwrap()
+    });
+    assert_eq!(recompiled.status(), StatusCode::OK);
+
     server.shutdown();
 }
 

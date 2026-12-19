@@ -426,65 +426,21 @@ fn run(cli: Cli) -> Result<u8, CliError> {
         } => {
             #[cfg(unix)]
             {
-                let bind = parse_bind_config(listen.as_deref(), socket, true)?;
-                let (auth, printed_token) =
-                    resolve_server_auth(&bind, token, token_file, generate_token, no_auth, true)?;
-                let resolved_state_dir = if no_persist {
-                    None
-                } else if let Some(dir) = state_dir {
-                    Some(dir)
-                } else {
-                    Some(default_server_state_dir(
-                        std::env::var_os("HOME"),
-                        std::env::var_os("XDG_DATA_HOME"),
-                    )?)
-                };
-                let mut initial_flows = Vec::new();
-                for spec in flows {
-                    let (name, executable) =
-                        mf_cli::server::multi_flow_hub::parse_flow_spec(&spec)?;
-                    initial_flows.push(mf_cli::server::multi_flow_hub::InitialFlowSpec {
-                        name,
-                        kind: mf_protocol::flows::FlowKind::Workflow,
-                        executable,
-                        run_options: mf_tui::run::RunOptions {
-                            verbose,
-                            ..Default::default()
-                        },
-                        chat_db: None,
-                        chat_profile: None,
-                        max_concurrent_runs,
-                        max_active_sessions: None,
-                    });
-                }
-                for spec in chat_flows {
-                    let (name, executable) =
-                        mf_cli::server::multi_flow_hub::parse_flow_spec(&spec)?;
-                    initial_flows.push(mf_cli::server::multi_flow_hub::InitialFlowSpec {
-                        name,
-                        kind: mf_protocol::flows::FlowKind::Chat,
-                        executable,
-                        run_options: mf_tui::run::RunOptions {
-                            verbose,
-                            ..Default::default()
-                        },
-                        chat_db: None,
-                        chat_profile: None,
-                        max_concurrent_runs: None,
-                        max_active_sessions,
-                    });
-                }
-                let mut hub_config = mf_cli::server::multi_flow_hub::MultiFlowHubConfig {
-                    state_dir: resolved_state_dir,
-                    initial_flows,
-                    ..Default::default()
-                };
-                if let Some(limit) = max_concurrent_runs {
-                    hub_config.default_max_concurrent_runs = limit.max(1);
-                }
-                if let Some(limit) = max_active_sessions {
-                    hub_config.default_max_active_sessions = limit.max(1);
-                }
+                let (hub_config, bind, auth, printed_token) = prepare_serve_config(
+                    verbose,
+                    flows,
+                    chat_flows,
+                    state_dir,
+                    no_persist,
+                    max_concurrent_runs,
+                    max_active_sessions,
+                    listen,
+                    socket,
+                    token,
+                    token_file,
+                    generate_token,
+                    no_auth,
+                )?;
                 run_multi_flow_serve(hub_config, bind, auth, printed_token)
             }
             #[cfg(not(unix))]
@@ -997,6 +953,91 @@ fn run_chat_tui_hosted(
     );
     server.shutdown();
     Ok(ui_result?)
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn prepare_serve_config(
+    verbose: u8,
+    flows: Vec<String>,
+    chat_flows: Vec<String>,
+    state_dir: Option<PathBuf>,
+    no_persist: bool,
+    max_concurrent_runs: Option<usize>,
+    max_active_sessions: Option<usize>,
+    listen: Option<String>,
+    socket: Option<PathBuf>,
+    token: Option<String>,
+    token_file: Option<PathBuf>,
+    generate_token: bool,
+    no_auth: bool,
+) -> Result<
+    (
+        mf_cli::server::multi_flow_hub::MultiFlowHubConfig,
+        mf_cli::server::BindConfig,
+        mf_cli::server::auth::AuthConfig,
+        bool,
+    ),
+    CliError,
+> {
+    let bind = parse_bind_config(listen.as_deref(), socket, true)?;
+    let (auth, printed_token) =
+        resolve_server_auth(&bind, token, token_file, generate_token, no_auth, true)?;
+    let resolved_state_dir = if no_persist {
+        None
+    } else if let Some(dir) = state_dir {
+        Some(dir)
+    } else {
+        Some(default_server_state_dir(
+            std::env::var_os("HOME"),
+            std::env::var_os("XDG_DATA_HOME"),
+        )?)
+    };
+    let mut initial_flows = Vec::new();
+    for spec in flows {
+        let (name, executable) = mf_cli::server::multi_flow_hub::parse_flow_spec(&spec)?;
+        initial_flows.push(mf_cli::server::multi_flow_hub::InitialFlowSpec {
+            name,
+            kind: mf_protocol::flows::FlowKind::Workflow,
+            executable,
+            run_options: mf_tui::run::RunOptions {
+                verbose,
+                ..Default::default()
+            },
+            chat_db: None,
+            chat_profile: None,
+            max_concurrent_runs,
+            max_active_sessions: None,
+        });
+    }
+    for spec in chat_flows {
+        let (name, executable) = mf_cli::server::multi_flow_hub::parse_flow_spec(&spec)?;
+        initial_flows.push(mf_cli::server::multi_flow_hub::InitialFlowSpec {
+            name,
+            kind: mf_protocol::flows::FlowKind::Chat,
+            executable,
+            run_options: mf_tui::run::RunOptions {
+                verbose,
+                ..Default::default()
+            },
+            chat_db: None,
+            chat_profile: None,
+            max_concurrent_runs: None,
+            max_active_sessions,
+        });
+    }
+    let mut hub_config = mf_cli::server::multi_flow_hub::MultiFlowHubConfig {
+        state_dir: resolved_state_dir,
+        initial_flows,
+        ..Default::default()
+    };
+    if let Some(limit) = max_concurrent_runs {
+        hub_config.default_max_concurrent_runs = limit.max(1);
+    }
+    if let Some(limit) = max_active_sessions {
+        hub_config.default_max_active_sessions = limit.max(1);
+    }
+    Ok((hub_config, bind, auth, printed_token))
 }
 
 #[cfg(unix)]
@@ -2381,7 +2422,7 @@ mod server_cli_tests {
                 InitialFlowSpec {
                     name: "wf".into(),
                     kind: FlowKind::Workflow,
-                    executable: wf_bin,
+                    executable: wf_bin.clone(),
                     run_options: RunOptions::default(),
                     chat_db: None,
                     chat_profile: None,
@@ -2391,7 +2432,7 @@ mod server_cli_tests {
                 InitialFlowSpec {
                     name: "chat".into(),
                     kind: FlowKind::Chat,
-                    executable: chat_bin,
+                    executable: chat_bin.clone(),
                     run_options: RunOptions::default(),
                     chat_db: None,
                     chat_profile: None,
@@ -2412,5 +2453,79 @@ mod server_cli_tests {
             .unwrap(),
             0
         );
+
+        let (prepared, bind, auth, printed) = prepare_serve_config(
+            2,
+            vec![format!("wf={}", wf_bin.display())],
+            vec![format!("chat={}", chat_bin.display())],
+            None,
+            false,
+            Some(5),
+            Some(3),
+            None,
+            Some(dir.path().join("serve.sock")),
+            None,
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(prepared.initial_flows.len(), 2);
+        assert_eq!(prepared.default_max_concurrent_runs, 5);
+        assert_eq!(prepared.default_max_active_sessions, 3);
+        assert!(prepared.state_dir.is_some());
+        assert!(bind.unix.is_some());
+        assert_eq!(auth, AuthConfig::Disabled);
+        assert!(!printed);
+
+        let (empty_cfg, empty_bind, empty_auth, _) = prepare_serve_config(
+            0,
+            vec![],
+            vec![],
+            None,
+            true,
+            None,
+            None,
+            None,
+            Some(dir.path().join("empty.sock")),
+            None,
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(empty_cfg.state_dir.is_none());
+        assert_eq!(
+            run_multi_flow_serve_with(empty_cfg, empty_bind, empty_auth, false, || Ok(())).unwrap(),
+            0
+        );
+
+        let (explicit_cfg, _, _, _) = prepare_serve_config(
+            0,
+            vec![],
+            vec![],
+            Some(dir.path().join("custom-state")),
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            explicit_cfg.state_dir,
+            Some(dir.path().join("custom-state"))
+        );
+        let default_dir = default_server_state_dir(
+            Some(OsString::from("/tmp/home")),
+            Some(OsString::from("/tmp/xdg")),
+        )
+        .unwrap();
+        assert!(default_dir.ends_with("miniflow/server"));
+        assert!(default_server_state_dir(None, None).is_err());
     }
 }
