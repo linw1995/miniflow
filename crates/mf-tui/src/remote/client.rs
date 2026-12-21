@@ -11,7 +11,8 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use mf_protocol::{
     BinaryObservationFrame, ErrorCode, ErrorReply, HealthReply, ObservationTarget,
-    PROTOCOL_VERSION, ReloadReply, ServerInfo, WsClientMessage, WsServerMessage, WsTicketReply,
+    PROTOCOL_VERSION, ReloadReply, ServerInfo, ServerMode, WsClientMessage, WsServerMessage,
+    WsTicketReply,
     chat::{
         AgentRunPageReply, CreateSessionRequest, DisplayPageReply, ModelsListReply,
         QueueInputReply, QueueInputRequest, RecoveryRequest, RetryTurnRequest, SelectModelReply,
@@ -20,6 +21,7 @@ use mf_protocol::{
         WithdrawRequest,
     },
     decode_observation_frame,
+    flows::{FlowInfo, FlowKind, FlowReloadReply, FlowsListReply, UnregisterFlowReply},
     workflow::{RunOutputReply, RunSummary, RunsListReply, StartRunReply, StartRunRequest},
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -155,10 +157,29 @@ pub enum RemoteEvent {
     ObservationFrame(BinaryObservationFrame),
 }
 
+/// Convert a registered multi-flow entry into a synthetic single-flow `ServerInfo`
+/// for reuse by the workflow and chat TUI surfaces.
+pub fn flow_to_server_info(flow: &FlowInfo) -> ServerInfo {
+    ServerInfo {
+        protocol_version: PROTOCOL_VERSION,
+        mode: match flow.kind {
+            FlowKind::Workflow => ServerMode::Workflow,
+            FlowKind::Chat => ServerMode::Chat,
+        },
+        workflow_name: flow.name.clone(),
+        workflow_id: flow.workflow_id.clone(),
+        description: flow.description.clone(),
+        workflow: flow.workflow.clone(),
+        chat: flow.chat.clone(),
+        flows: None,
+    }
+}
+
 #[derive(Clone)]
 pub struct HttpClient {
     endpoint: RemoteEndpoint,
     token: Option<String>,
+    flow: Option<String>,
     reqwest: reqwest::Client,
 }
 
@@ -176,8 +197,29 @@ impl HttpClient {
         Ok(Self {
             endpoint,
             token,
+            flow: None,
             reqwest,
         })
+    }
+
+    pub fn with_flow(&self, flow: impl Into<String>) -> Self {
+        Self {
+            endpoint: self.endpoint.clone(),
+            token: self.token.clone(),
+            flow: Some(flow.into()),
+            reqwest: self.reqwest.clone(),
+        }
+    }
+
+    pub fn flow(&self) -> Option<&str> {
+        self.flow.as_deref()
+    }
+
+    fn api_prefix(&self) -> String {
+        match &self.flow {
+            Some(flow) => format!("/api/v1/flows/{}", encode_query_component(flow)),
+            None => "/api/v1".to_owned(),
+        }
     }
 
     pub fn endpoint(&self) -> &RemoteEndpoint {
@@ -335,6 +377,17 @@ impl HttpClient {
         &self,
         session_id: Option<&str>,
     ) -> Result<ReloadReply, RemoteError> {
+        if let Some(flow) = &self.flow {
+            let reply = self.reload_flow(flow, session_id, false).await?;
+            return Ok(ReloadReply {
+                disposition: reply.disposition,
+                server: reply
+                    .info
+                    .as_deref()
+                    .map(|info| Box::new(flow_to_server_info(info))),
+                warning: reply.warning,
+            });
+        }
         let path = match session_id {
             Some(id) => format!("/api/v1/reload?session_id={}", encode_query_component(id)),
             None => "/api/v1/reload".to_owned(),
@@ -347,31 +400,86 @@ impl HttpClient {
             .await
     }
 
+    // --- Multi-flow registry endpoints ---
+
+    pub async fn list_flows(&self) -> Result<FlowsListReply, RemoteError> {
+        self.request_json::<(), _>(Method::GET, "/api/v1/flows", None)
+            .await
+    }
+
+    pub async fn get_flow(&self, flow: &str) -> Result<FlowInfo, RemoteError> {
+        self.request_json::<(), _>(
+            Method::GET,
+            &format!("/api/v1/flows/{}", encode_query_component(flow)),
+            None,
+        )
+        .await
+    }
+
+    pub async fn reload_flow(
+        &self,
+        flow: &str,
+        session_id: Option<&str>,
+        recompile: bool,
+    ) -> Result<FlowReloadReply, RemoteError> {
+        let mut path = format!("/api/v1/flows/{}/reload", encode_query_component(flow));
+        let mut params = Vec::new();
+        if let Some(id) = session_id {
+            params.push(format!("session_id={}", encode_query_component(id)));
+        }
+        if recompile {
+            params.push("recompile=true".to_owned());
+        }
+        if !params.is_empty() {
+            path.push('?');
+            path.push_str(&params.join("&"));
+        }
+        self.request_json::<(), _>(Method::POST, &path, None).await
+    }
+
+    pub async fn unregister_flow(&self, flow: &str) -> Result<UnregisterFlowReply, RemoteError> {
+        self.request_json::<(), _>(
+            Method::DELETE,
+            &format!("/api/v1/flows/{}", encode_query_component(flow)),
+            None,
+        )
+        .await
+    }
+
     // --- Workflow endpoints ---
 
     pub async fn list_runs(&self) -> Result<RunsListReply, RemoteError> {
-        self.request_json::<(), _>(Method::GET, "/api/v1/runs", None)
+        let prefix = self.api_prefix();
+        self.request_json::<(), _>(Method::GET, &format!("{prefix}/runs"), None)
             .await
     }
 
     pub async fn start_run(&self, request: &StartRunRequest) -> Result<StartRunReply, RemoteError> {
-        self.request_json(Method::POST, "/api/v1/runs", Some(request))
+        let prefix = self.api_prefix();
+        self.request_json(Method::POST, &format!("{prefix}/runs"), Some(request))
             .await
     }
 
     pub async fn get_run(&self, run_id: &str) -> Result<RunSummary, RemoteError> {
-        self.request_json::<(), _>(Method::GET, &format!("/api/v1/runs/{run_id}"), None)
+        let prefix = self.api_prefix();
+        self.request_json::<(), _>(Method::GET, &format!("{prefix}/runs/{run_id}"), None)
             .await
     }
 
     pub async fn get_run_output(&self, run_id: &str) -> Result<RunOutputReply, RemoteError> {
-        self.request_json::<(), _>(Method::GET, &format!("/api/v1/runs/{run_id}/output"), None)
+        let prefix = self.api_prefix();
+        self.request_json::<(), _>(Method::GET, &format!("{prefix}/runs/{run_id}/output"), None)
             .await
     }
 
     pub async fn cancel_run(&self, run_id: &str) -> Result<RunSummary, RemoteError> {
-        self.request_json::<(), _>(Method::POST, &format!("/api/v1/runs/{run_id}/cancel"), None)
-            .await
+        let prefix = self.api_prefix();
+        self.request_json::<(), _>(
+            Method::POST,
+            &format!("{prefix}/runs/{run_id}/cancel"),
+            None,
+        )
+        .await
     }
 
     // --- Chat endpoints ---
@@ -382,7 +490,8 @@ impl HttpClient {
         limit: usize,
         after: Option<&str>,
     ) -> Result<SessionListReply, RemoteError> {
-        let mut path = format!("/api/v1/sessions?archived={archived}&limit={limit}");
+        let prefix = self.api_prefix();
+        let mut path = format!("{prefix}/sessions?archived={archived}&limit={limit}");
         if let Some(after) = after {
             path.push_str("&after=");
             path.push_str(&encode_query_component(after));
@@ -394,7 +503,8 @@ impl HttpClient {
         &self,
         request: &CreateSessionRequest,
     ) -> Result<SessionInfo, RemoteError> {
-        self.request_json(Method::POST, "/api/v1/sessions", Some(request))
+        let prefix = self.api_prefix();
+        self.request_json(Method::POST, &format!("{prefix}/sessions"), Some(request))
             .await
     }
 
@@ -403,18 +513,20 @@ impl HttpClient {
         session_id: &str,
         request: &UpdateSessionRequest,
     ) -> Result<SessionInfo, RemoteError> {
+        let prefix = self.api_prefix();
         self.request_json(
             Method::PATCH,
-            &format!("/api/v1/sessions/{session_id}"),
+            &format!("{prefix}/sessions/{session_id}"),
             Some(request),
         )
         .await
     }
 
     pub async fn session_state(&self, session_id: &str) -> Result<SessionSnapshot, RemoteError> {
+        let prefix = self.api_prefix();
         self.request_json::<(), _>(
             Method::GET,
-            &format!("/api/v1/sessions/{session_id}/state"),
+            &format!("{prefix}/sessions/{session_id}/state"),
             None,
         )
         .await
@@ -426,9 +538,10 @@ impl HttpClient {
         start: i64,
         end: i64,
     ) -> Result<DisplayPageReply, RemoteError> {
+        let prefix = self.api_prefix();
         self.request_json::<(), _>(
             Method::GET,
-            &format!("/api/v1/sessions/{session_id}/messages?start={start}&end={end}"),
+            &format!("{prefix}/sessions/{session_id}/messages?start={start}&end={end}"),
             None,
         )
         .await
@@ -440,16 +553,18 @@ impl HttpClient {
         start: i64,
         end: i64,
     ) -> Result<AgentRunPageReply, RemoteError> {
+        let prefix = self.api_prefix();
         self.request_json::<(), _>(
             Method::GET,
-            &format!("/api/v1/agent-runs/{run_id}?start={start}&end={end}"),
+            &format!("{prefix}/agent-runs/{run_id}?start={start}&end={end}"),
             None,
         )
         .await
     }
 
     pub async fn list_models(&self) -> Result<ModelsListReply, RemoteError> {
-        self.request_json::<(), _>(Method::GET, "/api/v1/models", None)
+        let prefix = self.api_prefix();
+        self.request_json::<(), _>(Method::GET, &format!("{prefix}/models"), None)
             .await
     }
 
@@ -457,8 +572,13 @@ impl HttpClient {
         &self,
         request: &SelectModelRequest,
     ) -> Result<SelectModelReply, RemoteError> {
-        self.request_json(Method::POST, "/api/v1/models/select", Some(request))
-            .await
+        let prefix = self.api_prefix();
+        self.request_json(
+            Method::POST,
+            &format!("{prefix}/models/select"),
+            Some(request),
+        )
+        .await
     }
 
     pub async fn submit_turn(
@@ -466,9 +586,10 @@ impl HttpClient {
         session_id: &str,
         request: &SubmitTurnRequest,
     ) -> Result<SubmitTurnReply, RemoteError> {
+        let prefix = self.api_prefix();
         self.request_json(
             Method::POST,
-            &format!("/api/v1/sessions/{session_id}/turns"),
+            &format!("{prefix}/sessions/{session_id}/turns"),
             Some(request),
         )
         .await
@@ -479,9 +600,10 @@ impl HttpClient {
         session_id: &str,
         request: &QueueInputRequest,
     ) -> Result<QueueInputReply, RemoteError> {
+        let prefix = self.api_prefix();
         self.request_json(
             Method::POST,
-            &format!("/api/v1/sessions/{session_id}/queue"),
+            &format!("{prefix}/sessions/{session_id}/queue"),
             Some(request),
         )
         .await
@@ -492,9 +614,10 @@ impl HttpClient {
         session_id: &str,
         request: &WithdrawRequest,
     ) -> Result<WithdrawReply, RemoteError> {
+        let prefix = self.api_prefix();
         self.request_json(
             Method::DELETE,
-            &format!("/api/v1/sessions/{session_id}/queue"),
+            &format!("{prefix}/sessions/{session_id}/queue"),
             Some(request),
         )
         .await
@@ -505,9 +628,10 @@ impl HttpClient {
         session_id: &str,
         request: &SteerInputRequest,
     ) -> Result<SteerInputReply, RemoteError> {
+        let prefix = self.api_prefix();
         self.request_json(
             Method::POST,
-            &format!("/api/v1/sessions/{session_id}/steer"),
+            &format!("{prefix}/sessions/{session_id}/steer"),
             Some(request),
         )
         .await
@@ -518,18 +642,20 @@ impl HttpClient {
         session_id: &str,
         request: &WithdrawRequest,
     ) -> Result<WithdrawReply, RemoteError> {
+        let prefix = self.api_prefix();
         self.request_json(
             Method::DELETE,
-            &format!("/api/v1/sessions/{session_id}/steer"),
+            &format!("{prefix}/sessions/{session_id}/steer"),
             Some(request),
         )
         .await
     }
 
     pub async fn cancel_session(&self, session_id: &str) -> Result<SessionSnapshot, RemoteError> {
+        let prefix = self.api_prefix();
         self.request_json::<(), _>(
             Method::POST,
-            &format!("/api/v1/sessions/{session_id}/cancel"),
+            &format!("{prefix}/sessions/{session_id}/cancel"),
             None,
         )
         .await
@@ -540,9 +666,10 @@ impl HttpClient {
         session_id: &str,
         request: &RetryTurnRequest,
     ) -> Result<SubmitTurnReply, RemoteError> {
+        let prefix = self.api_prefix();
         self.request_json(
             Method::POST,
-            &format!("/api/v1/sessions/{session_id}/retry"),
+            &format!("{prefix}/sessions/{session_id}/retry"),
             Some(request),
         )
         .await
@@ -553,9 +680,10 @@ impl HttpClient {
         session_id: &str,
         request: &RecoveryRequest,
     ) -> Result<SessionSnapshot, RemoteError> {
+        let prefix = self.api_prefix();
         self.request_json(
             Method::POST,
-            &format!("/api/v1/sessions/{session_id}/recovery"),
+            &format!("{prefix}/sessions/{session_id}/recovery"),
             Some(request),
         )
         .await
@@ -1005,6 +1133,7 @@ mod tests {
     fn sample_snapshot() -> SessionSnapshot {
         SessionSnapshot {
             session: sample_session(),
+            flow: None,
             revision: 1,
             event_seq: 7,
             history_version: 1,
@@ -2107,5 +2236,131 @@ mod tests {
                 .unwrap();
             let _ = server.await;
         }
+    }
+
+    #[tokio::test]
+    async fn http_client_flow_scoped_and_registry_endpoints() {
+        use hyper::{
+            Response, StatusCode, header::CONTENT_TYPE, server::conn::http1, service::service_fn,
+        };
+        use hyper_util::rt::TokioIo;
+        use std::convert::Infallible;
+
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_conn = Arc::clone(&seen_srv);
+                tokio::spawn(async move {
+                    let service = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let seen_req = Arc::clone(&seen_conn);
+                        async move {
+                            let pq = req
+                                .uri()
+                                .path_and_query()
+                                .map(|v| v.as_str().to_owned())
+                                .unwrap_or_default();
+                            seen_req
+                                .lock()
+                                .unwrap()
+                                .push(format!("{} {pq}", req.method()));
+                            let body = match (req.method().as_str(), req.uri().path()) {
+                                ("GET", "/api/v1/flows") => {
+                                    serde_json::to_string(&FlowsListReply { flows: vec![] })
+                                        .unwrap()
+                                }
+                                ("GET", "/api/v1/flows/alpha") => {
+                                    serde_json::to_string(&FlowInfo {
+                                        name: "alpha".into(),
+                                        kind: FlowKind::Workflow,
+                                        executable: "/tmp/alpha".into(),
+                                        definition: None,
+                                        workflow_id: "wf-a".into(),
+                                        description: serde_json::json!({}),
+                                        workflow: None,
+                                        chat: None,
+                                        registered_at_ms: 1,
+                                    })
+                                    .unwrap()
+                                }
+                                ("POST", "/api/v1/flows/alpha/reload") => {
+                                    serde_json::to_string(&FlowReloadReply {
+                                        flow: "alpha".into(),
+                                        disposition: mf_protocol::ReloadDisposition::Completed,
+                                        info: None,
+                                        warning: Some("ok".into()),
+                                    })
+                                    .unwrap()
+                                }
+                                ("DELETE", "/api/v1/flows/alpha") => {
+                                    serde_json::to_string(&UnregisterFlowReply {
+                                        name: "alpha".into(),
+                                        removed: true,
+                                    })
+                                    .unwrap()
+                                }
+                                ("GET", "/api/v1/flows/alpha/runs") => {
+                                    serde_json::to_string(&RunsListReply { runs: vec![] }).unwrap()
+                                }
+                                ("GET", "/api/v1/flows/alpha/models") => {
+                                    serde_json::to_string(&ModelsListReply { models: vec![] })
+                                        .unwrap()
+                                }
+                                _ => "{}".into(),
+                            };
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+
+        let endpoint = RemoteEndpoint::parse(&format!("http://{addr}")).unwrap();
+        let base = HttpClient::new(endpoint, None).unwrap();
+        assert_eq!(base.flow(), None);
+        assert!(base.list_flows().await.unwrap().flows.is_empty());
+        assert_eq!(base.get_flow("alpha").await.unwrap().name, "alpha");
+        let rel = base.reload_flow("alpha", Some("s1"), true).await.unwrap();
+        assert_eq!(rel.warning.as_deref(), Some("ok"));
+        assert!(base.unregister_flow("alpha").await.unwrap().removed);
+
+        let scoped = base.with_flow("alpha");
+        assert_eq!(scoped.flow(), Some("alpha"));
+        assert!(scoped.list_runs().await.unwrap().runs.is_empty());
+        assert!(scoped.list_models().await.unwrap().models.is_empty());
+        let scoped_reload = scoped.reload_with_session(Some("s2")).await.unwrap();
+        assert_eq!(scoped_reload.warning.as_deref(), Some("ok"));
+
+        let paths = seen.lock().unwrap().clone();
+        assert!(paths.iter().any(|p| p == "GET /api/v1/flows"));
+        assert!(paths.iter().any(|p| p == "GET /api/v1/flows/alpha"));
+        assert!(
+            paths
+                .iter()
+                .any(|p| p == "POST /api/v1/flows/alpha/reload?session_id=s1&recompile=true")
+        );
+        assert!(paths.iter().any(|p| p == "DELETE /api/v1/flows/alpha"));
+        assert!(paths.iter().any(|p| p == "GET /api/v1/flows/alpha/runs"));
+        assert!(paths.iter().any(|p| p == "GET /api/v1/flows/alpha/models"));
+        assert!(
+            paths
+                .iter()
+                .any(|p| p == "POST /api/v1/flows/alpha/reload?session_id=s2")
+        );
+        server.abort();
     }
 }

@@ -1068,8 +1068,24 @@ mf serve \
 
 # Start empty and register or compile flows dynamically over HTTP
 mf serve --socket /tmp/mf-server.sock --no-persist
+
+# Attach the terminal UI to a multi-flow server (interactive dashboard or direct flow/run/session)
+mf attach http://127.0.0.1:8787 --token <TOKEN>
+mf attach http://127.0.0.1:8787 --token <TOKEN> --flow echo [--run <RUN_ID>]
+mf attach http://127.0.0.1:8787 --token <TOKEN> --flow assistant [--session <SESSION_ID>]
+mf attach unix:///tmp/mf-server.sock --run <RUN_ID>
+mf attach unix:///tmp/mf-server.sock --session <SESSION_ID>
 ```
 
+- **Remote multi-flow TUI attachment:** `mf attach` connects directly to `ServerMode::MultiFlow`
+  servers. Without `--flow`, `--run`, or `--session`, it opens the live multi-flow dashboard showing
+  all registered workflow and chat flows, autostart/model metadata, and recent cross-flow runs
+  updated over WebSocket (`Enter` opens a flow or jumps to a run, `Tab` switches panes, `R` reloads,
+  `C` recompiles and reloads a compiled flow, `x` cancels a running workflow, `g` refreshes, and `q`
+  detaches). Passing `--flow <NAME>` opens that flow directly; passing `--run <ID>` or
+  `--session <ID>` resolves the owning flow automatically. While inside an attached workflow flow,
+  press `F` to return to the multi-flow dashboard; while inside an attached chat flow, press
+  `Ctrl+F`, run `/flows`, or choose `Switch flow` from `Ctrl+P`.
 - **Flow registry API:** `GET /api/v1/flows`, `GET /api/v1/flows/{flow}`, `POST /api/v1/flows`
   (register a compiled executable), `POST /api/v1/flows/compile` (compile a workflow JSON file or
   inline definition on the server via `mf-compiler` and register it), `DELETE /api/v1/flows/{flow}`,

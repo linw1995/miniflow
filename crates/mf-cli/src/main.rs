@@ -144,6 +144,9 @@ enum Command {
         /// Read the bearer token from a file.
         #[arg(long, value_name = "PATH", conflicts_with = "token")]
         token_file: Option<PathBuf>,
+        /// Target a specific registered flow on a multi-flow server.
+        #[arg(long, value_name = "NAME")]
+        flow: Option<String>,
         /// Attach directly to a specific chat session ID.
         #[arg(long, value_name = "ID", conflicts_with = "run")]
         session: Option<String>,
@@ -504,6 +507,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             target,
             token,
             token_file,
+            flow,
             session,
             run,
             no_observe,
@@ -518,6 +522,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                     observe: !no_observe,
                 };
                 let options = mf_tui::remote::AttachOptions {
+                    flow,
                     session_id: session,
                     run_id: run,
                 };
@@ -525,7 +530,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             }
             #[cfg(not(unix))]
             {
-                let _ = (target, token, token_file, session, run, no_observe);
+                let _ = (target, token, token_file, flow, session, run, no_observe);
                 UnsupportedTuiSnafu.fail()
             }
         }
@@ -2229,6 +2234,8 @@ mod server_cli_tests {
             "http://127.0.0.1:8787",
             "--token",
             "tok",
+            "--flow",
+            "assistant",
             "--session",
             "s1",
             "--no-observe",

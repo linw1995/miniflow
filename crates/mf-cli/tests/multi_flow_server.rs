@@ -5,6 +5,8 @@
 mod example_support;
 #[path = "support/runner_fixture.rs"]
 mod runner_fixture;
+#[path = "support/terminal.rs"]
+mod terminal;
 
 use mf_cli::server::{
     BindConfig, RunningServer,
@@ -1736,6 +1738,353 @@ PY
     }
 
     restarted.shutdown();
+}
+
+#[test]
+fn multi_flow_server_remote_tui_attach_navigates_dashboard_workflow_and_chat() {
+    use nix::pty::{Winsize, openpty};
+    use std::{
+        io::{Read, Write},
+        process::{Command, Stdio},
+        thread,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let wf_exe = root.path().join("echo-wf");
+    write_workflow_runner(&wf_exe, "ECHO");
+    let chat_exe = compile_chat_title(root.path());
+    let provider = Provider::start(vec![
+        Reply::stream_text("reply:hello multi-flow"),
+        Reply::text("MultiFlow Chat"),
+    ]);
+
+    let auth = AuthConfig::generate();
+    let token = auth.token().unwrap().to_owned();
+    let (server, _hub) = RunningServer::start_multi_flow(
+        MultiFlowHubConfig {
+            initial_flows: vec![
+                InitialFlowSpec {
+                    name: "echo".into(),
+                    kind: FlowKind::Workflow,
+                    executable: wf_exe,
+                    run_options: Default::default(),
+                    chat_db: None,
+                    chat_profile: None,
+                    max_concurrent_runs: Some(2),
+                    max_active_sessions: None,
+                    autostart: false,
+                    restart_policy: RestartPolicy::Never,
+                },
+                InitialFlowSpec {
+                    name: "assistant".into(),
+                    kind: FlowKind::Chat,
+                    executable: chat_exe,
+                    run_options: mf_tui::run::RunOptions {
+                        arguments: vec![
+                            "--params.base_url".into(),
+                            provider.base_url.clone().into(),
+                            "--params.model".into(),
+                            "fixture-model".into(),
+                            "--params.api_key".into(),
+                            "synthetic-key".into(),
+                        ],
+                        ..Default::default()
+                    },
+                    chat_db: None,
+                    chat_profile: Some("assistant".into()),
+                    max_concurrent_runs: None,
+                    max_active_sessions: Some(2),
+                    autostart: false,
+                    restart_policy: RestartPolicy::Never,
+                },
+            ],
+            ..Default::default()
+        },
+        BindConfig::ephemeral_loopback(),
+        auth,
+    )
+    .unwrap();
+    let base = server.endpoint_uri();
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let http = reqwest::Client::new();
+
+    // 1. Pre-populate a workflow run on `echo`.
+    let start_reply: StartRunReply = runtime.block_on(async {
+        http.post(format!("{base}/api/v1/flows/echo/runs"))
+            .bearer_auth(&token)
+            .json(&json!({ "inputs": { "params.message": "hello-wf" } }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    });
+    let run_id = start_reply.run.run_id.clone();
+    let run_short: String = run_id.chars().take(8).collect();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let summary: RunSummary = runtime.block_on(async {
+            http.get(format!("{base}/api/v1/flows/echo/runs/{run_id}"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap()
+        });
+        if summary.state == RunState::Succeeded {
+            break;
+        }
+        assert!(Instant::now() < deadline, "workflow run did not finish");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // 2. Pre-populate a chat session and completed turn on `assistant`.
+    let session: mf_protocol::chat::SessionInfo = runtime.block_on(async {
+        http.post(format!("{base}/api/v1/flows/assistant/sessions"))
+            .bearer_auth(&token)
+            .json(&json!({ "title": "MultiFlow Chat" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    });
+    let session_id = session.id.clone();
+    let turn_status = runtime.block_on(async {
+        http.post(format!(
+            "{base}/api/v1/flows/assistant/sessions/{session_id}/turns"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({ "prompt": "hello multi-flow" }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+    });
+    assert!(turn_status.is_success());
+    let chat_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let snap: mf_protocol::chat::SessionSnapshot = runtime.block_on(async {
+            http.get(format!("{base}/api/v1/sessions/{session_id}/state"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap()
+        });
+        assert_eq!(snap.flow.as_deref(), Some("assistant"));
+        if !snap.phase.running() && snap.session.next_sequence >= 2 {
+            break;
+        }
+        assert!(Instant::now() < chat_deadline, "chat turn did not finish");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Helper to drive `mf attach` over a real PTY with stage-based assertions.
+    type PtyDriver = Box<dyn FnMut(&str, &mut std::fs::File, &mut u8) + Send>;
+    let run_pty = |args: &[&str], mut driver: PtyDriver| -> (std::process::ExitStatus, String) {
+        let pty = openpty(
+            Some(&Winsize {
+                ws_row: 30,
+                ws_col: 120,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            }),
+            None,
+        )
+        .unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_mf"))
+            .args(args)
+            .stdin(Stdio::from(pty.slave.try_clone().unwrap()))
+            .stderr(Stdio::from(pty.slave.try_clone().unwrap()))
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        drop(pty.slave);
+
+        let mut master = std::fs::File::from(pty.master);
+        let reader = thread::spawn(move || {
+            let mut screen = terminal::Screen::new(120, 30);
+            let mut buf = [0u8; 4096];
+            let mut stage = 0u8;
+            let mut last = String::new();
+            loop {
+                match master.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(len) => {
+                        screen.feed(&buf[..len]);
+                        last = screen.text();
+                        driver(&last, &mut master, &mut stage);
+                    }
+                }
+            }
+            (stage, last)
+        });
+
+        let wait_deadline = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= wait_deadline {
+                let _ = child.kill();
+                let status = child.wait().unwrap();
+                let (stage, last) = reader.join().unwrap();
+                panic!(
+                    "mf attach timed out at stage {stage}; last screen:\n{last}\nstatus={status}"
+                );
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let (_stage, last) = reader.join().unwrap();
+        (status, last)
+    };
+
+    // 3. Interactive Multi-Flow Dashboard -> Workflow (`echo`) -> `F` -> Dashboard -> Chat (`assistant`) -> Ctrl+F -> Dashboard -> `q`.
+    let run_short_nav = run_short.clone();
+    let (status, last) = run_pty(
+        &["attach", &base, "--token", &token],
+        Box::new(move |text, master, stage| match *stage {
+            0 if text.contains("multi-flow (2 flows")
+                && text.contains("assistant")
+                && text.contains("echo")
+                && text.contains(&run_short_nav) =>
+            {
+                // Move selection down from `assistant` to `echo`.
+                master.write_all(b"j").unwrap();
+                *stage = 1;
+            }
+            1 if text.contains("Kind         workflow") => {
+                // Open workflow flow `echo`.
+                master.write_all(b"\r").unwrap();
+                *stage = 2;
+            }
+            2 if text.contains("flow:echo") && text.contains("[F]Flows") => {
+                // Switch back to the multi-flow dashboard.
+                master.write_all(b"F").unwrap();
+                *stage = 3;
+            }
+            3 if text.contains("multi-flow (2 flows") && text.contains("Flows (2)") => {
+                // Open `assistant` (first item in sorted list).
+                master.write_all(b"\r").unwrap();
+                *stage = 4;
+            }
+            4 if text.contains("flow:assistant") && text.contains("Ctrl+F flows") => {
+                // Switch back to the multi-flow dashboard via Ctrl+F.
+                master.write_all(&[0x06]).unwrap();
+                *stage = 5;
+            }
+            5 if text.contains("multi-flow (2 flows") && text.contains("Flows (2)") => {
+                // Detach cleanly with 'q'.
+                master.write_all(b"q").unwrap();
+                *stage = 6;
+            }
+            _ => {}
+        }),
+    );
+    assert!(
+        status.success(),
+        "dashboard navigation failed: {status}\n{last}"
+    );
+
+    // 4. Direct `--run <run_id>` auto-resolves owning workflow flow `echo`.
+    let run_short_direct = run_short.clone();
+    let (status, last) = run_pty(
+        &["attach", &base, "--token", &token, "--run", &run_id],
+        Box::new(move |text, master, stage| {
+            if *stage == 0 && text.contains("flow:echo") && text.contains(&run_short_direct) {
+                master.write_all(b"q").unwrap();
+                *stage = 1;
+            }
+        }),
+    );
+    assert!(
+        status.success(),
+        "direct --run attach failed: {status}\n{last}"
+    );
+
+    // 5. Direct `--session <session_id>` auto-resolves owning chat flow `assistant`.
+    let (status, last) = run_pty(
+        &["attach", &base, "--token", &token, "--session", &session_id],
+        Box::new(move |text, master, stage| {
+            if *stage == 0
+                && text.contains("flow:assistant")
+                && text.contains("reply:hello multi-flow")
+            {
+                // Detach cleanly via Ctrl+Q.
+                master.write_all(&[0x11]).unwrap();
+                *stage = 1;
+            }
+        }),
+    );
+    assert!(
+        status.success(),
+        "direct --session attach failed: {status}\n{last}"
+    );
+
+    // 6. Error handling for unknown flow and kind mismatches.
+    let missing = Command::new(env!("CARGO_BIN_EXE_mf"))
+        .args(["attach", &base, "--token", &token, "--flow", "missing"])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("not registered"),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+
+    let wrong_session = Command::new(env!("CARGO_BIN_EXE_mf"))
+        .args([
+            "attach",
+            &base,
+            "--token",
+            &token,
+            "--flow",
+            "echo",
+            "--session",
+            &session_id,
+        ])
+        .output()
+        .unwrap();
+    assert!(!wrong_session.status.success());
+    assert!(
+        String::from_utf8_lossy(&wrong_session.stderr).contains("--session"),
+        "{}",
+        String::from_utf8_lossy(&wrong_session.stderr)
+    );
+
+    let wrong_run = Command::new(env!("CARGO_BIN_EXE_mf"))
+        .args([
+            "attach",
+            &base,
+            "--token",
+            &token,
+            "--flow",
+            "assistant",
+            "--run",
+            &run_id,
+        ])
+        .output()
+        .unwrap();
+    assert!(!wrong_run.status.success());
+    assert!(
+        String::from_utf8_lossy(&wrong_run.stderr).contains("--run"),
+        "{}",
+        String::from_utf8_lossy(&wrong_run.stderr)
+    );
+
+    server.shutdown();
 }
 
 trait FutureExt: Sized {

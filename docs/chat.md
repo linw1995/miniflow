@@ -947,8 +947,14 @@ Attach one or more terminal clients from local or remote machines:
 
 ```sh
 mf attach unix:///tmp/mf-chat.sock
-mf attach http://host:8787 --token <TOKEN> [--session <SESSION_ID>] [--no-observe]
+mf attach http://host:8787 --token <TOKEN> [--flow <NAME>] [--session <SESSION_ID>] [--no-observe]
 ```
+
+When attaching to a multi-flow server (`mf serve`), omit `--flow` to browse all registered workflow
+and chat flows in the multi-flow dashboard, pass `--flow <NAME>` to enter a chat flow directly, or
+pass `--session <SESSION_ID>` to resolve its owning chat flow automatically. Inside an attached
+multi-flow chat session, use `Ctrl+F`, `/flows`, or `Ctrl+P` -> `Switch flow` to return to the
+dashboard without interrupting in-flight turns.
 
 Key properties:
 

@@ -48,6 +48,7 @@ struct RemoteShared {
     ws: WsClientHandle,
     mode: AttachMode,
     endpoint_label: String,
+    flow_name: Option<String>,
     observe: bool,
     client_id: String,
     active_session: Mutex<Option<String>>,
@@ -237,6 +238,7 @@ impl ClientPreview {
 pub struct RemoteChatController {
     shared: Arc<RemoteShared>,
     events_rx: Receiver<ChatEvent>,
+    initial_session: Option<String>,
     initial_model: Option<String>,
     initial_context_window: Option<u64>,
     loading_default_model: bool,
@@ -249,6 +251,16 @@ impl RemoteChatController {
         server: &ServerInfo,
         mode: AttachMode,
         initial_session: Option<String>,
+    ) -> Result<Self, ChatRunError> {
+        Self::connect_with_flow(config, server, mode, initial_session, None)
+    }
+
+    pub fn connect_with_flow(
+        config: RemoteConfig,
+        server: &ServerInfo,
+        mode: AttachMode,
+        initial_session: Option<String>,
+        flow_name: Option<String>,
     ) -> Result<Self, ChatRunError> {
         let description: WorkflowDescription = serde_json::from_value(server.description.clone())
             .map_err(|error| ChatRunError::Remote {
@@ -267,11 +279,16 @@ impl RemoteChatController {
                     source: error,
                 })?,
         );
-        let http = HttpClient::new(config.endpoint.clone(), config.token.clone()).map_err(|e| {
-            ChatRunError::Remote {
-                message: e.to_string(),
-            }
-        })?;
+        let base_http =
+            HttpClient::new(config.endpoint.clone(), config.token.clone()).map_err(|e| {
+                ChatRunError::Remote {
+                    message: e.to_string(),
+                }
+            })?;
+        let http = match &flow_name {
+            Some(name) => base_http.with_flow(name.clone()),
+            None => base_http,
+        };
         let ws = WsClientHandle::spawn(
             runtime.handle(),
             config.endpoint.clone(),
@@ -285,6 +302,7 @@ impl RemoteChatController {
             ws,
             mode,
             endpoint_label: config.endpoint.display_label(),
+            flow_name,
             observe: config.observe,
             client_id,
             active_session: Mutex::new(None),
@@ -315,6 +333,7 @@ impl RemoteChatController {
         let controller = Self {
             shared,
             events_rx,
+            initial_session: initial_session.clone(),
             initial_model: chat.active_model.clone(),
             initial_context_window: chat.active_context_window,
             loading_default_model: chat.loading_default_model,
@@ -337,6 +356,14 @@ impl RemoteChatController {
 
     pub fn endpoint_label(&self) -> &str {
         &self.shared.endpoint_label
+    }
+
+    pub fn flow_name(&self) -> Option<&str> {
+        self.shared.flow_name.as_deref()
+    }
+
+    pub fn initial_session_id(&self) -> Option<&str> {
+        self.initial_session.as_deref()
     }
 
     pub fn connection_state(&self) -> ConnectionState {
@@ -898,11 +925,15 @@ fn handle_ws_message(shared: &Arc<RemoteShared>, msg: WsServerMessage) {
     match msg {
         WsServerMessage::GlobalEvent { event } => match event {
             GlobalEvent::ModelSelected {
+                flow,
                 model,
                 context_window,
                 automatic,
                 warning,
             } => {
+                if shared.flow_name.is_some() && flow != shared.flow_name {
+                    return;
+                }
                 let _ = shared.events_tx.send(ChatEvent::ModelSelected {
                     model,
                     context_window,
@@ -911,15 +942,26 @@ fn handle_ws_message(shared: &Arc<RemoteShared>, msg: WsServerMessage) {
                 });
             }
             GlobalEvent::ContextWindowUpdated {
+                flow,
                 model,
                 context_window,
             } => {
+                if shared.flow_name.is_some() && flow != shared.flow_name {
+                    return;
+                }
                 let _ = shared.events_tx.send(ChatEvent::ContextWindow {
                     model,
                     context_window,
                 });
             }
-            GlobalEvent::WorkflowReloaded { server, warning } => {
+            GlobalEvent::WorkflowReloaded {
+                flow,
+                server,
+                warning,
+            } => {
+                if shared.flow_name.is_some() && flow != shared.flow_name {
+                    return;
+                }
                 if let Ok(description) =
                     serde_json::from_value::<WorkflowDescription>(server.description.clone())
                 {
@@ -938,15 +980,53 @@ fn handle_ws_message(shared: &Arc<RemoteShared>, msg: WsServerMessage) {
                             model: chat.active_model,
                             context_window: chat.active_context_window,
                             loading_default_model: chat.loading_default_model,
-                            workflow_name: server.workflow_name,
+                            workflow_name: shared.flow_name.clone().unwrap_or(server.workflow_name),
                             warning,
                         });
                     }
                 }
             }
-            GlobalEvent::FlowRegistered { .. }
-            | GlobalEvent::FlowUnregistered { .. }
-            | GlobalEvent::FlowReloaded { .. } => {}
+            GlobalEvent::FlowReloaded { flow, warning } => {
+                if shared.flow_name.as_deref() != Some(flow.name.as_str()) {
+                    return;
+                }
+                if let Ok(description) =
+                    serde_json::from_value::<WorkflowDescription>(flow.description.clone())
+                {
+                    *shared.description.lock().unwrap() = description.clone();
+                    if let Some(chat) = flow.chat {
+                        shared
+                            .supports_steering
+                            .store(chat.supports_steering, Ordering::Release);
+                        shared
+                            .supports_model_selection
+                            .store(chat.supports_model_selection, Ordering::Release);
+                        let _ = shared.events_tx.send(ChatEvent::Reloaded {
+                            description: Box::new(description),
+                            supports_steering: chat.supports_steering,
+                            supports_model_selection: chat.supports_model_selection,
+                            model: chat.active_model,
+                            context_window: chat.active_context_window,
+                            loading_default_model: chat.loading_default_model,
+                            workflow_name: flow.name,
+                            warning,
+                        });
+                    }
+                }
+            }
+            GlobalEvent::FlowUnregistered { name } => {
+                if shared.flow_name.as_deref() == Some(name.as_str()) {
+                    let _ = shared.events_tx.send(ChatEvent::Error {
+                        admission: false,
+                        source: ChatRunError::Remote {
+                            message: format!(
+                                "flow `{name}` was unregistered on server (press Ctrl+F or /flows to switch)"
+                            ),
+                        },
+                    });
+                }
+            }
+            GlobalEvent::FlowRegistered { .. } => {}
         },
         WsServerMessage::SessionSnapshot { snapshot } => {
             apply_session_snapshot(shared, *snapshot);
@@ -1627,6 +1707,7 @@ mod tests {
     fn sample_snapshot(session_id: &str, phase: SessionPhase) -> SessionSnapshot {
         SessionSnapshot {
             session: sample_session_info(session_id, 2),
+            flow: None,
             revision: 1,
             event_seq: 1,
             history_version: 1,
@@ -2915,6 +2996,7 @@ mod tests {
             shared,
             WsServerMessage::GlobalEvent {
                 event: GlobalEvent::ModelSelected {
+                    flow: None,
                     model: Some("gpt-next".into()),
                     context_window: Some(32_000),
                     automatic: true,
@@ -2935,6 +3017,7 @@ mod tests {
             shared,
             WsServerMessage::GlobalEvent {
                 event: GlobalEvent::ContextWindowUpdated {
+                    flow: None,
                     model: "gpt-next".into(),
                     context_window: Some(64_000),
                 },
@@ -2952,6 +3035,7 @@ mod tests {
             shared,
             WsServerMessage::GlobalEvent {
                 event: GlobalEvent::WorkflowReloaded {
+                    flow: None,
                     server: Box::new(sample_server_info(true, true)),
                     warning: Some("reloaded warning".into()),
                 },
@@ -3271,6 +3355,190 @@ mod tests {
 
         // Unhandled message variant (Pong) is ignored cleanly.
         handle_ws_message(shared, WsServerMessage::Pong { nonce: 42 });
+
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn flow_scoped_chat_controller_filters_global_events_and_reports_flow_badge() {
+        let server_info = sample_server_info(true, true);
+        let controller = RemoteChatController::connect_with_flow(
+            RemoteConfig {
+                endpoint: RemoteEndpoint::parse("http://127.0.0.1:1").unwrap(),
+                token: None,
+                observe: false,
+            },
+            &server_info,
+            AttachMode::RemoteAttach,
+            None,
+            Some("assistant".into()),
+        )
+        .unwrap();
+        assert_eq!(controller.flow_name(), Some("assistant"));
+
+        let shared = &controller.shared;
+        // Foreign flow global events are ignored.
+        handle_ws_message(
+            shared,
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::ModelSelected {
+                    flow: Some("other-chat".into()),
+                    model: Some("wrong-model".into()),
+                    context_window: Some(1_000),
+                    automatic: false,
+                    warning: None,
+                },
+            },
+        );
+        handle_ws_message(
+            shared,
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::ContextWindowUpdated {
+                    flow: Some("other-chat".into()),
+                    model: "wrong-model".into(),
+                    context_window: Some(2_000),
+                },
+            },
+        );
+        handle_ws_message(
+            shared,
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::FlowUnregistered {
+                    name: "other-chat".into(),
+                },
+            },
+        );
+        handle_ws_message(
+            shared,
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::WorkflowReloaded {
+                    flow: Some("other-chat".into()),
+                    server: Box::new(server_info.clone()),
+                    warning: None,
+                },
+            },
+        );
+        handle_ws_message(
+            shared,
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::FlowReloaded {
+                    flow: Box::new(mf_protocol::flows::FlowInfo {
+                        name: "other-chat".into(),
+                        kind: mf_protocol::flows::FlowKind::Chat,
+                        executable: "/tmp/other".into(),
+                        definition: None,
+                        workflow_id: server_info.workflow_id.clone(),
+                        description: server_info.description.clone(),
+                        workflow: None,
+                        chat: server_info.chat.clone(),
+                        registered_at_ms: 1,
+                    }),
+                    warning: None,
+                },
+            },
+        );
+        handle_ws_message(
+            shared,
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::FlowRegistered {
+                    flow: Box::new(mf_protocol::flows::FlowInfo {
+                        name: "new-flow".into(),
+                        kind: mf_protocol::flows::FlowKind::Chat,
+                        executable: "/tmp/new".into(),
+                        definition: None,
+                        workflow_id: server_info.workflow_id.clone(),
+                        description: server_info.description.clone(),
+                        workflow: None,
+                        chat: server_info.chat.clone(),
+                        registered_at_ms: 1,
+                    }),
+                },
+            },
+        );
+
+        // Also cover ChatController::connect_flow and remote_badge formatting.
+        let wrapped = crate::chat::ChatController::connect_flow(
+            RemoteConfig {
+                endpoint: RemoteEndpoint::parse("http://127.0.0.1:1").unwrap(),
+                token: None,
+                observe: false,
+            },
+            &server_info,
+            AttachMode::RemoteAttach,
+            Some("sess-init".into()),
+            "assistant".into(),
+        )
+        .unwrap();
+        assert_eq!(wrapped.flow_name(), Some("assistant"));
+        assert_eq!(wrapped.initial_session_id(), Some("sess-init"));
+        let (badge, _) = wrapped.remote_badge().unwrap();
+        assert!(badge.contains("flow:assistant"), "{badge}");
+        wrapped.close().unwrap();
+
+        // Matching flow events are forwarded.
+        handle_ws_message(
+            shared,
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::ModelSelected {
+                    flow: Some("assistant".into()),
+                    model: Some("right-model".into()),
+                    context_window: Some(64_000),
+                    automatic: false,
+                    warning: None,
+                },
+            },
+        );
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::ModelSelected {
+                model: Some(ref m),
+                ..
+            } if m == "right-model"
+        ));
+
+        handle_ws_message(
+            shared,
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::FlowReloaded {
+                    flow: Box::new(mf_protocol::flows::FlowInfo {
+                        name: "assistant".into(),
+                        kind: mf_protocol::flows::FlowKind::Chat,
+                        executable: "/tmp/assistant".into(),
+                        definition: None,
+                        workflow_id: server_info.workflow_id.clone(),
+                        description: server_info.description.clone(),
+                        workflow: None,
+                        chat: server_info.chat.clone(),
+                        registered_at_ms: 1,
+                    }),
+                    warning: Some("flow reloaded".into()),
+                },
+            },
+        );
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::Reloaded {
+                ref workflow_name,
+                warning: Some(ref w),
+                ..
+            } if workflow_name == "assistant" && w == "flow reloaded"
+        ));
+
+        handle_ws_message(
+            shared,
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::FlowUnregistered {
+                    name: "assistant".into(),
+                },
+            },
+        );
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::Error {
+                source: ChatRunError::Remote { ref message },
+                ..
+            } if message.contains("unregistered")
+        ));
 
         controller.close().unwrap();
     }

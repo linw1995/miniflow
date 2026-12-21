@@ -1161,7 +1161,16 @@ pub fn run_chat(path: &Path, options: ChatOptions) -> Result<u8, ChatRunError> {
     let launch = ChatLaunch::prepare(path, options)?;
     let description = launch.runner.description().clone();
     let controller = ChatController::open(launch)?;
-    run_chat_with_controller(&description, controller, true)
+    match run_chat_with_controller(&description, controller, true)? {
+        RemoteChatOutcome::Detach(code) => Ok(code),
+        RemoteChatOutcome::SwitchFlow => Ok(0),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteChatOutcome {
+    Detach(u8),
+    SwitchFlow,
 }
 
 /// Connect the chat TUI to a local embedded or remote `mf` chat server.
@@ -1179,6 +1188,29 @@ pub fn run_remote_chat(
         })?;
     let controller = ChatController::connect(config, &server, mode, initial_session)?;
     let enable_local_images = mode == crate::remote::AttachMode::LocalEmbedded;
+    match run_chat_with_controller(&description, controller, enable_local_images)? {
+        RemoteChatOutcome::Detach(code) => Ok(code),
+        RemoteChatOutcome::SwitchFlow => Ok(0),
+    }
+}
+
+/// Connect the chat TUI to a specific chat flow hosted on a multi-flow `mf` server.
+pub fn run_remote_chat_flow(
+    config: crate::remote::RemoteConfig,
+    flow: &mf_protocol::flows::FlowInfo,
+    mode: crate::remote::AttachMode,
+    initial_session: Option<String>,
+) -> Result<RemoteChatOutcome, ChatRunError> {
+    let server = crate::remote::client::flow_to_server_info(flow);
+    let description: mf_telemetry::description::WorkflowDescription =
+        serde_json::from_value(server.description.clone()).map_err(|error| {
+            ChatRunError::Remote {
+                message: format!("invalid workflow description: {error}"),
+            }
+        })?;
+    let controller =
+        ChatController::connect_flow(config, &server, mode, initial_session, flow.name.clone())?;
+    let enable_local_images = mode == crate::remote::AttachMode::LocalEmbedded;
     run_chat_with_controller(&description, controller, enable_local_images)
 }
 
@@ -1186,7 +1218,7 @@ fn run_chat_with_controller(
     description: &mf_telemetry::description::WorkflowDescription,
     controller: ChatController,
     enable_local_images: bool,
-) -> Result<u8, ChatRunError> {
+) -> Result<RemoteChatOutcome, ChatRunError> {
     ensure!(
         io::stdin().is_terminal() && io::stderr().is_terminal(),
         TerminalRequiredSnafu
@@ -1258,6 +1290,7 @@ fn run_chat_with_controller(
                 .context(IoSnafu {
                     operation: "resize terminal",
                 })?
+                || view.switch_flow_requested
             {
                 break;
             }
@@ -1276,7 +1309,11 @@ fn run_chat_with_controller(
         operation: "release terminal images",
     })?;
     result?;
-    Ok(0)
+    if view.switch_flow_requested {
+        Ok(RemoteChatOutcome::SwitchFlow)
+    } else {
+        Ok(RemoteChatOutcome::Detach(0))
+    }
 }
 fn safe(text: &str) -> String {
     text.chars()
@@ -1399,6 +1436,7 @@ impl SubAgentFocus {
 enum Action {
     New,
     Switch,
+    SwitchFlow,
     SelectModel,
     CopyLastReply,
     Retry,
@@ -1413,6 +1451,7 @@ enum Action {
 
 enum SlashCommand {
     Reload,
+    Flows,
     Invalid(&'static str),
 }
 
@@ -1429,6 +1468,15 @@ fn parse_slash_command(input: &str) -> Option<SlashCommand> {
         .is_some_and(|rest| rest.chars().next().is_some_and(char::is_whitespace))
     {
         return Some(SlashCommand::Invalid("/reload does not take arguments"));
+    }
+    if trimmed == "/flows" {
+        return Some(SlashCommand::Flows);
+    }
+    if trimmed
+        .strip_prefix("/flows")
+        .is_some_and(|rest| rest.chars().next().is_some_and(char::is_whitespace))
+    {
+        return Some(SlashCommand::Invalid("/flows does not take arguments"));
     }
     None
 }
@@ -1787,6 +1835,9 @@ struct ChatView {
     outcome: String,
     animation_started: Instant,
     remote_badge: Option<(String, crate::remote::ConnectionState)>,
+    pending_initial_session: Option<String>,
+    can_switch_flow: bool,
+    switch_flow_requested: bool,
 }
 fn format_token_count(tokens: u64) -> String {
     if tokens >= 10_000 {
@@ -1895,6 +1946,9 @@ impl ChatView {
             outcome: String::new(),
             animation_started: Instant::now(),
             remote_badge: None,
+            pending_initial_session: None,
+            can_switch_flow: false,
+            switch_flow_requested: false,
         })
     }
     fn apply_controller_state(&mut self, controller: &ChatController) {
@@ -1904,6 +1958,8 @@ impl ChatView {
         self.active_context_window = controller.initial_context_window();
         self.loading_default_model = controller.loading_default_model();
         self.remote_badge = controller.remote_badge();
+        self.pending_initial_session = controller.initial_session_id().map(str::to_owned);
+        self.can_switch_flow = controller.flow_name().is_some();
     }
     fn send(&mut self, controller: &ChatController, command: ChatCommand) -> bool {
         match controller.send(command) {
@@ -1935,6 +1991,7 @@ impl ChatView {
         let new = session.as_ref().map(|s| s.id.clone()).unwrap_or_default();
         self.editor = self.drafts.remove(&new).unwrap_or_default();
         self.session = session;
+        self.pending_initial_session = None;
         self.context_tokens = self.session.is_none().then_some(0);
         self.transcript.get_mut().clear();
         self.subagent_transcript.get_mut().clear();
@@ -2030,7 +2087,13 @@ impl ChatView {
                 page,
                 context_tokens,
             } => {
-                if self.session.as_ref().is_some_and(|s| s.id == session.id) {
+                let matches_initial =
+                    self.pending_initial_session.as_deref() == Some(session.id.as_str());
+                if self.session.as_ref().is_some_and(|s| s.id == session.id) || matches_initial {
+                    if matches_initial {
+                        self.pending_initial_session = None;
+                        self.notice.clear();
+                    }
                     // Keep presenting the in-flight turn until the page that carries it
                     // arrives, so previews and authoritative messages swap in one frame.
                     let settled = !self.running
@@ -2430,6 +2493,9 @@ impl ChatView {
     }
     fn actions(&self) -> Vec<(Action, &'static str)> {
         let mut actions = vec![(Action::New, "New chat"), (Action::Switch, "Switch chat")];
+        if self.can_switch_flow {
+            actions.push((Action::SwitchFlow, "Switch flow (Ctrl+F / /flows)"));
+        }
         if self.retained {
             actions.push((Action::Save, "Save reply without running again"));
             actions.push((Action::Discard, "Discard unsaved reply"));
@@ -2550,6 +2616,10 @@ impl ChatView {
             Action::Reload => {
                 self.trigger_reload(controller);
             }
+            Action::SwitchFlow => {
+                self.switch_flow_requested = true;
+                return true;
+            }
             Action::Quit => return true,
         }
         false
@@ -2629,6 +2699,16 @@ impl ChatView {
                     if self.trigger_reload(controller) {
                         self.editor = Editor::default();
                         self.mode = Mode::Input;
+                    }
+                }
+                SlashCommand::Flows => {
+                    if self.can_switch_flow {
+                        self.editor = Editor::default();
+                        self.mode = Mode::Input;
+                        self.switch_flow_requested = true;
+                    } else {
+                        self.notice =
+                            "/flows is only available when attached to a multi-flow server".into();
                     }
                 }
                 SlashCommand::Invalid(message) => {
@@ -3693,6 +3773,10 @@ impl ChatView {
                 }
                 KeyCode::Char('n') => return self.act(Action::New, controller),
                 KeyCode::Char('s') => return self.act(Action::Switch, controller),
+                KeyCode::Char('f') if self.can_switch_flow => {
+                    self.switch_flow_requested = true;
+                    return true;
+                }
                 KeyCode::Char('l') => return self.act(Action::SelectModel, controller),
                 KeyCode::Char('e') => {
                     self.show_execution = !self.show_execution;
@@ -4422,6 +4506,10 @@ impl ChatView {
             "Ctrl+C cancel | Ctrl+E flow | Ctrl+P commands"
         } else if self.retained {
             "Ctrl+P recover reply | Ctrl+E flow | Ctrl+Q quit"
+        } else if self.can_switch_flow && self.supports_model_selection {
+            "Ctrl+P commands | Ctrl+F flows | Ctrl+L model | Ctrl+E flow | Ctrl+S chats | Ctrl+Q quit"
+        } else if self.can_switch_flow {
+            "Ctrl+P commands | Ctrl+F flows | Ctrl+E flow | Ctrl+S chats | Ctrl+Q quit"
         } else if self.supports_model_selection {
             "Ctrl+P commands | Ctrl+L model | Ctrl+E flow | Ctrl+S chats | Ctrl+Q quit"
         } else {
@@ -11448,5 +11536,100 @@ mod tests {
             let err = run_chat(&launch.executable, launch.options).unwrap_err();
             assert!(matches!(err, ChatRunError::TerminalRequired));
         }
+    }
+
+    #[test]
+    fn multi_flow_chat_view_supports_slash_flows_ctrl_f_and_command_palette() {
+        assert!(matches!(
+            parse_slash_command("/flows"),
+            Some(SlashCommand::Flows)
+        ));
+        assert!(matches!(
+            parse_slash_command("/flows extra"),
+            Some(SlashCommand::Invalid(_))
+        ));
+
+        let root = tempfile::tempdir().unwrap();
+        let launch = super::super::tests::launch(root.path());
+        let description = launch.runner.description().clone();
+        let controller = ChatController::open(launch).unwrap();
+        let mut view = ChatView::new(&description).unwrap();
+        view.apply_controller_state(&controller);
+        assert!(!view.can_switch_flow);
+        assert!(
+            !view
+                .actions()
+                .iter()
+                .any(|(action, _)| *action == Action::SwitchFlow)
+        );
+
+        // Single-flow rejects /flows cleanly.
+        view.editor.insert("/flows");
+        view.submit(&controller);
+        assert!(!view.switch_flow_requested);
+        assert!(view.notice.contains("multi-flow"));
+
+        // Multi-flow enables SwitchFlow via /flows, Ctrl+F, and Action::SwitchFlow.
+        view.can_switch_flow = true;
+        assert!(
+            view.actions()
+                .iter()
+                .any(|(action, _)| *action == Action::SwitchFlow)
+        );
+        view.editor = Editor::default();
+        view.editor.insert("/flows");
+        view.submit(&controller);
+        assert!(view.switch_flow_requested);
+
+        view.switch_flow_requested = false;
+        assert!(view.key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            &controller,
+        ));
+        assert!(view.switch_flow_requested);
+
+        view.switch_flow_requested = false;
+        assert!(view.act(Action::SwitchFlow, &controller));
+        assert!(view.switch_flow_requested);
+
+        // Render hints when can_switch_flow is true without model selection.
+        view.supports_model_selection = false;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        terminal
+            .draw(|frame| view.render(frame, &PendingInputs::default()))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let rendered: String = (0..24)
+            .map(|y| (0..100).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Ctrl+F flows"), "{rendered}");
+
+        // run_remote_chat_flow rejects invalid workflow description.
+        let bad_flow = mf_protocol::flows::FlowInfo {
+            name: "broken".into(),
+            kind: mf_protocol::flows::FlowKind::Chat,
+            executable: "/tmp/broken".into(),
+            definition: None,
+            workflow_id: "wf-broken".into(),
+            description: serde_json::json!("not-a-description"),
+            workflow: None,
+            chat: None,
+            registered_at_ms: 1,
+        };
+        let err = run_remote_chat_flow(
+            crate::remote::RemoteConfig {
+                endpoint: crate::remote::RemoteEndpoint::parse("http://127.0.0.1:1").unwrap(),
+                token: None,
+                observe: false,
+            },
+            &bad_flow,
+            crate::remote::AttachMode::RemoteAttach,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ChatRunError::Remote { .. }));
+
+        controller.close().unwrap();
     }
 }
