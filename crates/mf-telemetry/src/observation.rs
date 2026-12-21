@@ -575,10 +575,9 @@ impl RunObservation {
         causes: Vec<SkipCause>,
         skipped_ports: Vec<String>,
     ) {
-        let Some((position, node)) = self.resolve_node(id) else {
-            return;
-        };
-        self.emit_node_skipped(node, position, selected_inputs, causes, skipped_ports);
+        if let Some((position, node)) = self.resolve_node(id) {
+            self.emit_node_skipped(node, position, selected_inputs, causes, skipped_ports);
+        }
     }
 
     /// Records a conditionally skipped scoped node under the active parent span without creating an `mf.node` span.
@@ -590,10 +589,9 @@ impl RunObservation {
         causes: Vec<SkipCause>,
         skipped_ports: Vec<String>,
     ) {
-        let Some((position, node)) = self.resolve_invocation(path, id) else {
-            return;
-        };
-        self.emit_node_skipped(node, position, selected_inputs, causes, skipped_ports);
+        if let Some((position, node)) = self.resolve_invocation(path, id) {
+            self.emit_node_skipped(node, position, selected_inputs, causes, skipped_ports);
+        }
     }
 
     fn emit_node_skipped(
@@ -1644,9 +1642,10 @@ impl BodyObservation {
         causes: Vec<SkipCause>,
         skipped_ports: Vec<String>,
     ) {
-        let Some(node) = self.body_nodes.get(id).cloned() else {
+        let Some(node) = self.body_nodes.get(id) else {
             return;
         };
+        let node = node.clone();
         let mut context = self.context.clone();
         if let Some(parent) = self.context.get::<StreamInvocation>() {
             context = parent.child_context_without_span(context);
@@ -1918,12 +1917,13 @@ fn emit_body_node_log(
             )),
         ));
     }
-    let context = if log.scoped {
-        log.scope
-            .attach(log.path, log.body_scope, log.index, false, &mut common)
-    } else {
-        None
-    };
+    let context = log
+        .scoped
+        .then(|| {
+            log.scope
+                .attach(log.path, log.body_scope, log.index, false, &mut common)
+        })
+        .flatten();
     common.extend(attributes);
     if let Some(context) = context {
         emit_local(

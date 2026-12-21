@@ -881,6 +881,16 @@ fn skipped_stream_nodes_do_not_create_node_spans_or_annotate_parent_span() {
         }],
     );
     observation.finish(StreamCounts::default(), None);
+    observation.record_node_skipped(
+        "collect",
+        Some(StreamMessage {
+            domain: 0,
+            sequence: 1,
+        }),
+        StreamTrigger::Input,
+        Vec::new(),
+        Vec::new(),
+    );
     harness.traces.force_flush().unwrap();
     let spans = harness.spans.get_finished_spans().unwrap();
     assert_eq!(spans.len(), 1);
@@ -893,10 +903,12 @@ fn skipped_stream_nodes_do_not_create_node_spans_or_annotate_parent_span() {
             .any(|attribute| attribute.key.as_str() == "mf.stream.invocation")
     );
     let captured = harness.capture.0.lock().unwrap();
-    let skipped = captured
+    let skipped_records: Vec<_> = captured
         .iter()
-        .find(|record| record.event_name == "mf.node.skipped")
-        .unwrap();
+        .filter(|record| record.event_name == "mf.node.skipped")
+        .collect();
+    assert_eq!(skipped_records.len(), 1);
+    let skipped = skipped_records[0];
     let trace = skipped.trace_context.as_ref().unwrap();
     assert_eq!(trace.trace_id, root.span_context.trace_id().to_string());
     assert_eq!(trace.span_id, root.span_context.span_id().to_string());

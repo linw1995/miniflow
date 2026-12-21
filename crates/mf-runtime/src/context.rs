@@ -1714,24 +1714,7 @@ pub fn execute_resolved_node_in_context<N>(
             );
             skipped_ports.sort();
         }
-        let result = ctx.publish_generated(node, None);
-        if let Err(error) = result {
-            let step = ctx.begin_step_observation(id);
-            let _step_context = step.as_ref().map(StepObservation::enter);
-            if let Some(inputs) = &snapshot_inputs {
-                ctx.capture_node(
-                    node,
-                    inputs,
-                    None,
-                    crate::SnapshotOutcome::Failed,
-                    Some(&error),
-                );
-            }
-            if let Some(step) = step {
-                step.failed(ctx, FailurePhase::Publication, error.to_string());
-            }
-            return Err(error);
-        }
+        ctx.publish_generated(node, None)?;
         if let Some(inputs) = &snapshot_inputs {
             ctx.capture_node(node, inputs, None, crate::SnapshotOutcome::Skipped, None);
         }
