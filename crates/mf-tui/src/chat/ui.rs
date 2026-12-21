@@ -11592,6 +11592,44 @@ mod tests {
         assert!(view.act(Action::SwitchFlow, &controller));
         assert!(view.switch_flow_requested);
 
+        // Render hints when can_switch_flow is true without model selection.
+        view.supports_model_selection = false;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        terminal
+            .draw(|frame| view.render(frame, &PendingInputs::default()))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let rendered: String = (0..24)
+            .map(|y| (0..100).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Ctrl+F flows"), "{rendered}");
+
+        // run_remote_chat_flow rejects invalid workflow description.
+        let bad_flow = mf_protocol::flows::FlowInfo {
+            name: "broken".into(),
+            kind: mf_protocol::flows::FlowKind::Chat,
+            executable: "/tmp/broken".into(),
+            definition: None,
+            workflow_id: "wf-broken".into(),
+            description: serde_json::json!("not-a-description"),
+            workflow: None,
+            chat: None,
+            registered_at_ms: 1,
+        };
+        let err = run_remote_chat_flow(
+            crate::remote::RemoteConfig {
+                endpoint: crate::remote::RemoteEndpoint::parse("http://127.0.0.1:1").unwrap(),
+                token: None,
+                observe: false,
+            },
+            &bad_flow,
+            crate::remote::AttachMode::RemoteAttach,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ChatRunError::Remote { .. }));
+
         controller.close().unwrap();
     }
 }

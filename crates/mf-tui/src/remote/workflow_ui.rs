@@ -2214,6 +2214,14 @@ mod tests {
             })),
             &ws,
         );
+        app.handle_remote_event(
+            RemoteEvent::Message(Box::new(WsServerMessage::RunEvent {
+                event: RunEvent::Updated {
+                    run: mk_run("r-foreign-upd", "beta"),
+                },
+            })),
+            &ws,
+        );
         assert_eq!(app.runs.len(), 1);
 
         // Foreign FlowReloaded and WorkflowReloaded are ignored; own FlowReloaded applies.

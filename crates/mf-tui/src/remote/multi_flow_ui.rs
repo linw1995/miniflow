@@ -1251,4 +1251,281 @@ mod tests {
         assert!(app.handle_key(key_press(KeyCode::Char('q')), &runtime, &http));
         assert!(matches!(app.action, Some(MultiFlowAction::Detach)));
     }
+
+    #[test]
+    fn dashboard_covers_all_events_error_branches_rendering_variants_and_terminal_events() {
+        use mf_protocol::{
+            BinaryObservationFrame, ObservationFrameKind, ObservationTarget,
+            workflow::ConfiguredPort,
+        };
+
+        let mut wf_configured = sample_wf_flow("alpha", true, Some("/tmp/alpha.json"));
+        wf_configured.workflow_id = "short-id".into();
+        if let Some(wf) = wf_configured.workflow.as_mut() {
+            wf.streaming = true;
+            wf.restart_policy = RestartPolicy::Always;
+            wf.configured_ports = vec![
+                ConfiguredPort {
+                    name: "p.api_key".into(),
+                    secret: true,
+                    value: None,
+                },
+                ConfiguredPort {
+                    name: "p.url".into(),
+                    secret: false,
+                    value: Some(serde_json::json!("http://example.test")),
+                },
+            ];
+        }
+        let mut wf_never = sample_wf_flow("beta", true, None);
+        if let Some(wf) = wf_never.workflow.as_mut() {
+            wf.restart_policy = RestartPolicy::Never;
+        }
+        let mut chat_loading = sample_chat_flow("chat-loading", None);
+        if let Some(c) = chat_loading.chat.as_mut() {
+            c.loading_default_model = true;
+            c.supports_steering = false;
+            c.supports_model_selection = false;
+        }
+        let mut chat_plain = sample_chat_flow("chat-plain", None);
+        if let Some(c) = chat_plain.chat.as_mut() {
+            c.active_context_window = None;
+        }
+
+        let server = sample_server(vec![
+            wf_configured.clone(),
+            wf_never.clone(),
+            chat_loading.clone(),
+            chat_plain.clone(),
+        ]);
+        let mut app = MultiFlowDashboard::new("127.0.0.1:8787".into(), &server);
+
+        // Connection transitions: Connected -> Reconnecting -> Disconnected -> Connected (sets needs_refresh).
+        app.handle_remote_event(RemoteEvent::Connection(ConnectionState::Connected));
+        assert!(!app.needs_refresh);
+        app.handle_remote_event(RemoteEvent::Connection(ConnectionState::Reconnecting {
+            attempt: 2,
+            detail: "reset".into(),
+        }));
+        let reconn_screen = render_screen(&app, 120, 28);
+        assert!(reconn_screen.contains("Reconnecting (#2)"));
+        app.handle_remote_event(RemoteEvent::Connection(ConnectionState::Disconnected {
+            detail: "closed".into(),
+        }));
+        let disc_screen = render_screen(&app, 120, 28);
+        assert!(disc_screen.contains("Disconnected: closed"));
+        app.handle_remote_event(RemoteEvent::Connection(ConnectionState::Connected));
+        assert!(app.needs_refresh);
+
+        // ObservationFrame, RunEvents, GlobalEvents, Error, and Pong.
+        app.handle_remote_event(RemoteEvent::ObservationFrame(BinaryObservationFrame {
+            kind: ObservationFrameKind::Logs,
+            target: ObservationTarget::Run {
+                run_id: "r1".into(),
+            },
+            run_id: "r1".into(),
+            obs_seq: 1,
+            payload: vec![],
+        }));
+        app.handle_remote_event(RemoteEvent::Message(Box::new(WsServerMessage::RunEvent {
+            event: RunEvent::Created {
+                run: sample_run("r-fail", "alpha", RunState::Failed),
+            },
+        })));
+        let mut sig_run = sample_run("r-cancel", "beta", RunState::Cancelled);
+        sig_run.signal = Some(15);
+        app.handle_remote_event(RemoteEvent::Message(Box::new(WsServerMessage::RunEvent {
+            event: RunEvent::Finished { run: sig_run },
+        })));
+        app.handle_remote_event(RemoteEvent::Message(Box::new(WsServerMessage::RunEvent {
+            event: RunEvent::Output {
+                run_id: "r-fail".into(),
+                stream: mf_protocol::ObservationStream::Stdout,
+                text: "hi".into(),
+            },
+        })));
+        app.handle_remote_event(RemoteEvent::Message(Box::new(
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::FlowReloaded {
+                    flow: Box::new(wf_configured.clone()),
+                    warning: None,
+                },
+            },
+        )));
+        app.handle_remote_event(RemoteEvent::Message(Box::new(
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::ModelSelected {
+                    flow: Some("chat-plain".into()),
+                    model: Some("m1".into()),
+                    context_window: None,
+                    automatic: false,
+                    warning: None,
+                },
+            },
+        )));
+        app.handle_remote_event(RemoteEvent::Message(Box::new(
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::ContextWindowUpdated {
+                    flow: Some("chat-plain".into()),
+                    model: "m1".into(),
+                    context_window: Some(32_000),
+                },
+            },
+        )));
+        app.handle_remote_event(RemoteEvent::Message(Box::new(
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::WorkflowReloaded {
+                    flow: Some("alpha".into()),
+                    server: Box::new(crate::remote::flow_to_server_info(&wf_configured)),
+                    warning: None,
+                },
+            },
+        )));
+        app.handle_remote_event(RemoteEvent::Message(Box::new(
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::WorkflowReloaded {
+                    flow: Some("chat-plain".into()),
+                    server: Box::new(crate::remote::flow_to_server_info(&chat_plain)),
+                    warning: Some("chat reloaded".into()),
+                },
+            },
+        )));
+        app.handle_remote_event(RemoteEvent::Message(Box::new(
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::ModelSelected {
+                    flow: None,
+                    model: None,
+                    context_window: None,
+                    automatic: true,
+                    warning: None,
+                },
+            },
+        )));
+        app.handle_remote_event(RemoteEvent::Message(Box::new(WsServerMessage::Error(
+            ErrorReply {
+                code: ErrorCode::Internal,
+                message: "ws err".into(),
+            },
+        ))));
+        assert_eq!(app.notice.as_deref(), Some("ws err"));
+        app.handle_remote_event(RemoteEvent::Message(Box::new(WsServerMessage::Pong {
+            nonce: 1,
+        })));
+
+        // Render details for each flow variant and Runs pane focused.
+        for idx in 0..app.flows.len() {
+            app.selected_flow = idx;
+            let _ = render_screen(&app, 120, 32);
+        }
+        app.focus = Pane::Runs;
+        let runs_screen = render_screen(&app, 120, 32);
+        assert!(runs_screen.contains("Failed"));
+        assert!(runs_screen.contains("Cancelled"));
+
+        // Exercise HTTP failure paths + remaining key handlers using a closed port.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        let dead_http = HttpClient::new(
+            RemoteEndpoint::parse(&format!("http://{dead_addr}")).unwrap(),
+            None,
+        )
+        .unwrap();
+
+        // Refresh error.
+        app.refresh(&runtime, &dead_http);
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap()
+                .starts_with("Refresh failed:")
+        );
+
+        // Runs pane Up/Down, cancel terminal run, cancel running run with HTTP failure, Tab back.
+        assert!(!app.handle_key(key_press(KeyCode::Down), &runtime, &dead_http));
+        assert!(!app.handle_key(key_press(KeyCode::Up), &runtime, &dead_http));
+        assert!(!app.handle_key(key_press(KeyCode::Char('x')), &runtime, &dead_http));
+        assert!(app.notice.as_deref().unwrap().contains("already finished"));
+        app.runs
+            .insert(0, sample_run("r-live", "alpha", RunState::Running));
+        app.selected_run = 0;
+        assert!(!app.handle_key(key_press(KeyCode::Char('x')), &runtime, &dead_http));
+        assert!(app.notice.as_deref().unwrap().starts_with("Cancel failed:"));
+        assert!(!app.handle_key(key_press(KeyCode::Tab), &runtime, &dead_http));
+        assert_eq!(app.focus, Pane::Flows);
+
+        // Flows pane Up, Reload error, Recompile error, unknown key, Enter opening Workflow flow.
+        app.selected_flow = 0;
+        assert!(!app.handle_key(key_press(KeyCode::Up), &runtime, &dead_http));
+        assert!(!app.handle_key(key_press(KeyCode::Char('R')), &runtime, &dead_http));
+        assert!(app.notice.as_deref().unwrap().starts_with("Reload failed:"));
+        assert!(!app.handle_key(key_press(KeyCode::Char('C')), &runtime, &dead_http));
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap()
+                .starts_with("Recompile failed:")
+        );
+        assert!(!app.handle_key(key_press(KeyCode::Char('z')), &runtime, &dead_http));
+        assert!(app.handle_key(key_press(KeyCode::Enter), &runtime, &dead_http));
+        assert!(matches!(
+            app.action,
+            Some(MultiFlowAction::OpenWorkflow { ref flow, run_id: None }) if flow.name == "alpha"
+        ));
+
+        // handle_terminal_event covers Resize, FocusGained, release key, and press key.
+        let mut terminal = Terminal::with_options(
+            TestBackend::new(100, 30),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 100, 30)),
+            },
+        )
+        .unwrap();
+        assert!(
+            !handle_terminal_event(
+                &mut app,
+                Event::Resize(80, 24),
+                &mut terminal,
+                &runtime,
+                &dead_http,
+            )
+            .unwrap()
+        );
+        assert!(
+            !handle_terminal_event(
+                &mut app,
+                Event::FocusGained,
+                &mut terminal,
+                &runtime,
+                &dead_http,
+            )
+            .unwrap()
+        );
+        let mut rel = key_press(KeyCode::Char('q'));
+        rel.kind = KeyEventKind::Release;
+        assert!(
+            !handle_terminal_event(
+                &mut app,
+                Event::Key(rel),
+                &mut terminal,
+                &runtime,
+                &dead_http
+            )
+            .unwrap()
+        );
+        assert!(
+            handle_terminal_event(
+                &mut app,
+                Event::Key(key_press(KeyCode::Char('q'))),
+                &mut terminal,
+                &runtime,
+                &dead_http,
+            )
+            .unwrap()
+        );
+    }
 }

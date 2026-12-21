@@ -3408,6 +3408,72 @@ mod tests {
                 },
             },
         );
+        handle_ws_message(
+            shared,
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::WorkflowReloaded {
+                    flow: Some("other-chat".into()),
+                    server: Box::new(server_info.clone()),
+                    warning: None,
+                },
+            },
+        );
+        handle_ws_message(
+            shared,
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::FlowReloaded {
+                    flow: Box::new(mf_protocol::flows::FlowInfo {
+                        name: "other-chat".into(),
+                        kind: mf_protocol::flows::FlowKind::Chat,
+                        executable: "/tmp/other".into(),
+                        definition: None,
+                        workflow_id: server_info.workflow_id.clone(),
+                        description: server_info.description.clone(),
+                        workflow: None,
+                        chat: server_info.chat.clone(),
+                        registered_at_ms: 1,
+                    }),
+                    warning: None,
+                },
+            },
+        );
+        handle_ws_message(
+            shared,
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::FlowRegistered {
+                    flow: Box::new(mf_protocol::flows::FlowInfo {
+                        name: "new-flow".into(),
+                        kind: mf_protocol::flows::FlowKind::Chat,
+                        executable: "/tmp/new".into(),
+                        definition: None,
+                        workflow_id: server_info.workflow_id.clone(),
+                        description: server_info.description.clone(),
+                        workflow: None,
+                        chat: server_info.chat.clone(),
+                        registered_at_ms: 1,
+                    }),
+                },
+            },
+        );
+
+        // Also cover ChatController::connect_flow and remote_badge formatting.
+        let wrapped = crate::chat::ChatController::connect_flow(
+            RemoteConfig {
+                endpoint: RemoteEndpoint::parse("http://127.0.0.1:1").unwrap(),
+                token: None,
+                observe: false,
+            },
+            &server_info,
+            AttachMode::RemoteAttach,
+            Some("sess-init".into()),
+            "assistant".into(),
+        )
+        .unwrap();
+        assert_eq!(wrapped.flow_name(), Some("assistant"));
+        assert_eq!(wrapped.initial_session_id(), Some("sess-init"));
+        let (badge, _) = wrapped.remote_badge().unwrap();
+        assert!(badge.contains("flow:assistant"), "{badge}");
+        wrapped.close().unwrap();
 
         // Matching flow events are forwarded.
         handle_ws_message(

@@ -407,6 +407,29 @@ mod tests {
         handle.join().unwrap();
         assert!(matches!(err, AttachError::Chat { .. }));
 
+        let (endpoint, handle) =
+            spawn_json_server(200, server_info_json(ServerMode::Chat, PROTOCOL_VERSION));
+        let err = attach(
+            RemoteConfig {
+                endpoint,
+                token: None,
+                observe: false,
+            },
+            AttachOptions {
+                flow: Some("assistant".into()),
+                run_id: None,
+                session_id: None,
+            },
+        )
+        .unwrap_err();
+        handle.join().unwrap();
+        assert!(matches!(
+            err,
+            AttachError::FlowOptionUnsupported {
+                mode: ServerMode::Chat
+            }
+        ));
+
         // MultiFlow with no flags routes into the multi-flow dashboard (which requires a TTY).
         let (endpoint, handle) = spawn_json_server(
             200,
@@ -678,6 +701,94 @@ mod tests {
             action,
             Some(MultiFlowAction::OpenChat { ref flow, session_id: Some(ref s) })
                 if flow.name == "assistant" && s == "s-lookup"
+        ));
+
+        // --run with missing flow attribution returns RunFlowUnknown.
+        let run_no_flow = serde_json::to_string(&RunSummary {
+            run_id: "r-noflow".into(),
+            flow: None,
+            workflow_id: "wf-a".into(),
+            state: RunState::Running,
+            created_at_ms: 1,
+            finished_at_ms: None,
+            elapsed_ms: 5,
+            exit_code: None,
+            signal: None,
+            inputs: vec![],
+            error: None,
+            capture_error: None,
+        })
+        .unwrap();
+        let (endpoint, handle) = spawn_json_server(200, run_no_flow);
+        let http = HttpClient::new(endpoint, None).unwrap();
+        let err = resolve_multi_flow_initial(
+            &runtime,
+            &http,
+            &server,
+            AttachOptions {
+                flow: None,
+                run_id: Some("r-noflow".into()),
+                session_id: None,
+            },
+        )
+        .unwrap_err();
+        handle.join().unwrap();
+        assert!(matches!(err, AttachError::RunFlowUnknown { ref run_id } if run_id == "r-noflow"));
+
+        // --session with missing flow attribution returns SessionFlowUnknown.
+        let snap_no_flow = serde_json::to_string(&SessionSnapshot {
+            session: SessionInfo {
+                id: "s-noflow".into(),
+                profile: "assistant".into(),
+                title: "hi".into(),
+                title_source: "user".into(),
+                title_revision: 1,
+                system: None,
+                archived: false,
+                created_at: 1,
+                updated_at: 1,
+                next_sequence: 1,
+                context_revision: 1,
+            },
+            flow: None,
+            revision: 1,
+            event_seq: 1,
+            history_version: 1,
+            phase: SessionPhase::Ready,
+            active_invocation: None,
+            active_prompt: None,
+            active_placement: None,
+            elapsed_ms: None,
+            compacting: false,
+            can_steer: false,
+            context_tokens: None,
+            detail: None,
+            preview: LivePreviewSnapshot::default(),
+            retained: None,
+            followups: vec![],
+            steering: vec![],
+            returned: vec![],
+            observation: None,
+            tool_executions: BTreeMap::new(),
+        })
+        .unwrap();
+        let (endpoint, handle) = spawn_json_server(200, snap_no_flow);
+        let http = HttpClient::new(endpoint, None).unwrap();
+        let err = resolve_multi_flow_initial(
+            &runtime,
+            &http,
+            &server,
+            AttachOptions {
+                flow: None,
+                run_id: None,
+                session_id: Some("s-noflow".into()),
+            },
+        )
+        .unwrap_err();
+        handle.join().unwrap();
+        assert!(matches!(
+            err,
+            AttachError::SessionFlowUnknown { ref session_id } if session_id == "s-noflow"
         ));
     }
 }
