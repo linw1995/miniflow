@@ -55,14 +55,15 @@ See `crates/mf-compiler/examples/observe.rs` for provider ownership and cleanup.
 
 ### Spans, events, and failure boundaries
 
-A workflow span covers its run scope. Each reached node gets a unified `mf.node` span under its active
+A workflow span covers its run scope. Each executed or failed node gets a unified `mf.node` span under its active
 parent span (`mf.workflow`, `mf.loop.pass`, `mf.iteration.item`, or `mf.call`), including dependency
-failures and conditional skips. Each Loop pass has an `mf.loop.pass` span under its Loop-node span; each
+failures. Conditionally skipped nodes do not create `mf.node` spans; their `mf.node.skipped` records inherit the
+active parent span context without setting error status. Each Loop pass has an `mf.loop.pass` span under its Loop-node span; each
 Iteration item has an `mf.iteration.item` span under its Iteration-node span; each Flow or Router call has
 an `mf.call` span under its caller-node span. Nested containers repeat this parent-span chain.
 `mf.node.started` is emitted immediately before invoking the implementation;
 node success is emitted only after output validation/publication. Construction failure can emit a failed node record
-without a start. Skips have an explicit skipped outcome and do not set error status. Root output-selection failure
+without a start. Root output-selection failure
 leaves successful node outcomes intact.
 
 Lifecycle LogRecords go directly to the dedicated OTel logger, independently of span sampling and diagnostic
@@ -305,9 +306,10 @@ invocations use a separate `mf.iteration` instrumentation scope so they do not c
 sequence or appear as duplicate node outcomes in the terminal UI.
 
 Each started item emits `mf.iteration.item.started` and `mf.iteration.item.finished` logs and an `mf.iteration.item`
-span. Each reached user-defined body node emits `mf.iteration.node.started` and
-`mf.iteration.node.finished` logs, or `mf.iteration.node.skipped` when a dependency is skipped, with a unified
-`mf.node` span parented to the active `mf.iteration.item`, `mf.loop.pass`, or `mf.call` span. Dependency failures can finish a node without a start record. All detail logs carry
+span. Each executed or failed user-defined body node emits `mf.iteration.node.started` and
+`mf.iteration.node.finished` logs with a unified `mf.node` span parented to the active `mf.iteration.item`,
+`mf.loop.pass`, or `mf.call` span; conditionally skipped body nodes emit `mf.iteration.node.skipped` under that active
+parent span without creating an `mf.node` span. Dependency failures can finish a node without a start record. All detail logs carry
 `mf.workflow.id`, `mf.run.id`, `mf.iteration.id`, and zero-based `mf.iteration.index`; body-node records also carry
 `mf.node.id` and `mf.node.kind`. Terminal records include an outcome, duration when available, and failure context.
 They exclude item and result values. Plugin-provided failure messages can contain data supplied by that plugin.

@@ -421,12 +421,17 @@ impl RunObservation {
         nanos(self.started.elapsed())
     }
 
-    pub fn begin_node(&self, id: &str) -> Option<NodeObservation> {
+    fn resolve_node(&self, id: &str) -> Option<(Count, NodeIdentity)> {
         if self.closed.load(Ordering::Acquire) {
             return None;
         }
         let (position, node) = self.nodes.get(id)?;
-        Some(self.span_for(node.clone(), *position))
+        Some((*position, node.clone()))
+    }
+
+    pub fn begin_node(&self, id: &str) -> Option<NodeObservation> {
+        let (position, node) = self.resolve_node(id)?;
+        Some(self.span_for(node, position))
     }
 
     fn span_for(&self, node: NodeIdentity, position: Count) -> NodeObservation {
@@ -456,11 +461,11 @@ impl RunObservation {
         }
     }
 
-    pub fn begin_invocation(
-        &mut self,
+    fn resolve_invocation(
+        &self,
         path: Vec<LoopPathEntry>,
         id: &str,
-    ) -> Option<NodeObservation> {
+    ) -> Option<(Count, NodeIdentity)> {
         if self.closed.load(Ordering::Acquire) {
             return None;
         }
@@ -470,15 +475,23 @@ impl RunObservation {
         let position = body.execution_order.iter().position(|node| node == id)?;
         let kind = body.nodes.iter().find(|node| node.id == id)?.kind.clone();
         let position = Count::try_from(position as i64).ok()?;
-        let step = self.span_for(
+        Some((
+            position,
             NodeIdentity {
                 id: id.into(),
                 kind,
                 path,
             },
-            position,
-        );
-        Some(step)
+        ))
+    }
+
+    pub fn begin_invocation(
+        &mut self,
+        path: Vec<LoopPathEntry>,
+        id: &str,
+    ) -> Option<NodeObservation> {
+        let (position, node) = self.resolve_invocation(path, id)?;
+        Some(self.span_for(node, position))
     }
 
     pub fn node_started(&mut self, step: &mut NodeObservation) {
@@ -551,6 +564,60 @@ impl RunObservation {
                 skipped_ports,
             },
             Some(&step.context),
+        );
+    }
+
+    /// Records a conditionally skipped node under the active parent span without creating an `mf.node` span.
+    pub fn record_node_skipped(
+        &mut self,
+        id: &str,
+        selected_inputs: Vec<InputSelection>,
+        causes: Vec<SkipCause>,
+        skipped_ports: Vec<String>,
+    ) {
+        let Some((position, node)) = self.resolve_node(id) else {
+            return;
+        };
+        self.emit_node_skipped(node, position, selected_inputs, causes, skipped_ports);
+    }
+
+    /// Records a conditionally skipped scoped node under the active parent span without creating an `mf.node` span.
+    pub fn record_invocation_skipped(
+        &mut self,
+        path: Vec<LoopPathEntry>,
+        id: &str,
+        selected_inputs: Vec<InputSelection>,
+        causes: Vec<SkipCause>,
+        skipped_ports: Vec<String>,
+    ) {
+        let Some((position, node)) = self.resolve_invocation(path, id) else {
+            return;
+        };
+        self.emit_node_skipped(node, position, selected_inputs, causes, skipped_ports);
+    }
+
+    fn emit_node_skipped(
+        &mut self,
+        node: NodeIdentity,
+        position: Count,
+        selected_inputs: Vec<InputSelection>,
+        causes: Vec<SkipCause>,
+        skipped_ports: Vec<String>,
+    ) {
+        let mut context = Context::current();
+        if let Some(stream) = &self.stream {
+            context = stream.attach_without_span(context);
+        }
+        self.record(
+            Event::NodeSkipped {
+                selected_inputs,
+                node,
+                position,
+                elapsed_ns: self.elapsed(),
+                causes,
+                skipped_ports,
+            },
+            Some(&context),
         );
     }
 
@@ -1568,6 +1635,51 @@ impl BodyObservation {
             finished: false,
         })
     }
+
+    /// Records a conditionally skipped body node under the active parent span without creating an `mf.node` span.
+    pub fn record_node_skipped(
+        &self,
+        id: &str,
+        selected_inputs: Vec<InputSelection>,
+        causes: Vec<SkipCause>,
+        skipped_ports: Vec<String>,
+    ) {
+        let Some(node) = self.body_nodes.get(id).cloned() else {
+            return;
+        };
+        let mut context = self.context.clone();
+        if let Some(parent) = self.context.get::<StreamInvocation>() {
+            context = parent.child_context_without_span(context);
+        }
+        let observed_node = NodeIdentity {
+            path: self.body_scope.clone(),
+            ..node.clone()
+        };
+        let event = IterationEvent::NodeSkipped {
+            node: observed_node,
+            causes: causes.clone(),
+            skipped_ports: skipped_ports.clone(),
+        };
+        emit_body_node_log(
+            &BodyNodeLogContext {
+                scope: &self.scope,
+                backend: &self.backend,
+                workflow_id: &self.workflow_id,
+                run_id: self.run_id,
+                iteration_id: &self.iteration_id,
+                index: self.index,
+                path: &self.path,
+                body_scope: &self.body_scope,
+                scoped: self.scoped,
+                node: &node,
+                selected_inputs: &selected_inputs,
+                context: &context,
+            },
+            "mf.iteration.node.skipped",
+            skipped_body_node_attributes(causes, skipped_ports),
+            event,
+        );
+    }
 }
 
 pub struct BodyNodeObservation {
@@ -1649,40 +1761,7 @@ impl BodyNodeObservation {
         };
         self.emit(
             "mf.iteration.node.skipped",
-            vec![
-                ("mf.outcome".into(), AnyValue::String("skipped".into())),
-                ("mf.skipped.ports".into(), port_names(skipped_ports)),
-                (
-                    "mf.skip.causes".into(),
-                    AnyValue::ListAny(Box::new(
-                        causes
-                            .into_iter()
-                            .map(|cause| {
-                                let fields = match cause {
-                                    SkipCause::Output {
-                                        source_node,
-                                        source_output,
-                                    } => vec![
-                                        (
-                                            "source_node".into(),
-                                            AnyValue::String(source_node.into()),
-                                        ),
-                                        (
-                                            "source_output".into(),
-                                            AnyValue::String(source_output.into()),
-                                        ),
-                                    ],
-                                    SkipCause::NodeSuccess { node_success } => vec![(
-                                        "node_success".into(),
-                                        AnyValue::String(node_success.into()),
-                                    )],
-                                };
-                                AnyValue::Map(Box::new(fields.into_iter().collect()))
-                            })
-                            .collect(),
-                    )),
-                ),
-            ],
+            skipped_body_node_attributes(causes, skipped_ports),
             event,
         );
     }
@@ -1721,76 +1800,149 @@ impl BodyNodeObservation {
     }
 
     fn emit(&self, name: &'static str, attributes: Vec<(String, AnyValue)>, event: IterationEvent) {
-        let mut common = nested_attributes(
-            &self.workflow_id,
-            self.run_id,
-            &self.iteration_id,
-            self.index,
-        );
-        common.push((
-            "mf.node.id".into(),
-            AnyValue::String(self.node.id.clone().into()),
-        ));
-        common.push((
-            "mf.node.kind".into(),
-            AnyValue::String(self.node.kind.clone().into()),
-        ));
-        if !self.selected_inputs.is_empty() {
-            common.push((
-                "mf.input.selections".into(),
-                AnyValue::ListAny(Box::new(
-                    self.selected_inputs
-                        .iter()
-                        .map(|selection| {
-                            AnyValue::Map(Box::new(
-                                [
-                                    (
-                                        "input".into(),
-                                        AnyValue::String(selection.input.clone().into()),
-                                    ),
-                                    (
-                                        "source_node".into(),
-                                        AnyValue::String(selection.source_node.clone().into()),
-                                    ),
-                                    (
-                                        "source_output".into(),
-                                        AnyValue::String(selection.source_output.clone().into()),
-                                    ),
-                                ]
-                                .into_iter()
-                                .collect(),
-                            ))
-                        })
-                        .collect(),
-                )),
-            ));
-        }
-        let context = if self.scoped {
-            self.scope
-                .attach(&self.path, &self.body_scope, self.index, false, &mut common)
-        } else {
-            None
-        };
-        common.extend(attributes);
-        if let Some(context) = context {
-            emit_local(
-                &self.context,
-                LocalRecord::Iteration(
-                    self.run_id,
-                    &IterationRecord {
-                        context,
-                        event,
-                        correlation: None,
-                    },
-                ),
-            );
-        }
-        (self.backend.emit_nested)(NestedLog {
+        emit_body_node_log(
+            &BodyNodeLogContext {
+                scope: &self.scope,
+                backend: &self.backend,
+                workflow_id: &self.workflow_id,
+                run_id: self.run_id,
+                iteration_id: &self.iteration_id,
+                index: self.index,
+                path: &self.path,
+                body_scope: &self.body_scope,
+                scoped: self.scoped,
+                node: &self.node,
+                selected_inputs: &self.selected_inputs,
+                context: &self.context,
+            },
             name,
-            attributes: common,
-            context: self.context.clone(),
-        });
+            attributes,
+            event,
+        );
     }
+}
+
+struct BodyNodeLogContext<'a> {
+    scope: &'a IterationScope,
+    backend: &'a Backend,
+    workflow_id: &'a WorkflowId,
+    run_id: RunId,
+    iteration_id: &'a str,
+    index: i64,
+    path: &'a [String],
+    body_scope: &'a [LoopPathEntry],
+    scoped: bool,
+    node: &'a NodeIdentity,
+    selected_inputs: &'a [InputSelection],
+    context: &'a Context,
+}
+
+fn skipped_body_node_attributes(
+    causes: Vec<SkipCause>,
+    skipped_ports: Vec<String>,
+) -> Vec<(String, AnyValue)> {
+    vec![
+        ("mf.outcome".into(), AnyValue::String("skipped".into())),
+        ("mf.skipped.ports".into(), port_names(skipped_ports)),
+        (
+            "mf.skip.causes".into(),
+            AnyValue::ListAny(Box::new(
+                causes
+                    .into_iter()
+                    .map(|cause| {
+                        let fields = match cause {
+                            SkipCause::Output {
+                                source_node,
+                                source_output,
+                            } => vec![
+                                ("source_node".into(), AnyValue::String(source_node.into())),
+                                (
+                                    "source_output".into(),
+                                    AnyValue::String(source_output.into()),
+                                ),
+                            ],
+                            SkipCause::NodeSuccess { node_success } => {
+                                vec![("node_success".into(), AnyValue::String(node_success.into()))]
+                            }
+                        };
+                        AnyValue::Map(Box::new(fields.into_iter().collect()))
+                    })
+                    .collect(),
+            )),
+        ),
+    ]
+}
+
+fn emit_body_node_log(
+    log: &BodyNodeLogContext<'_>,
+    name: &'static str,
+    attributes: Vec<(String, AnyValue)>,
+    event: IterationEvent,
+) {
+    let mut common = nested_attributes(log.workflow_id, log.run_id, log.iteration_id, log.index);
+    common.push((
+        "mf.node.id".into(),
+        AnyValue::String(log.node.id.clone().into()),
+    ));
+    common.push((
+        "mf.node.kind".into(),
+        AnyValue::String(log.node.kind.clone().into()),
+    ));
+    if !log.selected_inputs.is_empty() {
+        common.push((
+            "mf.input.selections".into(),
+            AnyValue::ListAny(Box::new(
+                log.selected_inputs
+                    .iter()
+                    .map(|selection| {
+                        AnyValue::Map(Box::new(
+                            [
+                                (
+                                    "input".into(),
+                                    AnyValue::String(selection.input.clone().into()),
+                                ),
+                                (
+                                    "source_node".into(),
+                                    AnyValue::String(selection.source_node.clone().into()),
+                                ),
+                                (
+                                    "source_output".into(),
+                                    AnyValue::String(selection.source_output.clone().into()),
+                                ),
+                            ]
+                            .into_iter()
+                            .collect(),
+                        ))
+                    })
+                    .collect(),
+            )),
+        ));
+    }
+    let context = if log.scoped {
+        log.scope
+            .attach(log.path, log.body_scope, log.index, false, &mut common)
+    } else {
+        None
+    };
+    common.extend(attributes);
+    if let Some(context) = context {
+        emit_local(
+            log.context,
+            LocalRecord::Iteration(
+                log.run_id,
+                &IterationRecord {
+                    context,
+                    event,
+                    correlation: None,
+                },
+            ),
+        );
+    }
+    (log.backend.emit_nested)(NestedLog {
+        name,
+        attributes: common,
+        context: log.context.clone(),
+    });
 }
 
 impl Drop for BodyNodeObservation {

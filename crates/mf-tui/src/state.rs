@@ -545,6 +545,7 @@ impl SessionState {
                         .and_then(|pass| pass.nodes.get_mut(&identity.id))
                 };
                 if let Some(observed) = observed
+                    && !matches!(event.event, Event::NodeSkipped { .. })
                     && observed.started_sequence.max(observed.terminal_sequence)
                         == Some(event.sequence)
                 {

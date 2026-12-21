@@ -859,3 +859,48 @@ fn a_nested_workflow_does_not_reuse_another_runs_invocation_identity() {
         .unwrap();
     assert!(inner.identity.as_ref().unwrap().parent.is_none());
 }
+
+#[test]
+fn skipped_stream_nodes_do_not_create_node_spans_or_annotate_parent_span() {
+    let harness = Harness::new(true);
+    let plan = plan(definition());
+    let observation = plan
+        .start_stream_observation(&harness.observer(), RunId::new())
+        .unwrap();
+    observation.record_node_skipped(
+        "collect",
+        Some(StreamMessage {
+            domain: 0,
+            sequence: 0,
+        }),
+        StreamTrigger::Input,
+        Vec::new(),
+        vec![mf_telemetry::event::SkipCause::Output {
+            source_node: "source".into(),
+            source_output: "item".into(),
+        }],
+    );
+    observation.finish(StreamCounts::default(), None);
+    harness.traces.force_flush().unwrap();
+    let spans = harness.spans.get_finished_spans().unwrap();
+    assert_eq!(spans.len(), 1);
+    let root = &spans[0];
+    assert_eq!(root.name, "mf.workflow");
+    assert!(
+        !root
+            .attributes
+            .iter()
+            .any(|attribute| attribute.key.as_str() == "mf.stream.invocation")
+    );
+    let captured = harness.capture.0.lock().unwrap();
+    let skipped = captured
+        .iter()
+        .find(|record| record.event_name == "mf.node.skipped")
+        .unwrap();
+    let trace = skipped.trace_context.as_ref().unwrap();
+    assert_eq!(trace.trace_id, root.span_context.trace_id().to_string());
+    assert_eq!(trace.span_id, root.span_context.span_id().to_string());
+    let decoded = StreamRecord::decode(skipped).unwrap();
+    assert!(decoded.identity.is_some());
+    assert_eq!(decoded.emission_count, Some(mf_telemetry::Count::ZERO));
+}

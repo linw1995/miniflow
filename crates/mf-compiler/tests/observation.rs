@@ -85,7 +85,26 @@ fn execution_matches_unobserved_results_with_skips_and_native_span_parentage() {
         .iter()
         .find(|span| span.name == "mf.workflow")
         .unwrap();
-    assert_eq!(spans.len(), 4);
+    assert_eq!(spans.len(), 3);
+    assert!(
+        !spans
+            .iter()
+            .filter(|span| span.name == "mf.node")
+            .any(|span| {
+                span.attributes.iter().any(|attribute| {
+                    attribute.key.as_str() == "mf.node.id" && attribute.value.as_str() == "c"
+                })
+            })
+    );
+    let skipped_trace = skipped.trace_context.as_ref().unwrap();
+    assert_eq!(
+        skipped_trace.trace_id,
+        root.span_context.trace_id().to_string()
+    );
+    assert_eq!(
+        skipped_trace.span_id,
+        root.span_context.span_id().to_string()
+    );
     for span in spans.iter().filter(|span| span.name == "mf.node") {
         assert_eq!(span.parent_span_id, root.span_context.span_id());
         assert_eq!(span.span_context.trace_id(), root.span_context.trace_id());

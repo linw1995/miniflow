@@ -155,9 +155,26 @@ fn iteration_calls_isolate_item_bindings_and_observe_nested_skips() {
                 invoke.span_context.trace_id()
             );
             for id in ["input", "echo", "route", "gated"] {
-                let leaf = child_node(inner_call.span_context.span_id(), id);
-                assert_eq!(leaf.span_context.trace_id(), inner.span_context.trace_id());
-                let event_name = if id == "gated" && index == 1 {
+                let is_skipped = id == "gated" && index == 1;
+                let expected_span = if is_skipped {
+                    assert!(
+                        !spans.iter().any(|span| {
+                            span.name == "mf.node"
+                                && span.parent_span_id == inner_call.span_context.span_id()
+                                && span.attributes.iter().any(|attribute| {
+                                    attribute.key.as_str() == "mf.node.id"
+                                        && attribute.value.as_str() == id
+                                })
+                        }),
+                        "{mode}: skipped node {id} in item {index} must not create an mf.node span"
+                    );
+                    inner_call
+                } else {
+                    let leaf = child_node(inner_call.span_context.span_id(), id);
+                    assert_eq!(leaf.span_context.trace_id(), inner.span_context.trace_id());
+                    leaf
+                };
+                let event_name = if is_skipped {
                     "mf.iteration.node.skipped"
                 } else {
                     "mf.iteration.node.started"
@@ -182,8 +199,14 @@ fn iteration_calls_isolate_item_bindings_and_observe_nested_skips() {
                     && node.kind == record.attributes["mf.node.kind"].as_str().unwrap()));
                 assert_eq!(context.index.get(), index);
                 let trace = record.trace_context.as_ref().unwrap();
-                assert_eq!(trace.span_id, leaf.span_context.span_id().to_string());
-                assert_eq!(trace.trace_id, leaf.span_context.trace_id().to_string());
+                assert_eq!(
+                    trace.span_id,
+                    expected_span.span_context.span_id().to_string()
+                );
+                assert_eq!(
+                    trace.trace_id,
+                    expected_span.span_context.trace_id().to_string()
+                );
             }
         }
     }

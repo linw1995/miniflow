@@ -369,13 +369,6 @@ impl InvocationCallback {
         }
     }
 
-    fn skipped(self, causes: Vec<mf_telemetry::event::SkipCause>) {
-        match self {
-            Self::Stream(callback) => callback.skipped(causes),
-            Self::Inherited { mut context, step } => step.skipped(&mut context, causes, Vec::new()),
-        }
-    }
-
     fn buffered(&self, items: usize) {
         if let Self::Stream(callback) = self {
             callback.buffered(items);
@@ -1445,25 +1438,21 @@ fn tick<'a>(
                 let is_producer = matches!(&operator.executor, OperatorExecutor::Producer(_));
                 let returns_terminal = operator.emission.terminal;
                 let _ = operator;
-                let mut callback;
-                (guard, callback) = event_callback(
-                    guard,
-                    shared,
-                    plan,
-                    index,
-                    (message_domain != 0).then_some(frame.message),
-                    if message_domain == 0 {
-                        StreamTrigger::Startup
-                    } else {
-                        StreamTrigger::Input
-                    },
-                )?;
-                let _context = callback.as_ref().map(InvocationCallback::enter);
+                let message = (message_domain != 0).then_some(frame.message);
+                let trigger = if message_domain == 0 {
+                    StreamTrigger::Startup
+                } else {
+                    StreamTrigger::Input
+                };
                 let (inputs, resolution) = match plan
                     .resolve_event_inputs(index, &mut frame.context)
                 {
                     Ok(inputs) => inputs,
                     Err(error) => {
+                        let callback;
+                        (guard, callback) =
+                            event_callback(guard, shared, plan, index, message, trigger)?;
+                        let _context = callback.as_ref().map(InvocationCallback::enter);
                         guard.failure_node = Some(plan.nodes()[index].definition_id.to_string());
                         drop(guard);
                         if let Some(callback) = callback {
@@ -1476,10 +1465,14 @@ fn tick<'a>(
                         });
                     }
                 };
-                if let Some(callback) = callback.as_mut() {
-                    callback.set_input_selections(resolution.selected);
-                }
                 if resolution.causes.is_empty() {
+                    let mut callback;
+                    (guard, callback) =
+                        event_callback(guard, shared, plan, index, message, trigger)?;
+                    let _context = callback.as_ref().map(InvocationCallback::enter);
+                    if let Some(callback) = callback.as_mut() {
+                        callback.set_input_selections(resolution.selected);
+                    }
                     if is_producer {
                         let observation = shared.observation.as_ref().map(|observation| {
                             if message_domain == 0 {
@@ -1528,11 +1521,17 @@ fn tick<'a>(
                         },
                         callback,
                     )?;
-                } else if let Some(callback) = callback {
-                    drop(guard);
-                    callback.skipped(resolution.causes.into_iter().collect());
-                    guard = shared.state.lock().unwrap();
-                    check_failure(&mut guard, shared)?;
+                } else {
+                    guard = record_event_skipped(
+                        guard,
+                        shared,
+                        plan,
+                        index,
+                        message,
+                        trigger,
+                        resolution.selected,
+                        resolution.causes.into_iter().collect(),
+                    )?;
                 }
                 if is_producer && message_domain == 0 {
                     guard.operators[index].as_mut().unwrap().closed = true;
@@ -1709,6 +1708,34 @@ fn event_callback<'a>(
         return Err(error);
     }
     Ok((guard, callback))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_event_skipped<'a>(
+    guard: MutexGuard<'a, State>,
+    shared: &'a Shared,
+    plan: &StreamPlan,
+    index: usize,
+    message: Option<MessageId>,
+    trigger: StreamTrigger,
+    selected: Vec<mf_telemetry::event::InputSelection>,
+    causes: Vec<mf_telemetry::event::SkipCause>,
+) -> Result<MutexGuard<'a, State>, StreamError> {
+    // Log processors synchronously invoked during skip reporting may reenter cancellation.
+    drop(guard);
+    let id = plan.nodes()[index].definition_id.as_str();
+    if let Some(observation) = &shared.observation {
+        observation.record_node_skipped(id, message.map(stream_message), trigger, selected, causes);
+    } else {
+        let mut context = {
+            let invocation = shared.invocation.lock().unwrap();
+            invocation.fork_domain_with_observation(invocation.observation().cloned())
+        };
+        context.record_step_skipped(id, selected, causes, Vec::new());
+    }
+    let mut guard = shared.state.lock().unwrap();
+    check_failure(&mut guard, shared)?;
+    Ok(guard)
 }
 
 fn check_failure(state: &mut State, shared: &Shared) -> Result<(), StreamError> {
