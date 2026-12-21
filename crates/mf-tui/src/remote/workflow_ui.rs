@@ -4,7 +4,7 @@ use crate::{
     receiver::ObservationReader,
     remote::{
         AttachMode, ConnectionState, HttpClient, RemoteConfig, RemoteError, RemoteEvent,
-        WsClientHandle,
+        WsClientHandle, client::flow_to_server_info,
     },
     run::{
         LocalObservation, ObservationView, Presentation, RunError, SignalGuard, TerminalGuard,
@@ -15,6 +15,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use mf_protocol::{
     GlobalEvent, ObservationFrameKind, ObservationStream, ObservationTarget, ServerInfo,
     WsServerMessage,
+    flows::FlowInfo,
     workflow::{ConfiguredPort, RunEvent, RunSummary, StartRunRequest},
 };
 use mf_runtime::WorkflowInputSchema;
@@ -34,6 +35,12 @@ use std::{
     sync::atomic::Ordering,
     time::Duration,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteWorkflowOutcome {
+    Detach(u8),
+    SwitchFlow,
+}
 
 #[derive(Debug, Snafu)]
 pub enum RemoteWorkflowError {
@@ -148,6 +155,7 @@ enum Modal {
 struct RemoteWorkflowApp {
     mode: AttachMode,
     endpoint_label: String,
+    flow_name: Option<String>,
     connection: ConnectionState,
     server: ServerInfo,
     description: WorkflowDescription,
@@ -162,15 +170,28 @@ struct RemoteWorkflowApp {
     modal: Modal,
     notice: Option<String>,
     observe: bool,
+    switch_flow: bool,
 }
 
 impl RemoteWorkflowApp {
+    #[cfg(test)]
     fn new(
         mode: AttachMode,
         endpoint_label: String,
         server: ServerInfo,
         initial_run_id: Option<String>,
         observe: bool,
+    ) -> Result<Self, RemoteWorkflowError> {
+        Self::new_with_flow(mode, endpoint_label, server, initial_run_id, observe, None)
+    }
+
+    fn new_with_flow(
+        mode: AttachMode,
+        endpoint_label: String,
+        server: ServerInfo,
+        initial_run_id: Option<String>,
+        observe: bool,
+        flow_name: Option<String>,
     ) -> Result<Self, RemoteWorkflowError> {
         let description: WorkflowDescription =
             serde_json::from_value(server.description.clone()).context(MetadataSnafu)?;
@@ -188,6 +209,7 @@ impl RemoteWorkflowApp {
         Ok(Self {
             mode,
             endpoint_label,
+            flow_name,
             connection: ConnectionState::Connecting,
             server,
             description,
@@ -202,7 +224,38 @@ impl RemoteWorkflowApp {
             modal: Modal::None,
             notice: None,
             observe,
+            switch_flow: false,
         })
+    }
+
+    fn matches_flow(&self, flow: Option<&str>) -> bool {
+        match self.flow_name.as_deref() {
+            Some(expected) => flow == Some(expected),
+            None => true,
+        }
+    }
+
+    fn apply_reloaded_server(&mut self, server: ServerInfo, warning: Option<String>) {
+        if let Ok(desc) = serde_json::from_value::<WorkflowDescription>(server.description.clone())
+        {
+            if let Ok(view) = ObservationView::new(&desc) {
+                self.view = view;
+            }
+            if let Ok(reader) = ObservationReader::detached(desc.clone(), RunId::new()) {
+                self.detached_reader = reader;
+            }
+            self.description = desc;
+        }
+        if let Some(wf) = &server.workflow {
+            if let Ok(schema) =
+                serde_json::from_value::<WorkflowInputSchema>(wf.input_schema.clone())
+            {
+                self.schema = schema;
+            }
+            self.configured_ports = wf.configured_ports.clone();
+        }
+        self.server = server;
+        self.notice = Some(warning.unwrap_or_else(|| "Workflow reloaded on server".into()));
     }
 
     fn active_run(&self) -> Option<&RunSummary> {
@@ -257,7 +310,10 @@ impl RemoteWorkflowApp {
             }
             RemoteEvent::Message(msg) => match *msg {
                 WsServerMessage::RunsSnapshot { runs } => {
-                    self.runs = runs;
+                    self.runs = runs
+                        .into_iter()
+                        .filter(|r| self.matches_flow(r.flow.as_deref()))
+                        .collect();
                     if self.active_run_id.is_none()
                         && let Some(first) = self
                             .runs
@@ -280,6 +336,9 @@ impl RemoteWorkflowApp {
                 }
                 WsServerMessage::RunEvent { event } => match event {
                     RunEvent::Created { run } => {
+                        if !self.matches_flow(run.flow.as_deref()) {
+                            return;
+                        }
                         let id = run.run_id.clone();
                         self.upsert_run(run);
                         if self.active_run_id.is_none() {
@@ -287,6 +346,9 @@ impl RemoteWorkflowApp {
                         }
                     }
                     RunEvent::Updated { run } | RunEvent::Finished { run } => {
+                        if !self.matches_flow(run.flow.as_deref()) {
+                            return;
+                        }
                         self.upsert_run(run);
                     }
                     RunEvent::Output { .. } => {}
@@ -342,31 +404,33 @@ impl RemoteWorkflowApp {
                     }
                 }
                 WsServerMessage::GlobalEvent {
-                    event: GlobalEvent::WorkflowReloaded { server, warning },
+                    event:
+                        GlobalEvent::WorkflowReloaded {
+                            flow,
+                            server,
+                            warning,
+                        },
                 } => {
-                    if let Ok(desc) =
-                        serde_json::from_value::<WorkflowDescription>(server.description.clone())
-                    {
-                        if let Ok(view) = ObservationView::new(&desc) {
-                            self.view = view;
-                        }
-                        if let Ok(reader) = ObservationReader::detached(desc.clone(), RunId::new())
-                        {
-                            self.detached_reader = reader;
-                        }
-                        self.description = desc;
+                    if self.matches_flow(flow.as_deref()) {
+                        self.apply_reloaded_server(*server, warning);
                     }
-                    if let Some(wf) = &server.workflow {
-                        if let Ok(schema) =
-                            serde_json::from_value::<WorkflowInputSchema>(wf.input_schema.clone())
-                        {
-                            self.schema = schema;
-                        }
-                        self.configured_ports = wf.configured_ports.clone();
+                }
+                WsServerMessage::GlobalEvent {
+                    event: GlobalEvent::FlowReloaded { flow, warning },
+                } => {
+                    if self.flow_name.as_deref() == Some(flow.name.as_str()) {
+                        let server = flow_to_server_info(&flow);
+                        self.apply_reloaded_server(server, warning);
                     }
-                    self.server = *server;
-                    self.notice =
-                        Some(warning.unwrap_or_else(|| "Workflow reloaded on server".into()));
+                }
+                WsServerMessage::GlobalEvent {
+                    event: GlobalEvent::FlowUnregistered { name },
+                } => {
+                    if self.flow_name.as_deref() == Some(name.as_str()) {
+                        self.notice = Some(format!(
+                            "Flow `{name}` unregistered on server; press F to switch flows"
+                        ));
+                    }
                 }
                 WsServerMessage::Error(error) => {
                     self.notice = Some(error.message);
@@ -464,16 +528,17 @@ impl RemoteWorkflowApp {
             }
             None => "standby".into(),
         };
+        let flow_label = match &self.flow_name {
+            Some(name) => format!("flow:{name}"),
+            None => self.server.workflow_name.clone(),
+        };
         let mut spans = vec![
             Span::styled(format!(" {dot} "), Style::default().fg(dot_color)),
             Span::styled(
                 format!("{} ", self.endpoint_label),
                 Style::default().add_modifier(Modifier::BOLD),
             ),
-            Span::raw(format!(
-                "[{conn_text}] · {} · {run_label}",
-                self.server.workflow_name
-            )),
+            Span::raw(format!("[{conn_text}] · {flow_label} · {run_label}")),
         ];
         if let Some(notice) = &self.notice {
             spans.push(Span::styled(
@@ -481,8 +546,13 @@ impl RemoteWorkflowApp {
                 Style::default().fg(Color::Yellow),
             ));
         } else {
+            let shortcuts = if self.flow_name.is_some() {
+                " · [F]Flows [r]Runs [n]New [R]Reload [x]Cancel [q]Detach"
+            } else {
+                " · [r]Runs [n]New [R]Reload [x]Cancel [q]Detach"
+            };
             spans.push(Span::styled(
-                " · [r]Runs [n]New [R]Reload [x]Cancel [q]Detach",
+                shortcuts,
                 Style::default().fg(Color::DarkGray),
             ));
         }
@@ -630,6 +700,36 @@ pub fn run_remote_workflow(
     mode: AttachMode,
     initial_run_id: Option<String>,
 ) -> Result<u8, RemoteWorkflowError> {
+    match run_remote_workflow_inner(config, server, mode, initial_run_id, None)? {
+        RemoteWorkflowOutcome::Detach(code) => Ok(code),
+        RemoteWorkflowOutcome::SwitchFlow => Ok(0),
+    }
+}
+
+/// Run the interactive Workflow Service TUI scoped to a specific flow on a multi-flow server.
+pub fn run_remote_workflow_flow(
+    config: RemoteConfig,
+    flow: &FlowInfo,
+    mode: AttachMode,
+    initial_run_id: Option<String>,
+) -> Result<RemoteWorkflowOutcome, RemoteWorkflowError> {
+    let server = flow_to_server_info(flow);
+    run_remote_workflow_inner(
+        config,
+        server,
+        mode,
+        initial_run_id,
+        Some(flow.name.clone()),
+    )
+}
+
+fn run_remote_workflow_inner(
+    config: RemoteConfig,
+    server: ServerInfo,
+    mode: AttachMode,
+    initial_run_id: Option<String>,
+    flow_name: Option<String>,
+) -> Result<RemoteWorkflowOutcome, RemoteWorkflowError> {
     ensure!(
         io::stdin().is_terminal() && io::stderr().is_terminal(),
         TerminalRequiredSnafu
@@ -639,7 +739,13 @@ pub fn run_remote_workflow(
         .enable_all()
         .build()
         .context(crate::remote::client::RuntimeSnafu)?;
-    let http = HttpClient::new(config.endpoint.clone(), config.token.clone())?;
+    let http = {
+        let base = HttpClient::new(config.endpoint.clone(), config.token.clone())?;
+        match &flow_name {
+            Some(name) => base.with_flow(name.clone()),
+            None => base,
+        }
+    };
     let ws = WsClientHandle::spawn(
         runtime.handle(),
         config.endpoint.clone(),
@@ -659,12 +765,13 @@ pub fn run_remote_workflow(
     }
 
     let area = terminal_area().context(TerminalSnafu)?;
-    let mut app = RemoteWorkflowApp::new(
+    let mut app = RemoteWorkflowApp::new_with_flow(
         mode,
         config.endpoint.display_label(),
         server,
         initial_run_id,
         config.observe,
+        flow_name,
     )?;
     let signal = SignalGuard::register().context(TerminalSnafu)?;
     let guard = TerminalGuard::enter().context(TerminalSnafu)?;
@@ -721,7 +828,11 @@ pub fn run_remote_workflow(
     drop(signal);
     drop(ws);
     result?;
-    Ok(0)
+    if app.switch_flow {
+        Ok(RemoteWorkflowOutcome::SwitchFlow)
+    } else {
+        Ok(RemoteWorkflowOutcome::Detach(0))
+    }
 }
 
 fn handle_key(
@@ -828,6 +939,10 @@ fn handle_key(
             return true;
         }
         match key.code {
+            KeyCode::Char('F') if !app.view.help_visible() && app.flow_name.is_some() => {
+                app.switch_flow = true;
+                return true;
+            }
             KeyCode::Char('r') if !app.view.help_visible() => {
                 app.modal = Modal::RunsPicker { selected: 0 };
                 return false;
@@ -1479,6 +1594,7 @@ mod tests {
         app.handle_remote_event(
             RemoteEvent::Message(Box::new(WsServerMessage::GlobalEvent {
                 event: GlobalEvent::WorkflowReloaded {
+                    flow: None,
                     server: Box::new(sample_server("reloaded_step")),
                     warning: Some("reloaded with warning".into()),
                 },
@@ -1491,6 +1607,7 @@ mod tests {
         app.handle_remote_event(
             RemoteEvent::Message(Box::new(WsServerMessage::GlobalEvent {
                 event: GlobalEvent::WorkflowReloaded {
+                    flow: None,
                     server: Box::new(sample_server("reloaded_step")),
                     warning: None,
                 },
@@ -2039,5 +2156,130 @@ mod tests {
             err,
             RemoteWorkflowError::TerminalRequired | RemoteWorkflowError::Metadata { .. }
         ));
+    }
+
+    #[test]
+    fn flow_scoped_workflow_app_filters_events_and_switches_flows() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let endpoint = RemoteEndpoint::parse("http://127.0.0.1:1").unwrap();
+        let http = HttpClient::new(endpoint.clone(), None)
+            .unwrap()
+            .with_flow("alpha");
+        let ws = WsClientHandle::spawn(runtime.handle(), endpoint, None);
+
+        let mut app = RemoteWorkflowApp::new_with_flow(
+            AttachMode::RemoteAttach,
+            "127.0.0.1:8787".into(),
+            sample_server("step_a"),
+            None,
+            true,
+            Some("alpha".into()),
+        )
+        .unwrap();
+
+        let mk_run = |id: &str, flow: &str| RunSummary {
+            run_id: id.into(),
+            flow: Some(flow.into()),
+            workflow_id: "wf-a".into(),
+            state: RunState::Running,
+            created_at_ms: 1,
+            finished_at_ms: None,
+            elapsed_ms: 10,
+            exit_code: None,
+            signal: None,
+            inputs: vec![],
+            error: None,
+            capture_error: None,
+        };
+
+        // RunsSnapshot and RunEvent filter out foreign flows.
+        app.handle_remote_event(
+            RemoteEvent::Message(Box::new(WsServerMessage::RunsSnapshot {
+                runs: vec![mk_run("r-other", "beta"), mk_run("r-own", "alpha")],
+            })),
+            &ws,
+        );
+        assert_eq!(app.runs.len(), 1);
+        assert_eq!(app.runs[0].run_id, "r-own");
+
+        app.handle_remote_event(
+            RemoteEvent::Message(Box::new(WsServerMessage::RunEvent {
+                event: RunEvent::Created {
+                    run: mk_run("r-foreign-new", "beta"),
+                },
+            })),
+            &ws,
+        );
+        assert_eq!(app.runs.len(), 1);
+
+        // Foreign FlowReloaded and WorkflowReloaded are ignored; own FlowReloaded applies.
+        let mk_flow = |name: &str, node: &str| FlowInfo {
+            name: name.into(),
+            kind: mf_protocol::flows::FlowKind::Workflow,
+            executable: format!("/tmp/{name}"),
+            definition: None,
+            workflow_id: "wf-new".into(),
+            description: workflow_description_json(node),
+            workflow: sample_server(node).workflow,
+            chat: None,
+            registered_at_ms: 2,
+        };
+        app.handle_remote_event(
+            RemoteEvent::Message(Box::new(WsServerMessage::GlobalEvent {
+                event: GlobalEvent::FlowReloaded {
+                    flow: Box::new(mk_flow("beta", "foreign_step")),
+                    warning: Some("foreign".into()),
+                },
+            })),
+            &ws,
+        );
+        assert_eq!(app.description.nodes[0].id, "step_a");
+
+        app.handle_remote_event(
+            RemoteEvent::Message(Box::new(WsServerMessage::GlobalEvent {
+                event: GlobalEvent::FlowReloaded {
+                    flow: Box::new(mk_flow("alpha", "reloaded_alpha")),
+                    warning: None,
+                },
+            })),
+            &ws,
+        );
+        assert_eq!(app.description.nodes[0].id, "reloaded_alpha");
+
+        // Status bar shows flow:alpha and [F]Flows shortcut.
+        app.notice = None;
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        app.draw(&mut terminal).unwrap();
+        let row0: String = (0..120)
+            .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+            .collect();
+        assert!(row0.contains("flow:alpha"), "{row0}");
+        assert!(row0.contains("[F]Flows"), "{row0}");
+
+        // FlowUnregistered for own flow surfaces a notice.
+        app.handle_remote_event(
+            RemoteEvent::Message(Box::new(WsServerMessage::GlobalEvent {
+                event: GlobalEvent::FlowUnregistered {
+                    name: "alpha".into(),
+                },
+            })),
+            &ws,
+        );
+        assert!(app.notice.as_deref().unwrap().contains("unregistered"));
+
+        // Pressing 'F' requests flow switch and exits the workflow loop.
+        assert!(handle_key(
+            &mut app,
+            key_press(KeyCode::Char('F')),
+            &runtime,
+            &http,
+            &ws,
+        ));
+        assert!(app.switch_flow);
+        drop(ws);
     }
 }

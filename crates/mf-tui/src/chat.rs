@@ -33,7 +33,7 @@ mod remote_backend;
 pub use remote_backend::RemoteChatController;
 mod transcript;
 mod ui;
-pub use ui::{run_chat, run_remote_chat};
+pub use ui::{RemoteChatOutcome, run_chat, run_remote_chat, run_remote_chat_flow};
 const QUEUE_CAPACITY: usize = 16;
 const PAGE_SIZE: usize = 50;
 
@@ -393,6 +393,25 @@ impl ChatController {
         })
     }
 
+    pub fn connect_flow(
+        config: crate::remote::RemoteConfig,
+        server: &mf_protocol::ServerInfo,
+        mode: crate::remote::AttachMode,
+        initial_session: Option<String>,
+        flow_name: String,
+    ) -> Result<Self, ChatRunError> {
+        let remote = RemoteChatController::connect_with_flow(
+            config,
+            server,
+            mode,
+            initial_session,
+            Some(flow_name),
+        )?;
+        Ok(Self {
+            inner: ChatControllerInner::Remote(Box::new(remote)),
+        })
+    }
+
     pub fn open(launch: ChatLaunch) -> Result<Self, ChatRunError> {
         Ok(Self {
             inner: ChatControllerInner::Local(Box::new(LocalChatController::open(launch)?)),
@@ -434,12 +453,30 @@ impl ChatController {
         )
     }
 
+    pub fn flow_name(&self) -> Option<&str> {
+        match &self.inner {
+            ChatControllerInner::Local(_) => None,
+            ChatControllerInner::Remote(r) => r.flow_name(),
+        }
+    }
+
+    pub fn initial_session_id(&self) -> Option<&str> {
+        match &self.inner {
+            ChatControllerInner::Local(_) => None,
+            ChatControllerInner::Remote(r) => r.initial_session_id(),
+        }
+    }
+
     pub fn remote_badge(&self) -> Option<(String, crate::remote::ConnectionState)> {
         match &self.inner {
             ChatControllerInner::Remote(r)
                 if r.attach_mode() == crate::remote::AttachMode::RemoteAttach =>
             {
-                Some((r.endpoint_label().to_owned(), r.connection_state()))
+                let label = match r.flow_name() {
+                    Some(flow) => format!("{} · flow:{flow}", r.endpoint_label()),
+                    None => r.endpoint_label().to_owned(),
+                };
+                Some((label, r.connection_state()))
             }
             _ => None,
         }
@@ -1892,6 +1929,7 @@ mod remote_dispatch_tests {
                 next_sequence: 1,
                 context_revision: 1,
             },
+            flow: None,
             revision: 1,
             event_seq: 1,
             history_version: 1,

@@ -311,6 +311,7 @@ impl ServerPreviewState {
 }
 
 struct SessionRuntimeState {
+    flow: Option<String>,
     revision: u64,
     event_seq: u64,
     history_version: u64,
@@ -338,6 +339,7 @@ struct SessionRuntimeState {
 impl Default for SessionRuntimeState {
     fn default() -> Self {
         Self {
+            flow: None,
             revision: 1,
             event_seq: 0,
             history_version: 1,
@@ -429,6 +431,7 @@ impl SessionRuntimeState {
         let can_steer = self.phase == SessionPhase::Running && self.steering.is_some();
         SessionSnapshot {
             session: session_dto(session),
+            flow: self.flow.clone(),
             revision: self.revision,
             event_seq: self.event_seq,
             history_version: self.history_version,
@@ -463,12 +466,15 @@ struct SessionSlot {
 }
 
 impl SessionSlot {
-    fn new(session_id: String) -> Self {
+    fn new(session_id: String, flow: Option<String>) -> Self {
         let (tx, _) = broadcast::channel(SESSION_BROADCAST_CAPACITY);
         let (obs_tx, _) = broadcast::channel(16);
         Self {
             session_id,
-            state: Mutex::new(SessionRuntimeState::default()),
+            state: Mutex::new(SessionRuntimeState {
+                flow,
+                ..SessionRuntimeState::default()
+            }),
             tx,
             obs_tx,
         }
@@ -567,6 +573,7 @@ impl ChatHub {
             }
             self.emit_global(WsServerMessage::GlobalEvent {
                 event: GlobalEvent::ModelSelected {
+                    flow: self.config.flow_name.clone(),
                     model: update.model,
                     context_window: update.context_window,
                     automatic: true,
@@ -592,6 +599,7 @@ impl ChatHub {
                     }
                     self.emit_global(WsServerMessage::GlobalEvent {
                         event: GlobalEvent::ContextWindowUpdated {
+                            flow: self.config.flow_name.clone(),
                             model,
                             context_window: Some(window),
                         },
@@ -652,11 +660,12 @@ impl ChatHub {
 
     fn slot_for(&self, session_id: &str) -> Arc<SessionSlot> {
         let mut sessions = self.sessions.lock().unwrap();
-        Arc::clone(
-            sessions
-                .entry(session_id.to_owned())
-                .or_insert_with(|| Arc::new(SessionSlot::new(session_id.to_owned()))),
-        )
+        Arc::clone(sessions.entry(session_id.to_owned()).or_insert_with(|| {
+            Arc::new(SessionSlot::new(
+                session_id.to_owned(),
+                self.config.flow_name.clone(),
+            ))
+        }))
     }
 
     pub fn list_sessions(
@@ -883,6 +892,7 @@ impl ChatHub {
         }
         self.emit_global(WsServerMessage::GlobalEvent {
             event: GlobalEvent::ModelSelected {
+                flow: self.config.flow_name.clone(),
                 model: update.model.clone(),
                 context_window: update.context_window,
                 automatic: false,
@@ -911,6 +921,7 @@ impl ChatHub {
                         }
                         hub.emit_global(WsServerMessage::GlobalEvent {
                             event: GlobalEvent::ContextWindowUpdated {
+                                flow: hub.config.flow_name.clone(),
                                 model,
                                 context_window: Some(window),
                             },
@@ -1525,6 +1536,7 @@ impl ChatHub {
         let server = self.server_info();
         self.emit_global(WsServerMessage::GlobalEvent {
             event: GlobalEvent::WorkflowReloaded {
+                flow: self.config.flow_name.clone(),
                 server: Box::new(server.clone()),
                 warning: warning.clone(),
             },

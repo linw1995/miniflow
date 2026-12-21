@@ -630,6 +630,7 @@ impl WorkflowHub {
         let server = self.server_info();
         let _ = self.events.send(WsServerMessage::GlobalEvent {
             event: GlobalEvent::WorkflowReloaded {
+                flow: self.config.flow_name.clone(),
                 server: Box::new(server.clone()),
                 warning: None,
             },

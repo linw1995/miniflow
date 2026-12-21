@@ -369,6 +369,8 @@ pub struct RetainedSummary {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionSnapshot {
     pub session: SessionInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<String>,
     pub revision: u64,
     pub event_seq: u64,
     pub history_version: u64,
