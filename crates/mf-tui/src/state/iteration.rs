@@ -513,7 +513,6 @@ impl IterationState {
                         (node.skip_causes, node.omitted_skip_causes) = bounded_causes(causes);
                         (node.skipped_ports, node.omitted_port_names) =
                             bounded_ports(skipped_ports);
-                        node.correlation = record.correlation.clone();
                         true
                     }
                     _ => {

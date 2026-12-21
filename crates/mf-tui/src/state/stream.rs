@@ -448,7 +448,9 @@ impl StreamState {
         if let Some(message) = violation {
             return Ok(self.conflict(message));
         }
-        if observed.started_sequence.max(observed.terminal_sequence) == Some(record.sequence) {
+        if !matches!(event, Event::NodeSkipped { .. })
+            && observed.started_sequence.max(observed.terminal_sequence) == Some(record.sequence)
+        {
             observed.correlation = correlation;
         }
         invocation.last_sequence = invocation.last_sequence.max(record.sequence);

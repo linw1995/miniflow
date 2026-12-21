@@ -277,7 +277,9 @@ impl SnapshotCapture {
                         .node(&scope, &node)
                         .expect("admitted node snapshots exist in the store");
                     observe(&scope, snapshot);
-                    if let Some(correlation) = correlation {
+                    if snapshot.outcome != mf_runtime::SnapshotOutcome::Skipped
+                        && let Some(correlation) = correlation
+                    {
                         self.nodes_by_span.insert(correlation, snapshot.clone());
                     }
                 }
@@ -849,5 +851,31 @@ mod tests {
             capture.admit(duplicate.clone()).unwrap();
         }
         assert!(capture.pending_contexts.is_empty());
+    }
+
+    #[test]
+    fn skipped_node_snapshots_stay_in_history_without_binding_parent_span_data() {
+        let mut capture = SnapshotCapture::default();
+        let bodies = [
+            json!({"record":"header","version":SNAPSHOT_VERSION}),
+            json!({"record":"node","scope":[],"node":"branch","inputs":{},"outputs":{},"skipped":["out"],"outcome":"skipped"}),
+            json!({"record":"end"}),
+        ];
+        for (sequence, body) in bodies.into_iter().enumerate() {
+            for packet in packets(sequence, body).unwrap() {
+                let mut record = packet.into_log_record("workflow", "run");
+                record.trace_id = vec![1; 16];
+                record.span_id = vec![9; 8];
+                capture.admit(record).unwrap();
+            }
+        }
+        capture.finish();
+        assert!(capture.data(&[1; 16], &[9; 8]).node.is_none());
+        let history = capture.snapshot();
+        assert_eq!(history.entries.len(), 1);
+        assert_eq!(
+            history.metadata[0].correlation,
+            Some((vec![1; 16], vec![9; 8]))
+        );
     }
 }

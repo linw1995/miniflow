@@ -170,6 +170,23 @@ impl StreamObservation {
         })
     }
 
+    /// Records a conditionally skipped node under the workflow span without creating an `mf.node` span.
+    pub fn record_node_skipped(
+        &self,
+        node: &str,
+        message: Option<StreamMessage>,
+        trigger: StreamTrigger,
+        selected_inputs: Vec<crate::event::InputSelection>,
+        causes: Vec<SkipCause>,
+    ) {
+        if self.0.counters.lock().unwrap().closed {
+            return;
+        }
+        let mut run = self.frame_inner(message, trigger);
+        let _parent = run.enter();
+        run.record_node_skipped(node, selected_inputs, causes, Vec::new());
+    }
+
     fn invocation(
         &self,
         message: Option<StreamMessage>,
@@ -334,6 +351,14 @@ pub(super) struct StreamFrame {
 
 impl StreamFrame {
     pub(super) fn attach(&self, context: Context) -> Context {
+        self.attach_inner(context, true)
+    }
+
+    pub(super) fn attach_without_span(&self, context: Context) -> Context {
+        self.attach_inner(context, false)
+    }
+
+    fn attach_inner(&self, context: Context, annotate_span: bool) -> Context {
         let parent = context
             .get::<StreamInvocation>()
             .filter(|invocation| Arc::ptr_eq(&invocation.observation.0, &self.observation.0))
@@ -342,7 +367,8 @@ impl StreamFrame {
             .observation
             .invocation(self.message, self.trigger, parent)
         {
-            Some(invocation) => invocation.attach(context),
+            Some(invocation) if annotate_span => invocation.attach(context),
+            Some(invocation) => context.with_value(invocation),
             None => context,
         }
     }
@@ -394,6 +420,14 @@ impl StreamInvocation {
         }
     }
     pub(super) fn child_context(&self, context: Context) -> Context {
+        self.child_context_inner(context, true)
+    }
+
+    pub(super) fn child_context_without_span(&self, context: Context) -> Context {
+        self.child_context_inner(context, false)
+    }
+
+    fn child_context_inner(&self, context: Context, annotate_span: bool) -> Context {
         match self.observation.invocation(
             self.identity.message,
             if self.identity.message.is_some() {
@@ -403,7 +437,8 @@ impl StreamInvocation {
             },
             Some(self.identity.invocation),
         ) {
-            Some(child) => child.attach(context),
+            Some(child) if annotate_span => child.attach(context),
+            Some(child) => context.with_value(child),
             None => context,
         }
     }

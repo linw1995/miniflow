@@ -81,8 +81,9 @@ identity so repeated body paths cannot alias across messages.
 Observed execution SHALL emit OTel LogRecords named `mf.workflow.started`, `mf.workflow.finished`, `mf.node.started`,
 `mf.node.finished`, and `mf.node.skipped` at their defined boundaries. Live lifecycle delivery MUST NOT wait for the
 workflow or node span to finish. In TUI mode these events MUST NOT be suppressed by trace sampling or ordinary
-diagnostic log filters. Execution spans SHALL provide workflow/node durations and explicit outcomes; failures SHALL have
-error status and conditional skips MUST NOT be represented as errors.
+diagnostic log filters. Execution spans SHALL provide workflow/node durations and explicit outcomes for executed or
+failed nodes; failures SHALL have error status and conditional skips MUST NOT create `mf.node` spans or be represented
+as errors.
 
 #### Scenario: Observe a long-running node
 
@@ -157,7 +158,8 @@ input.
 
 ### Requirement: Distinguish conditional skips from unreached nodes
 
-A node skipped because of resolved conditional dependencies SHALL emit `mf.node.skipped` without a start event or implementation invocation. The event SHALL identify the causal source node and port. Node terminal metadata SHALL expose produced and explicitly skipped port names without business values. Nodes proven unreached by a handled failure's terminal execution boundary SHALL be classified as NotRun rather than Skipped.
+A node skipped because of resolved conditional dependencies SHALL emit `mf.node.skipped` under its active parent span
+without a start event, an `mf.node` span, or implementation invocation. The event SHALL identify the causal source node and port. Node terminal metadata SHALL expose produced and explicitly skipped port names without business values. Nodes proven unreached by a handled failure's terminal execution boundary SHALL be classified as NotRun rather than Skipped.
 
 #### Scenario: Observe an unselected branch
 

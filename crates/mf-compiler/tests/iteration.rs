@@ -623,6 +623,34 @@ fn skipped_body_nodes_report_their_item_and_dependency() {
         skipped.attributes["mf.skip.causes"],
         json!([{"source_node":"route","source_output":"one"}])
     );
+    harness.traces.force_flush().unwrap();
+    let spans = harness.spans.get_finished_spans().unwrap();
+    let item1 = spans
+        .iter()
+        .find(|span| {
+            span.name == "mf.iteration.item"
+                && span.attributes.iter().any(|attribute| {
+                    attribute.key.as_str() == "mf.iteration.index"
+                        && attribute.value.as_str() == "1"
+                })
+        })
+        .unwrap();
+    assert!(!spans.iter().any(|span| {
+        span.name == "mf.node"
+            && span.parent_span_id == item1.span_context.span_id()
+            && span.attributes.iter().any(|attribute| {
+                attribute.key.as_str() == "mf.node.id" && attribute.value.as_str() == "copy"
+            })
+    }));
+    let skipped_trace = skipped.trace_context.as_ref().unwrap();
+    assert_eq!(
+        skipped_trace.span_id,
+        item1.span_context.span_id().to_string()
+    );
+    assert_eq!(
+        skipped_trace.trace_id,
+        item1.span_context.trace_id().to_string()
+    );
 }
 
 fn assert_generated_observation(project: &Path, scratch: &Path) {

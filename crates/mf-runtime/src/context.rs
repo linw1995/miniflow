@@ -252,6 +252,10 @@ impl Default for ExecutionContext {
 }
 
 impl ExecutionContext {
+    pub fn has_step_observation(&self) -> bool {
+        self.observation.is_some() || self.body_observation.is_some()
+    }
+
     pub fn begin_step_observation(&mut self, id: &str) -> Option<StepObservation> {
         let path = self.invocation_path();
         if let Some(run) = self.observation.as_mut() {
@@ -265,6 +269,25 @@ impl ExecutionContext {
                 .as_ref()
                 .and_then(|body| body.begin_node(id))
                 .map(StepObservation::Body)
+        }
+    }
+
+    pub fn record_step_skipped(
+        &mut self,
+        id: &str,
+        selected_inputs: Vec<mf_telemetry::event::InputSelection>,
+        causes: Vec<SkipCause>,
+        skipped_ports: Vec<String>,
+    ) {
+        let path = self.invocation_path();
+        if let Some(run) = self.observation.as_mut() {
+            if path.is_empty() {
+                run.record_node_skipped(id, selected_inputs, causes, skipped_ports);
+            } else {
+                run.record_invocation_skipped(path, id, selected_inputs, causes, skipped_ports);
+            }
+        } else if let Some(body) = self.body_observation.as_ref() {
+            body.record_node_skipped(id, selected_inputs, causes, skipped_ports);
         }
     }
 
@@ -1659,26 +1682,13 @@ pub fn execute_resolved_node_in_context<N>(
     ctx.pending_loop_write = None;
     ctx.pending_root_write = None;
     ctx.pending_node_write = None;
-    let mut step = ctx.begin_step_observation(id);
-    let _root_context = match &step {
-        Some(StepObservation::Root(step)) => Some(step.enter()),
-        _ => None,
-    };
-    let _body_context = match &step {
-        Some(StepObservation::Body(step)) => Some(step.enter()),
-        _ => None,
-    };
     let mut inputs = Inputs::new();
-    let resolution = resolve(ctx, &mut inputs);
-    let causes = match resolution {
-        Ok(resolution) => {
-            if let Some(step) = step.as_mut() {
-                step.set_input_selections(resolution.selected);
-            }
-            resolution.causes
-        }
+    let resolution = match resolve(ctx, &mut inputs) {
+        Ok(resolution) => resolution,
         Err(error) => {
-            if let Some(step) = step.take() {
+            let step = ctx.begin_step_observation(id);
+            let _step_context = step.as_ref().map(StepObservation::enter);
+            if let Some(step) = step {
                 step.failed(ctx, FailurePhase::Dependency, error.to_string());
             }
             ctx.capture_node(
@@ -1691,51 +1701,10 @@ pub fn execute_resolved_node_in_context<N>(
             return Err(error);
         }
     };
-    let skipped = !causes.is_empty();
-    let snapshot_inputs = ctx.snapshots.as_ref().map(|_| inputs.clone());
-    let result = if skipped {
-        None
-    } else {
-        ctx.capture_node(node, &inputs, None, crate::SnapshotOutcome::Started, None);
-        if let Some(step) = step.as_mut() {
-            step.started(ctx);
-        }
-        let result = {
-            let previous = ctx.current_node.replace(node.definition_id.clone());
-            let guard = NodeInvocationGuard {
-                context: ctx,
-                previous,
-            };
-            invoke(inputs, guard.context).with_context(|_| NodeExecutionSnafu {
-                definition_id: node.definition_id.clone(),
-            })
-        };
-        match result {
-            Ok(result) => Some(result),
-            Err(error) => {
-                if let Some(step) = step.take() {
-                    step.failed(ctx, FailurePhase::Execution, error.to_string());
-                }
-                if let Some(inputs) = &snapshot_inputs {
-                    ctx.capture_node(
-                        node,
-                        inputs,
-                        None,
-                        crate::SnapshotOutcome::Failed,
-                        Some(&error),
-                    );
-                }
-                return Err(error);
-            }
-        }
-    };
-    let mut produced_ports = Vec::new();
-    let mut skipped_ports = Vec::new();
-    if step.is_some() {
-        if let Some(result) = &result {
-            produced_ports.extend(result.produced_names());
-            skipped_ports.extend(result.skipped().iter().cloned());
-        } else {
+    if !resolution.causes.is_empty() {
+        let snapshot_inputs = ctx.snapshots.as_ref().map(|_| inputs.clone());
+        let mut skipped_ports = Vec::new();
+        if ctx.has_step_observation() {
             skipped_ports.extend(
                 node.metadata
                     .ports
@@ -1745,22 +1714,71 @@ pub fn execute_resolved_node_in_context<N>(
             );
             skipped_ports.sort();
         }
+        ctx.publish_generated(node, None)?;
+        if let Some(inputs) = &snapshot_inputs {
+            ctx.capture_node(node, inputs, None, crate::SnapshotOutcome::Skipped, None);
+        }
+        ctx.record_step_skipped(
+            id,
+            resolution.selected,
+            resolution.causes.into_iter().collect(),
+            skipped_ports,
+        );
+        return Ok(());
     }
-    let loop_summary = result
+    let mut step = ctx.begin_step_observation(id);
+    let _step_context = step.as_ref().map(StepObservation::enter);
+    if let Some(step) = step.as_mut() {
+        step.set_input_selections(resolution.selected);
+    }
+    let snapshot_inputs = ctx.snapshots.as_ref().map(|_| inputs.clone());
+    ctx.capture_node(node, &inputs, None, crate::SnapshotOutcome::Started, None);
+    if let Some(step) = step.as_mut() {
+        step.started(ctx);
+    }
+    let result = {
+        let previous = ctx.current_node.replace(node.definition_id.clone());
+        let guard = NodeInvocationGuard {
+            context: ctx,
+            previous,
+        };
+        invoke(inputs, guard.context).with_context(|_| NodeExecutionSnafu {
+            definition_id: node.definition_id.clone(),
+        })
+    };
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            if let Some(step) = step.take() {
+                step.failed(ctx, FailurePhase::Execution, error.to_string());
+            }
+            if let Some(inputs) = &snapshot_inputs {
+                ctx.capture_node(
+                    node,
+                    inputs,
+                    None,
+                    crate::SnapshotOutcome::Failed,
+                    Some(&error),
+                );
+            }
+            return Err(error);
+        }
+    };
+    let mut produced_ports = Vec::new();
+    let mut skipped_ports = Vec::new();
+    if step.is_some() {
+        produced_ports.extend(result.produced_names());
+        skipped_ports.extend(result.skipped().iter().cloned());
+    }
+    let loop_summary = result.loop_summary().cloned();
+    let snapshot_result = ctx
+        .snapshots
         .as_ref()
-        .and_then(|result| result.loop_summary().cloned());
-    let snapshot_result = ctx.snapshots.as_ref().and_then(|_| {
-        result
-            .as_ref()
-            .and_then(GeneratedNodeResult::dynamic)
-            .cloned()
-    });
-    let result = ctx.publish_generated(node, result);
+        .and_then(|_| result.dynamic().cloned());
+    let result = ctx.publish_generated(node, Some(result));
     if let Some(inputs) = &snapshot_inputs {
         let outcome = if result.is_err() {
             crate::SnapshotOutcome::Failed
-        } else if skipped {
-            crate::SnapshotOutcome::Skipped
         } else {
             crate::SnapshotOutcome::Succeeded
         };
@@ -1778,7 +1796,6 @@ pub fn execute_resolved_node_in_context<N>(
     if let Some(step) = step.take() {
         match &result {
             Err(error) => step.failed(ctx, FailurePhase::Publication, error.to_string()),
-            Ok(()) if skipped => step.skipped(ctx, causes.into_iter().collect(), skipped_ports),
             Ok(()) => step.succeeded(ctx, produced_ports, skipped_ports, loop_summary),
         }
     }
