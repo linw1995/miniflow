@@ -2599,7 +2599,7 @@ mod tests {
         )
         .unwrap();
 
-        // Live schedule events filter by flow.
+        // Live schedule events filter by flow, and own flow events upsert schedules.
         app.handle_remote_event(
             RemoteEvent::Message(Box::new(WsServerMessage::GlobalEvent {
                 event: GlobalEvent::ScheduleCreated {
@@ -2614,6 +2614,24 @@ mod tests {
             &ws,
         );
         assert!(app.schedules.is_empty());
+        app.handle_remote_event(
+            RemoteEvent::Message(Box::new(WsServerMessage::GlobalEvent {
+                event: GlobalEvent::ScheduleCreated {
+                    schedule: Box::new(mk_sched("sched-ws", "alpha", ScheduleState::Active, None)),
+                },
+            })),
+            &ws,
+        );
+        assert_eq!(app.schedules.len(), 1);
+        app.handle_remote_event(
+            RemoteEvent::Message(Box::new(WsServerMessage::GlobalEvent {
+                event: GlobalEvent::ScheduleUpdated {
+                    schedule: Box::new(mk_sched("sched-ws", "alpha", ScheduleState::Paused, None)),
+                },
+            })),
+            &ws,
+        );
+        assert_eq!(app.schedules[0].state, ScheduleState::Paused);
 
         // Press 's' to load and open Schedules modal.
         assert!(!handle_key(
@@ -2625,6 +2643,52 @@ mod tests {
         ));
         assert!(matches!(app.modal, Modal::Schedules { selected: 0, .. }));
         assert_eq!(app.schedules.len(), 2);
+
+        // Refresh ('g'), Up/Down, unknown key, and Esc close/reopen.
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Char('g')),
+            &runtime,
+            &http,
+            &ws,
+        ));
+        assert_eq!(app.notice.as_deref(), Some("Refreshed schedules"));
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Down),
+            &runtime,
+            &http,
+            &ws,
+        ));
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Up),
+            &runtime,
+            &http,
+            &ws,
+        ));
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Char('z')),
+            &runtime,
+            &http,
+            &ws,
+        ));
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Esc),
+            &runtime,
+            &http,
+            &ws,
+        ));
+        assert!(matches!(app.modal, Modal::None));
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Char('s')),
+            &runtime,
+            &http,
+            &ws,
+        ));
 
         // Render Schedules modal.
         let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
@@ -2689,18 +2753,11 @@ mod tests {
         ));
         assert_eq!(app.schedules.len(), 1);
 
-        // Enter on sched-1 selects its last_run_id and closes modal.
-        assert!(!handle_key(
-            &mut app,
-            key_press(KeyCode::Enter),
-            &runtime,
-            &http,
-            &ws,
-        ));
-        assert!(matches!(app.modal, Modal::None));
-        assert_eq!(app.active_run_id.as_deref(), Some("run-from-sched"));
-
-        // Live delete removes remaining schedule.
+        // Live delete clears pending confirm_delete and clamps modal selection.
+        app.modal = Modal::Schedules {
+            selected: 0,
+            confirm_delete: Some("sched-1".into()),
+        };
         app.handle_remote_event(
             RemoteEvent::Message(Box::new(WsServerMessage::GlobalEvent {
                 event: GlobalEvent::ScheduleDeleted {
@@ -2711,6 +2768,95 @@ mod tests {
             &ws,
         );
         assert!(app.schedules.is_empty());
+        assert!(matches!(
+            app.modal,
+            Modal::Schedules {
+                selected: 0,
+                confirm_delete: None
+            }
+        ));
+
+        // Re-fetch and open sched-1's last_run_id via Enter.
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Char('g')),
+            &runtime,
+            &http,
+            &ws,
+        ));
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Enter),
+            &runtime,
+            &http,
+            &ws,
+        ));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.active_run_id.as_deref(), Some("run-from-sched"));
+
+        // HTTP error branches for 's', 'g', 'p', and 'd' against a closed endpoint.
+        let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        let dead_http = HttpClient::new(
+            RemoteEndpoint::parse(&format!("http://{dead_addr}")).unwrap(),
+            None,
+        )
+        .unwrap();
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Char('s')),
+            &runtime,
+            &dead_http,
+            &ws,
+        ));
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap()
+                .starts_with("Schedule refresh failed:")
+        );
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Char('g')),
+            &runtime,
+            &dead_http,
+            &ws,
+        ));
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap()
+                .starts_with("Schedule refresh failed:")
+        );
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Char('p')),
+            &runtime,
+            &dead_http,
+            &ws,
+        ));
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap()
+                .starts_with("Schedule update failed:")
+        );
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Char('d')),
+            &runtime,
+            &dead_http,
+            &ws,
+        ));
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Char('d')),
+            &runtime,
+            &dead_http,
+            &ws,
+        ));
+        assert!(app.notice.as_deref().unwrap().starts_with("Delete failed:"));
 
         drop(ws);
         server_task.abort();

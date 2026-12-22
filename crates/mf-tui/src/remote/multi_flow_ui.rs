@@ -1614,9 +1614,16 @@ mod tests {
         let sched_screen = render_screen(&app, 120, 32);
         assert!(sched_screen.contains("Schedule Details"));
         assert!(sched_screen.contains("Job sched-wf"));
+        let narrow_sched = render_screen(&app, 70, 32);
+        assert!(narrow_sched.contains("Schedule Details"));
 
         // Move to chat schedule (alphabetically sched-chat sorts before sched-wf when created_at ties).
         assert_eq!(app.selected_schedule().unwrap().id, "sched-chat");
+        // Flow details shows schedule count when Flows is focused.
+        app.focus = Pane::Flows;
+        let flow_with_sched = render_screen(&app, 120, 32);
+        assert!(flow_with_sched.contains("Schedules"));
+        app.focus = Pane::Schedules;
         assert!(app.handle_key(key_press(KeyCode::Enter), &runtime, &http));
         assert!(matches!(
             app.action,
@@ -1626,6 +1633,13 @@ mod tests {
 
         app.action = None;
         assert!(!app.handle_key(key_press(KeyCode::Down), &runtime, &http));
+        assert_eq!(app.selected_schedule().unwrap().id, "sched-wf");
+        assert!(!app.handle_key(key_press(KeyCode::Up), &runtime, &http));
+        assert_eq!(app.selected_schedule().unwrap().id, "sched-chat");
+        assert!(!app.handle_key(key_press(KeyCode::Down), &runtime, &http));
+        assert_eq!(app.selected_schedule().unwrap().id, "sched-wf");
+        // Refresh preserves selected schedule ID.
+        app.set_schedules(app.schedules.clone());
         assert_eq!(app.selected_schedule().unwrap().id, "sched-wf");
         // Pause workflow schedule.
         assert!(!app.handle_key(key_press(KeyCode::Char('p')), &runtime, &http));
@@ -1641,13 +1655,31 @@ mod tests {
                 if flow.name == "alpha" && rid == "run-active"
         ));
 
-        // Two-step delete confirmation for sched-wf.
+        // Two-step delete confirmation for sched-wf (also renders delete warning in details pane).
         app.action = None;
         assert!(!app.handle_key(key_press(KeyCode::Char('d')), &runtime, &http));
         assert_eq!(app.confirm_delete_schedule.as_deref(), Some("sched-wf"));
+        let confirm_screen = render_screen(&app, 120, 32);
+        assert!(confirm_screen.contains("Press 'd' again"));
         assert!(!app.handle_key(key_press(KeyCode::Char('d')), &runtime, &http));
         assert_eq!(app.schedules.len(), 1);
         assert_eq!(app.schedules[0].id, "sched-chat");
+
+        // Orphan schedule (unregistered flow) sets notice instead of exiting.
+        app.upsert_schedule(sample_schedule(
+            "sched-orphan",
+            "missing",
+            ScheduleState::Active,
+        ));
+        app.selected_schedule = app
+            .schedules
+            .iter()
+            .position(|s| s.id == "sched-orphan")
+            .unwrap();
+        assert!(!app.handle_key(key_press(KeyCode::Enter), &runtime, &http));
+        assert!(app.action.is_none());
+        assert!(app.notice.as_deref().unwrap().contains("not registered"));
+        app.remove_schedule("sched-orphan");
 
         // Live schedule WebSocket events create, update, and delete schedules.
         app.handle_remote_event(RemoteEvent::Message(Box::new(
@@ -1901,7 +1933,29 @@ mod tests {
         assert!(app.notice.as_deref().unwrap().starts_with("Cancel failed:"));
         assert!(!app.handle_key(key_press(KeyCode::Tab), &runtime, &dead_http));
         assert_eq!(app.focus, Pane::Schedules);
-        assert!(!app.handle_key(key_press(KeyCode::Tab), &runtime, &dead_http));
+        // Empty Schedules pane renders empty details cleanly.
+        let empty_sched = render_screen(&app, 120, 32);
+        assert!(empty_sched.contains("Select a schedule"));
+        // Pause & delete error paths on dead_http.
+        app.upsert_schedule(sample_schedule("sched-err", "alpha", ScheduleState::Active));
+        assert!(!app.handle_key(key_press(KeyCode::Char('p')), &runtime, &dead_http));
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap()
+                .starts_with("Schedule update failed:")
+        );
+        assert!(!app.handle_key(key_press(KeyCode::Char('d')), &runtime, &dead_http));
+        assert!(!app.handle_key(key_press(KeyCode::Char('d')), &runtime, &dead_http));
+        assert!(app.notice.as_deref().unwrap().starts_with("Delete failed:"));
+        app.confirm_delete_schedule = Some("sched-err".into());
+        app.remove_schedule("sched-err");
+        assert!(app.confirm_delete_schedule.is_none());
+
+        // Exercise full BackTab cycle (Schedules -> Runs -> Flows -> Schedules) and Tab back to Flows.
+        assert!(!app.handle_key(key_press(KeyCode::BackTab), &runtime, &dead_http));
+        assert_eq!(app.focus, Pane::Runs);
+        assert!(!app.handle_key(key_press(KeyCode::BackTab), &runtime, &dead_http));
         assert_eq!(app.focus, Pane::Flows);
         assert!(!app.handle_key(key_press(KeyCode::BackTab), &runtime, &dead_http));
         assert_eq!(app.focus, Pane::Schedules);

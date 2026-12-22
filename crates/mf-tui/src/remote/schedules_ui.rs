@@ -550,17 +550,58 @@ mod tests {
         let base = 1_700_000_000_000;
         assert_eq!(format_relative_ms(base + 500, base), "now");
         assert_eq!(format_relative_ms(base + 42_000, base), "in 42s");
+        assert_eq!(format_relative_ms(base + 60_000, base), "in 1m");
         assert_eq!(format_relative_ms(base + 125_000, base), "in 2m 5s");
         assert_eq!(format_relative_ms(base + 7_200_000, base), "in 2h");
+        assert_eq!(format_relative_ms(base + 7_260_000, base), "in 2h 1m");
+        assert_eq!(format_relative_ms(base + 86_400_000, base), "in 1d");
         assert_eq!(format_relative_ms(base + 90_000_000, base), "in 1d 1h");
         assert_eq!(format_relative_ms(base - 300_000, base), "5m ago");
         assert_eq!(format_timestamp_utc(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(format_timestamp_utc(i64::MAX), format!("{}ms", i64::MAX));
+        assert_eq!(truncate_text("short", 10), "short");
+        assert_eq!(truncate_text("abcdefghij", 5), "abcd…");
     }
 
     #[test]
     fn renders_schedule_details_and_modal_for_workflow_and_chat_targets() {
         let now = 1_700_000_000_000;
-        let wf = sample_schedule("sched-wf-1", 200, ScheduleState::Active);
+        let mut wf = sample_schedule("sched-wf-1", 200, ScheduleState::Active);
+        wf.run_count = 1;
+        wf.target = ScheduleTarget::Workflow {
+            inputs: serde_json::json!({ "entry.name": "daily" })
+                .as_object()
+                .unwrap()
+                .clone(),
+        };
+        let mut expired = sample_schedule("sched-exp-1", 150, ScheduleState::Expired);
+        expired.last_fire_at_ms = None;
+        expired.last_status = Some(ScheduleDispatchStatus::MissedWindow);
+        expired.planned_fire_at_ms = None;
+        for (st, status) in [
+            (ScheduleState::Active, ScheduleDispatchStatus::Dispatched),
+            (ScheduleState::Paused, ScheduleDispatchStatus::Queued),
+            (
+                ScheduleState::Completed,
+                ScheduleDispatchStatus::SkippedBusy,
+            ),
+            (ScheduleState::Expired, ScheduleDispatchStatus::MissedWindow),
+        ] {
+            let _ = schedule_state_tag(st);
+            let _ = schedule_state_label(st);
+            let _ = dispatch_status_label(status);
+        }
+        assert!(
+            schedule_detail_lines(&wf, now)
+                .iter()
+                .any(|l| l.to_string().contains("entry.name"))
+        );
+        assert!(
+            schedule_detail_lines(&expired, now)
+                .iter()
+                .any(|l| l.to_string().contains("missed_window"))
+        );
+        let _ = schedule_list_item(&expired, now, true);
         let mut chat = sample_schedule("sched-chat-1", 100, ScheduleState::Completed);
         chat.name = None;
         chat.flow = "assistant".into();

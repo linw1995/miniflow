@@ -12448,6 +12448,11 @@ mod tests {
 
         let root = tempfile::tempdir().unwrap();
         let launch = super::super::tests::launch(root.path());
+        let db = ChatDatabase::open(&launch.options.database_path).unwrap();
+        let saved_session = db
+            .create_session(&launch.options.profile, Some("Scheduled chat".into()), None)
+            .unwrap();
+        drop(db);
         let mut view = ChatView::new(launch.runner.description()).unwrap();
         let controller = ChatController::open(launch).unwrap();
 
@@ -12527,11 +12532,73 @@ mod tests {
             view.confirm_delete_schedule.as_deref(),
             Some("sched-chat-1")
         );
-        view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
-        assert_eq!(view.mode, Mode::Input);
+        // Second 'd' sends DeleteSchedule (local controller emits ScheduleNotice).
+        view.key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &controller,
+        );
         assert!(view.confirm_delete_schedule.is_none());
+        pump(&mut view, &controller, |v| {
+            v.schedules_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("running server"))
+        });
 
-        // Live schedule upsert & delete events update the local schedule list.
+        // Exercise Up/Down, refresh ('g'), pause ('p'), mouse click, and unknown key in Mode::Schedules.
+        let mut sched_with_session = sched.clone();
+        sched_with_session.id = "sched-chat-2".into();
+        sched_with_session.created_at_ms = 50;
+        sched_with_session.last_session_id = Some(saved_session.id.clone());
+        view.event(
+            ChatEvent::Schedules(Ok(vec![sched.clone(), sched_with_session])),
+            &controller,
+        );
+        view.key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.selected, 1);
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
+        assert_eq!(view.selected, 0);
+        view.key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+            &controller,
+        );
+        view.key(
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+            &controller,
+        );
+        view.key(
+            KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert!(!view.mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 10,
+                row: 10,
+                modifiers: KeyModifiers::NONE,
+            },
+            &controller,
+        ));
+
+        // Enter on schedule with last_session_id closes modal and triggers Load.
+        view.selected = 1;
+        view.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.mode, Mode::Input);
+
+        // Action::Schedules opens Mode::Schedules; Schedules(Err) & Schedules(Ok(empty)) update state.
+        assert!(!view.act(Action::Schedules, &controller));
+        assert_eq!(view.mode, Mode::Schedules);
+        view.event(ChatEvent::Schedules(Err("boom".into())), &controller);
+        assert!(view.schedules_notice.as_deref().unwrap().contains("boom"));
+        view.event(ChatEvent::Schedules(Ok(Vec::new())), &controller);
+        assert_eq!(view.selected, 0);
+
+        // Live schedule upsert & delete events update the local schedule list while in Mode::Schedules.
         let mut paused = sched;
         paused.enabled = false;
         paused.state = ScheduleState::Paused;
@@ -12543,6 +12610,7 @@ mod tests {
             &controller,
         );
         assert_eq!(view.schedules[0].state, ScheduleState::Paused);
+        view.confirm_delete_schedule = Some("sched-chat-1".into());
         view.event(
             ChatEvent::ScheduleDeleted {
                 id: "sched-chat-1".into(),
@@ -12551,6 +12619,10 @@ mod tests {
             &controller,
         );
         assert!(view.schedules.is_empty());
+        assert!(view.confirm_delete_schedule.is_none());
+
+        view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
+        assert_eq!(view.mode, Mode::Input);
 
         controller.close().unwrap();
     }

@@ -2814,6 +2814,89 @@ mod tests {
                     .unwrap(),
                 );
             }
+            if method == "GET" && uri == "/api/v1/schedules" {
+                return (
+                    StatusCode::OK,
+                    serde_json::to_string(&mf_protocol::schedules::ScheduleListReply {
+                        server_time_ms: 1_000,
+                        schedules: vec![mf_protocol::schedules::ScheduleInfo {
+                            id: "sched-1".into(),
+                            name: Some("Daily".into()),
+                            flow: "assistant".into(),
+                            expr: "@daily 09:00".into(),
+                            timezone: None,
+                            enabled: true,
+                            state: mf_protocol::schedules::ScheduleState::Active,
+                            target: mf_protocol::schedules::ScheduleTarget::Chat {
+                                prompt: "hi".into(),
+                                session_id: None,
+                                queue_if_busy: false,
+                            },
+                            created_at_ms: 100,
+                            updated_at_ms: 100,
+                            next_window_start_ms: None,
+                            next_window_end_ms: None,
+                            planned_fire_at_ms: None,
+                            last_fire_at_ms: None,
+                            last_run_id: None,
+                            last_session_id: None,
+                            last_turn_id: None,
+                            last_status: None,
+                            last_error: None,
+                            run_count: 0,
+                        }],
+                    })
+                    .unwrap(),
+                );
+            }
+            if method == "PATCH" && uri == "/api/v1/schedules/sched-1" {
+                let req: UpdateScheduleRequest = serde_json::from_slice(body).unwrap();
+                let enabled = req.enabled.unwrap_or(true);
+                return (
+                    StatusCode::OK,
+                    serde_json::to_string(&mf_protocol::schedules::ScheduleInfo {
+                        id: "sched-1".into(),
+                        name: Some("Daily".into()),
+                        flow: "assistant".into(),
+                        expr: "@daily 09:00".into(),
+                        timezone: None,
+                        enabled,
+                        state: if enabled {
+                            mf_protocol::schedules::ScheduleState::Active
+                        } else {
+                            mf_protocol::schedules::ScheduleState::Paused
+                        },
+                        target: mf_protocol::schedules::ScheduleTarget::Chat {
+                            prompt: "hi".into(),
+                            session_id: None,
+                            queue_if_busy: false,
+                        },
+                        created_at_ms: 100,
+                        updated_at_ms: 200,
+                        next_window_start_ms: None,
+                        next_window_end_ms: None,
+                        planned_fire_at_ms: None,
+                        last_fire_at_ms: None,
+                        last_run_id: None,
+                        last_session_id: None,
+                        last_turn_id: None,
+                        last_status: None,
+                        last_error: None,
+                        run_count: 0,
+                    })
+                    .unwrap(),
+                );
+            }
+            if method == "DELETE" && uri == "/api/v1/schedules/sched-1" {
+                return (
+                    StatusCode::OK,
+                    serde_json::to_string(&mf_protocol::schedules::DeleteScheduleReply {
+                        id: "sched-1".into(),
+                        removed: true,
+                    })
+                    .unwrap(),
+                );
+            }
             err_json("unmatched")
         });
 
@@ -2887,6 +2970,61 @@ mod tests {
             next_non_connection_event(&controller),
             ChatEvent::Models(Err(_))
         ));
+
+        // ListSchedules, ToggleSchedule (pause & resume), and DeleteSchedule error & success.
+        run_cmd(ChatCommand::ListSchedules);
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::Schedules(Err(_))
+        ));
+        run_cmd(ChatCommand::ToggleSchedule {
+            id: "sched-1".into(),
+            enabled: false,
+        });
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::ScheduleNotice(msg) if msg.contains("Schedule update failed")
+        ));
+        run_cmd(ChatCommand::DeleteSchedule {
+            id: "sched-1".into(),
+        });
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::ScheduleNotice(msg) if msg.contains("Delete failed")
+        ));
+        state.lock().unwrap().fail_all = false;
+        run_cmd(ChatCommand::ListSchedules);
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::Schedules(Ok(items)) if items.len() == 1 && items[0].id == "sched-1"
+        ));
+        run_cmd(ChatCommand::ToggleSchedule {
+            id: "sched-1".into(),
+            enabled: false,
+        });
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::ScheduleUpserted { schedule, notice: Some(msg) }
+                if !schedule.enabled && msg.contains("Paused")
+        ));
+        run_cmd(ChatCommand::ToggleSchedule {
+            id: "sched-1".into(),
+            enabled: true,
+        });
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::ScheduleUpserted { schedule, notice: Some(msg) }
+                if schedule.enabled && msg.contains("Resumed")
+        ));
+        run_cmd(ChatCommand::DeleteSchedule {
+            id: "sched-1".into(),
+        });
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::ScheduleDeleted { id, notice: Some(msg) }
+                if id == "sched-1" && msg.contains("Deleted")
+        ));
+        state.lock().unwrap().fail_all = true;
 
         // SelectModel error & success.
         run_cmd(ChatCommand::SelectModel {
@@ -3526,6 +3664,86 @@ mod tests {
                 },
             },
         );
+        let mk_sched = |id: &str, flow: &str| mf_protocol::schedules::ScheduleInfo {
+            id: id.into(),
+            name: None,
+            flow: flow.into(),
+            expr: "@hourly".into(),
+            timezone: None,
+            enabled: true,
+            state: mf_protocol::schedules::ScheduleState::Active,
+            target: mf_protocol::schedules::ScheduleTarget::Chat {
+                prompt: "ping".into(),
+                session_id: None,
+                queue_if_busy: false,
+            },
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            next_window_start_ms: None,
+            next_window_end_ms: None,
+            planned_fire_at_ms: None,
+            last_fire_at_ms: None,
+            last_run_id: None,
+            last_session_id: None,
+            last_turn_id: None,
+            last_status: None,
+            last_error: None,
+            run_count: 0,
+        };
+        handle_ws_message(
+            shared,
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::ScheduleCreated {
+                    schedule: Box::new(mk_sched("sched-other", "other-chat")),
+                },
+            },
+        );
+        handle_ws_message(
+            shared,
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::ScheduleDeleted {
+                    id: "sched-other".into(),
+                    flow: "other-chat".into(),
+                },
+            },
+        );
+        handle_ws_message(
+            shared,
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::ScheduleCreated {
+                    schedule: Box::new(mk_sched("sched-own", "assistant")),
+                },
+            },
+        );
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::ScheduleUpserted { schedule, notice: None } if schedule.id == "sched-own"
+        ));
+        handle_ws_message(
+            shared,
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::ScheduleUpdated {
+                    schedule: Box::new(mk_sched("sched-own", "assistant")),
+                },
+            },
+        );
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::ScheduleUpserted { schedule, notice: None } if schedule.id == "sched-own"
+        ));
+        handle_ws_message(
+            shared,
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::ScheduleDeleted {
+                    id: "sched-own".into(),
+                    flow: "assistant".into(),
+                },
+            },
+        );
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::ScheduleDeleted { id, notice: None } if id == "sched-own"
+        ));
 
         // Also cover ChatController::connect_flow and remote_badge formatting.
         let wrapped = crate::chat::ChatController::connect_flow(
