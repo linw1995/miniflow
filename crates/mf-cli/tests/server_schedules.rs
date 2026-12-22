@@ -20,8 +20,11 @@ use mf_protocol::{
     },
     workflow::{RestartPolicy, RunState, RunSummary, StartRunReply},
 };
-use mf_runtime::{CompiledGraph, ValueType, WorkflowManifest};
+use mf_runtime::{
+    CompiledGraph, ExecutionContext, Inputs, NodeRegistry, ValueRef, ValueType, WorkflowManifest,
+};
 use mf_tui::{chat::ChatOptions, run::RunOptions};
+use mfn_server as _;
 use reqwest::StatusCode;
 use serde_json::json;
 use std::{
@@ -644,4 +647,114 @@ fn single_flow_workflow_and_chat_servers_support_top_level_schedules() {
     assert_eq!(done_chat.run_count, 1);
     assert!(done_chat.last_session_id.is_some());
     chat_server.shutdown();
+}
+
+#[test]
+fn mfn_server_schedule_nodes_manage_schedules_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let wf_exe = dir.path().join("node-wf");
+    write_workflow_runner(&wf_exe, "node-wf");
+
+    let (server, _hub) = RunningServer::start_multi_flow(
+        MultiFlowHubConfig {
+            state_dir: None,
+            initial_flows: vec![InitialFlowSpec {
+                name: "worker".into(),
+                kind: FlowKind::Workflow,
+                executable: wf_exe,
+                run_options: RunOptions::default(),
+                chat_db: None,
+                chat_profile: None,
+                max_concurrent_runs: Some(2),
+                max_active_sessions: None,
+                autostart: false,
+                restart_policy: RestartPolicy::Never,
+            }],
+            ..MultiFlowHubConfig::default()
+        },
+        BindConfig::ephemeral_loopback(),
+        AuthConfig::Disabled,
+    )
+    .unwrap();
+
+    let registry = NodeRegistry::from_inventory().unwrap();
+    let mut ctx = ExecutionContext::default();
+    let cfg = json!({
+        "endpoint": format!("http://{}", server.tcp_addr().unwrap()),
+        "flow": "worker"
+    });
+
+    let exec = |kind: &str, inputs: Inputs, ctx: &mut ExecutionContext| {
+        registry
+            .get(kind)
+            .unwrap()
+            .instantiate(cfg.clone())
+            .unwrap()
+            .execution
+            .as_task_node()
+            .unwrap()
+            .execute(inputs, ctx)
+            .unwrap()
+            .outputs
+    };
+
+    // Create paused via `builtin.server.schedule_create`.
+    let created = exec(
+        mfn_server::SCHEDULE_CREATE_KIND,
+        Inputs::from([
+            ("name".into(), ValueRef::from("Via node")),
+            ("expr".into(), ValueRef::from("@in 1s")),
+            ("enabled".into(), ValueRef::from(false)),
+            (
+                "inputs".into(),
+                ValueRef::from(json!({"params.message": "from-tool-node"})),
+            ),
+        ]),
+        &mut ctx,
+    );
+    let schedule_id = created["schedule_id"].as_str().unwrap().to_owned();
+    assert_eq!(created["state"].as_str(), Some("paused"));
+    assert_eq!(created["enabled"].as_bool(), Some(false));
+
+    // List paused schedules via `builtin.server.schedule_list`.
+    let listed = exec(
+        mfn_server::SCHEDULE_LIST_KIND,
+        Inputs::from([("enabled".into(), ValueRef::from(false))]),
+        &mut ctx,
+    );
+    assert_eq!(listed["schedules"].as_array().unwrap().len(), 1);
+
+    // Enable via `builtin.server.schedule_update` and wait for completion via `schedule_get`.
+    let resumed = exec(
+        mfn_server::SCHEDULE_UPDATE_KIND,
+        Inputs::from([
+            ("schedule_id".into(), ValueRef::from(schedule_id.as_str())),
+            ("expr".into(), ValueRef::from("@in 1s")),
+            ("enabled".into(), ValueRef::from(true)),
+        ]),
+        &mut ctx,
+    );
+    assert_eq!(resumed["state"].as_str(), Some("active"));
+
+    let completed = wait_until(Duration::from_secs(5), || {
+        let got = exec(
+            mfn_server::SCHEDULE_GET_KIND,
+            Inputs::from([("schedule_id".into(), ValueRef::from(schedule_id.as_str()))]),
+            &mut ctx,
+        );
+        (got["state"].as_str() == Some("completed")).then_some(got)
+    });
+    assert_eq!(completed["last_status"].as_str(), Some("dispatched"));
+    assert_eq!(completed["run_count"].as_u64(), Some(1));
+    assert!(completed["last_run_id"].as_str().is_some());
+
+    // Delete via `builtin.server.schedule_delete`.
+    let deleted = exec(
+        mfn_server::SCHEDULE_DELETE_KIND,
+        Inputs::from([("schedule_id".into(), ValueRef::from(schedule_id.as_str()))]),
+        &mut ctx,
+    );
+    assert_eq!(deleted["removed"].as_bool(), Some(true));
+
+    server.shutdown();
 }
