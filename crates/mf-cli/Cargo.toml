@@ -38,6 +38,7 @@ futures = { workspace = true, features = ["std"] }
 getrandom.workspace = true
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["service", "tokio"] }
+jiff = { workspace = true, features = ["std", "tz-system", "tzdb-bundle-always", "tzdb-zoneinfo", "tzdb-concatenated"] }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "logs", "trace"] }
 prost.workspace = true
 serde = { workspace = true, features = ["derive"] }
