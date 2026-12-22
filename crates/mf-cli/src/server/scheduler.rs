@@ -12,6 +12,7 @@ use crate::server::{
 };
 use jiff::Timestamp;
 use mf_protocol::{
+    GlobalEvent,
     chat::{CreateSessionRequest, SubmitTurnReply, SubmitTurnRequest},
     flows::FlowKind,
     schedules::{
@@ -454,7 +455,16 @@ impl ScheduleHub {
         id: &str,
         flow_filter: Option<&str>,
     ) -> Result<DeleteScheduleReply, MultiFlowHubError> {
-        let snapshot = {
+        self.delete_returning_flow(id, flow_filter)
+            .map(|(reply, _)| reply)
+    }
+
+    pub(crate) fn delete_returning_flow(
+        &self,
+        id: &str,
+        flow_filter: Option<&str>,
+    ) -> Result<(DeleteScheduleReply, String), MultiFlowHubError> {
+        let (flow, snapshot) = {
             let mut state = self.state.lock().expect("scheduler state lock");
             ensure!(!state.closed, crate::server::multi_flow_hub::ClosedSnafu);
             let matches_flow = state
@@ -467,15 +477,18 @@ impl ScheduleHub {
                     schedule_id: id.to_owned(),
                 }
             );
-            state.schedules.remove(id);
+            let removed = state.schedules.remove(id).expect("checked schedule exists");
             self.wakeup.notify_all();
-            snapshot_records(&state.schedules)
+            (removed.info.flow, snapshot_records(&state.schedules))
         };
         self.persist_records(&snapshot)?;
-        Ok(DeleteScheduleReply {
-            id: id.to_owned(),
-            removed: true,
-        })
+        Ok((
+            DeleteScheduleReply {
+                id: id.to_owned(),
+                removed: true,
+            },
+            flow,
+        ))
     }
 
     fn run_loop(&self, owner: Weak<MultiFlowHub>) {
@@ -488,7 +501,7 @@ impl ScheduleHub {
                 let now_ms = unix_ms();
 
                 // First handle any active schedules whose window already expired past grace.
-                let mut expired_changed = false;
+                let mut expired_updates = Vec::new();
                 for rec in state.schedules.values_mut() {
                     if rec.info.state == ScheduleState::Active
                         && rec.info.enabled
@@ -500,13 +513,20 @@ impl ScheduleHub {
                         rec.info.updated_at_ms = now_ms;
                         rec.busy_attempts = 0;
                         advance_after_window(rec, now_ms);
-                        expired_changed = true;
+                        expired_updates.push(rec.info.clone());
                     }
                 }
-                if expired_changed {
+                if !expired_updates.is_empty() {
                     let snapshot = snapshot_records(&state.schedules);
                     drop(state);
                     let _ = self.persist_records(&snapshot);
+                    if let Some(hub) = owner.upgrade() {
+                        for info in expired_updates {
+                            hub.emit_global(GlobalEvent::ScheduleUpdated {
+                                schedule: Box::new(info),
+                            });
+                        }
+                    }
                     continue;
                 }
 
@@ -566,24 +586,27 @@ impl ScheduleHub {
             };
             let outcome = dispatch_target(&hub, &due);
 
-            let snapshot = {
+            let updated = {
                 let mut state = self.state.lock().expect("scheduler state lock");
                 if state.closed {
                     break;
                 }
-                let mut changed = false;
+                let mut updated_info = None;
                 if let Some(rec) = state.schedules.get_mut(&due.id)
                     && rec.revision == due.revision
                     && rec.info.state == ScheduleState::Active
                     && rec.info.enabled
                 {
                     apply_dispatch_outcome(rec, due.window_end_ms, outcome);
-                    changed = true;
+                    updated_info = Some(rec.info.clone());
                 }
-                changed.then(|| snapshot_records(&state.schedules))
+                updated_info.map(|info| (info, snapshot_records(&state.schedules)))
             };
-            if let Some(snapshot) = snapshot {
+            if let Some((info, snapshot)) = updated {
                 let _ = self.persist_records(&snapshot);
+                hub.emit_global(GlobalEvent::ScheduleUpdated {
+                    schedule: Box::new(info),
+                });
             }
         }
     }

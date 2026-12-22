@@ -2,6 +2,7 @@
 
 use crate::chat::{ChatServerInfo, SessionEventEnvelope, SessionSnapshot};
 use crate::flows::FlowInfo;
+use crate::schedules::ScheduleInfo;
 use crate::workflow::{RunEvent, RunSummary, WorkflowServerInfo};
 use serde::{Deserialize, Serialize};
 
@@ -256,6 +257,16 @@ pub enum GlobalEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         warning: Option<String>,
     },
+    ScheduleCreated {
+        schedule: Box<ScheduleInfo>,
+    },
+    ScheduleUpdated {
+        schedule: Box<ScheduleInfo>,
+    },
+    ScheduleDeleted {
+        id: String,
+        flow: String,
+    },
 }
 
 /// Decoded binary WebSocket frame carrying a raw OTLP protobuf export request.
@@ -480,5 +491,52 @@ mod tests {
             decode_observation_frame(&oversized),
             Err("observation payload exceeds size limit")
         );
+    }
+
+    #[test]
+    fn schedule_global_events_round_trip_json() {
+        use crate::schedules::{ScheduleState, ScheduleTarget};
+
+        let schedule = ScheduleInfo {
+            id: "sched-1".into(),
+            name: Some("Hourly check".into()),
+            flow: "watcher".into(),
+            expr: "@hourly".into(),
+            timezone: Some("UTC".into()),
+            enabled: true,
+            state: ScheduleState::Active,
+            target: ScheduleTarget::Workflow {
+                inputs: serde_json::Map::new(),
+            },
+            created_at_ms: 100,
+            updated_at_ms: 100,
+            next_window_start_ms: Some(200),
+            next_window_end_ms: Some(200),
+            planned_fire_at_ms: Some(200),
+            last_fire_at_ms: None,
+            last_run_id: None,
+            last_session_id: None,
+            last_turn_id: None,
+            last_status: None,
+            last_error: None,
+            run_count: 0,
+        };
+        for event in [
+            GlobalEvent::ScheduleCreated {
+                schedule: Box::new(schedule.clone()),
+            },
+            GlobalEvent::ScheduleUpdated {
+                schedule: Box::new(schedule),
+            },
+            GlobalEvent::ScheduleDeleted {
+                id: "sched-1".into(),
+                flow: "watcher".into(),
+            },
+        ] {
+            let msg = WsServerMessage::GlobalEvent { event };
+            let encoded = serde_json::to_string(&msg).unwrap();
+            let decoded: WsServerMessage = serde_json::from_str(&encoded).unwrap();
+            assert!(matches!(decoded, WsServerMessage::GlobalEvent { .. }));
+        }
     }
 }

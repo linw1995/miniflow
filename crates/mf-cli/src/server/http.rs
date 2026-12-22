@@ -1683,20 +1683,17 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
         }
     });
 
-    // Forward global events (chat model/reload updates and multi-flow registry updates).
-    let global_task: Option<JoinHandle<()>> = match state.backend.mode() {
-        ServerMode::Chat | ServerMode::MultiFlow => {
-            let mut rx = state.backend.hub().subscribe_global();
-            let tx = out_tx.clone();
-            Some(tokio::spawn(async move {
-                while let Ok(msg) = rx.recv().await {
-                    if tx.send(Outbound::Json(Box::new(msg))).await.is_err() {
-                        break;
-                    }
+    // Forward global events (chat model/reload updates, multi-flow registry updates, and schedule updates).
+    let global_task: Option<JoinHandle<()>> = {
+        let mut rx = state.backend.hub().subscribe_global();
+        let tx = out_tx.clone();
+        Some(tokio::spawn(async move {
+            while let Ok(msg) = rx.recv().await {
+                if tx.send(Outbound::Json(Box::new(msg))).await.is_err() {
+                    break;
                 }
-            }))
-        }
-        ServerMode::Workflow => None,
+            }
+        }))
     };
 
     let mut runs_task: Option<JoinHandle<()>> = None;

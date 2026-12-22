@@ -1450,6 +1450,7 @@ enum Mode {
     Commands,
     Sessions,
     Models,
+    Schedules,
     Inspect,
     SubAgent,
 }
@@ -1479,6 +1480,7 @@ enum Action {
     New,
     Switch,
     SwitchFlow,
+    Schedules,
     SelectModel,
     CopyLastReply,
     Retry,
@@ -1494,6 +1496,7 @@ enum Action {
 enum SlashCommand {
     Reload,
     Flows,
+    Schedules,
     Invalid(&'static str),
 }
 
@@ -1519,6 +1522,15 @@ fn parse_slash_command(input: &str) -> Option<SlashCommand> {
         .is_some_and(|rest| rest.chars().next().is_some_and(char::is_whitespace))
     {
         return Some(SlashCommand::Invalid("/flows does not take arguments"));
+    }
+    if trimmed == "/schedules" {
+        return Some(SlashCommand::Schedules);
+    }
+    if trimmed
+        .strip_prefix("/schedules")
+        .is_some_and(|rest| rest.chars().next().is_some_and(char::is_whitespace))
+    {
+        return Some(SlashCommand::Invalid("/schedules does not take arguments"));
     }
     None
 }
@@ -1929,6 +1941,9 @@ struct ChatView {
     pending_initial_session: Option<String>,
     can_switch_flow: bool,
     switch_flow_requested: bool,
+    schedules: Vec<mf_protocol::schedules::ScheduleInfo>,
+    schedules_notice: Option<String>,
+    confirm_delete_schedule: Option<String>,
 }
 fn format_token_count(tokens: u64) -> String {
     if tokens >= 10_000 {
@@ -2043,6 +2058,9 @@ impl ChatView {
             pending_initial_session: None,
             can_switch_flow: false,
             switch_flow_requested: false,
+            schedules: Vec::new(),
+            schedules_notice: None,
+            confirm_delete_schedule: None,
         })
     }
     fn apply_controller_state(&mut self, controller: &ChatController) {
@@ -2149,6 +2167,54 @@ impl ChatView {
                     self.selected = 0;
                 }
             },
+            ChatEvent::Schedules(result) => match result {
+                Ok(mut schedules) => {
+                    crate::remote::schedules_ui::sort_schedules(&mut schedules);
+                    self.schedules = schedules;
+                    self.schedules_notice = None;
+                    if self.mode == Mode::Schedules {
+                        if self.schedules.is_empty() {
+                            self.selected = 0;
+                        } else {
+                            self.selected = self.selected.min(self.schedules.len() - 1);
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.schedules_notice = Some(format!("Schedule load failed: {error}"));
+                }
+            },
+            ChatEvent::ScheduleUpserted { schedule, notice } => {
+                crate::remote::schedules_ui::upsert_schedule(&mut self.schedules, *schedule);
+                if let Some(msg) = notice {
+                    self.schedules_notice = Some(msg.clone());
+                    self.notice = msg;
+                }
+                if self.mode == Mode::Schedules && !self.schedules.is_empty() {
+                    self.selected = self.selected.min(self.schedules.len() - 1);
+                }
+            }
+            ChatEvent::ScheduleDeleted { id, notice } => {
+                if self.confirm_delete_schedule.as_deref() == Some(id.as_str()) {
+                    self.confirm_delete_schedule = None;
+                }
+                crate::remote::schedules_ui::remove_schedule(&mut self.schedules, &id);
+                if let Some(msg) = notice {
+                    self.schedules_notice = Some(msg.clone());
+                    self.notice = msg;
+                }
+                if self.mode == Mode::Schedules {
+                    if self.schedules.is_empty() {
+                        self.selected = 0;
+                    } else {
+                        self.selected = self.selected.min(self.schedules.len() - 1);
+                    }
+                }
+            }
+            ChatEvent::ScheduleNotice(msg) => {
+                self.schedules_notice = Some(msg.clone());
+                self.notice = msg;
+            }
             ChatEvent::ModelSelected {
                 model,
                 context_window,
@@ -2597,6 +2663,9 @@ impl ChatView {
         if self.can_switch_flow {
             actions.push((Action::SwitchFlow, "Switch flow (Ctrl+F / /flows)"));
         }
+        if self.remote_badge.is_some() {
+            actions.push((Action::Schedules, "Schedules (/schedules)"));
+        }
         if self.retained {
             actions.push((Action::Save, "Save reply without running again"));
             actions.push((Action::Discard, "Discard unsaved reply"));
@@ -2634,6 +2703,15 @@ impl ChatView {
         actions.push((Action::Quit, "Quit"));
         actions
     }
+    fn open_schedules(&mut self, controller: &ChatController) {
+        self.selected = 0;
+        self.confirm_delete_schedule = None;
+        self.schedules_notice = None;
+        if self.send(controller, ChatCommand::ListSchedules) {
+            self.mode = Mode::Schedules;
+        }
+    }
+
     fn trigger_reload(&mut self, controller: &ChatController) -> bool {
         if self.retained {
             self.notice = "Save or discard the retained reply before reloading".into();
@@ -2720,6 +2798,9 @@ impl ChatView {
             Action::SwitchFlow => {
                 self.switch_flow_requested = true;
                 return true;
+            }
+            Action::Schedules => {
+                self.open_schedules(controller);
             }
             Action::Quit => return true,
         }
@@ -2982,6 +3063,16 @@ impl ChatView {
                     } else {
                         self.notice =
                             "/flows is only available when attached to a multi-flow server".into();
+                    }
+                }
+                SlashCommand::Schedules => {
+                    if self.remote_badge.is_some() {
+                        self.editor = Editor::default();
+                        self.history_nav = None;
+                        self.open_schedules(controller);
+                    } else {
+                        self.notice =
+                            "/schedules is only available when attached to a server".into();
                     }
                 }
                 SlashCommand::Invalid(message) => {
@@ -3873,6 +3964,7 @@ impl ChatView {
             Mode::Commands | Mode::Sessions | Mode::Models => {
                 self.mouse_popup(mouse.kind, position, controller)
             }
+            Mode::Schedules => false,
             Mode::Input | Mode::Browse => {
                 self.mouse_chat(mouse.kind, position);
                 false
@@ -4154,6 +4246,80 @@ impl ChatView {
                         self.selected = 0;
                     }
                     KeyCode::Enter => self.choose_model(controller),
+                    _ => {}
+                }
+            }
+            Mode::Schedules => {
+                if key.code != KeyCode::Char('d') {
+                    self.confirm_delete_schedule = None;
+                }
+                match key.code {
+                    KeyCode::Esc => {
+                        self.confirm_delete_schedule = None;
+                        self.mode = Mode::Input;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.selected = self.selected.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if !self.schedules.is_empty() {
+                            self.selected = (self.selected + 1).min(self.schedules.len() - 1);
+                        }
+                    }
+                    KeyCode::Char('g') => {
+                        self.schedules_notice = Some("Refreshing schedules...".into());
+                        self.send(controller, ChatCommand::ListSchedules);
+                    }
+                    KeyCode::Char('p') => {
+                        if let Some(schedule) = self.schedules.get(self.selected).cloned() {
+                            self.send(
+                                controller,
+                                ChatCommand::ToggleSchedule {
+                                    id: schedule.id,
+                                    enabled: !schedule.enabled,
+                                },
+                            );
+                        }
+                    }
+                    KeyCode::Char('d') => {
+                        if let Some(schedule) = self.schedules.get(self.selected).cloned() {
+                            if self.confirm_delete_schedule.as_deref() == Some(schedule.id.as_str())
+                            {
+                                self.confirm_delete_schedule = None;
+                                self.send(
+                                    controller,
+                                    ChatCommand::DeleteSchedule { id: schedule.id },
+                                );
+                            } else {
+                                let label =
+                                    crate::remote::schedules_ui::schedule_display_name(&schedule);
+                                self.confirm_delete_schedule = Some(schedule.id);
+                                self.schedules_notice =
+                                    Some(format!("Press 'd' again to delete schedule `{label}`"));
+                            }
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if let Some(schedule) = self.schedules.get(self.selected).cloned() {
+                            if let Some(session_id) = schedule.last_session_id {
+                                self.mode = Mode::Input;
+                                self.confirm_delete_schedule = None;
+                                self.send(
+                                    controller,
+                                    ChatCommand::Load {
+                                        session_id,
+                                        before: None,
+                                    },
+                                );
+                            } else {
+                                let label =
+                                    crate::remote::schedules_ui::schedule_display_name(&schedule);
+                                self.schedules_notice = Some(format!(
+                                    "Schedule `{label}` has not created a session yet"
+                                ));
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -4907,6 +5073,19 @@ impl ChatView {
         } else {
             None
         };
+        if self.mode == Mode::Schedules {
+            crate::remote::schedules_ui::render_schedules_modal(
+                frame,
+                area,
+                &self.schedules,
+                self.selected,
+                self.confirm_delete_schedule.as_deref(),
+                crate::remote::schedules_ui::now_unix_ms(),
+                false,
+                "Enter: open session · p: pause/resume · d: delete · g: refresh · Esc: close",
+                self.schedules_notice.as_deref(),
+            );
+        }
         self.mouse_layout.set(MouseLayout {
             editor: input_area,
             popup,
@@ -12251,6 +12430,200 @@ mod tests {
         pump(&mut view, &controller, |v| {
             !v.running && v.pending.is_none()
         });
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn schedules_modal_supports_slash_command_events_navigation_and_rendering() {
+        use mf_protocol::schedules::{ScheduleInfo, ScheduleState, ScheduleTarget};
+
+        assert!(matches!(
+            parse_slash_command("/schedules"),
+            Some(SlashCommand::Schedules)
+        ));
+        assert!(matches!(
+            parse_slash_command("/schedules extra"),
+            Some(SlashCommand::Invalid(_))
+        ));
+
+        let root = tempfile::tempdir().unwrap();
+        let launch = super::super::tests::launch(root.path());
+        let db = ChatDatabase::open(&launch.options.database_path).unwrap();
+        let saved_session = db
+            .create_session(&launch.options.profile, Some("Scheduled chat".into()), None)
+            .unwrap();
+        drop(db);
+        let mut view = ChatView::new(launch.runner.description()).unwrap();
+        let controller = ChatController::open(launch).unwrap();
+
+        // Without a remote badge, /schedules reports a clear notice.
+        view.editor.insert("/schedules");
+        view.submit(&controller);
+        assert!(view.notice.contains("only available when attached"));
+        assert_eq!(view.mode, Mode::Input);
+
+        // Enable remote attach state and verify palette action + /schedules opens Mode::Schedules.
+        view.remote_badge = Some((
+            "127.0.0.1:8787".into(),
+            crate::remote::ConnectionState::Connected,
+        ));
+        assert!(
+            view.actions()
+                .iter()
+                .any(|(action, _)| *action == Action::Schedules)
+        );
+        view.editor.clear();
+        view.editor.insert("/schedules");
+        view.submit(&controller);
+        assert_eq!(view.mode, Mode::Schedules);
+
+        let sched = ScheduleInfo {
+            id: "sched-chat-1".into(),
+            name: Some("Daily summary".into()),
+            flow: "assistant".into(),
+            expr: "@daily 09:00".into(),
+            timezone: Some("UTC".into()),
+            enabled: true,
+            state: ScheduleState::Active,
+            target: ScheduleTarget::Chat {
+                prompt: "Summarize updates".into(),
+                session_id: None,
+                queue_if_busy: true,
+            },
+            created_at_ms: 100,
+            updated_at_ms: 100,
+            next_window_start_ms: Some(1_900_000_000_000),
+            next_window_end_ms: Some(1_900_000_000_000),
+            planned_fire_at_ms: Some(1_900_000_000_000),
+            last_fire_at_ms: None,
+            last_run_id: None,
+            last_session_id: None,
+            last_turn_id: None,
+            last_status: None,
+            last_error: None,
+            run_count: 0,
+        };
+        view.event(ChatEvent::Schedules(Ok(vec![sched.clone()])), &controller);
+        assert_eq!(view.schedules.len(), 1);
+
+        let screen = render(&view, 110, 32);
+        assert!(screen.contains("Schedules (1)"), "{screen}");
+        assert!(screen.contains("Daily summary"), "{screen}");
+
+        // Enter without a session reports notice and stays in modal.
+        view.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.mode, Mode::Schedules);
+        assert!(
+            view.schedules_notice
+                .as_deref()
+                .unwrap()
+                .contains("has not created a session")
+        );
+
+        // Two-step delete sets confirmation on first press and cancels on Esc.
+        view.key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(
+            view.confirm_delete_schedule.as_deref(),
+            Some("sched-chat-1")
+        );
+        // Second 'd' sends DeleteSchedule (local controller emits ScheduleNotice).
+        view.key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert!(view.confirm_delete_schedule.is_none());
+        pump(&mut view, &controller, |v| {
+            v.schedules_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("running server"))
+        });
+
+        // Exercise Up/Down, refresh ('g'), pause ('p'), mouse click, and unknown key in Mode::Schedules.
+        let mut sched_with_session = sched.clone();
+        sched_with_session.id = "sched-chat-2".into();
+        sched_with_session.created_at_ms = 50;
+        sched_with_session.last_session_id = Some(saved_session.id.clone());
+        view.event(
+            ChatEvent::Schedules(Ok(vec![sched.clone(), sched_with_session])),
+            &controller,
+        );
+        view.key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.selected, 1);
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
+        assert_eq!(view.selected, 0);
+        view.key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+            &controller,
+        );
+        view.key(
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+            &controller,
+        );
+        view.key(
+            KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert!(!view.mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 10,
+                row: 10,
+                modifiers: KeyModifiers::NONE,
+            },
+            &controller,
+        ));
+
+        // Enter on schedule with last_session_id closes modal and triggers Load.
+        view.selected = 1;
+        view.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.mode, Mode::Input);
+
+        // Action::Schedules opens Mode::Schedules; Schedules(Err) & Schedules(Ok(empty)) update state.
+        assert!(!view.act(Action::Schedules, &controller));
+        assert_eq!(view.mode, Mode::Schedules);
+        view.event(ChatEvent::Schedules(Err("boom".into())), &controller);
+        assert!(view.schedules_notice.as_deref().unwrap().contains("boom"));
+        view.event(ChatEvent::Schedules(Ok(Vec::new())), &controller);
+        assert_eq!(view.selected, 0);
+
+        // Live schedule upsert & delete events update the local schedule list while in Mode::Schedules.
+        let mut paused = sched;
+        paused.enabled = false;
+        paused.state = ScheduleState::Paused;
+        view.event(
+            ChatEvent::ScheduleUpserted {
+                schedule: Box::new(paused),
+                notice: Some("Paused".into()),
+            },
+            &controller,
+        );
+        assert_eq!(view.schedules[0].state, ScheduleState::Paused);
+        view.confirm_delete_schedule = Some("sched-chat-1".into());
+        view.event(
+            ChatEvent::ScheduleDeleted {
+                id: "sched-chat-1".into(),
+                notice: Some("Deleted".into()),
+            },
+            &controller,
+        );
+        assert!(view.schedules.is_empty());
+        assert!(view.confirm_delete_schedule.is_none());
+
+        view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
+        assert_eq!(view.mode, Mode::Input);
+
         controller.close().unwrap();
     }
 }

@@ -1048,8 +1048,9 @@ views as local `mf run ./runner --tui`.
 
 In remote workflow attach mode, clients can inspect the workflow's `WorkflowInputSchema` (with
 secret defaults redacted), launch new runs with `n`, switch between active and historical runs with
-`r`, cancel an active run with `x`, reload the executable on disk with `R`, or detach cleanly with
-`q` without stopping in-flight server work. Local `mf run ./runner --tui` runs the same architecture
+`r`, view and manage scheduled tasks (pause/resume, delete, or jump to their latest run) with `s`,
+cancel an active run with `x`, reload the executable on disk with `R`, or detach cleanly with `q`
+without stopping in-flight server work. Local `mf run ./runner --tui` runs the same architecture
 over an ephemeral private loopback server while retaining stdout spooling and the child's exit code.
 
 ## Multi-flow server mode (`mf serve`) and `mfn-server` nodes
@@ -1081,13 +1082,17 @@ mf attach unix:///tmp/mf-server.sock --session <SESSION_ID>
 
 - **Remote multi-flow TUI attachment:** `mf attach` connects directly to `ServerMode::MultiFlow`
   servers. Without `--flow`, `--run`, or `--session`, it opens the live multi-flow dashboard showing
-  all registered workflow and chat flows, autostart/model metadata, and recent cross-flow runs
-  updated over WebSocket (`Enter` opens a flow or jumps to a run, `Tab` switches panes, `R` reloads,
-  `C` recompiles and reloads a compiled flow, `x` cancels a running workflow, `g` refreshes, and `q`
-  detaches). Passing `--flow <NAME>` opens that flow directly; passing `--run <ID>` or
-  `--session <ID>` resolves the owning flow automatically. While inside an attached workflow flow,
-  press `F` to return to the multi-flow dashboard; while inside an attached chat flow, press
-  `Ctrl+F`, run `/flows`, or choose `Switch flow` from `Ctrl+P`.
+  all registered workflow and chat flows, autostart/model metadata, recent cross-flow runs, and
+  scheduled jobs updated over WebSocket (`Enter` opens a flow, jumps to a run, or opens a
+  schedule's latest run/session, `Tab` switches between Flows, Runs, and Schedules panes, `p`
+  pauses/resumes a schedule, `d` deletes a schedule with confirmation, `R` reloads, `C` recompiles
+  and reloads a compiled flow, `x` cancels a running workflow, `g` refreshes, and `q` detaches).
+  Passing `--flow <NAME>` opens that flow directly; passing `--run <ID>` or `--session <ID>`
+  resolves the owning flow automatically. While inside an attached workflow flow, press `s` to
+  inspect/manage its schedules or `F` to return to the multi-flow dashboard; while inside an
+  attached chat flow, run `/schedules` (or choose `Schedules` from `Ctrl+P`) to inspect/manage its
+  schedules, or press `Ctrl+F`, run `/flows`, or choose `Switch flow` from `Ctrl+P` to switch
+  flows.
 - **Flow registry API:** `GET /api/v1/flows`, `GET /api/v1/flows/{flow}`, `POST /api/v1/flows`
   (register a compiled executable), `POST /api/v1/flows/compile` (compile a workflow JSON file or
   inline definition on the server via `mf-compiler` and register it), `DELETE /api/v1/flows/{flow}`,

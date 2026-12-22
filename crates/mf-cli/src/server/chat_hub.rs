@@ -625,7 +625,7 @@ impl ChatHub {
         self.global_tx.subscribe()
     }
 
-    fn emit_global(&self, message: WsServerMessage) {
+    pub fn emit_global(&self, message: WsServerMessage) {
         if let Some(sink) = &self.config.global_sink {
             let _ = sink.send(message.clone());
         }

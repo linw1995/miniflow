@@ -4,7 +4,7 @@ use crate::{
     receiver::ObservationReader,
     remote::{
         AttachMode, ConnectionState, HttpClient, RemoteConfig, RemoteError, RemoteEvent,
-        WsClientHandle, client::flow_to_server_info,
+        WsClientHandle, client::flow_to_server_info, schedules_ui,
     },
     run::{
         LocalObservation, ObservationView, Presentation, RunError, SignalGuard, TerminalGuard,
@@ -16,6 +16,7 @@ use mf_protocol::{
     GlobalEvent, ObservationFrameKind, ObservationStream, ObservationTarget, ServerInfo,
     WsServerMessage,
     flows::FlowInfo,
+    schedules::{ScheduleInfo, UpdateScheduleRequest},
     workflow::{ConfiguredPort, RunEvent, RunSummary, StartRunRequest},
 };
 use mf_runtime::WorkflowInputSchema;
@@ -148,7 +149,13 @@ fn format_input_value(value: &serde_json::Value) -> String {
 
 enum Modal {
     None,
-    RunsPicker { selected: usize },
+    RunsPicker {
+        selected: usize,
+    },
+    Schedules {
+        selected: usize,
+        confirm_delete: Option<String>,
+    },
     NewRun(NewRunForm),
 }
 
@@ -162,6 +169,7 @@ struct RemoteWorkflowApp {
     schema: WorkflowInputSchema,
     configured_ports: Vec<ConfiguredPort>,
     runs: Vec<RunSummary>,
+    schedules: Vec<ScheduleInfo>,
     active_run_id: Option<String>,
     subscribed_run_id: Option<String>,
     observation: Option<LocalObservation>,
@@ -216,6 +224,7 @@ impl RemoteWorkflowApp {
             schema,
             configured_ports,
             runs: Vec::new(),
+            schedules: Vec::new(),
             subscribed_run_id: initial_run_id.clone().filter(|_| observe),
             active_run_id: initial_run_id,
             observation: None,
@@ -432,6 +441,22 @@ impl RemoteWorkflowApp {
                         ));
                     }
                 }
+                WsServerMessage::GlobalEvent {
+                    event:
+                        GlobalEvent::ScheduleCreated { schedule }
+                        | GlobalEvent::ScheduleUpdated { schedule },
+                } => {
+                    if self.matches_flow(Some(&schedule.flow)) {
+                        self.upsert_schedule(*schedule);
+                    }
+                }
+                WsServerMessage::GlobalEvent {
+                    event: GlobalEvent::ScheduleDeleted { id, flow },
+                } => {
+                    if self.matches_flow(Some(&flow)) {
+                        self.remove_schedule(&id);
+                    }
+                }
                 WsServerMessage::Error(error) => {
                     self.notice = Some(error.message);
                 }
@@ -445,6 +470,37 @@ impl RemoteWorkflowApp {
             *existing = run;
         } else {
             self.runs.insert(0, run);
+        }
+    }
+
+    fn set_schedules(&mut self, mut schedules: Vec<ScheduleInfo>) {
+        schedules_ui::sort_schedules(&mut schedules);
+        self.schedules = schedules;
+        self.clamp_schedule_modal();
+    }
+
+    fn upsert_schedule(&mut self, schedule: ScheduleInfo) {
+        schedules_ui::upsert_schedule(&mut self.schedules, schedule);
+        self.clamp_schedule_modal();
+    }
+
+    fn remove_schedule(&mut self, id: &str) {
+        schedules_ui::remove_schedule(&mut self.schedules, id);
+        if let Modal::Schedules { confirm_delete, .. } = &mut self.modal
+            && confirm_delete.as_deref() == Some(id)
+        {
+            *confirm_delete = None;
+        }
+        self.clamp_schedule_modal();
+    }
+
+    fn clamp_schedule_modal(&mut self) {
+        if let Modal::Schedules { selected, .. } = &mut self.modal {
+            if self.schedules.is_empty() {
+                *selected = 0;
+            } else {
+                *selected = (*selected).min(self.schedules.len() - 1);
+            }
         }
     }
 
@@ -502,6 +558,22 @@ impl RemoteWorkflowApp {
                 Modal::RunsPicker { selected } => {
                     self.render_runs_picker(frame, full, *selected);
                 }
+                Modal::Schedules {
+                    selected,
+                    confirm_delete,
+                } => {
+                    schedules_ui::render_schedules_modal(
+                        frame,
+                        full,
+                        &self.schedules,
+                        *selected,
+                        confirm_delete.as_deref(),
+                        schedules_ui::now_unix_ms(),
+                        false,
+                        "Enter: open run · p: pause/resume · d: delete · g: refresh · Esc: close",
+                        self.notice.as_deref(),
+                    );
+                }
                 Modal::NewRun(form) => {
                     render_new_run_modal(frame, full, form);
                 }
@@ -547,9 +619,9 @@ impl RemoteWorkflowApp {
             ));
         } else {
             let shortcuts = if self.flow_name.is_some() {
-                " · [F]Flows [r]Runs [n]New [R]Reload [x]Cancel [q]Detach"
+                " · [F]Flows [r]Runs [s]Schedules [n]New [R]Reload [x]Cancel [q]Detach"
             } else {
-                " · [r]Runs [n]New [R]Reload [x]Cancel [q]Detach"
+                " · [r]Runs [s]Schedules [n]New [R]Reload [x]Cancel [q]Detach"
             };
             spans.push(Span::styled(
                 shortcuts,
@@ -773,6 +845,11 @@ fn run_remote_workflow_inner(
         config.observe,
         flow_name,
     )?;
+    if mode == AttachMode::RemoteAttach
+        && let Ok(reply) = runtime.block_on(http.list_schedules(None))
+    {
+        app.set_schedules(reply.schedules);
+    }
     let signal = SignalGuard::register().context(TerminalSnafu)?;
     let guard = TerminalGuard::enter().context(TerminalSnafu)?;
     let mut terminal = Terminal::with_options(
@@ -867,6 +944,93 @@ fn handle_key(
             }
             return false;
         }
+        Modal::Schedules {
+            selected,
+            confirm_delete,
+        } => {
+            if key.code != KeyCode::Char('d') {
+                *confirm_delete = None;
+            }
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('s') => app.modal = Modal::None,
+                KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if !app.schedules.is_empty() {
+                        *selected = (*selected + 1).min(app.schedules.len() - 1);
+                    }
+                }
+                KeyCode::Char('g') => match runtime.block_on(http.list_schedules(None)) {
+                    Ok(reply) => {
+                        app.set_schedules(reply.schedules);
+                        app.notice = Some("Refreshed schedules".into());
+                    }
+                    Err(error) => {
+                        app.notice = Some(format!("Schedule refresh failed: {error}"));
+                    }
+                },
+                KeyCode::Char('p') => {
+                    let idx = *selected;
+                    if let Some(schedule) = app.schedules.get(idx).cloned() {
+                        let next_enabled = !schedule.enabled;
+                        let label = schedules_ui::schedule_display_name(&schedule);
+                        match runtime.block_on(http.update_schedule(
+                            &schedule.id,
+                            &UpdateScheduleRequest {
+                                enabled: Some(next_enabled),
+                                ..Default::default()
+                            },
+                        )) {
+                            Ok(updated) => {
+                                app.upsert_schedule(updated);
+                                let verb = if next_enabled { "Resumed" } else { "Paused" };
+                                app.notice = Some(format!("{verb} schedule `{label}`"));
+                            }
+                            Err(error) => {
+                                app.notice = Some(format!("Schedule update failed: {error}"));
+                            }
+                        }
+                    }
+                }
+                KeyCode::Char('d') => {
+                    let idx = *selected;
+                    if let Some(schedule) = app.schedules.get(idx).cloned() {
+                        let label = schedules_ui::schedule_display_name(&schedule);
+                        if confirm_delete.as_deref() == Some(schedule.id.as_str()) {
+                            *confirm_delete = None;
+                            match runtime.block_on(http.delete_schedule(&schedule.id)) {
+                                Ok(_) => {
+                                    app.remove_schedule(&schedule.id);
+                                    app.notice = Some(format!("Deleted schedule `{label}`"));
+                                }
+                                Err(error) => {
+                                    app.notice = Some(format!("Delete failed: {error}"));
+                                }
+                            }
+                        } else {
+                            *confirm_delete = Some(schedule.id);
+                            app.notice =
+                                Some(format!("Press 'd' again to delete schedule `{label}`"));
+                        }
+                    }
+                }
+                KeyCode::Enter => {
+                    let idx = *selected;
+                    if let Some(schedule) = app.schedules.get(idx).cloned() {
+                        if let Some(run_id) = schedule.last_run_id {
+                            app.modal = Modal::None;
+                            app.select_run(run_id, ws);
+                        } else {
+                            app.notice = Some(format!(
+                                "Schedule `{}` has not dispatched a run yet",
+                                schedules_ui::schedule_display_name(&schedule)
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
         Modal::NewRun(form) => {
             match key.code {
                 KeyCode::Esc => app.modal = Modal::None,
@@ -945,6 +1109,22 @@ fn handle_key(
             }
             KeyCode::Char('r') if !app.view.help_visible() => {
                 app.modal = Modal::RunsPicker { selected: 0 };
+                return false;
+            }
+            KeyCode::Char('s') if !app.view.help_visible() => {
+                match runtime.block_on(http.list_schedules(None)) {
+                    Ok(reply) => {
+                        app.set_schedules(reply.schedules);
+                        app.notice = None;
+                    }
+                    Err(error) => {
+                        app.notice = Some(format!("Schedule refresh failed: {error}"));
+                    }
+                }
+                app.modal = Modal::Schedules {
+                    selected: 0,
+                    confirm_delete: None,
+                };
                 return false;
             }
             KeyCode::Char('n') if !app.view.help_visible() => {
@@ -2289,5 +2469,396 @@ mod tests {
         ));
         assert!(app.switch_flow);
         drop(ws);
+    }
+
+    #[test]
+    fn workflow_attach_schedules_modal_lists_pauses_opens_runs_and_deletes() {
+        use mf_protocol::schedules::{
+            DeleteScheduleReply, ScheduleDispatchStatus, ScheduleListReply, ScheduleState,
+            ScheduleTarget,
+        };
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let mk_sched =
+            |id: &str, flow: &str, state: ScheduleState, run_id: Option<&str>| ScheduleInfo {
+                id: id.into(),
+                name: Some(format!("Job {id}")),
+                flow: flow.into(),
+                expr: "@hourly".into(),
+                timezone: Some("UTC".into()),
+                enabled: state == ScheduleState::Active,
+                state,
+                target: ScheduleTarget::Workflow {
+                    inputs: serde_json::Map::new(),
+                },
+                created_at_ms: 100,
+                updated_at_ms: 100,
+                next_window_start_ms: Some(1_900_000_000_000),
+                next_window_end_ms: Some(1_900_000_000_000),
+                planned_fire_at_ms: (state == ScheduleState::Active).then_some(1_900_000_000_000),
+                last_fire_at_ms: run_id.map(|_| 1_899_000_000_000),
+                last_run_id: run_id.map(str::to_owned),
+                last_session_id: None,
+                last_turn_id: None,
+                last_status: run_id.map(|_| ScheduleDispatchStatus::Dispatched),
+                last_error: None,
+                run_count: u64::from(run_id.is_some()),
+            };
+
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = runtime.spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let _ = http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |req: Request<Incoming>| async move {
+                                let method = req.method().as_str().to_owned();
+                                let path = req.uri().path().to_owned();
+                                let _ = req.into_body().collect().await;
+                                let (status, body) = match (method.as_str(), path.as_str()) {
+                                    ("GET", "/api/v1/flows/alpha/schedules") => (
+                                        StatusCode::OK,
+                                        serde_json::to_vec(&ScheduleListReply {
+                                            server_time_ms: 1_000,
+                                            schedules: vec![
+                                                mk_sched(
+                                                    "sched-1",
+                                                    "alpha",
+                                                    ScheduleState::Active,
+                                                    Some("run-from-sched"),
+                                                ),
+                                                mk_sched(
+                                                    "sched-2",
+                                                    "alpha",
+                                                    ScheduleState::Active,
+                                                    None,
+                                                ),
+                                            ],
+                                        })
+                                        .unwrap(),
+                                    ),
+                                    ("PATCH", "/api/v1/flows/alpha/schedules/sched-1") => (
+                                        StatusCode::OK,
+                                        serde_json::to_vec(&mk_sched(
+                                            "sched-1",
+                                            "alpha",
+                                            ScheduleState::Paused,
+                                            Some("run-from-sched"),
+                                        ))
+                                        .unwrap(),
+                                    ),
+                                    ("DELETE", "/api/v1/flows/alpha/schedules/sched-2") => (
+                                        StatusCode::OK,
+                                        serde_json::to_vec(&DeleteScheduleReply {
+                                            id: "sched-2".into(),
+                                            removed: true,
+                                        })
+                                        .unwrap(),
+                                    ),
+                                    _ => (StatusCode::NOT_FOUND, b"{}".to_vec()),
+                                };
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(status)
+                                        .header(CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(body)))
+                                        .unwrap(),
+                                )
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let endpoint = RemoteEndpoint::parse(&format!("http://{addr}")).unwrap();
+        let http = HttpClient::new(endpoint.clone(), None)
+            .unwrap()
+            .with_flow("alpha");
+        let ws = WsClientHandle::spawn(runtime.handle(), endpoint, None);
+
+        let mut app = RemoteWorkflowApp::new_with_flow(
+            AttachMode::RemoteAttach,
+            "127.0.0.1:8787".into(),
+            sample_server("step_a"),
+            None,
+            true,
+            Some("alpha".into()),
+        )
+        .unwrap();
+
+        // Live schedule events filter by flow, and own flow events upsert schedules.
+        app.handle_remote_event(
+            RemoteEvent::Message(Box::new(WsServerMessage::GlobalEvent {
+                event: GlobalEvent::ScheduleCreated {
+                    schedule: Box::new(mk_sched(
+                        "sched-other",
+                        "beta",
+                        ScheduleState::Active,
+                        None,
+                    )),
+                },
+            })),
+            &ws,
+        );
+        assert!(app.schedules.is_empty());
+        app.handle_remote_event(
+            RemoteEvent::Message(Box::new(WsServerMessage::GlobalEvent {
+                event: GlobalEvent::ScheduleCreated {
+                    schedule: Box::new(mk_sched("sched-ws", "alpha", ScheduleState::Active, None)),
+                },
+            })),
+            &ws,
+        );
+        assert_eq!(app.schedules.len(), 1);
+        app.handle_remote_event(
+            RemoteEvent::Message(Box::new(WsServerMessage::GlobalEvent {
+                event: GlobalEvent::ScheduleUpdated {
+                    schedule: Box::new(mk_sched("sched-ws", "alpha", ScheduleState::Paused, None)),
+                },
+            })),
+            &ws,
+        );
+        assert_eq!(app.schedules[0].state, ScheduleState::Paused);
+
+        // Press 's' to load and open Schedules modal.
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Char('s')),
+            &runtime,
+            &http,
+            &ws,
+        ));
+        assert!(matches!(app.modal, Modal::Schedules { selected: 0, .. }));
+        assert_eq!(app.schedules.len(), 2);
+
+        // Refresh ('g'), Up/Down, unknown key, and Esc close/reopen.
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Char('g')),
+            &runtime,
+            &http,
+            &ws,
+        ));
+        assert_eq!(app.notice.as_deref(), Some("Refreshed schedules"));
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Down),
+            &runtime,
+            &http,
+            &ws,
+        ));
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Up),
+            &runtime,
+            &http,
+            &ws,
+        ));
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Char('z')),
+            &runtime,
+            &http,
+            &ws,
+        ));
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Esc),
+            &runtime,
+            &http,
+            &ws,
+        ));
+        assert!(matches!(app.modal, Modal::None));
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Char('s')),
+            &runtime,
+            &http,
+            &ws,
+        ));
+
+        // Render Schedules modal.
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        app.draw(&mut terminal).unwrap();
+        let rendered = buffer_text(terminal.backend().buffer());
+        assert!(rendered.contains("Schedules (2)"));
+        assert!(rendered.contains("Job sched-1"));
+
+        // Pause sched-1 with 'p'.
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Char('p')),
+            &runtime,
+            &http,
+            &ws,
+        ));
+        assert_eq!(app.schedules[0].state, ScheduleState::Paused);
+
+        // Move to sched-2 (no run yet -> Enter sets notice, stays in modal).
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Down),
+            &runtime,
+            &http,
+            &ws,
+        ));
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Enter),
+            &runtime,
+            &http,
+            &ws,
+        ));
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap()
+                .contains("has not dispatched")
+        );
+
+        // Two-step delete sched-2.
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Char('d')),
+            &runtime,
+            &http,
+            &ws,
+        ));
+        assert!(matches!(
+            app.modal,
+            Modal::Schedules {
+                confirm_delete: Some(ref id),
+                ..
+            } if id == "sched-2"
+        ));
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Char('d')),
+            &runtime,
+            &http,
+            &ws,
+        ));
+        assert_eq!(app.schedules.len(), 1);
+
+        // Live delete clears pending confirm_delete and clamps modal selection.
+        app.modal = Modal::Schedules {
+            selected: 0,
+            confirm_delete: Some("sched-1".into()),
+        };
+        app.handle_remote_event(
+            RemoteEvent::Message(Box::new(WsServerMessage::GlobalEvent {
+                event: GlobalEvent::ScheduleDeleted {
+                    id: "sched-1".into(),
+                    flow: "alpha".into(),
+                },
+            })),
+            &ws,
+        );
+        assert!(app.schedules.is_empty());
+        assert!(matches!(
+            app.modal,
+            Modal::Schedules {
+                selected: 0,
+                confirm_delete: None
+            }
+        ));
+
+        // Re-fetch and open sched-1's last_run_id via Enter.
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Char('g')),
+            &runtime,
+            &http,
+            &ws,
+        ));
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Enter),
+            &runtime,
+            &http,
+            &ws,
+        ));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.active_run_id.as_deref(), Some("run-from-sched"));
+
+        // HTTP error branches for 's', 'g', 'p', and 'd' against a closed endpoint.
+        let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        let dead_http = HttpClient::new(
+            RemoteEndpoint::parse(&format!("http://{dead_addr}")).unwrap(),
+            None,
+        )
+        .unwrap();
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Char('s')),
+            &runtime,
+            &dead_http,
+            &ws,
+        ));
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap()
+                .starts_with("Schedule refresh failed:")
+        );
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Char('g')),
+            &runtime,
+            &dead_http,
+            &ws,
+        ));
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap()
+                .starts_with("Schedule refresh failed:")
+        );
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Char('p')),
+            &runtime,
+            &dead_http,
+            &ws,
+        ));
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap()
+                .starts_with("Schedule update failed:")
+        );
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Char('d')),
+            &runtime,
+            &dead_http,
+            &ws,
+        ));
+        assert!(!handle_key(
+            &mut app,
+            key_press(KeyCode::Char('d')),
+            &runtime,
+            &dead_http,
+            &ws,
+        ));
+        assert!(app.notice.as_deref().unwrap().starts_with("Delete failed:"));
+
+        drop(ws);
+        server_task.abort();
     }
 }

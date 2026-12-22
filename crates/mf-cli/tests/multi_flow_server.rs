@@ -2191,6 +2191,119 @@ fn multi_flow_server_remote_tui_attach_navigates_dashboard_workflow_and_chat() {
     server.shutdown();
 }
 
+#[test]
+fn multi_flow_server_broadcasts_schedule_lifecycle_events_over_websocket() {
+    let root = tempfile::tempdir().unwrap();
+    let wf_exe = root.path().join("echo-runner");
+    write_workflow_runner(&wf_exe, "SCHED_WS");
+
+    let cfg = MultiFlowHubConfig {
+        initial_flows: vec![InitialFlowSpec {
+            name: "alpha".into(),
+            kind: FlowKind::Workflow,
+            executable: wf_exe,
+            run_options: mf_tui::run::RunOptions::default(),
+            chat_db: None,
+            chat_profile: None,
+            max_concurrent_runs: Some(2),
+            max_active_sessions: None,
+            autostart: false,
+            restart_policy: RestartPolicy::Never,
+        }],
+        ..Default::default()
+    };
+    let token = "sched-ws-token".to_owned();
+    let (server, _hub) = RunningServer::start_multi_flow(
+        cfg,
+        BindConfig::ephemeral_loopback(),
+        AuthConfig::Token(token.clone()),
+    )
+    .unwrap();
+    let base = server.endpoint_uri();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let endpoint = RemoteEndpoint::parse(&base).unwrap();
+    let http = mf_tui::remote::HttpClient::new(endpoint.clone(), Some(token.clone())).unwrap();
+    let ws = WsClientHandle::spawn(runtime.handle(), endpoint, Some(token));
+    let connect_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(RemoteEvent::Message(msg)) = ws.try_recv()
+            && matches!(*msg, WsServerMessage::Welcome { .. })
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < connect_deadline,
+            "timed out waiting for WebSocket Welcome"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Create an enabled one-shot schedule that fires almost immediately, then update and delete it.
+    let created = runtime
+        .block_on(
+            http.create_schedule(&mf_protocol::schedules::CreateScheduleRequest {
+                flow: Some("alpha".into()),
+                name: Some("WS event check".into()),
+                expr: "@daily 09:00".into(),
+                timezone: Some("UTC".into()),
+                enabled: true,
+                inputs: None,
+                prompt: None,
+                session_id: None,
+                queue_if_busy: false,
+            }),
+        )
+        .unwrap();
+
+    let updated = runtime
+        .block_on(http.update_schedule(
+            &created.id,
+            &mf_protocol::schedules::UpdateScheduleRequest {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    assert!(!updated.enabled);
+
+    let deleted = runtime.block_on(http.delete_schedule(&created.id)).unwrap();
+    assert!(deleted.removed);
+
+    let mut saw_created = false;
+    let mut saw_updated = false;
+    let mut saw_deleted = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !(saw_created && saw_updated && saw_deleted) {
+        if let Some(RemoteEvent::Message(msg)) = ws.try_recv() {
+            match *msg {
+                WsServerMessage::GlobalEvent {
+                    event: GlobalEvent::ScheduleCreated { schedule },
+                } if schedule.id == created.id => saw_created = true,
+                WsServerMessage::GlobalEvent {
+                    event: GlobalEvent::ScheduleUpdated { schedule },
+                } if schedule.id == created.id && !schedule.enabled => saw_updated = true,
+                WsServerMessage::GlobalEvent {
+                    event: GlobalEvent::ScheduleDeleted { id, flow },
+                } if id == created.id && flow == "alpha" => saw_deleted = true,
+                _ => {}
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert!(saw_created, "expected GlobalEvent::ScheduleCreated");
+    assert!(saw_updated, "expected GlobalEvent::ScheduleUpdated");
+    assert!(saw_deleted, "expected GlobalEvent::ScheduleDeleted");
+
+    drop(ws);
+    server.shutdown();
+}
+
 trait FutureExt: Sized {
     fn into_future_block<T>(self, rt: &tokio::runtime::Runtime) -> T
     where

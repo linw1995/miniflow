@@ -2,6 +2,7 @@
 
 pub mod client;
 pub mod multi_flow_ui;
+pub mod schedules_ui;
 pub mod workflow_ui;
 
 pub use client::{
