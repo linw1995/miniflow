@@ -70,9 +70,10 @@ Standalone runners translate `SIGINT` and `SIGTERM` into `StreamCancellation::ca
 Follow these rules so every node unwinds well inside the 2-second budget (target `< 250ms`):
 
 1. **Async I/O (preferred for network, HTTP, TLS, timers)**:
-   - Enable `mf-runtime/async` and drive futures with `context.execute_future(future, deadline)`. It checks cancellation and deadlines before polling, races `cancellation.cancelled()` during polling, and drops the future immediately on cancellation.
-   - Call `context.check_future_limits(deadline)` between synchronous setup and post-processing phases.
-   - If the client requires a Tokio reactor (e.g., `reqwest`), bind the future to a lazy crate-local `LazyLock<tokio::runtime::Runtime>` via `handle.enter()` inside `poll_fn` rather than calling `block_on` directly. Do not invoke `execute_future` from inside an entered Tokio runtime thread.
+   - For Tokio-backed clients (`reqwest`, `tokio::net`, async IMAP/DB clients), enable `mf-runtime` with `features = ["tokio"]` in your node crate's `Cargo.toml`. Through Cargo feature unification, `mf-runtime` lazily provides a shared Tokio runtime (`enable_all()` reactor + timers), so your node calls `context.execute_future(future, deadline)` directly with **no custom runtime or `bind()` boilerplate**.
+   - `context.execute_future(future, deadline)` checks cancellation and deadlines before polling, races `cancellation.cancelled()` during polling, and drops the future immediately on cancellation.
+   - Call `context.check_future_limits(deadline)` between synchronous setup and post-processing phases. Do not invoke `execute_future` from inside an already-entered Tokio runtime thread.
+   - Only if your crate intentionally avoids enabling `mf-runtime/tokio` (relying on `mf-runtime/async`'s reactor-free portable executor) while still driving a Tokio-based client do you need a crate-local reactor `bind(...)` adapter (see [references/patterns.md](references/patterns.md)).
 2. **Synchronous blocking I/O (when an async client is unavailable)**:
    - Never call an unbounded or multi-second blocking read/wait while ignoring cancellation.
    - Either slice socket/wait timeouts to short intervals (e.g., `100ms`–`500ms`) and re-check `context.cancellation().failure()` on every slice, **or** register a wakeup (`cancel.register(waker)`) / interruptible pipe/socket shutdown to break out of the blocking wait immediately when cancelled.

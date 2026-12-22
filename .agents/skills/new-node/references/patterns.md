@@ -4,6 +4,13 @@ Reference snippets for common Miniflow node patterns using `mf-runtime` and `sna
 
 ## 1. Typed Task Node with `Snafu`, `ConfigTemplate`, and `execute_future`
 
+For Tokio-backed I/O clients (`reqwest`, `tokio::net`, async protocol clients), enable `mf-runtime`'s `tokio` feature in `Cargo.toml` so `context.execute_future(...)` automatically runs on the workflow's shared Tokio runtime with no extra boilerplate:
+
+```toml
+[dependencies]
+mf-runtime = { version = "0.1", features = ["tokio"] }
+```
+
 ```rust
 use mf_runtime::{
     ConfigTemplate, ContextReference, ExecutionContext, FutureExecutionError, Inputs,
@@ -192,50 +199,13 @@ inventory::submit! {
 }
 ```
 
-## 2. Binding a Tokio-Backed Future Inside `execute_future`
-
-When an async client requires a Tokio reactor (for example `reqwest` or `tokio::net`), lazily start a single crate-local Tokio runtime and enter its handle inside `poll_fn` rather than calling `runtime.block_on(...)` directly. That lets `ExecutionContext::execute_future` drive deadlines and `StreamCancellation` without nesting executors.
-
-```rust
-use std::{
-    future::{Future, poll_fn},
-    pin::pin,
-    sync::{Arc, LazyLock},
-};
-use tokio::runtime::{Handle, Runtime};
-
-static RUNTIME: LazyLock<Result<Runtime, Arc<std::io::Error>>> = LazyLock::new(|| {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .thread_name("mfn-vendor")
-        .enable_all()
-        .build()
-        .map_err(Arc::new)
-});
-
-pub fn bind<F: Future>(future: F) -> Result<impl Future<Output = F::Output>, Arc<std::io::Error>> {
-    let handle = match Handle::try_current() {
-        Ok(handle) => handle,
-        Err(_) => RUNTIME.as_ref().map(|rt| rt.handle().clone()).map_err(Arc::clone)?,
-    };
-    Ok(async move {
-        let mut future = pin!(future);
-        poll_fn(|cx| {
-            let _guard = handle.enter();
-            future.as_mut().poll(cx)
-        })
-        .await
-    })
-}
-```
-
-## 3. Long-Lived `TypedStreamNode` with Prompt Cancellation
+## 2. Long-Lived `TypedStreamNode` with Prompt Cancellation
 
 Never block for 30–60 seconds inside a synchronous read/IDLE call without observing `context.cancellation()`.
 
 ### Option A: Async watcher driven via `execute_future` (recommended)
 
-`context.execute_future` races `cancellation.cancelled()` automatically and drops the pending I/O future immediately when `SIGINT` / `SIGTERM` arrives:
+With `mf-runtime`'s `tokio` feature enabled, `context.execute_future` drives the Tokio I/O future directly, races `cancellation.cancelled()` automatically, and drops the pending I/O future immediately when `SIGINT` / `SIGTERM` arrives:
 
 ```rust
 impl TypedStreamNode for AsyncWatcher {
@@ -255,7 +225,7 @@ impl TypedStreamNode for AsyncWatcher {
             sequence = sequence.saturating_add(1);
 
             let deadline = Some(Instant::now() + Duration::from_secs(60));
-            match context.execute_future(bind(self.wait_for_event())?, deadline) {
+            match context.execute_future(self.wait_for_event(), deadline) {
                 Ok(Ok(_event)) => continue,
                 Ok(Err(_transient)) => {
                     // Reconnect only if not cancelled.
@@ -304,7 +274,7 @@ fn wait_cancellable(
 }
 ```
 
-## 4. Combined `TypedTaskStreamNode`
+## 3. Combined `TypedTaskStreamNode`
 
 Check `emitter.is_connected()` before constructing incremental payloads, and always return the authoritative terminal output directly rather than reconstructing it from deltas:
 
@@ -334,13 +304,13 @@ impl TypedTaskStreamNode for ProgressTask {
 }
 ```
 
-## 5. Subprocess Nodes: Process Groups and Drop Cleanup
+## 4. Subprocess Nodes: Process Groups and Drop Cleanup
 
 - Spawn the child in its own process group (`CommandExt::process_group(0)` on Unix).
 - Set `stdout` / `stderr` pipes to non-blocking (`O_NONBLOCK`) and drain incrementally while polling `try_wait()` and `context.cancellation().failure()` every `5ms`–`50ms`.
 - Wrap the child in a guard whose `Drop` kills the entire process group (`SIGKILL`) and calls `wait()`, preventing orphan processes from holding pipes open after cancellation or panic.
 
-## 6. Cancellation Unit Test Templates
+## 5. Cancellation Unit Test Templates
 
 Test both pre-cancelled execution and mid-flight cancellation responsiveness:
 
@@ -384,5 +354,45 @@ fn mid_flight_cancellation_unwinds_within_shutdown_budget() {
     let _ = stream_node.execute(input, &mut ctx, &mut |_| Ok(()));
     handle.join().unwrap();
     assert!(started.elapsed() < Duration::from_millis(500));
+}
+```
+
+## 6. Optional: Driving Tokio Clients Without `mf-runtime/tokio`
+
+Only needed if a crate intentionally enables only `mf-runtime/async` (the reactor-free portable executor) instead of `mf-runtime/tokio`, yet still calls a Tokio-backed client. Enter a lazy crate-local runtime handle inside `poll_fn` instead of calling `runtime.block_on(...)` directly:
+
+```rust
+use std::{
+    future::{Future, poll_fn},
+    pin::pin,
+    sync::{Arc, LazyLock},
+};
+use tokio::runtime::{Handle, Runtime};
+
+static RUNTIME: LazyLock<Result<Runtime, Arc<std::io::Error>>> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("mfn-vendor")
+        .enable_all()
+        .build()
+        .map_err(Arc::new)
+});
+
+pub fn bind<F: Future>(future: F) -> Result<impl Future<Output = F::Output>, Arc<std::io::Error>> {
+    let handle = match Handle::try_current() {
+        Ok(handle) => handle,
+        Err(_) => RUNTIME
+            .as_ref()
+            .map(|rt| rt.handle().clone())
+            .map_err(Arc::clone)?,
+    };
+    Ok(async move {
+        let mut future = pin!(future);
+        poll_fn(|cx| {
+            let _guard = handle.enter();
+            future.as_mut().poll(cx)
+        })
+        .await
+    })
 }
 ```
