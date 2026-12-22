@@ -22,6 +22,10 @@ use mf_protocol::{
     },
     decode_observation_frame,
     flows::{FlowInfo, FlowKind, FlowReloadReply, FlowsListReply, UnregisterFlowReply},
+    schedules::{
+        CreateScheduleRequest, DeleteScheduleReply, ScheduleInfo, ScheduleListReply,
+        UpdateScheduleRequest,
+    },
     workflow::{RunOutputReply, RunSummary, RunsListReply, StartRunReply, StartRunRequest},
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -441,6 +445,63 @@ impl HttpClient {
         self.request_json::<(), _>(
             Method::DELETE,
             &format!("/api/v1/flows/{}", encode_query_component(flow)),
+            None,
+        )
+        .await
+    }
+
+    // --- Schedule endpoints ---
+
+    pub async fn list_schedules(
+        &self,
+        enabled: Option<bool>,
+    ) -> Result<ScheduleListReply, RemoteError> {
+        let prefix = self.api_prefix();
+        let path = match enabled {
+            Some(flag) => format!("{prefix}/schedules?enabled={flag}"),
+            None => format!("{prefix}/schedules"),
+        };
+        self.request_json::<(), _>(Method::GET, &path, None).await
+    }
+
+    pub async fn get_schedule(&self, id: &str) -> Result<ScheduleInfo, RemoteError> {
+        let prefix = self.api_prefix();
+        self.request_json::<(), _>(
+            Method::GET,
+            &format!("{prefix}/schedules/{}", encode_query_component(id)),
+            None,
+        )
+        .await
+    }
+
+    pub async fn create_schedule(
+        &self,
+        request: &CreateScheduleRequest,
+    ) -> Result<ScheduleInfo, RemoteError> {
+        let prefix = self.api_prefix();
+        self.request_json(Method::POST, &format!("{prefix}/schedules"), Some(request))
+            .await
+    }
+
+    pub async fn update_schedule(
+        &self,
+        id: &str,
+        request: &UpdateScheduleRequest,
+    ) -> Result<ScheduleInfo, RemoteError> {
+        let prefix = self.api_prefix();
+        self.request_json(
+            Method::PATCH,
+            &format!("{prefix}/schedules/{}", encode_query_component(id)),
+            Some(request),
+        )
+        .await
+    }
+
+    pub async fn delete_schedule(&self, id: &str) -> Result<DeleteScheduleReply, RemoteError> {
+        let prefix = self.api_prefix();
+        self.request_json::<(), _>(
+            Method::DELETE,
+            &format!("{prefix}/schedules/{}", encode_query_component(id)),
             None,
         )
         .await
@@ -1097,6 +1158,33 @@ mod tests {
     use std::convert::Infallible;
     use std::io::{Read, Write};
 
+    fn sample_schedule() -> ScheduleInfo {
+        ScheduleInfo {
+            id: "sched-1".into(),
+            name: Some("Hourly".into()),
+            flow: "demo".into(),
+            expr: "@hourly".into(),
+            timezone: None,
+            enabled: true,
+            state: mf_protocol::schedules::ScheduleState::Active,
+            target: mf_protocol::schedules::ScheduleTarget::Workflow {
+                inputs: serde_json::Map::new(),
+            },
+            created_at_ms: 100,
+            updated_at_ms: 100,
+            next_window_start_ms: Some(200),
+            next_window_end_ms: Some(200),
+            planned_fire_at_ms: Some(200),
+            last_fire_at_ms: None,
+            last_run_id: None,
+            last_session_id: None,
+            last_turn_id: None,
+            last_status: None,
+            last_error: None,
+            run_count: 0,
+        }
+    }
+
     fn sample_run() -> RunSummary {
         RunSummary {
             run_id: "run-1".into(),
@@ -1401,6 +1489,30 @@ mod tests {
             ("POST", "/api/v1/sessions/sess-1/recovery") => {
                 json_response(StatusCode::OK, &sample_snapshot())
             }
+            ("GET", "/api/v1/schedules") => json_response(
+                StatusCode::OK,
+                &ScheduleListReply {
+                    server_time_ms: 1_000,
+                    schedules: vec![sample_schedule()],
+                },
+            ),
+            ("POST", "/api/v1/schedules") => json_response(StatusCode::CREATED, &sample_schedule()),
+            ("GET", "/api/v1/schedules/sched-1") => {
+                json_response(StatusCode::OK, &sample_schedule())
+            }
+            ("PATCH", "/api/v1/schedules/sched-1") => {
+                let mut paused = sample_schedule();
+                paused.enabled = false;
+                paused.state = mf_protocol::schedules::ScheduleState::Paused;
+                json_response(StatusCode::OK, &paused)
+            }
+            ("DELETE", "/api/v1/schedules/sched-1") => json_response(
+                StatusCode::OK,
+                &DeleteScheduleReply {
+                    id: "sched-1".into(),
+                    removed: true,
+                },
+            ),
             _ => json_response(
                 StatusCode::NOT_FOUND,
                 &ErrorReply {
@@ -1702,6 +1814,48 @@ mod tests {
                 .revision,
             1
         );
+        assert_eq!(
+            client
+                .list_schedules(Some(true))
+                .await
+                .unwrap()
+                .schedules
+                .len(),
+            1
+        );
+        assert_eq!(client.get_schedule("sched-1").await.unwrap().id, "sched-1");
+        assert_eq!(
+            client
+                .create_schedule(&CreateScheduleRequest {
+                    flow: None,
+                    name: Some("Hourly".into()),
+                    expr: "@hourly".into(),
+                    timezone: None,
+                    enabled: true,
+                    inputs: None,
+                    prompt: None,
+                    session_id: None,
+                    queue_if_busy: false,
+                })
+                .await
+                .unwrap()
+                .id,
+            "sched-1"
+        );
+        assert!(
+            !client
+                .update_schedule(
+                    "sched-1",
+                    &UpdateScheduleRequest {
+                        enabled: Some(false),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .enabled
+        );
+        assert!(client.delete_schedule("sched-1").await.unwrap().removed);
 
         // Structured JSON API error, plain-text error, empty-body error, and invalid JSON.
         assert!(matches!(

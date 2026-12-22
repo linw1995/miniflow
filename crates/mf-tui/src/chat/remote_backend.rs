@@ -29,6 +29,7 @@ use mf_protocol::{
         ReturnedInputKind, SelectModelRequest, SessionEvent, SessionInfo, SessionSnapshot,
         SteerInputRequest, SubmitTurnReply, SubmitTurnRequest, UserPlacementDto, WithdrawRequest,
     },
+    schedules::UpdateScheduleRequest,
 };
 use mf_telemetry::{description::WorkflowDescription, identity::RunId};
 use std::{
@@ -721,6 +722,57 @@ async fn handle_command(shared: Arc<RemoteShared>, command: ChatCommand) {
                     .send(ChatEvent::Models(Err(error.to_string())));
             }
         },
+        ChatCommand::ListSchedules => match shared.http.list_schedules(None).await {
+            Ok(reply) => {
+                let _ = shared
+                    .events_tx
+                    .send(ChatEvent::Schedules(Ok(reply.schedules)));
+            }
+            Err(error) => {
+                let _ = shared
+                    .events_tx
+                    .send(ChatEvent::Schedules(Err(error.to_string())));
+            }
+        },
+        ChatCommand::ToggleSchedule { id, enabled } => match shared
+            .http
+            .update_schedule(
+                &id,
+                &UpdateScheduleRequest {
+                    enabled: Some(enabled),
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            Ok(schedule) => {
+                let label = crate::remote::schedules_ui::schedule_display_name(&schedule);
+                let verb = if enabled { "Resumed" } else { "Paused" };
+                let _ = shared.events_tx.send(ChatEvent::ScheduleUpserted {
+                    schedule: Box::new(schedule),
+                    notice: Some(format!("{verb} schedule `{label}`")),
+                });
+            }
+            Err(error) => {
+                let _ = shared.events_tx.send(ChatEvent::ScheduleNotice(format!(
+                    "Schedule update failed: {error}"
+                )));
+            }
+        },
+        ChatCommand::DeleteSchedule { id } => match shared.http.delete_schedule(&id).await {
+            Ok(_) => {
+                let short = crate::remote::schedules_ui::short_schedule_id(&id);
+                let _ = shared.events_tx.send(ChatEvent::ScheduleDeleted {
+                    id: id.clone(),
+                    notice: Some(format!("Deleted schedule `{short}`")),
+                });
+            }
+            Err(error) => {
+                let _ = shared
+                    .events_tx
+                    .send(ChatEvent::ScheduleNotice(format!("Delete failed: {error}")));
+            }
+        },
         ChatCommand::SelectModel { model } => match shared
             .http
             .select_model(&SelectModelRequest { model })
@@ -1027,6 +1079,25 @@ fn handle_ws_message(shared: &Arc<RemoteShared>, msg: WsServerMessage) {
                 }
             }
             GlobalEvent::FlowRegistered { .. } => {}
+            GlobalEvent::ScheduleCreated { schedule }
+            | GlobalEvent::ScheduleUpdated { schedule } => {
+                if shared.flow_name.is_none()
+                    || shared.flow_name.as_deref() == Some(schedule.flow.as_str())
+                {
+                    let _ = shared.events_tx.send(ChatEvent::ScheduleUpserted {
+                        schedule,
+                        notice: None,
+                    });
+                }
+            }
+            GlobalEvent::ScheduleDeleted { id, flow } => {
+                if shared.flow_name.is_none() || shared.flow_name.as_deref() == Some(flow.as_str())
+                {
+                    let _ = shared
+                        .events_tx
+                        .send(ChatEvent::ScheduleDeleted { id, notice: None });
+                }
+            }
         },
         WsServerMessage::SessionSnapshot { snapshot } => {
             apply_session_snapshot(shared, *snapshot);

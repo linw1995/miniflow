@@ -199,6 +199,14 @@ pub enum ChatCommand {
     SelectModel {
         model: String,
     },
+    ListSchedules,
+    ToggleSchedule {
+        id: String,
+        enabled: bool,
+    },
+    DeleteSchedule {
+        id: String,
+    },
     Submit {
         session_id: Option<String>,
         prompt: String,
@@ -265,6 +273,16 @@ pub enum ChatEvent {
         context_tokens: Option<u64>,
     },
     Models(Result<Vec<ModelInfo>, String>),
+    Schedules(Result<Vec<mf_protocol::schedules::ScheduleInfo>, String>),
+    ScheduleUpserted {
+        schedule: Box<mf_protocol::schedules::ScheduleInfo>,
+        notice: Option<String>,
+    },
+    ScheduleDeleted {
+        id: String,
+        notice: Option<String>,
+    },
+    ScheduleNotice(String),
     ModelSelected {
         model: Option<String>,
         context_window: Option<u64>,
@@ -1117,6 +1135,20 @@ impl Controller {
                     .map_err(|error| error.to_string());
                 if !self.closed.load(Ordering::Acquire) {
                     self.emit(ChatEvent::Models(result));
+                }
+            }
+            ChatCommand::ListSchedules => {
+                if !self.closed.load(Ordering::Acquire) {
+                    self.emit(ChatEvent::Schedules(Err(
+                        "schedules require a running server".into(),
+                    )));
+                }
+            }
+            ChatCommand::ToggleSchedule { .. } | ChatCommand::DeleteSchedule { .. } => {
+                if !self.closed.load(Ordering::Acquire) {
+                    self.emit(ChatEvent::ScheduleNotice(
+                        "schedules require a running server".into(),
+                    ));
                 }
             }
             ChatCommand::SelectModel { model } => {

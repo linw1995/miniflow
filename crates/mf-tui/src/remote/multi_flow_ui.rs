@@ -1,13 +1,17 @@
 //! Interactive multi-flow dashboard for attaching to `mf serve` (`ServerMode::MultiFlow`).
 
 use crate::{
-    remote::{ConnectionState, HttpClient, RemoteConfig, RemoteError, RemoteEvent, WsClientHandle},
+    remote::{
+        ConnectionState, HttpClient, RemoteConfig, RemoteError, RemoteEvent, WsClientHandle,
+        schedules_ui,
+    },
     run::{SignalGuard, TerminalGuard, terminal_area},
 };
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use mf_protocol::{
     GlobalEvent, ServerInfo, WsServerMessage,
     flows::{FlowInfo, FlowKind},
+    schedules::{ScheduleInfo, ScheduleState, UpdateScheduleRequest},
     workflow::{RestartPolicy, RunEvent, RunState, RunSummary},
 };
 use ratatui::{
@@ -52,6 +56,25 @@ pub enum MultiFlowAction {
 enum Pane {
     Flows,
     Runs,
+    Schedules,
+}
+
+impl Pane {
+    fn next(self) -> Self {
+        match self {
+            Self::Flows => Self::Runs,
+            Self::Runs => Self::Schedules,
+            Self::Schedules => Self::Flows,
+        }
+    }
+
+    fn prev(self) -> Self {
+        match self {
+            Self::Flows => Self::Schedules,
+            Self::Runs => Self::Flows,
+            Self::Schedules => Self::Runs,
+        }
+    }
 }
 
 struct MultiFlowDashboard {
@@ -61,9 +84,12 @@ struct MultiFlowDashboard {
     needs_refresh: bool,
     flows: Vec<FlowInfo>,
     runs: Vec<RunSummary>,
+    schedules: Vec<ScheduleInfo>,
     focus: Pane,
     selected_flow: usize,
     selected_run: usize,
+    selected_schedule: usize,
+    confirm_delete_schedule: Option<String>,
     notice: Option<String>,
     action: Option<MultiFlowAction>,
 }
@@ -79,9 +105,12 @@ impl MultiFlowDashboard {
             needs_refresh: false,
             flows,
             runs: Vec::new(),
+            schedules: Vec::new(),
             focus: Pane::Flows,
             selected_flow: 0,
             selected_run: 0,
+            selected_schedule: 0,
+            confirm_delete_schedule: None,
             notice: None,
             action: None,
         }
@@ -95,6 +124,10 @@ impl MultiFlowDashboard {
         self.runs.get(self.selected_run)
     }
 
+    fn selected_schedule(&self) -> Option<&ScheduleInfo> {
+        self.schedules.get(self.selected_schedule)
+    }
+
     fn clamp_selections(&mut self) {
         if self.flows.is_empty() {
             self.selected_flow = 0;
@@ -105,6 +138,11 @@ impl MultiFlowDashboard {
             self.selected_run = 0;
         } else {
             self.selected_run = self.selected_run.min(self.runs.len() - 1);
+        }
+        if self.schedules.is_empty() {
+            self.selected_schedule = 0;
+        } else {
+            self.selected_schedule = self.selected_schedule.min(self.schedules.len() - 1);
         }
     }
 
@@ -161,6 +199,37 @@ impl MultiFlowDashboard {
         self.clamp_selections();
     }
 
+    fn set_schedules(&mut self, mut schedules: Vec<ScheduleInfo>) {
+        let selected_id = self.selected_schedule().map(|s| s.id.clone());
+        schedules_ui::sort_schedules(&mut schedules);
+        self.schedules = schedules;
+        if let Some(id) = selected_id
+            && let Some(pos) = self.schedules.iter().position(|s| s.id == id)
+        {
+            self.selected_schedule = pos;
+        }
+        self.clamp_selections();
+    }
+
+    fn upsert_schedule(&mut self, schedule: ScheduleInfo) {
+        let selected_id = self.selected_schedule().map(|s| s.id.clone());
+        schedules_ui::upsert_schedule(&mut self.schedules, schedule);
+        if let Some(id) = selected_id
+            && let Some(pos) = self.schedules.iter().position(|s| s.id == id)
+        {
+            self.selected_schedule = pos;
+        }
+        self.clamp_selections();
+    }
+
+    fn remove_schedule(&mut self, id: &str) {
+        if self.confirm_delete_schedule.as_deref() == Some(id) {
+            self.confirm_delete_schedule = None;
+        }
+        schedules_ui::remove_schedule(&mut self.schedules, id);
+        self.clamp_selections();
+    }
+
     fn active_run_count(&self) -> usize {
         self.runs.iter().filter(|r| !r.state.is_terminal()).count()
     }
@@ -172,6 +241,20 @@ impl MultiFlowDashboard {
             if run.flow.as_deref() == Some(flow_name) {
                 total += 1;
                 if !run.state.is_terminal() {
+                    active += 1;
+                }
+            }
+        }
+        (active, total)
+    }
+
+    fn flow_schedule_counts(&self, flow_name: &str) -> (usize, usize) {
+        let mut active = 0usize;
+        let mut total = 0usize;
+        for schedule in &self.schedules {
+            if schedule.flow == flow_name {
+                total += 1;
+                if schedule.state == ScheduleState::Active {
                     active += 1;
                 }
             }
@@ -264,6 +347,21 @@ impl MultiFlowDashboard {
                             );
                         }
                     }
+                    GlobalEvent::ScheduleCreated { schedule } => {
+                        let label = schedules_ui::schedule_display_name(&schedule);
+                        self.upsert_schedule(*schedule);
+                        self.notice = Some(format!("Schedule `{label}` created"));
+                    }
+                    GlobalEvent::ScheduleUpdated { schedule } => {
+                        self.upsert_schedule(*schedule);
+                    }
+                    GlobalEvent::ScheduleDeleted { id, .. } => {
+                        self.remove_schedule(&id);
+                        self.notice = Some(format!(
+                            "Schedule `{}` deleted",
+                            schedules_ui::short_schedule_id(&id)
+                        ));
+                    }
                     GlobalEvent::ModelSelected { flow: None, .. }
                     | GlobalEvent::ContextWindowUpdated { flow: None, .. }
                     | GlobalEvent::WorkflowReloaded { flow: None, .. } => {}
@@ -283,7 +381,10 @@ impl MultiFlowDashboard {
                 if let Ok(runs) = runtime.block_on(http.list_runs()) {
                     self.set_runs(runs.runs);
                 }
-                self.notice = Some("Refreshed flows and runs".into());
+                if let Ok(schedules) = runtime.block_on(http.list_schedules(None)) {
+                    self.set_schedules(schedules.schedules);
+                }
+                self.notice = Some("Refreshed flows, runs, and schedules".into());
             }
             Err(error) => {
                 self.notice = Some(format!("Refresh failed: {error}"));
@@ -303,20 +404,22 @@ impl MultiFlowDashboard {
             self.action = Some(MultiFlowAction::Detach);
             return true;
         }
+        if key.code != KeyCode::Char('d') {
+            self.confirm_delete_schedule = None;
+        }
         match key.code {
-            KeyCode::Tab
-            | KeyCode::BackTab
-            | KeyCode::Left
-            | KeyCode::Right
-            | KeyCode::Char('h' | 'l') => {
-                self.focus = match self.focus {
-                    Pane::Flows => Pane::Runs,
-                    Pane::Runs => Pane::Flows,
-                };
+            KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                self.focus = self.focus.next();
+            }
+            KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
+                self.focus = self.focus.prev();
             }
             KeyCode::Up | KeyCode::Char('k') => match self.focus {
                 Pane::Flows => self.selected_flow = self.selected_flow.saturating_sub(1),
                 Pane::Runs => self.selected_run = self.selected_run.saturating_sub(1),
+                Pane::Schedules => {
+                    self.selected_schedule = self.selected_schedule.saturating_sub(1);
+                }
             },
             KeyCode::Down | KeyCode::Char('j') => match self.focus {
                 Pane::Flows => {
@@ -327,6 +430,12 @@ impl MultiFlowDashboard {
                 Pane::Runs => {
                     if !self.runs.is_empty() {
                         self.selected_run = (self.selected_run + 1).min(self.runs.len() - 1);
+                    }
+                }
+                Pane::Schedules => {
+                    if !self.schedules.is_empty() {
+                        self.selected_schedule =
+                            (self.selected_schedule + 1).min(self.schedules.len() - 1);
                     }
                 }
             },
@@ -368,7 +477,77 @@ impl MultiFlowDashboard {
                         ));
                     }
                 }
+                Pane::Schedules => {
+                    if let Some(schedule) = self.selected_schedule().cloned() {
+                        if let Some(flow) =
+                            self.flows.iter().find(|f| f.name == schedule.flow).cloned()
+                        {
+                            self.action = Some(match flow.kind {
+                                FlowKind::Workflow => MultiFlowAction::OpenWorkflow {
+                                    flow: Box::new(flow),
+                                    run_id: schedule.last_run_id,
+                                },
+                                FlowKind::Chat => MultiFlowAction::OpenChat {
+                                    flow: Box::new(flow),
+                                    session_id: schedule.last_session_id,
+                                },
+                            });
+                            return true;
+                        }
+                        self.notice = Some(format!(
+                            "Cannot open schedule `{}`: flow `{}` is not registered",
+                            schedules_ui::schedule_display_name(&schedule),
+                            schedule.flow
+                        ));
+                    }
+                }
             },
+            KeyCode::Char('p') => {
+                if self.focus == Pane::Schedules
+                    && let Some(schedule) = self.selected_schedule().cloned()
+                {
+                    let next_enabled = !schedule.enabled;
+                    let label = schedules_ui::schedule_display_name(&schedule);
+                    match runtime.block_on(http.update_schedule(
+                        &schedule.id,
+                        &UpdateScheduleRequest {
+                            enabled: Some(next_enabled),
+                            ..Default::default()
+                        },
+                    )) {
+                        Ok(updated) => {
+                            self.upsert_schedule(updated);
+                            let verb = if next_enabled { "Resumed" } else { "Paused" };
+                            self.notice = Some(format!("{verb} schedule `{label}`"));
+                        }
+                        Err(error) => {
+                            self.notice = Some(format!("Schedule update failed: {error}"));
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('d') => {
+                if self.focus == Pane::Schedules
+                    && let Some(schedule) = self.selected_schedule().cloned()
+                {
+                    let label = schedules_ui::schedule_display_name(&schedule);
+                    if self.confirm_delete_schedule.as_deref() == Some(schedule.id.as_str()) {
+                        self.confirm_delete_schedule = None;
+                        match runtime.block_on(http.delete_schedule(&schedule.id)) {
+                            Ok(_) => {
+                                self.remove_schedule(&schedule.id);
+                                self.notice = Some(format!("Deleted schedule `{label}`"));
+                            }
+                            Err(error) => {
+                                self.notice = Some(format!("Delete failed: {error}"));
+                            }
+                        }
+                    } else {
+                        self.confirm_delete_schedule = Some(schedule.id);
+                        self.notice = Some(format!("Press 'd' again to delete schedule `{label}`"));
+                    }
+                }
+            }
             KeyCode::Char('R') => {
                 if let Some(flow) = self.selected_flow().cloned() {
                     match runtime.block_on(http.reload_flow(&flow.name, None, false)) {
@@ -445,31 +624,42 @@ impl MultiFlowDashboard {
         &self,
         terminal: &mut Terminal<B>,
     ) -> Result<(), B::Error> {
+        let now_ms = schedules_ui::now_unix_ms();
         terminal.draw(|frame| {
             let full = frame.area();
             let [bar_area, body_area] =
                 Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(full);
             self.render_status_bar(frame, bar_area);
 
-            let (flows_area, right_area) = if body_area.width >= 88 {
-                let [left, right] =
+            if body_area.width >= 88 {
+                let [left_area, right_area] =
                     Layout::horizontal([Constraint::Percentage(42), Constraint::Percentage(58)])
                         .areas(body_area);
-                (left, right)
+                let [flows_area, details_area] =
+                    Layout::vertical([Constraint::Percentage(52), Constraint::Percentage(48)])
+                        .areas(left_area);
+                let [runs_area, schedules_area] =
+                    Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)])
+                        .areas(right_area);
+
+                self.render_flows_pane(frame, flows_area);
+                self.render_details_pane(frame, details_area, now_ms);
+                self.render_runs_pane(frame, runs_area);
+                self.render_schedules_pane(frame, schedules_area, now_ms);
             } else {
-                let [top, bottom] =
-                    Layout::vertical([Constraint::Percentage(45), Constraint::Percentage(55)])
-                        .areas(body_area);
-                (top, bottom)
-            };
+                let [flows_area, details_area, runs_area, schedules_area] = Layout::vertical([
+                    Constraint::Percentage(28),
+                    Constraint::Percentage(26),
+                    Constraint::Percentage(23),
+                    Constraint::Percentage(23),
+                ])
+                .areas(body_area);
 
-            let [details_area, runs_area] =
-                Layout::vertical([Constraint::Percentage(45), Constraint::Percentage(55)])
-                    .areas(right_area);
-
-            self.render_flows_pane(frame, flows_area);
-            self.render_details_pane(frame, details_area);
-            self.render_runs_pane(frame, runs_area);
+                self.render_flows_pane(frame, flows_area);
+                self.render_details_pane(frame, details_area, now_ms);
+                self.render_runs_pane(frame, runs_area);
+                self.render_schedules_pane(frame, schedules_area, now_ms);
+            }
         })?;
         Ok(())
     }
@@ -486,9 +676,11 @@ impl MultiFlowDashboard {
             }
         };
         let active_runs = self.active_run_count();
+        let active_schedules = schedules_ui::active_schedule_count(&self.schedules);
         let summary = format!(
-            "[{conn_text}] · multi-flow ({} flows · {active_runs} active)",
-            self.flows.len()
+            "[{conn_text}] · multi-flow ({} flows · {active_runs} active · {active_schedules}/{} schedules)",
+            self.flows.len(),
+            self.schedules.len()
         );
         let mut spans = vec![
             Span::styled(format!(" {dot} "), Style::default().fg(dot_color)),
@@ -504,10 +696,15 @@ impl MultiFlowDashboard {
                 Style::default().fg(Color::Yellow),
             ));
         } else {
-            spans.push(Span::styled(
-                " · [Enter]Open [Tab]Pane [R]Reload [C]Recompile [x]Cancel [g]Refresh [q]Detach",
-                Style::default().fg(Color::DarkGray),
-            ));
+            let hint = match self.focus {
+                Pane::Schedules => {
+                    " · [Enter]Open [p]Pause/Resume [d]Delete [Tab]Pane [g]Refresh [q]Detach"
+                }
+                Pane::Flows | Pane::Runs => {
+                    " · [Enter]Open [Tab]Pane [R]Reload [C]Recompile [x]Cancel [g]Refresh [q]Detach"
+                }
+            };
+            spans.push(Span::styled(hint, Style::default().fg(Color::DarkGray)));
         }
         frame.render_widget(
             Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Rgb(28, 30, 38))),
@@ -614,7 +811,41 @@ impl MultiFlowDashboard {
         frame.render_stateful_widget(list, area, &mut state);
     }
 
-    fn render_details_pane(&self, frame: &mut Frame, area: Rect) {
+    fn render_details_pane(&self, frame: &mut Frame, area: Rect, now_ms: i64) {
+        if self.focus == Pane::Schedules {
+            let block = Block::default()
+                .title(" Schedule Details ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray));
+
+            let Some(schedule) = self.selected_schedule() else {
+                frame.render_widget(
+                    Paragraph::new("Select a schedule to inspect its details.").block(block),
+                    area,
+                );
+                return;
+            };
+
+            let mut lines = schedules_ui::schedule_detail_lines(schedule, now_ms);
+            if self.confirm_delete_schedule.as_deref() == Some(schedule.id.as_str()) {
+                lines.push(Line::default());
+                lines.push(Line::styled(
+                    format!(
+                        "Press 'd' again to delete schedule `{}`.",
+                        schedules_ui::schedule_display_name(schedule)
+                    ),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                ));
+            }
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .block(block)
+                    .wrap(Wrap { trim: false }),
+                area,
+            );
+            return;
+        }
+
         let block = Block::default()
             .title(" Flow Details ")
             .borders(Borders::ALL)
@@ -697,12 +928,61 @@ impl MultiFlowDashboard {
             ));
         }
 
+        let (sched_active, sched_total) = self.flow_schedule_counts(&flow.name);
+        if sched_total > 0 {
+            lines.push(detail_line(
+                "Schedules",
+                &format!("{sched_active} active / {sched_total} total"),
+            ));
+        }
+
         frame.render_widget(
             Paragraph::new(lines)
                 .block(block)
                 .wrap(Wrap { trim: false }),
             area,
         );
+    }
+
+    fn render_schedules_pane(&self, frame: &mut Frame, area: Rect, now_ms: i64) {
+        let focused = self.focus == Pane::Schedules;
+        let border_style = if focused {
+            Style::default().fg(Color::Cyan)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        let active = schedules_ui::active_schedule_count(&self.schedules);
+        let block = Block::default()
+            .title(format!(
+                " Schedules ({active} active / {}) ",
+                self.schedules.len()
+            ))
+            .borders(Borders::ALL)
+            .border_style(border_style);
+
+        if self.schedules.is_empty() {
+            frame.render_widget(
+                Paragraph::new("No schedules configured yet.").block(block),
+                area,
+            );
+            return;
+        }
+
+        let items: Vec<ListItem> = self
+            .schedules
+            .iter()
+            .map(|schedule| schedules_ui::schedule_list_item(schedule, now_ms, true))
+            .collect();
+
+        let mut state = ListState::default();
+        state.select(Some(self.selected_schedule));
+        let highlight = if focused {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default().bg(Color::Rgb(40, 44, 54))
+        };
+        let list = List::new(items).block(block).highlight_style(highlight);
+        frame.render_stateful_widget(list, area, &mut state);
     }
 
     fn render_runs_pane(&self, frame: &mut Frame, area: Rect) {
@@ -852,6 +1132,9 @@ pub fn run_multi_flow_dashboard(
 
     let area = terminal_area().context(TerminalSnafu)?;
     let mut app = MultiFlowDashboard::new(config.endpoint.display_label(), &server);
+    if let Ok(reply) = runtime.block_on(http.list_schedules(None)) {
+        app.set_schedules(reply.schedules);
+    }
     let signal = SignalGuard::register().context(TerminalSnafu)?;
     let guard = TerminalGuard::enter().context(TerminalSnafu)?;
     let mut terminal = Terminal::with_options(
@@ -874,6 +1157,9 @@ pub fn run_multi_flow_dashboard(
                 app.needs_refresh = false;
                 if let Ok(reply) = runtime.block_on(http.list_flows()) {
                     app.set_flows(reply.flows);
+                }
+                if let Ok(reply) = runtime.block_on(http.list_schedules(None)) {
+                    app.set_schedules(reply.schedules);
                 }
             }
             if signal.interrupted.swap(false, Ordering::Relaxed) {
@@ -932,6 +1218,9 @@ mod tests {
         ErrorCode, ErrorReply, PROTOCOL_VERSION, ReloadDisposition, ServerMode,
         chat::ChatServerInfo,
         flows::{FlowReloadReply, FlowsListReply},
+        schedules::{
+            DeleteScheduleReply, ScheduleDispatchStatus, ScheduleListReply, ScheduleTarget,
+        },
         workflow::{RunsListReply, WorkflowServerInfo},
     };
     use ratatui::backend::TestBackend;
@@ -1010,6 +1299,41 @@ mod tests {
             inputs: vec![],
             error: None,
             capture_error: None,
+        }
+    }
+
+    fn sample_schedule(id: &str, flow: &str, state: ScheduleState) -> ScheduleInfo {
+        ScheduleInfo {
+            id: id.into(),
+            name: Some(format!("Job {id}")),
+            flow: flow.into(),
+            expr: "@daily 09:00..11:00".into(),
+            timezone: Some("UTC".into()),
+            enabled: state == ScheduleState::Active,
+            state,
+            target: if flow == "assistant" {
+                ScheduleTarget::Chat {
+                    prompt: "Daily digest".into(),
+                    session_id: Some("sess-sched".into()),
+                    queue_if_busy: true,
+                }
+            } else {
+                ScheduleTarget::Workflow {
+                    inputs: serde_json::Map::new(),
+                }
+            },
+            created_at_ms: 500,
+            updated_at_ms: 500,
+            next_window_start_ms: Some(1_900_000_000_000),
+            next_window_end_ms: Some(1_900_003_600_000),
+            planned_fire_at_ms: (state == ScheduleState::Active).then_some(1_900_001_000_000),
+            last_fire_at_ms: Some(1_899_900_000_000),
+            last_run_id: (flow != "assistant").then(|| "run-active".into()),
+            last_session_id: (flow == "assistant").then(|| "sess-sched".into()),
+            last_turn_id: None,
+            last_status: Some(ScheduleDispatchStatus::Dispatched),
+            last_error: None,
+            run_count: 2,
         }
     }
 
@@ -1166,6 +1490,42 @@ mod tests {
                                     ))
                                     .unwrap(),
                                 ),
+                                ("GET", "/api/v1/schedules") => (
+                                    StatusCode::OK,
+                                    serde_json::to_string(&ScheduleListReply {
+                                        server_time_ms: 1_000,
+                                        schedules: vec![
+                                            sample_schedule(
+                                                "sched-wf",
+                                                "alpha",
+                                                ScheduleState::Active,
+                                            ),
+                                            sample_schedule(
+                                                "sched-chat",
+                                                "assistant",
+                                                ScheduleState::Paused,
+                                            ),
+                                        ],
+                                    })
+                                    .unwrap(),
+                                ),
+                                ("PATCH", "/api/v1/schedules/sched-wf") => (
+                                    StatusCode::OK,
+                                    serde_json::to_string(&sample_schedule(
+                                        "sched-wf",
+                                        "alpha",
+                                        ScheduleState::Paused,
+                                    ))
+                                    .unwrap(),
+                                ),
+                                ("DELETE", "/api/v1/schedules/sched-wf") => (
+                                    StatusCode::OK,
+                                    serde_json::to_string(&DeleteScheduleReply {
+                                        id: "sched-wf".into(),
+                                        removed: true,
+                                    })
+                                    .unwrap(),
+                                ),
                                 _ => (
                                     StatusCode::NOT_FOUND,
                                     serde_json::to_string(&ErrorReply {
@@ -1202,10 +1562,11 @@ mod tests {
             ]),
         );
 
-        // Refresh fetches flows and runs.
+        // Refresh fetches flows, runs, and schedules.
         assert!(!app.handle_key(key_press(KeyCode::Char('g')), &runtime, &http));
         assert_eq!(app.flows.len(), 2);
         assert_eq!(app.runs.len(), 1);
+        assert_eq!(app.schedules.len(), 2);
 
         // Reload and recompile selected workflow flow.
         assert!(!app.handle_key(key_press(KeyCode::Char('R')), &runtime, &http));
@@ -1246,6 +1607,89 @@ mod tests {
         assert!(!app.handle_key(key_press(KeyCode::Enter), &runtime, &http));
         assert!(app.action.is_none());
         assert!(app.notice.as_deref().unwrap().contains("not registered"));
+
+        // Tab to Schedules pane, pause/resume, open workflow & chat schedule targets, and delete.
+        assert!(!app.handle_key(key_press(KeyCode::Tab), &runtime, &http));
+        assert_eq!(app.focus, Pane::Schedules);
+        let sched_screen = render_screen(&app, 120, 32);
+        assert!(sched_screen.contains("Schedule Details"));
+        assert!(sched_screen.contains("Job sched-wf"));
+
+        // Move to chat schedule (alphabetically sched-chat sorts before sched-wf when created_at ties).
+        assert_eq!(app.selected_schedule().unwrap().id, "sched-chat");
+        assert!(app.handle_key(key_press(KeyCode::Enter), &runtime, &http));
+        assert!(matches!(
+            app.action,
+            Some(MultiFlowAction::OpenChat { ref flow, session_id: Some(ref sid) })
+                if flow.name == "assistant" && sid == "sess-sched"
+        ));
+
+        app.action = None;
+        assert!(!app.handle_key(key_press(KeyCode::Down), &runtime, &http));
+        assert_eq!(app.selected_schedule().unwrap().id, "sched-wf");
+        // Pause workflow schedule.
+        assert!(!app.handle_key(key_press(KeyCode::Char('p')), &runtime, &http));
+        assert_eq!(
+            app.selected_schedule().unwrap().state,
+            ScheduleState::Paused
+        );
+        // Enter opens its last workflow run.
+        assert!(app.handle_key(key_press(KeyCode::Enter), &runtime, &http));
+        assert!(matches!(
+            app.action,
+            Some(MultiFlowAction::OpenWorkflow { ref flow, run_id: Some(ref rid) })
+                if flow.name == "alpha" && rid == "run-active"
+        ));
+
+        // Two-step delete confirmation for sched-wf.
+        app.action = None;
+        assert!(!app.handle_key(key_press(KeyCode::Char('d')), &runtime, &http));
+        assert_eq!(app.confirm_delete_schedule.as_deref(), Some("sched-wf"));
+        assert!(!app.handle_key(key_press(KeyCode::Char('d')), &runtime, &http));
+        assert_eq!(app.schedules.len(), 1);
+        assert_eq!(app.schedules[0].id, "sched-chat");
+
+        // Live schedule WebSocket events create, update, and delete schedules.
+        app.handle_remote_event(RemoteEvent::Message(Box::new(
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::ScheduleCreated {
+                    schedule: Box::new(sample_schedule(
+                        "sched-live",
+                        "alpha",
+                        ScheduleState::Active,
+                    )),
+                },
+            },
+        )));
+        assert_eq!(app.schedules.len(), 2);
+        app.handle_remote_event(RemoteEvent::Message(Box::new(
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::ScheduleUpdated {
+                    schedule: Box::new(sample_schedule(
+                        "sched-live",
+                        "alpha",
+                        ScheduleState::Paused,
+                    )),
+                },
+            },
+        )));
+        assert_eq!(
+            app.schedules
+                .iter()
+                .find(|s| s.id == "sched-live")
+                .unwrap()
+                .state,
+            ScheduleState::Paused
+        );
+        app.handle_remote_event(RemoteEvent::Message(Box::new(
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::ScheduleDeleted {
+                    id: "sched-live".into(),
+                    flow: "alpha".into(),
+                },
+            },
+        )));
+        assert_eq!(app.schedules.len(), 1);
 
         // 'q' detaches cleanly.
         assert!(app.handle_key(key_press(KeyCode::Char('q')), &runtime, &http));
@@ -1455,6 +1899,12 @@ mod tests {
         app.selected_run = 0;
         assert!(!app.handle_key(key_press(KeyCode::Char('x')), &runtime, &dead_http));
         assert!(app.notice.as_deref().unwrap().starts_with("Cancel failed:"));
+        assert!(!app.handle_key(key_press(KeyCode::Tab), &runtime, &dead_http));
+        assert_eq!(app.focus, Pane::Schedules);
+        assert!(!app.handle_key(key_press(KeyCode::Tab), &runtime, &dead_http));
+        assert_eq!(app.focus, Pane::Flows);
+        assert!(!app.handle_key(key_press(KeyCode::BackTab), &runtime, &dead_http));
+        assert_eq!(app.focus, Pane::Schedules);
         assert!(!app.handle_key(key_press(KeyCode::Tab), &runtime, &dead_http));
         assert_eq!(app.focus, Pane::Flows);
 

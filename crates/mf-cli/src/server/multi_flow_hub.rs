@@ -739,6 +739,17 @@ impl MultiFlowHub {
         }
     }
 
+    pub fn emit_global(&self, event: GlobalEvent) {
+        let msg = WsServerMessage::GlobalEvent { event };
+        if self.mode == ServerMode::Chat
+            && let Some(hub) = self.primary_chat_hub()
+        {
+            hub.emit_global(msg);
+            return;
+        }
+        let _ = self.global_tx.send(msg);
+    }
+
     pub fn subscribe_runs(&self) -> broadcast::Receiver<WsServerMessage> {
         match self.mode {
             ServerMode::Workflow => self
@@ -1387,7 +1398,11 @@ impl MultiFlowHub {
     ) -> Result<ScheduleInfo, MultiFlowHubError> {
         let (flow_name, flow_kind) =
             self.resolve_flow_for_schedule(route_flow, request.flow.as_deref())?;
-        self.schedules.create(flow_name, flow_kind, request)
+        let info = self.schedules.create(flow_name, flow_kind, request)?;
+        self.emit_global(GlobalEvent::ScheduleCreated {
+            schedule: Box::new(info.clone()),
+        });
+        Ok(info)
     }
 
     pub fn list_schedules(
@@ -1421,7 +1436,11 @@ impl MultiFlowHub {
         if let Some(flow) = route_flow {
             self.ensure_flow_exists(flow)?;
         }
-        self.schedules.update(schedule_id, route_flow, request)
+        let info = self.schedules.update(schedule_id, route_flow, request)?;
+        self.emit_global(GlobalEvent::ScheduleUpdated {
+            schedule: Box::new(info.clone()),
+        });
+        Ok(info)
     }
 
     pub fn delete_schedule(
@@ -1432,7 +1451,14 @@ impl MultiFlowHub {
         if let Some(flow) = route_flow {
             self.ensure_flow_exists(flow)?;
         }
-        self.schedules.delete(schedule_id, route_flow)
+        let (reply, flow) = self
+            .schedules
+            .delete_returning_flow(schedule_id, route_flow)?;
+        self.emit_global(GlobalEvent::ScheduleDeleted {
+            id: reply.id.clone(),
+            flow,
+        });
+        Ok(reply)
     }
 
     fn ensure_flow_exists(&self, flow: &str) -> Result<FlowKind, MultiFlowHubError> {
