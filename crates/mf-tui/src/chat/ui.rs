@@ -1391,11 +1391,7 @@ impl Editor {
     }
     fn set_text(&mut self, text: String, cursor: usize) {
         self.text = text;
-        let mut clamped = cursor.min(self.text.len());
-        while clamped > 0 && !self.text.is_char_boundary(clamped) {
-            clamped -= 1;
-        }
-        self.cursor = clamped;
+        self.cursor = self.text.floor_char_boundary(cursor.min(self.text.len()));
         self.revision = self.revision.wrapping_add(1);
     }
     fn clear(&mut self) {
@@ -1866,6 +1862,16 @@ struct PromptHistoryNav {
     draft_text: String,
     draft_cursor: usize,
     pristine: bool,
+}
+
+fn load_prompt_entry(entry: &mut PromptHistoryEntry, notice: &mut String) -> Option<String> {
+    match entry.load() {
+        Ok(text) => Some(text.to_owned()),
+        Err(error) => {
+            *notice = error.to_string();
+            None
+        }
+    }
 }
 
 struct ChatView {
@@ -2790,27 +2796,18 @@ impl ChatView {
             }
         }
         for (turn_id, prompts) in &self.session_prompts {
-            let mut has_turn = false;
-            let mut is_settled = false;
-            for page in self.history.pages() {
-                for record in &page.messages {
-                    if record.turn_id == *turn_id {
-                        has_turn = true;
-                        if record.turn_state != "running" {
-                            is_settled = true;
-                            break;
-                        }
-                    }
-                }
-                if is_settled {
-                    break;
-                }
-            }
-            if is_settled {
+            let mut matching = self
+                .history
+                .pages()
+                .iter()
+                .flat_map(|page| &page.messages)
+                .filter(|record| record.turn_id == *turn_id)
+                .peekable();
+            let has_turn = matching.peek().is_some();
+            if matching.any(|record| record.turn_state != "running") {
                 continue;
             }
-            let skip = usize::from(has_turn);
-            for prompt in prompts.iter().skip(skip) {
+            for prompt in prompts.iter().skip(usize::from(has_turn)) {
                 entries.push(PromptHistoryEntry::from_owned(prompt.clone()));
             }
         }
@@ -2833,59 +2830,49 @@ impl ChatView {
     }
 
     fn prompt_history_up(&mut self, controller: &ChatController) {
-        if self.history_nav.is_none() {
-            if self.editor.move_up() {
+        if let Some(nav) = &mut self.history_nav {
+            if !nav.pristine && self.editor.move_up() {
                 return;
             }
-            let mut entries = self.prompt_history_entries(controller);
-            if entries.is_empty() {
-                return;
-            }
-            let index = entries.len() - 1;
-            match entries[index].load() {
-                Ok(text) => {
-                    let text = text.to_owned();
-                    let end = text.len();
-                    let draft_text = self.editor.text.clone();
-                    let draft_cursor = self.editor.cursor;
-                    self.editor.set_text(text, end);
-                    self.history_nav = Some(PromptHistoryNav {
-                        entries,
-                        index,
-                        draft_text,
-                        draft_cursor,
-                        pristine: true,
-                    });
+            let mut idx = nav.index;
+            while idx > 0 {
+                idx -= 1;
+                let Some(text) = load_prompt_entry(&mut nav.entries[idx], &mut self.notice) else {
+                    return;
+                };
+                if text == self.editor.text {
+                    continue;
                 }
-                Err(error) => self.notice = error.to_string(),
+                let end = text.len();
+                self.editor.set_text(text, end);
+                nav.index = idx;
+                nav.pristine = true;
+                return;
             }
             return;
         }
-        let Some(nav) = &mut self.history_nav else {
+        if self.editor.move_up() {
+            return;
+        }
+        let mut entries = self.prompt_history_entries(controller);
+        let Some(last) = entries.last_mut() else {
             return;
         };
-        if !nav.pristine && self.editor.move_up() {
+        let Some(text) = load_prompt_entry(last, &mut self.notice) else {
             return;
-        }
-        let mut idx = nav.index;
-        while idx > 0 {
-            idx -= 1;
-            match nav.entries[idx].load() {
-                Ok(text) if text == self.editor.text => continue,
-                Ok(text) => {
-                    let text = text.to_owned();
-                    let end = text.len();
-                    self.editor.set_text(text, end);
-                    nav.index = idx;
-                    nav.pristine = true;
-                    return;
-                }
-                Err(error) => {
-                    self.notice = error.to_string();
-                    return;
-                }
-            }
-        }
+        };
+        let index = entries.len() - 1;
+        let draft_text = self.editor.text.clone();
+        let draft_cursor = self.editor.cursor;
+        let end = text.len();
+        self.editor.set_text(text, end);
+        self.history_nav = Some(PromptHistoryNav {
+            entries,
+            index,
+            draft_text,
+            draft_cursor,
+            pristine: true,
+        });
     }
 
     fn prompt_history_down(&mut self) {
@@ -2898,23 +2885,18 @@ impl ChatView {
         }
         let mut idx = nav.index + 1;
         while idx < nav.entries.len() {
-            match nav.entries[idx].load() {
-                Ok(text) if text == self.editor.text => {
-                    idx += 1;
-                }
-                Ok(text) => {
-                    let text = text.to_owned();
-                    let end = text.len();
-                    self.editor.set_text(text, end);
-                    nav.index = idx;
-                    nav.pristine = true;
-                    return;
-                }
-                Err(error) => {
-                    self.notice = error.to_string();
-                    return;
-                }
+            let Some(text) = load_prompt_entry(&mut nav.entries[idx], &mut self.notice) else {
+                return;
+            };
+            if text == self.editor.text {
+                idx += 1;
+                continue;
             }
+            let end = text.len();
+            self.editor.set_text(text, end);
+            nav.index = idx;
+            nav.pristine = true;
+            return;
         }
         if let Some(nav) = self.history_nav.take() {
             self.editor.set_text(nav.draft_text, nav.draft_cursor);
@@ -12035,6 +12017,13 @@ mod tests {
         assert_eq!(view.editor.cursor, "line1\nline".len());
         view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
         assert_eq!(view.editor.cursor, "line".len());
+        view.key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.editor.cursor, "line1\nline".len());
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
+        assert_eq!(view.editor.cursor, "line".len());
         // Pressing Up on the first line continues to older history.
         view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
         assert_eq!(view.editor.text, "first prompt");
@@ -12053,6 +12042,11 @@ mod tests {
             &controller,
         );
         assert!(view.editor.text.is_empty());
+
+        // Mid-codepoint cursor passed to set_text clamps safely to a UTF-8 char boundary.
+        view.editor.set_text("A🦀".into(), 2);
+        assert_eq!(view.editor.cursor, 1);
+        view.editor.clear();
 
         // Preserve non-empty multiline UTF-8 draft and cursor across history recall.
         view.editor.insert("A🦀\nB");
@@ -12108,6 +12102,16 @@ mod tests {
             &controller,
         );
         assert!(view.editor.text.is_empty());
+
+        // Blank prompts are ignored and prompt history buffers stay bounded by MAX_PROMPT_HISTORY.
+        view.record_recent_prompt("   ");
+        view.record_turn_prompt("blank-turn", "   ".into());
+        for i in 0..=MAX_PROMPT_HISTORY {
+            view.record_recent_prompt(&format!("recent-{i}"));
+            view.record_turn_prompt(&format!("turn-{i}"), format!("prompt-{i}"));
+        }
+        assert_eq!(view.recent_prompts.len(), MAX_PROMPT_HISTORY);
+        assert_eq!(view.session_prompts.len(), MAX_PROMPT_HISTORY);
 
         controller.close().unwrap();
     }
@@ -12219,6 +12223,29 @@ mod tests {
         // Alt+Up still withdraws from the next-turn queue instead of recalling history.
         view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), &controller);
         assert_eq!(view.editor.text, "/reload");
+
+        // Reloading history mid-turn keeps steered prompts without duplicating the running turn's
+        // initial prompt, and skips turns already settled in history pages.
+        view.editor.clear();
+        let active_turn_id = view.active.as_ref().unwrap().invocation.turn_id.clone();
+        view.record_turn_prompt(&active_turn_id, "steered update".into());
+        let mid_page = db.display_range(&saved.id, 0..10).unwrap();
+        view.history.insert(mid_page);
+        let settled_turn_id = view.history.pages()[0].messages[0].turn_id.clone();
+        view.record_turn_prompt(&settled_turn_id, "already settled".into());
+
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
+        assert_eq!(view.editor.text, "queued follow-up");
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
+        assert_eq!(view.editor.text, "steered update");
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
+        assert_eq!(view.editor.text, "live turn");
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
+        assert_eq!(view.editor.text, "saved two");
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
+        assert_eq!(view.editor.text, "saved one");
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
+        assert_eq!(view.editor.text, "saved one");
 
         controller.cancel();
         pump(&mut view, &controller, |v| {
