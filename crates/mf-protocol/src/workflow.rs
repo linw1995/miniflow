@@ -156,6 +156,8 @@ pub struct SpanRecord {
 pub struct RunSpansReply {
     pub run_id: String,
     pub spans: Vec<SpanRecord>,
+    #[serde(default)]
+    pub has_more: bool,
 }
 
 /// Indexed OTLP log record persisted in the server's observation store.
@@ -163,6 +165,10 @@ pub struct RunSpansReply {
 pub struct LogRecord {
     pub run_id: String,
     pub obs_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,4 +186,6 @@ pub struct LogRecord {
 pub struct RunLogsReply {
     pub run_id: String,
     pub logs: Vec<LogRecord>,
+    #[serde(default)]
+    pub has_more: bool,
 }

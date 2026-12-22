@@ -3,7 +3,10 @@
 use crate::server::{
     chat_hub::{ChatHub, ChatHubConfig, ChatHubError},
     observation::{DEFAULT_MAX_OBSERVATION_BYTES, ObservationBuffer, unix_ms},
-    observation_store::{DEFAULT_MAX_RETAINED_STORE_RUNS, ObservationStore, ObservationStoreError},
+    observation_store::{
+        DEFAULT_MAX_RETAINED_STORE_RUNS, LogQuery, ObservationStore, ObservationStoreError,
+        SpanQuery,
+    },
     schedule_expr::ScheduleExprError,
     scheduler::ScheduleHub,
     workflow_hub::{
@@ -970,24 +973,22 @@ impl MultiFlowHub {
         &self,
         run_id: &str,
         flow: Option<&str>,
-        name: Option<&str>,
-        limit: usize,
+        filter: &SpanQuery,
     ) -> Result<RunSpansReply, MultiFlowHubError> {
         if let Some(flow_name) = flow {
-            self.workflow_hub(flow_name)?;
+            self.ensure_flow_exists(flow_name)?;
         }
         if let Some(store) = &self.observation_store {
-            let spans = store
-                .query_spans(run_id, flow, name, limit)?
-                .ok_or_else(|| {
-                    RunNotFoundSnafu {
-                        run_id: run_id.to_owned(),
-                    }
-                    .build()
-                })?;
+            let (spans, has_more) = store.query_spans(run_id, flow, filter)?.ok_or_else(|| {
+                RunNotFoundSnafu {
+                    run_id: run_id.to_owned(),
+                }
+                .build()
+            })?;
             return Ok(RunSpansReply {
                 run_id: run_id.to_owned(),
                 spans,
+                has_more,
             });
         }
         if let Some(flow_name) = flow {
@@ -998,6 +999,7 @@ impl MultiFlowHub {
         Ok(RunSpansReply {
             run_id: run_id.to_owned(),
             spans: Vec::new(),
+            has_more: false,
         })
     }
 
@@ -1005,24 +1007,22 @@ impl MultiFlowHub {
         &self,
         run_id: &str,
         flow: Option<&str>,
-        min_severity: Option<i32>,
-        limit: usize,
+        filter: &LogQuery,
     ) -> Result<RunLogsReply, MultiFlowHubError> {
         if let Some(flow_name) = flow {
-            self.workflow_hub(flow_name)?;
+            self.ensure_flow_exists(flow_name)?;
         }
         if let Some(store) = &self.observation_store {
-            let logs = store
-                .query_logs(run_id, flow, min_severity, limit)?
-                .ok_or_else(|| {
-                    RunNotFoundSnafu {
-                        run_id: run_id.to_owned(),
-                    }
-                    .build()
-                })?;
+            let (logs, has_more) = store.query_logs(run_id, flow, filter)?.ok_or_else(|| {
+                RunNotFoundSnafu {
+                    run_id: run_id.to_owned(),
+                }
+                .build()
+            })?;
             return Ok(RunLogsReply {
                 run_id: run_id.to_owned(),
                 logs,
+                has_more,
             });
         }
         if let Some(flow_name) = flow {
@@ -1033,6 +1033,7 @@ impl MultiFlowHub {
         Ok(RunLogsReply {
             run_id: run_id.to_owned(),
             logs: Vec::new(),
+            has_more: false,
         })
     }
 
@@ -2426,15 +2427,23 @@ mod tests {
         assert_eq!(hub.get_run("hist-1").unwrap().run_id, "hist-1");
         assert_eq!(hub.get_run_output("hist-1").unwrap().stdout, "done");
         assert!(hub.observation_buffer_for_run("hist-1").is_some());
+        let span_filter = SpanQuery {
+            limit: 10,
+            ..Default::default()
+        };
+        let log_filter = LogQuery {
+            limit: 10,
+            ..Default::default()
+        };
         assert_eq!(
-            hub.query_run_spans("hist-1", None, None, 10)
+            hub.query_run_spans("hist-1", None, &span_filter)
                 .unwrap()
                 .spans
                 .len(),
             0
         );
         assert_eq!(
-            hub.query_run_logs("hist-1", None, None, 10)
+            hub.query_run_logs("hist-1", None, &log_filter)
                 .unwrap()
                 .logs
                 .len(),
@@ -2449,27 +2458,27 @@ mod tests {
             Err(MultiFlowHubError::RunNotFound { .. })
         ));
         assert!(matches!(
-            hub.query_run_spans("missing", None, None, 10),
+            hub.query_run_spans("missing", None, &span_filter),
             Err(MultiFlowHubError::RunNotFound { .. })
         ));
         assert!(matches!(
-            hub.query_run_logs("missing", None, None, 10),
+            hub.query_run_logs("missing", None, &log_filter),
             Err(MultiFlowHubError::RunNotFound { .. })
         ));
         assert!(matches!(
-            hub.query_run_spans("hist-1", Some("alpha"), None, 10),
+            hub.query_run_spans("hist-1", Some("alpha"), &span_filter),
             Err(MultiFlowHubError::RunNotFound { .. })
         ));
         assert!(matches!(
-            hub.query_run_logs("hist-1", Some("alpha"), None, 10),
+            hub.query_run_logs("hist-1", Some("alpha"), &log_filter),
             Err(MultiFlowHubError::RunNotFound { .. })
         ));
         assert!(matches!(
-            hub.query_run_spans("hist-1", Some("missing-flow"), None, 10),
+            hub.query_run_spans("hist-1", Some("missing-flow"), &span_filter),
             Err(MultiFlowHubError::FlowNotFound { .. })
         ));
         assert!(matches!(
-            hub.query_run_logs("hist-1", Some("missing-flow"), None, 10),
+            hub.query_run_logs("hist-1", Some("missing-flow"), &log_filter),
             Err(MultiFlowHubError::FlowNotFound { .. })
         ));
 
@@ -2477,20 +2486,20 @@ mod tests {
         let wf_hub = WorkflowHub::open(WorkflowHubConfig::new(wf, RunOptions::default())).unwrap();
         let single_wf = MultiFlowHub::single_workflow(wf_hub);
         assert!(matches!(
-            single_wf.query_run_spans("missing", None, None, 10),
+            single_wf.query_run_spans("missing", None, &span_filter),
             Err(MultiFlowHubError::Workflow { .. })
         ));
         assert!(matches!(
-            single_wf.query_run_logs("missing", None, None, 10),
+            single_wf.query_run_logs("missing", None, &log_filter),
             Err(MultiFlowHubError::Workflow { .. })
         ));
         let flow_name = single_wf.list_flows()[0].name.clone();
         assert!(matches!(
-            single_wf.query_run_spans("missing", Some(&flow_name), None, 10),
+            single_wf.query_run_spans("missing", Some(&flow_name), &span_filter),
             Err(MultiFlowHubError::Workflow { .. })
         ));
         assert!(matches!(
-            single_wf.query_run_logs("missing", Some(&flow_name), None, 10),
+            single_wf.query_run_logs("missing", Some(&flow_name), &log_filter),
             Err(MultiFlowHubError::Workflow { .. })
         ));
 

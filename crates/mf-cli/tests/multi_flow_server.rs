@@ -1195,6 +1195,110 @@ fn multi_flow_server_compiles_inline_definition_and_executes_runs() {
     });
     assert_eq!(top_logs.logs.len(), logs_reply.logs.len());
 
+    // Invalid filter queries fail cleanly with 400 Bad Request.
+    for bad_query in [
+        format!("{restarted_base}/api/v1/runs/{run_id}/spans?status=bogus"),
+        format!("{restarted_base}/api/v1/runs/{run_id}/spans?status=ok&status_code=2"),
+        format!("{restarted_base}/api/v1/runs/{run_id}/spans?min_duration_ns=-5"),
+        format!("{restarted_base}/api/v1/runs/{run_id}/logs?severity=bogus"),
+        format!("{restarted_base}/api/v1/runs/{run_id}/logs?severity=info&severity_min=17"),
+        format!("{restarted_base}/api/v1/runs/{run_id}/logs?severity_min=99"),
+    ] {
+        let status =
+            runtime.block_on(async { http.get(&bad_query).send().await.unwrap().status() });
+        assert_eq!(status, StatusCode::BAD_REQUEST, "url: {bad_query}");
+    }
+
+    // Exercise mfn-server builtin.server.run_spans and builtin.server.run_logs with filters & pagination.
+    let registry = NodeRegistry::from_inventory().unwrap();
+    let mut ctx = ExecutionContext::default();
+    let obs_cfg = json!({ "endpoint": restarted_base });
+
+    let node_spans = run_node(
+        &registry,
+        mfn_server::RUN_SPANS_KIND,
+        obs_cfg.clone(),
+        Inputs::from([
+            ("flow".into(), ValueRef::from("greeter")),
+            ("run_id".into(), ValueRef::from(run_id.clone())),
+            ("name".into(), ValueRef::from("mf.node")),
+            ("node_id".into(), ValueRef::from("params")),
+        ]),
+        &mut ctx,
+    );
+    assert_eq!(node_spans["count"].as_u64(), Some(1));
+    assert_eq!(node_spans["has_more"].as_bool(), Some(false));
+    assert!(node_spans["next_offset"].is_null());
+    let param_span_id = node_spans["spans"].as_array().unwrap()[0]["span_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let span_page1 = run_node(
+        &registry,
+        mfn_server::RUN_SPANS_KIND,
+        obs_cfg.clone(),
+        Inputs::from([
+            ("run_id".into(), ValueRef::from(run_id.clone())),
+            ("limit".into(), ValueRef::from(1_u64)),
+        ]),
+        &mut ctx,
+    );
+    assert_eq!(span_page1["count"].as_u64(), Some(1));
+    assert_eq!(span_page1["has_more"].as_bool(), Some(true));
+    assert_eq!(span_page1["next_offset"].as_u64(), Some(1));
+
+    let span_page2 = run_node(
+        &registry,
+        mfn_server::RUN_SPANS_KIND,
+        obs_cfg.clone(),
+        Inputs::from([
+            ("run_id".into(), ValueRef::from(run_id.clone())),
+            ("offset".into(), span_page1["next_offset"].clone()),
+            ("limit".into(), ValueRef::from(10_u64)),
+        ]),
+        &mut ctx,
+    );
+    assert!(span_page2["count"].as_u64().unwrap() >= 1);
+    assert_eq!(span_page2["has_more"].as_bool(), Some(false));
+
+    let finished_logs = run_node(
+        &registry,
+        mfn_server::RUN_LOGS_KIND,
+        obs_cfg.clone(),
+        Inputs::from([
+            ("flow".into(), ValueRef::from("greeter")),
+            ("run_id".into(), ValueRef::from(run_id.clone())),
+            ("scope".into(), ValueRef::from("mf.workflow")),
+            ("event_name".into(), ValueRef::from("mf.node.finished")),
+            ("node_id".into(), ValueRef::from("params")),
+            ("span_id".into(), ValueRef::from(param_span_id)),
+            ("contains".into(), ValueRef::from("succeeded")),
+        ]),
+        &mut ctx,
+    );
+    assert_eq!(finished_logs["count"].as_u64(), Some(1));
+    assert_eq!(
+        finished_logs["logs"].as_array().unwrap()[0]["event_name"].as_str(),
+        Some("mf.node.finished")
+    );
+    assert_eq!(
+        finished_logs["logs"].as_array().unwrap()[0]["scope"].as_str(),
+        Some("mf.workflow")
+    );
+
+    let err_only_logs = run_node(
+        &registry,
+        mfn_server::RUN_LOGS_KIND,
+        obs_cfg,
+        Inputs::from([
+            ("run_id".into(), ValueRef::from(run_id.clone())),
+            ("severity".into(), ValueRef::from("error")),
+        ]),
+        &mut ctx,
+    );
+    assert_eq!(err_only_logs["count"].as_u64(), Some(0));
+
     // Layer 1 lossless WebSocket OTLP replay after server restart.
     let ws_endpoint = RemoteEndpoint::parse(&restarted_base).unwrap();
     let ws = WsClientHandle::spawn(runtime.handle(), ws_endpoint, None);

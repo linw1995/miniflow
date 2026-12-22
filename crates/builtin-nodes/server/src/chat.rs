@@ -1,6 +1,6 @@
 use crate::{
     DeadlineRangeSnafu, InvalidInputSnafu, JsonRequest, PreparedConfig, ServerClient,
-    ServerExecutionError, nullable, to_value_ref, validate_path_segment,
+    ServerExecutionError, encode_query_component, nullable, to_value_ref, validate_path_segment,
 };
 use mf_protocol::chat::{
     CreateSessionRequest, DisplayPageReply, SessionInfo, SessionListReply, SessionPhase,
@@ -57,16 +57,6 @@ fn session_item_path(flow: Option<&str>, session_id: &str) -> String {
         Some(flow) => format!("/api/v1/flows/{flow}/sessions/{session_id}"),
         None => format!("/api/v1/sessions/{session_id}"),
     }
-}
-
-fn encode_query_component(raw: &str) -> String {
-    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-    serializer.append_pair("v", raw);
-    serializer
-        .finish()
-        .strip_prefix("v=")
-        .unwrap_or_default()
-        .to_owned()
 }
 
 // --- builtin.server.chat_list_sessions ---
