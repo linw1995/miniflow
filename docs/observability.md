@@ -1116,11 +1116,20 @@ mf attach unix:///tmp/mf-server.sock --session <SESSION_ID>
   `GET /api/v1/runs/{run_id}/logs` (`?severity_min=&limit=`), and flow-scoped
   `/api/v1/flows/{flow}/runs/{run_id}/{spans,logs}` query indexed OTLP spans and log records
   directly from `observations.sqlite`.
-- **Built-in management nodes (`mfn-server`):** workflows can manage server workflow runs and chat
-  sessions natively using `builtin.server.run_start`, `run_list`, `run_get` (fast query when
-  `wait=false`; optional blocking `wait=true` and `include_output`), `run_cancel`,
+- **Scheduled task management:** `GET/POST /api/v1/schedules`, `GET/PATCH/DELETE /api/v1/schedules/{id}`,
+  and flow-scoped `/api/v1/flows/{flow}/schedules*` manage recurring and one-shot schedules using
+  fuzzy window expressions (extended 5-field cron with `L`/`W`/`#`/`~`/`H` and trailing `~dur`/`±dur`/`+dur`/`-d1+d2`,
+  shorthand macros `@hourly`/`@daily`/`@weekdays`/`@weekends`/`@weekly`/`@monthly`, fuzzy intervals
+  `@every`, and one-shots `@in`/`@at` with optional `tz=<IANA>`). Schedules persist atomically in
+  `<state-dir>/schedules.json` (mode `0600`), support temporary pausing via `enabled: false`,
+  automatically detect workflow vs. chat target flows, and back off within the active firing window
+  when concurrency limits or chat sessions are busy.
+- **Built-in management nodes (`mfn-server`):** workflows can manage server workflow runs, chat
+  sessions, and scheduled tasks natively using `builtin.server.run_start`, `run_list`, `run_get`
+  (fast query when `wait=false`; optional blocking `wait=true` and `include_output`), `run_cancel`,
   `chat_list_sessions`, `chat_create_session`, `chat_get_state` (fast query when `wait=false`;
-  optional blocking `wait=true`), `chat_submit_turn`, `chat_cancel_session`, and `chat_messages`.
+  optional blocking `wait=true`), `chat_submit_turn`, `chat_cancel_session`, `chat_messages`,
+  `schedule_create`, `schedule_list`, `schedule_get`, `schedule_update`, and `schedule_delete`.
   Each node supports `http://`, `https://`, and `unix://` endpoints via `ConfigTemplate`, optional
   secret bearer tokens (`token` template or `token_env`), per-call `timeout_ms` overrides (with
   separate 10s fast-query and 300s wait defaults), and runtime cancellation.

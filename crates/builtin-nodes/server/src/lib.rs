@@ -1,7 +1,8 @@
-//! Built-in nodes for managing workflow runs and chat sessions on a miniflow server.
+//! Built-in nodes for managing workflow runs, chat sessions, and schedules on a miniflow server.
 
 mod chat;
 mod runs;
+mod schedules;
 mod transport;
 
 pub use chat::{
@@ -17,6 +18,13 @@ pub use runs::{
     RUN_CANCEL_KIND, RUN_GET_KIND, RUN_LIST_KIND, RUN_START_KIND, RunCancelInputs,
     RunCancelOutputs, RunGetInputs, RunGetOutputs, RunListInputs, RunListOutputs, RunStartInputs,
     RunStartOutputs, prepare_run_cancel, prepare_run_get, prepare_run_list, prepare_run_start,
+};
+pub use schedules::{
+    SCHEDULE_CREATE_KIND, SCHEDULE_DELETE_KIND, SCHEDULE_GET_KIND, SCHEDULE_LIST_KIND,
+    SCHEDULE_UPDATE_KIND, ScheduleCreateInputs, ScheduleCreateOutputs, ScheduleDeleteInputs,
+    ScheduleDeleteOutputs, ScheduleGetInputs, ScheduleGetOutputs, ScheduleListInputs,
+    ScheduleListOutputs, ScheduleUpdateInputs, ScheduleUpdateOutputs, prepare_schedule_create,
+    prepare_schedule_delete, prepare_schedule_get, prepare_schedule_list, prepare_schedule_update,
 };
 
 use mf_protocol::{ErrorCode, ErrorReply};
