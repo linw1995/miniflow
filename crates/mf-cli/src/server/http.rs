@@ -40,6 +40,10 @@ use mf_protocol::{
         CompileFlowRequest, FlowInfo, FlowReloadReply, FlowsListReply, RegisterFlowRequest,
         UnregisterFlowReply,
     },
+    schedules::{
+        CreateScheduleRequest, DeleteScheduleReply, ScheduleInfo, ScheduleListReply,
+        UpdateScheduleRequest,
+    },
     workflow::{RunLogsReply, RunSpansReply, RunsListReply, StartRunReply, StartRunRequest},
 };
 use serde::Deserialize;
@@ -295,6 +299,28 @@ pub fn build_router(state: Arc<AppState>, extra: Option<Router>) -> Router {
         .route(
             "/api/v1/flows/{flow}/sessions/{id}/recovery",
             post(recover_flow_session),
+        )
+        // Flow-scoped schedule routes
+        .route(
+            "/api/v1/flows/{flow}/schedules",
+            get(list_flow_schedules).post(create_flow_schedule),
+        )
+        .route(
+            "/api/v1/flows/{flow}/schedules/{id}",
+            get(get_flow_schedule)
+                .patch(update_flow_schedule)
+                .delete(delete_flow_schedule),
+        )
+        // Top-level schedule routes
+        .route(
+            "/api/v1/schedules",
+            get(list_schedules).post(create_schedule),
+        )
+        .route(
+            "/api/v1/schedules/{id}",
+            get(get_schedule)
+                .patch(update_schedule)
+                .delete(delete_schedule),
         )
         // Top-level workflow routes (single-flow & aggregated multi-flow)
         .route("/api/v1/runs", get(list_runs).post(start_run))
@@ -738,6 +764,163 @@ async fn cancel_flow_run(
         let (s, r) = e.to_reply();
         (s, Json(r))
     })
+}
+
+// --- Schedule endpoints ---
+
+#[derive(Deserialize, Default)]
+struct ScheduleListQuery {
+    enabled: Option<bool>,
+}
+
+async fn list_flow_schedules(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(flow): Path<String>,
+    Query(query): Query<ScheduleListQuery>,
+) -> Result<Json<ScheduleListReply>, ApiError> {
+    require_auth(&state, &headers)?;
+    let hub = Arc::clone(state.backend.hub());
+    let reply = run_blocking(
+        move || hub.list_schedules(Some(&flow), query.enabled),
+        map_multi_flow_error,
+    )
+    .await?;
+    Ok(Json(reply))
+}
+
+async fn create_flow_schedule(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(flow): Path<String>,
+    body: Result<Json<CreateScheduleRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ScheduleInfo>), ApiError> {
+    require_auth(&state, &headers)?;
+    let request = parse_body(body)?;
+    let hub = Arc::clone(state.backend.hub());
+    let info = run_blocking(
+        move || hub.create_schedule(Some(&flow), request),
+        map_multi_flow_error,
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(info)))
+}
+
+async fn get_flow_schedule(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((flow, id)): Path<(String, String)>,
+) -> Result<Json<ScheduleInfo>, ApiError> {
+    require_auth(&state, &headers)?;
+    let hub = Arc::clone(state.backend.hub());
+    let info = run_blocking(
+        move || hub.get_schedule(Some(&flow), &id),
+        map_multi_flow_error,
+    )
+    .await?;
+    Ok(Json(info))
+}
+
+async fn update_flow_schedule(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((flow, id)): Path<(String, String)>,
+    body: Result<Json<UpdateScheduleRequest>, JsonRejection>,
+) -> Result<Json<ScheduleInfo>, ApiError> {
+    require_auth(&state, &headers)?;
+    let request = parse_body(body)?;
+    let hub = Arc::clone(state.backend.hub());
+    let info = run_blocking(
+        move || hub.update_schedule(Some(&flow), &id, request),
+        map_multi_flow_error,
+    )
+    .await?;
+    Ok(Json(info))
+}
+
+async fn delete_flow_schedule(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((flow, id)): Path<(String, String)>,
+) -> Result<Json<DeleteScheduleReply>, ApiError> {
+    require_auth(&state, &headers)?;
+    let hub = Arc::clone(state.backend.hub());
+    let reply = run_blocking(
+        move || hub.delete_schedule(Some(&flow), &id),
+        map_multi_flow_error,
+    )
+    .await?;
+    Ok(Json(reply))
+}
+
+async fn list_schedules(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<ScheduleListQuery>,
+) -> Result<Json<ScheduleListReply>, ApiError> {
+    require_auth(&state, &headers)?;
+    let hub = Arc::clone(state.backend.hub());
+    let reply = run_blocking(
+        move || hub.list_schedules(None, query.enabled),
+        map_multi_flow_error,
+    )
+    .await?;
+    Ok(Json(reply))
+}
+
+async fn create_schedule(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Result<Json<CreateScheduleRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ScheduleInfo>), ApiError> {
+    require_auth(&state, &headers)?;
+    let request = parse_body(body)?;
+    let hub = Arc::clone(state.backend.hub());
+    let info = run_blocking(
+        move || hub.create_schedule(None, request),
+        map_multi_flow_error,
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(info)))
+}
+
+async fn get_schedule(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<ScheduleInfo>, ApiError> {
+    require_auth(&state, &headers)?;
+    let hub = Arc::clone(state.backend.hub());
+    let info = run_blocking(move || hub.get_schedule(None, &id), map_multi_flow_error).await?;
+    Ok(Json(info))
+}
+
+async fn update_schedule(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<UpdateScheduleRequest>, JsonRejection>,
+) -> Result<Json<ScheduleInfo>, ApiError> {
+    require_auth(&state, &headers)?;
+    let request = parse_body(body)?;
+    let hub = Arc::clone(state.backend.hub());
+    let info = run_blocking(
+        move || hub.update_schedule(None, &id, request),
+        map_multi_flow_error,
+    )
+    .await?;
+    Ok(Json(info))
+}
+
+async fn delete_schedule(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<DeleteScheduleReply>, ApiError> {
+    require_auth(&state, &headers)?;
+    let hub = Arc::clone(state.backend.hub());
+    let reply = run_blocking(move || hub.delete_schedule(None, &id), map_multi_flow_error).await?;
+    Ok(Json(reply))
 }
 
 // --- Workflow endpoints ---

@@ -4,6 +4,8 @@ use crate::server::{
     chat_hub::{ChatHub, ChatHubConfig, ChatHubError},
     observation::{DEFAULT_MAX_OBSERVATION_BYTES, ObservationBuffer, unix_ms},
     observation_store::{DEFAULT_MAX_RETAINED_STORE_RUNS, ObservationStore, ObservationStoreError},
+    schedule_expr::ScheduleExprError,
+    scheduler::ScheduleHub,
     workflow_hub::{
         DEFAULT_RESTART_BACKOFF_RESET_AFTER, DEFAULT_RESTART_INITIAL_BACKOFF,
         DEFAULT_RESTART_MAX_BACKOFF, WorkflowHub, WorkflowHubConfig, WorkflowHubError,
@@ -20,6 +22,10 @@ use mf_protocol::{
     flows::{
         CompileFlowRequest, FlowInfo, FlowKind, FlowReloadReply, RegisterFlowRequest,
         UnregisterFlowReply,
+    },
+    schedules::{
+        CreateScheduleRequest, DeleteScheduleReply, ScheduleInfo, ScheduleListReply,
+        UpdateScheduleRequest,
     },
     workflow::{
         RestartPolicy, RunLogsReply, RunOutputReply, RunSpansReply, RunSummary, StartRunRequest,
@@ -46,6 +52,7 @@ const DEFAULT_MAX_CONCURRENT_RUNS: usize = 4;
 const DEFAULT_MAX_ACTIVE_SESSIONS: usize = 4;
 
 #[derive(Debug, Snafu)]
+#[snafu(visibility(pub(crate)))]
 pub enum MultiFlowHubError {
     #[snafu(transparent)]
     Workflow {
@@ -87,6 +94,10 @@ pub enum MultiFlowHubError {
     RunNotFound { run_id: String },
     #[snafu(display("session `{session_id}` not found"))]
     SessionNotFound { session_id: String },
+    #[snafu(display("schedule `{schedule_id}` not found"))]
+    ScheduleNotFound { schedule_id: String },
+    #[snafu(display("invalid schedule expression: {source}"))]
+    ScheduleExpr { source: ScheduleExprError },
     #[snafu(display("could not lock server state directory at {path:?}: {source}"))]
     StateLock { path: PathBuf, source: io::Error },
     #[snafu(display("could not access server state file {path:?}: {source}"))]
@@ -108,22 +119,24 @@ impl MultiFlowHubError {
             Self::InvalidName { .. }
             | Self::InvalidRequest { .. }
             | Self::DynamicFlowsDisabled
-            | Self::FlowKindMismatch { .. } => (
+            | Self::FlowKindMismatch { .. }
+            | Self::ScheduleExpr { .. } => (
                 StatusCode::BAD_REQUEST,
                 ErrorReply {
                     code: ErrorCode::BadRequest,
                     message: self.to_string(),
                 },
             ),
-            Self::FlowNotFound { .. } | Self::RunNotFound { .. } | Self::SessionNotFound { .. } => {
-                (
-                    StatusCode::NOT_FOUND,
-                    ErrorReply {
-                        code: ErrorCode::NotFound,
-                        message: self.to_string(),
-                    },
-                )
-            }
+            Self::FlowNotFound { .. }
+            | Self::RunNotFound { .. }
+            | Self::SessionNotFound { .. }
+            | Self::ScheduleNotFound { .. } => (
+                StatusCode::NOT_FOUND,
+                ErrorReply {
+                    code: ErrorCode::NotFound,
+                    message: self.to_string(),
+                },
+            ),
             Self::FlowAlreadyExists { .. } | Self::StateLock { .. } => (
                 StatusCode::CONFLICT,
                 ErrorReply {
@@ -344,6 +357,12 @@ impl StorageBacking {
     fn flows_file(&self) -> Option<PathBuf> {
         self.persist_dir.as_ref().map(|dir| dir.join("flows.json"))
     }
+
+    fn schedules_file(&self) -> Option<PathBuf> {
+        self.persist_dir
+            .as_ref()
+            .map(|dir| dir.join("schedules.json"))
+    }
 }
 
 struct InProgressGuard {
@@ -375,6 +394,7 @@ pub struct MultiFlowHub {
     support_packages: SupportPackages,
     storage: StorageBacking,
     observation_store: Option<Arc<ObservationStore>>,
+    schedules: Arc<ScheduleHub>,
     state: RwLock<RegistryState>,
     in_progress: Arc<Mutex<BTreeSet<String>>>,
     global_tx: broadcast::Sender<WsServerMessage>,
@@ -394,6 +414,7 @@ impl MultiFlowHub {
                 )
             })
             .transpose()?;
+        let schedules = ScheduleHub::open(storage.schedules_file())?;
         let (global_tx, _) = broadcast::channel(256);
         let (runs_tx, _) = broadcast::channel(256);
 
@@ -417,6 +438,7 @@ impl MultiFlowHub {
             support_packages: config.support_packages,
             storage,
             observation_store,
+            schedules,
             state: RwLock::new(RegistryState {
                 closed: false,
                 flows: BTreeMap::new(),
@@ -532,6 +554,7 @@ impl MultiFlowHub {
             hub.persist_registry()?;
         }
 
+        hub.schedules.start_worker(Arc::downgrade(&hub));
         Ok(hub)
     }
 
@@ -570,7 +593,8 @@ impl MultiFlowHub {
                 backend: FlowBackend::Workflow(hub),
             },
         );
-        Arc::new(Self {
+        let schedules = ScheduleHub::open(None).expect("in-memory schedule hub");
+        let hub = Arc::new(Self {
             mode: ServerMode::Workflow,
             allow_dynamic_flows: false,
             primary_flow: Some(name),
@@ -588,6 +612,7 @@ impl MultiFlowHub {
                 _lock_file: None,
             },
             observation_store,
+            schedules,
             state: RwLock::new(RegistryState {
                 closed: false,
                 flows,
@@ -595,7 +620,9 @@ impl MultiFlowHub {
             in_progress: Arc::new(Mutex::new(BTreeSet::new())),
             global_tx,
             runs_tx,
-        })
+        });
+        hub.schedules.start_worker(Arc::downgrade(&hub));
+        hub
     }
 
     /// Wrap a single `ChatHub` so `mf run <exe> --chat [--serve|--web]` shares the unified server stack.
@@ -632,7 +659,8 @@ impl MultiFlowHub {
                 backend: FlowBackend::Chat(hub),
             },
         );
-        Arc::new(Self {
+        let schedules = ScheduleHub::open(None).expect("in-memory schedule hub");
+        let hub = Arc::new(Self {
             mode: ServerMode::Chat,
             allow_dynamic_flows: false,
             primary_flow: Some(name),
@@ -650,6 +678,7 @@ impl MultiFlowHub {
                 _lock_file: None,
             },
             observation_store: None,
+            schedules,
             state: RwLock::new(RegistryState {
                 closed: false,
                 flows,
@@ -657,7 +686,9 @@ impl MultiFlowHub {
             in_progress: Arc::new(Mutex::new(BTreeSet::new())),
             global_tx,
             runs_tx,
-        })
+        });
+        hub.schedules.start_worker(Arc::downgrade(&hub));
+        hub
     }
 
     pub fn mode(&self) -> ServerMode {
@@ -1349,7 +1380,111 @@ impl MultiFlowHub {
         })
     }
 
+    pub fn create_schedule(
+        &self,
+        route_flow: Option<&str>,
+        request: CreateScheduleRequest,
+    ) -> Result<ScheduleInfo, MultiFlowHubError> {
+        let (flow_name, flow_kind) =
+            self.resolve_flow_for_schedule(route_flow, request.flow.as_deref())?;
+        self.schedules.create(flow_name, flow_kind, request)
+    }
+
+    pub fn list_schedules(
+        &self,
+        route_flow: Option<&str>,
+        enabled: Option<bool>,
+    ) -> Result<ScheduleListReply, MultiFlowHubError> {
+        if let Some(flow) = route_flow {
+            self.ensure_flow_exists(flow)?;
+        }
+        Ok(self.schedules.list(route_flow, enabled))
+    }
+
+    pub fn get_schedule(
+        &self,
+        route_flow: Option<&str>,
+        schedule_id: &str,
+    ) -> Result<ScheduleInfo, MultiFlowHubError> {
+        if let Some(flow) = route_flow {
+            self.ensure_flow_exists(flow)?;
+        }
+        self.schedules.get(schedule_id, route_flow)
+    }
+
+    pub fn update_schedule(
+        &self,
+        route_flow: Option<&str>,
+        schedule_id: &str,
+        request: UpdateScheduleRequest,
+    ) -> Result<ScheduleInfo, MultiFlowHubError> {
+        if let Some(flow) = route_flow {
+            self.ensure_flow_exists(flow)?;
+        }
+        self.schedules.update(schedule_id, route_flow, request)
+    }
+
+    pub fn delete_schedule(
+        &self,
+        route_flow: Option<&str>,
+        schedule_id: &str,
+    ) -> Result<DeleteScheduleReply, MultiFlowHubError> {
+        if let Some(flow) = route_flow {
+            self.ensure_flow_exists(flow)?;
+        }
+        self.schedules.delete(schedule_id, route_flow)
+    }
+
+    fn ensure_flow_exists(&self, flow: &str) -> Result<FlowKind, MultiFlowHubError> {
+        let state = self.state.read().expect("registry read lock");
+        let entry = state.flows.get(flow).ok_or_else(|| {
+            FlowNotFoundSnafu {
+                name: flow.to_owned(),
+            }
+            .build()
+        })?;
+        Ok(entry.backend.kind())
+    }
+
+    fn resolve_flow_for_schedule(
+        &self,
+        route_flow: Option<&str>,
+        body_flow: Option<&str>,
+    ) -> Result<(String, FlowKind), MultiFlowHubError> {
+        if let (Some(route), Some(body)) = (route_flow, body_flow)
+            && route != body
+        {
+            return InvalidRequestSnafu {
+                reason: format!("request flow `{body}` does not match route flow `{route}`"),
+            }
+            .fail();
+        }
+        if let Some(name) = route_flow.or(body_flow) {
+            let kind = self.ensure_flow_exists(name)?;
+            return Ok((name.to_owned(), kind));
+        }
+        if let Some(primary) = self.primary_flow.as_deref() {
+            let kind = self.ensure_flow_exists(primary)?;
+            return Ok((primary.to_owned(), kind));
+        }
+        let state = self.state.read().expect("registry read lock");
+        let mut iter = state.flows.iter();
+        match (iter.next(), iter.next()) {
+            (Some((name, entry)), None) => Ok((name.clone(), entry.backend.kind())),
+            (None, _) => InvalidRequestSnafu {
+                reason: "no flows are registered on this server".to_owned(),
+            }
+            .fail(),
+            (Some(_), Some(_)) => InvalidRequestSnafu {
+                reason: "multiple flows are registered; specify `flow` or use /api/v1/flows/{flow}/schedules"
+                    .to_owned(),
+            }
+            .fail(),
+        }
+    }
+
     pub fn shutdown(&self) {
+        self.schedules.shutdown();
         let removed: Vec<RegisteredFlow> = {
             let mut state = self.state.write().expect("registry write lock");
             if state.closed {
@@ -1634,7 +1769,11 @@ fn open_storage(state_dir: Option<&Path>) -> Result<StorageBacking, MultiFlowHub
     }
 }
 
-fn write_private_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<(), MultiFlowHubError> {
+pub(crate) fn write_private_atomic(
+    dir: &Path,
+    dest: &Path,
+    bytes: &[u8],
+) -> Result<(), MultiFlowHubError> {
     let mut tmp = NamedTempFile::new_in(dir).context(PersistenceIoSnafu {
         path: dest.to_path_buf(),
     })?;
