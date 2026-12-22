@@ -685,10 +685,19 @@ fn format_timestamp_ns(ns: u64) -> String {
         return "Not set".into();
     }
     // Split before converting: OTLP timestamps can exceed i64's nanosecond range.
-    chrono::DateTime::from_timestamp((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as u32)
-        .expect("OTLP u64 nanoseconds fit Chrono's date range")
-        .format("%Y-%m-%d %H:%M:%S%.9f UTC")
-        .to_string()
+    let ts = jiff::Timestamp::new((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as i32)
+        .expect("OTLP u64 nanoseconds fit Jiff's Timestamp range");
+    let dt = jiff::tz::TimeZone::UTC.to_datetime(ts);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:09} UTC",
+        dt.year(),
+        dt.month(),
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second(),
+        dt.subsec_nanosecond()
+    )
 }
 
 fn data_row(entry: &crate::snapshots::SnapshotEntry, metadata: &SnapshotMetadata) -> String {

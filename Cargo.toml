@@ -79,7 +79,7 @@ tokio-tungstenite = { version = "0.29.0", default-features = false }
 url = "2.5.8"
 
 # Command parsing, terminal rendering, and graph layout.
-chrono = { version = "0.4.45", default-features = false }
+jiff = { version = "0.2.46", default-features = false }
 clap = "4.6.7"
 crossterm = "0.29.0"
 unicode-segmentation = "1.13.3"
