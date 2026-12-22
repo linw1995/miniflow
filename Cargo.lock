@@ -4640,13 +4640,13 @@ dependencies = [
 name = "mf-tui"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "crossterm",
  "futures",
  "http-body-util",
  "hyper",
  "hyper-util",
  "image",
+ "jiff",
  "mf-chat",
  "mf-compiler",
  "mf-protocol",
