@@ -29,6 +29,7 @@ use std::{
 use unicode_segmentation::UnicodeSegmentation;
 
 const MAX_EDITOR_BYTES: usize = 256 * 1024;
+const MAX_PROMPT_HISTORY: usize = 200;
 const LOADING_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 /// A role header, optionally followed by a one-cell activity indicator.
@@ -1388,6 +1389,51 @@ impl Editor {
             _ => {}
         }
     }
+    fn set_text(&mut self, text: String, cursor: usize) {
+        self.text = text;
+        let mut clamped = cursor.min(self.text.len());
+        while clamped > 0 && !self.text.is_char_boundary(clamped) {
+            clamped -= 1;
+        }
+        self.cursor = clamped;
+        self.revision = self.revision.wrapping_add(1);
+    }
+    fn clear(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
+        self.revision = self.revision.wrapping_add(1);
+    }
+    fn move_up(&mut self) -> bool {
+        let Some(prev_newline) = self.text[..self.cursor].rfind('\n') else {
+            return false;
+        };
+        let col = self.text[prev_newline + 1..self.cursor].chars().count();
+        let prev_line_start = self.text[..prev_newline].rfind('\n').map_or(0, |i| i + 1);
+        let offset = self.text[prev_line_start..prev_newline]
+            .char_indices()
+            .nth(col)
+            .map_or(prev_newline - prev_line_start, |(i, _)| i);
+        self.cursor = prev_line_start + offset;
+        true
+    }
+    fn move_down(&mut self) -> bool {
+        let Some(rel_newline) = self.text[self.cursor..].find('\n') else {
+            return false;
+        };
+        let line_end = self.cursor + rel_newline;
+        let line_start = self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
+        let col = self.text[line_start..self.cursor].chars().count();
+        let next_line_start = line_end + 1;
+        let next_line_end = self.text[next_line_start..]
+            .find('\n')
+            .map_or(self.text.len(), |i| next_line_start + i);
+        let offset = self.text[next_line_start..next_line_end]
+            .char_indices()
+            .nth(col)
+            .map_or(next_line_end - next_line_start, |(i, _)| i);
+        self.cursor = next_line_start + offset;
+        true
+    }
     fn display(&self, editing: bool) -> String {
         if !editing {
             return safe(&self.text);
@@ -1786,6 +1832,42 @@ struct ActivePrompt {
     placement: UserPlacement,
 }
 
+struct PromptHistoryEntry {
+    source: CopySource,
+    cached: Option<String>,
+}
+
+impl PromptHistoryEntry {
+    fn from_text(text: Text) -> Self {
+        Self {
+            source: CopySource::Text(text),
+            cached: None,
+        }
+    }
+
+    fn from_owned(text: String) -> Self {
+        Self {
+            source: CopySource::Owned(text),
+            cached: None,
+        }
+    }
+
+    fn load(&mut self) -> Result<&str, mf_chat::ChatError> {
+        if self.cached.is_none() {
+            self.cached = Some(self.source.load()?);
+        }
+        Ok(self.cached.as_deref().unwrap_or_default())
+    }
+}
+
+struct PromptHistoryNav {
+    entries: Vec<PromptHistoryEntry>,
+    index: usize,
+    draft_text: String,
+    draft_cursor: usize,
+    pristine: bool,
+}
+
 struct ChatView {
     session: Option<Session>,
     history: history::History,
@@ -1798,6 +1880,9 @@ struct ChatView {
     subagent_transcript: RefCell<super::transcript::Transcript>,
     editor: Editor,
     drafts: BTreeMap<String, Editor>,
+    session_prompts: Vec<(String, Vec<String>)>,
+    recent_prompts: Vec<String>,
+    history_nav: Option<PromptHistoryNav>,
     mode: Mode,
     selected: usize,
     sessions: Option<SessionPage>,
@@ -1911,6 +1996,9 @@ impl ChatView {
             subagent_transcript: RefCell::default(),
             editor: Editor::default(),
             drafts: BTreeMap::new(),
+            session_prompts: Vec::new(),
+            recent_prompts: Vec::new(),
+            history_nav: None,
             mode: Mode::Input,
             selected: 0,
             sessions: None,
@@ -1990,6 +2078,8 @@ impl ChatView {
         self.drafts.insert(old, std::mem::take(&mut self.editor));
         let new = session.as_ref().map(|s| s.id.clone()).unwrap_or_default();
         self.editor = self.drafts.remove(&new).unwrap_or_default();
+        self.session_prompts.clear();
+        self.history_nav = None;
         self.session = session;
         self.pending_initial_session = None;
         self.context_tokens = self.session.is_none().then_some(0);
@@ -2106,6 +2196,7 @@ impl ChatView {
                         });
                     self.session = Some(session);
                     self.history.insert(page);
+                    self.prune_settled_session_prompts();
                     self.context_tokens = context_tokens;
                     if settled {
                         self.active = None;
@@ -2126,7 +2217,10 @@ impl ChatView {
                     && revision == self.editor.revision
                 {
                     self.editor = Editor::default();
+                    self.history_nav = None;
                 }
+                self.record_recent_prompt(&prompt);
+                self.record_turn_prompt(&invocation.turn_id, prompt.clone());
                 self.transcript.get_mut().clear_images();
                 self.session = Some(session);
                 self.latest_invocation = Some(invocation.clone());
@@ -2408,6 +2502,7 @@ impl ChatView {
                         && self.editor.text.is_empty()
                     {
                         self.editor.insert(&prompt.text);
+                        self.history_nav = None;
                     }
                     self.outcome.clear();
                     append_diagnostic(&mut self.outcome, &detail);
@@ -2638,6 +2733,192 @@ impl ChatView {
         restored.push_str(&self.editor.text);
         self.editor.text = restored;
         self.editor.revision = self.editor.revision.wrapping_add(1);
+        self.history_nav = None;
+    }
+
+    fn record_recent_prompt(&mut self, prompt: &str) {
+        if prompt.trim().is_empty() {
+            return;
+        }
+        if self.recent_prompts.last().map(String::as_str) == Some(prompt) {
+            return;
+        }
+        if self.recent_prompts.len() >= MAX_PROMPT_HISTORY {
+            self.recent_prompts.remove(0);
+        }
+        self.recent_prompts.push(prompt.to_owned());
+    }
+
+    fn record_turn_prompt(&mut self, turn_id: &str, prompt: String) {
+        if prompt.trim().is_empty() {
+            return;
+        }
+        if let Some((_, prompts)) = self
+            .session_prompts
+            .iter_mut()
+            .find(|(id, _)| id == turn_id)
+        {
+            prompts.push(prompt);
+            return;
+        }
+        if self.session_prompts.len() >= MAX_PROMPT_HISTORY {
+            self.session_prompts.remove(0);
+        }
+        self.session_prompts
+            .push((turn_id.to_owned(), vec![prompt]));
+    }
+
+    fn prune_settled_session_prompts(&mut self) {
+        self.session_prompts.retain(|(turn_id, _)| {
+            !self.history.pages().iter().any(|page| {
+                page.messages
+                    .iter()
+                    .any(|record| record.turn_id == *turn_id && record.turn_state != "running")
+            })
+        });
+    }
+
+    fn prompt_history_entries(&self, controller: &ChatController) -> Vec<PromptHistoryEntry> {
+        let mut entries = Vec::new();
+        for page in self.history.pages() {
+            for record in &page.messages {
+                if let DisplayMessage::User { content, .. } = &record.message
+                    && !content.is_empty()
+                {
+                    entries.push(PromptHistoryEntry::from_text(content.clone()));
+                }
+            }
+        }
+        for (turn_id, prompts) in &self.session_prompts {
+            let mut has_turn = false;
+            let mut is_settled = false;
+            for page in self.history.pages() {
+                for record in &page.messages {
+                    if record.turn_id == *turn_id {
+                        has_turn = true;
+                        if record.turn_state != "running" {
+                            is_settled = true;
+                            break;
+                        }
+                    }
+                }
+                if is_settled {
+                    break;
+                }
+            }
+            if is_settled {
+                continue;
+            }
+            let skip = usize::from(has_turn);
+            for prompt in prompts.iter().skip(skip) {
+                entries.push(PromptHistoryEntry::from_owned(prompt.clone()));
+            }
+        }
+        if let Some(session) = &self.session {
+            for text in controller.pending_next_texts(&session.id) {
+                if !text.trim().is_empty() && parse_slash_command(&text).is_none() {
+                    entries.push(PromptHistoryEntry::from_owned(text.to_string()));
+                }
+            }
+        }
+        if entries.is_empty() {
+            entries.extend(
+                self.recent_prompts
+                    .iter()
+                    .cloned()
+                    .map(PromptHistoryEntry::from_owned),
+            );
+        }
+        entries
+    }
+
+    fn prompt_history_up(&mut self, controller: &ChatController) {
+        if self.history_nav.is_none() {
+            if self.editor.move_up() {
+                return;
+            }
+            let mut entries = self.prompt_history_entries(controller);
+            if entries.is_empty() {
+                return;
+            }
+            let index = entries.len() - 1;
+            match entries[index].load() {
+                Ok(text) => {
+                    let text = text.to_owned();
+                    let end = text.len();
+                    let draft_text = self.editor.text.clone();
+                    let draft_cursor = self.editor.cursor;
+                    self.editor.set_text(text, end);
+                    self.history_nav = Some(PromptHistoryNav {
+                        entries,
+                        index,
+                        draft_text,
+                        draft_cursor,
+                        pristine: true,
+                    });
+                }
+                Err(error) => self.notice = error.to_string(),
+            }
+            return;
+        }
+        let Some(nav) = &mut self.history_nav else {
+            return;
+        };
+        if !nav.pristine && self.editor.move_up() {
+            return;
+        }
+        let mut idx = nav.index;
+        while idx > 0 {
+            idx -= 1;
+            match nav.entries[idx].load() {
+                Ok(text) if text == self.editor.text => continue,
+                Ok(text) => {
+                    let text = text.to_owned();
+                    let end = text.len();
+                    self.editor.set_text(text, end);
+                    nav.index = idx;
+                    nav.pristine = true;
+                    return;
+                }
+                Err(error) => {
+                    self.notice = error.to_string();
+                    return;
+                }
+            }
+        }
+    }
+
+    fn prompt_history_down(&mut self) {
+        let Some(nav) = &mut self.history_nav else {
+            self.editor.move_down();
+            return;
+        };
+        if !nav.pristine && self.editor.move_down() {
+            return;
+        }
+        let mut idx = nav.index + 1;
+        while idx < nav.entries.len() {
+            match nav.entries[idx].load() {
+                Ok(text) if text == self.editor.text => {
+                    idx += 1;
+                }
+                Ok(text) => {
+                    let text = text.to_owned();
+                    let end = text.len();
+                    self.editor.set_text(text, end);
+                    nav.index = idx;
+                    nav.pristine = true;
+                    return;
+                }
+                Err(error) => {
+                    self.notice = error.to_string();
+                    return;
+                }
+            }
+        }
+        if let Some(nav) = self.history_nav.take() {
+            self.editor.set_text(nav.draft_text, nav.draft_cursor);
+        }
     }
 
     fn withdraw_last(&mut self, controller: &ChatController, queue: InputQueue) {
@@ -2673,16 +2954,24 @@ impl ChatView {
                 .session
                 .as_ref()
                 .context(NextTurnClosedSnafu)
-                .and_then(|s| controller.queue_next(&s.id, text)),
+                .and_then(|s| controller.queue_next(&s.id, text.clone())),
             InputQueue::Steering => self
                 .active
                 .as_ref()
                 .context(SteeringClosedSnafu)
-                .and_then(|p| controller.steer(&p.invocation, text)),
+                .and_then(|p| controller.steer(&p.invocation, text.clone())),
         };
         match result {
             Ok(_) => {
+                self.record_recent_prompt(&text);
+                if matches!(queue, InputQueue::Steering)
+                    && let Some(active) = &self.active
+                {
+                    let turn_id = active.invocation.turn_id.clone();
+                    self.record_turn_prompt(&turn_id, text);
+                }
                 self.editor = Editor::default();
+                self.history_nav = None;
                 self.notice.clear();
             }
             Err(error) => self.notice = error.to_string(),
@@ -2698,12 +2987,14 @@ impl ChatView {
                 SlashCommand::Reload => {
                     if self.trigger_reload(controller) {
                         self.editor = Editor::default();
+                        self.history_nav = None;
                         self.mode = Mode::Input;
                     }
                 }
                 SlashCommand::Flows => {
                     if self.can_switch_flow {
                         self.editor = Editor::default();
+                        self.history_nav = None;
                         self.mode = Mode::Input;
                         self.switch_flow_requested = true;
                     } else {
@@ -3575,9 +3866,14 @@ impl ChatView {
                     terminal.resize(Rect::new(0, 0, width, height))?;
                 }
                 Event::Mouse(mouse) if self.mouse(mouse, controller) => return Ok(true),
-                Event::Paste(text) if self.mode == Mode::Input => self
-                    .editor
-                    .insert(&text.replace("\r\n", "\n").replace('\r', "\n")),
+                Event::Paste(text) if self.mode == Mode::Input => {
+                    let rev = self.editor.revision;
+                    self.editor
+                        .insert(&text.replace("\r\n", "\n").replace('\r', "\n"));
+                    if self.editor.revision != rev {
+                        self.history_nav = None;
+                    }
+                }
                 Event::Key(key) if self.key(key, controller) => return Ok(true),
                 _ => {}
             }
@@ -3803,9 +4099,8 @@ impl ChatView {
                     return false;
                 }
                 KeyCode::Char('u') if self.mode == Mode::Input => {
-                    self.editor.text.clear();
-                    self.editor.cursor = 0;
-                    self.editor.revision = self.editor.revision.wrapping_add(1);
+                    self.editor.clear();
+                    self.history_nav = None;
                     return false;
                 }
                 _ => {}
@@ -3891,16 +4186,47 @@ impl ChatView {
                 KeyCode::Down if self.running && key.modifiers.contains(KeyModifiers::ALT) => {
                     self.withdraw_last(controller, InputQueue::Steering)
                 }
+                KeyCode::Up
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    self.prompt_history_up(controller)
+                }
+                KeyCode::Down
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    self.prompt_history_down()
+                }
                 KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::ALT) => {
                     self.enqueue(controller, InputQueue::Steering)
                 }
                 KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => {
                     self.submit(controller)
                 }
-                KeyCode::Enter => self.editor.insert("\n"),
+                KeyCode::Enter => {
+                    let rev = self.editor.revision;
+                    self.editor.insert("\n");
+                    if self.editor.revision != rev {
+                        self.history_nav = None;
+                    }
+                }
                 KeyCode::PageUp => self.scroll_by(true, 10),
                 KeyCode::PageDown => self.scroll_by(false, 10),
-                _ => self.editor.key(key),
+                _ => {
+                    let rev = self.editor.revision;
+                    let cur = self.editor.cursor;
+                    self.editor.key(key);
+                    if self.editor.revision != rev {
+                        self.history_nav = None;
+                    } else if self.editor.cursor != cur
+                        && let Some(nav) = &mut self.history_nav
+                    {
+                        nav.pristine = false;
+                    }
+                }
             },
             Mode::Browse => match key.code {
                 KeyCode::Tab | KeyCode::Char('j') => self.focus_tool(false),
@@ -4486,7 +4812,7 @@ impl ChatView {
             Mode::Input if self.running || matches!(self.pending, Some(Admission::Queued(_))) => {
                 " Alt+Enter queue | Enter newline "
             }
-            Mode::Input => " Alt+Enter send | Enter newline | Esc browse ",
+            Mode::Input => " Alt+Enter send | Enter newline | Up/Down history | Esc browse ",
             Mode::Browse => " Enter send | i edit | j/k tool | [/] msg | y copy | Space fold ",
             _ => "",
         };
@@ -11630,6 +11956,274 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, ChatRunError::Remote { .. }));
 
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn up_and_down_recall_prompt_history_preserve_drafts_and_navigate_multiline() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = super::super::tests::launch(root.path());
+        std::fs::write(
+            launch.runner.executable().with_extension("script"),
+            format!(
+                "{}\nemit({{'append':{{'status':'succeeded','messages':[{{'role':'assistant','content':'ok'}}],'usages':[]}}}})\nfinish()\n",
+                super::super::tests::HOSTED_RUNNER
+            ),
+        )
+        .unwrap();
+        let mut view = ChatView::new(launch.runner.description()).unwrap();
+        let controller = ChatController::open(launch).unwrap();
+
+        // Empty history: Up/Down are no-ops and do not bump revision.
+        let initial_rev = view.editor.revision;
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
+        view.key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &controller,
+        );
+        assert!(view.editor.text.is_empty());
+        assert_eq!(view.editor.revision, initial_rev);
+
+        // Idle hint advertises Up/Down history.
+        assert!(render(&view, 90, 24).contains("Up/Down history"));
+
+        // Submit prompts including consecutive duplicates and a multiline prompt.
+        let submit_and_finish = |view: &mut ChatView, text: &str| {
+            view.editor.insert(text);
+            view.key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+                &controller,
+            );
+            pump(view, &controller, |v| {
+                !v.running && v.pending.is_none() && v.active.is_none()
+            });
+        };
+        submit_and_finish(&mut view, "first prompt");
+        submit_and_finish(&mut view, "line1\nline2\nline3");
+        submit_and_finish(&mut view, "third prompt");
+        submit_and_finish(&mut view, "third prompt");
+
+        // Alt+Up when idle does not trigger plain history recall.
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), &controller);
+        assert!(view.editor.text.is_empty());
+
+        // Step backward through history: consecutive duplicates collapse, multiline entry does not trap Up.
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
+        assert_eq!(view.editor.text, "third prompt");
+        assert_eq!(view.editor.cursor, "third prompt".len());
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
+        assert_eq!(view.editor.text, "line1\nline2\nline3");
+        assert_eq!(view.editor.cursor, "line1\nline2\nline3".len());
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
+        assert_eq!(view.editor.text, "first prompt");
+        // Pressing Up at oldest entry stays there.
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
+        assert_eq!(view.editor.text, "first prompt");
+
+        // Step forward back to empty draft.
+        view.key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.editor.text, "line1\nline2\nline3");
+        // Moving cursor inside a recalled multiline entry allows line-by-line Up/Down navigation.
+        view.key(
+            KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+            &controller,
+        );
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
+        assert_eq!(view.editor.cursor, "line1\nline".len());
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
+        assert_eq!(view.editor.cursor, "line".len());
+        // Pressing Up on the first line continues to older history.
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
+        assert_eq!(view.editor.text, "first prompt");
+        view.key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.editor.text, "line1\nline2\nline3");
+        view.key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.editor.text, "third prompt");
+        view.key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &controller,
+        );
+        assert!(view.editor.text.is_empty());
+
+        // Preserve non-empty multiline UTF-8 draft and cursor across history recall.
+        view.editor.insert("A🦀\nB");
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
+        assert_eq!(view.editor.text, "A🦀\nB");
+        assert_eq!(view.editor.cursor, 1);
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
+        assert_eq!(view.editor.text, "third prompt");
+        view.key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.editor.text, "A🦀\nB");
+        assert_eq!(view.editor.cursor, 1);
+        view.key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.editor.cursor, "A🦀\nB".len());
+
+        // Editing a recalled prompt exits history navigation and keeps the edited draft.
+        view.key(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &controller,
+        );
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
+        assert_eq!(view.editor.text, "third prompt");
+        view.key(
+            KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.editor.text, "third prompt!");
+        view.key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.editor.text, "third prompt!");
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
+        assert_eq!(view.editor.text, "third prompt");
+        view.key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.editor.text, "third prompt!");
+
+        // New chat falls back to recent prompts submitted in this TUI run.
+        choose(&mut view, &controller, Action::New);
+        assert!(view.editor.text.is_empty());
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
+        assert_eq!(view.editor.text, "third prompt");
+        view.key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &controller,
+        );
+        assert!(view.editor.text.is_empty());
+
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn up_key_recalls_persisted_session_prompts_and_inflight_queued_or_steered_inputs() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = super::super::tests::launch(root.path());
+        let gate = root.path().join("release");
+        std::fs::write(
+            launch.runner.executable().with_extension("script"),
+            format!(
+                "{}\nwhile not Path({gate:?}).exists(): time.sleep(0.02)\nemit({{'append':{{'status':'succeeded','messages':[{{'role':'assistant','content':'done'}}],'usages':[]}}}})\nfinish()\n",
+                super::super::tests::HOSTED_RUNNER
+            ),
+        )
+        .unwrap();
+        let mut view = ChatView::new(launch.runner.description()).unwrap();
+        let controller = ChatController::open(launch).unwrap();
+
+        // Populate a persisted session directly in SQLite and switch to it.
+        let db = controller.test_db();
+        let saved = db
+            .create_session("default", None, Some("Saved".into()))
+            .unwrap();
+        for prompt in ["saved one", "saved two"] {
+            let started = db
+                .begin_turn(
+                    &saved.id,
+                    prompt,
+                    mf_chat::ModelIdentity {
+                        profile: "default".into(),
+                        model: None,
+                    },
+                    None,
+                )
+                .unwrap();
+            db.complete_turn(
+                started.invocation,
+                mf_chat::ConversationResult::assistant(format!("reply to {prompt}")),
+            )
+            .unwrap();
+        }
+        view.switch(Some(saved.clone()));
+        view.load_latest(&controller);
+        pump(&mut view, &controller, |v| !v.history.pages().is_empty());
+
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
+        assert_eq!(view.editor.text, "saved two");
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
+        assert_eq!(view.editor.text, "saved one");
+        view.key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.editor.text, "saved two");
+        view.key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &controller,
+        );
+        assert!(view.editor.text.is_empty());
+
+        // Start a running turn, queue a follow-up and a /reload, and verify plain Up vs Alt+Up.
+        view.editor.insert("live turn");
+        view.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            &controller,
+        );
+        pump(&mut view, &controller, |v| v.running && v.active.is_some());
+
+        view.editor.insert("queued follow-up");
+        view.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            &controller,
+        );
+        assert!(view.editor.text.is_empty());
+
+        // Queue /reload as well; it must not pollute prompt history.
+        view.editor.insert("/reload");
+        view.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            &controller,
+        );
+        assert!(view.editor.text.is_empty());
+
+        // Plain Up recalls queued prompt -> active live turn -> persisted history.
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
+        assert_eq!(view.editor.text, "queued follow-up");
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
+        assert_eq!(view.editor.text, "live turn");
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
+        assert_eq!(view.editor.text, "saved two");
+        view.key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.editor.text, "live turn");
+        view.key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.editor.text, "queued follow-up");
+        view.key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &controller,
+        );
+        assert!(view.editor.text.is_empty());
+
+        // Alt+Up still withdraws from the next-turn queue instead of recalling history.
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), &controller);
+        assert_eq!(view.editor.text, "/reload");
+
+        controller.cancel();
+        pump(&mut view, &controller, |v| {
+            !v.running && v.pending.is_none()
+        });
         controller.close().unwrap();
     }
 }
