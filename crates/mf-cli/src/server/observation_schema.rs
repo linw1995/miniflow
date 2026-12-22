@@ -59,6 +59,8 @@ diesel::table! {
         severity_text -> Nullable<Text>,
         body_json -> Nullable<Text>,
         attributes_json -> Text,
+        scope -> Nullable<Text>,
+        event_name -> Nullable<Text>,
     }
 }
 

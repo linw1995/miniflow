@@ -1112,10 +1112,13 @@ mf attach unix:///tmp/mf-server.sock --session <SESSION_ID>
   automatic startup reconciliation of interrupted runs). Historical runs, outputs, and full
   WebSocket OTLP observation replays remain available after server restarts and in-memory buffer
   eviction.
-- **Structured trace and log queries:** `GET /api/v1/runs/{run_id}/spans` (`?name=&limit=`),
-  `GET /api/v1/runs/{run_id}/logs` (`?severity_min=&limit=`), and flow-scoped
-  `/api/v1/flows/{flow}/runs/{run_id}/{spans,logs}` query indexed OTLP spans and log records
-  directly from `observations.sqlite`.
+- **Structured trace and log queries:** `GET /api/v1/runs/{run_id}/spans`
+  (`?name=&trace_id=&span_id=&parent_span_id=&status=&status_code=&node_id=&min_duration_ns=&contains=&offset=&limit=`),
+  `GET /api/v1/runs/{run_id}/logs`
+  (`?scope=&event_name=&severity=&severity_min=&trace_id=&span_id=&node_id=&contains=&offset=&limit=`),
+  and flow-scoped `/api/v1/flows/{flow}/runs/{run_id}/{spans,logs}` query indexed OTLP spans and
+  log records directly from `observations.sqlite` (including `has_more` pagination and chat turn
+  observation runs).
 - **Scheduled task management:** `GET/POST /api/v1/schedules`, `GET/PATCH/DELETE /api/v1/schedules/{id}`,
   and flow-scoped `/api/v1/flows/{flow}/schedules*` manage recurring and one-shot schedules using
   fuzzy window expressions (extended 5-field cron with `L`/`W`/`#`/`~`/`H` and trailing `~dur`/`±dur`/`+dur`/`-d1+d2`,
@@ -1127,9 +1130,10 @@ mf attach unix:///tmp/mf-server.sock --session <SESSION_ID>
 - **Built-in management nodes (`mfn-server`):** workflows can manage server workflow runs, chat
   sessions, and scheduled tasks natively using `builtin.server.run_start`, `run_list`, `run_get`
   (fast query when `wait=false`; optional blocking `wait=true` and `include_output`), `run_cancel`,
-  `chat_list_sessions`, `chat_create_session`, `chat_get_state` (fast query when `wait=false`;
-  optional blocking `wait=true`), `chat_submit_turn`, `chat_cancel_session`, `chat_messages`,
-  `schedule_create`, `schedule_list`, `schedule_get`, `schedule_update`, and `schedule_delete`.
+  `run_spans`, `run_logs`, `chat_list_sessions`, `chat_create_session`, `chat_get_state` (fast query
+  when `wait=false`; optional blocking `wait=true`), `chat_submit_turn`, `chat_cancel_session`,
+  `chat_messages`, `schedule_create`, `schedule_list`, `schedule_get`, `schedule_update`, and
+  `schedule_delete`.
   Each node supports `http://`, `https://`, and `unix://` endpoints via `ConfigTemplate`, optional
   secret bearer tokens (`token` template or `token_env`), per-call `timeout_ms` overrides (with
   separate 10s fast-query and 300s wait defaults), and runtime cancellation.

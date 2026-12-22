@@ -8,7 +8,11 @@ use crate::server::{
 };
 use diesel::{
     Connection, ExpressionMethods, Insertable, OptionalExtension, QueryDsl, Queryable, RunQueryDsl,
-    Selectable, SelectableHelper, SqliteConnection, connection::SimpleConnection, sqlite::Sqlite,
+    Selectable, SelectableHelper, SqliteConnection,
+    connection::SimpleConnection,
+    dsl::sql,
+    sql_types::{BigInt, Bool, Text},
+    sqlite::Sqlite,
 };
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
 use mf_protocol::{
@@ -93,6 +97,68 @@ pub struct PersistedReplayData {
     pub capture_error: Option<String>,
     pub last_obs_seq: u64,
     pub frames: Vec<BinaryObservationFrame>,
+}
+
+/// Structured filter and pagination parameters for querying indexed spans.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpanQuery {
+    pub name: Option<String>,
+    pub trace_id: Option<String>,
+    pub span_id: Option<String>,
+    pub parent_span_id: Option<String>,
+    pub status_code: Option<i32>,
+    pub node_id: Option<String>,
+    pub min_duration_ns: Option<i64>,
+    pub contains: Option<String>,
+    pub offset: usize,
+    pub limit: usize,
+}
+
+impl Default for SpanQuery {
+    fn default() -> Self {
+        Self {
+            name: None,
+            trace_id: None,
+            span_id: None,
+            parent_span_id: None,
+            status_code: None,
+            node_id: None,
+            min_duration_ns: None,
+            contains: None,
+            offset: 0,
+            limit: 200,
+        }
+    }
+}
+
+/// Structured filter and pagination parameters for querying indexed logs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogQuery {
+    pub scope: Option<String>,
+    pub event_name: Option<String>,
+    pub severity_min: Option<i32>,
+    pub trace_id: Option<String>,
+    pub span_id: Option<String>,
+    pub node_id: Option<String>,
+    pub contains: Option<String>,
+    pub offset: usize,
+    pub limit: usize,
+}
+
+impl Default for LogQuery {
+    fn default() -> Self {
+        Self {
+            scope: None,
+            event_name: None,
+            severity_min: None,
+            trace_id: None,
+            span_id: None,
+            node_id: None,
+            contains: None,
+            offset: 0,
+            limit: 200,
+        }
+    }
 }
 
 /// Thread-safe SQLite store persisting run history, raw OTLP frames, and indexed spans/logs.
@@ -266,6 +332,8 @@ impl ObservationStore {
                     severity_text: log.severity_text.as_deref(),
                     body_json: body_json.as_deref(),
                     attributes_json: &attrs,
+                    scope: log.scope.as_deref(),
+                    event_name: log.event_name.as_deref(),
                 };
                 diesel::insert_into(observation_logs::table)
                     .values(&log_row)
@@ -407,9 +475,8 @@ impl ObservationStore {
         &self,
         run_id: &str,
         flow: Option<&str>,
-        name: Option<&str>,
-        limit: usize,
-    ) -> Result<Option<Vec<SpanRecord>>, ObservationStoreError> {
+        filter: &SpanQuery,
+    ) -> Result<Option<(Vec<SpanRecord>, bool)>, ObservationStoreError> {
         let mut conn = self.conn.lock().expect("observation store lock");
         if !run_exists(&mut conn, run_id, flow)? {
             return Ok(None);
@@ -418,16 +485,59 @@ impl ObservationStore {
             .select(SpanRow::as_select())
             .filter(observation_spans::run_id.eq(run_id))
             .into_boxed::<Sqlite>();
-        if let Some(name) = name {
+        if let Some(name) = filter.name.as_deref() {
             query = query.filter(observation_spans::name.eq(name));
         }
-        let rows: Vec<SpanRow> = query
+        if let Some(trace_id) = filter.trace_id.as_deref() {
+            query = query.filter(observation_spans::trace_id.eq(trace_id));
+        }
+        if let Some(span_id) = filter.span_id.as_deref() {
+            query = query.filter(observation_spans::span_id.eq(span_id));
+        }
+        if let Some(parent_span_id) = filter.parent_span_id.as_deref() {
+            query = query.filter(observation_spans::parent_span_id.eq(parent_span_id));
+        }
+        if let Some(status_code) = filter.status_code {
+            query = query.filter(observation_spans::status_code.eq(status_code));
+        }
+        if let Some(node_id) = filter.node_id.as_deref() {
+            query = query.filter(
+                sql::<Bool>("json_extract(attributes_json, '$.\"mf.node.id\"') = ")
+                    .bind::<Text, _>(node_id.to_owned()),
+            );
+        }
+        if let Some(min_duration_ns) = filter.min_duration_ns {
+            query = query.filter(
+                sql::<Bool>("(end_time_unix_ns - start_time_unix_ns) >= ")
+                    .bind::<BigInt, _>(min_duration_ns),
+            );
+        }
+        if let Some(contains) = filter.contains.as_deref() {
+            let pattern = escape_like_pattern(contains);
+            query = query.filter(
+                sql::<Bool>("(name LIKE ")
+                    .bind::<Text, _>(pattern.clone())
+                    .sql(" ESCAPE '\\' OR COALESCE(status_message, '') LIKE ")
+                    .bind::<Text, _>(pattern.clone())
+                    .sql(" ESCAPE '\\' OR attributes_json LIKE ")
+                    .bind::<Text, _>(pattern)
+                    .sql(" ESCAPE '\\')"),
+            );
+        }
+        let limit = filter.limit.clamp(1, 2_000);
+        let offset = i64::try_from(filter.offset).unwrap_or(i64::MAX);
+        let mut rows: Vec<SpanRow> = query
             .order((
                 observation_spans::start_time_unix_ns.asc(),
                 observation_spans::id.asc(),
             ))
-            .limit(limit as i64)
+            .offset(offset)
+            .limit((limit as i64).saturating_add(1))
             .load(&mut *conn)?;
+        let has_more = rows.len() > limit;
+        if has_more {
+            rows.truncate(limit);
+        }
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let attributes = serde_json::from_str(&row.attributes_json).context(JsonSnafu)?;
@@ -447,16 +557,15 @@ impl ObservationStore {
                 attributes,
             });
         }
-        Ok(Some(out))
+        Ok(Some((out, has_more)))
     }
 
     pub fn query_logs(
         &self,
         run_id: &str,
         flow: Option<&str>,
-        min_severity: Option<i32>,
-        limit: usize,
-    ) -> Result<Option<Vec<LogRecord>>, ObservationStoreError> {
+        filter: &LogQuery,
+    ) -> Result<Option<(Vec<LogRecord>, bool)>, ObservationStoreError> {
         let mut conn = self.conn.lock().expect("observation store lock");
         if !run_exists(&mut conn, run_id, flow)? {
             return Ok(None);
@@ -465,16 +574,57 @@ impl ObservationStore {
             .select(LogRow::as_select())
             .filter(observation_logs::run_id.eq(run_id))
             .into_boxed::<Sqlite>();
-        if let Some(min_sev) = min_severity {
+        if let Some(scope) = filter.scope.as_deref() {
+            query = query.filter(observation_logs::scope.eq(scope));
+        }
+        if let Some(event_name) = filter.event_name.as_deref() {
+            query = query.filter(observation_logs::event_name.eq(event_name));
+        }
+        if let Some(min_sev) = filter.severity_min {
             query = query.filter(observation_logs::severity_number.ge(min_sev));
         }
-        let rows: Vec<LogRow> = query
+        if let Some(trace_id) = filter.trace_id.as_deref() {
+            query = query.filter(observation_logs::trace_id.eq(trace_id));
+        }
+        if let Some(span_id) = filter.span_id.as_deref() {
+            query = query.filter(observation_logs::span_id.eq(span_id));
+        }
+        if let Some(node_id) = filter.node_id.as_deref() {
+            query = query.filter(
+                sql::<Bool>("json_extract(attributes_json, '$.\"mf.node.id\"') = ")
+                    .bind::<Text, _>(node_id.to_owned()),
+            );
+        }
+        if let Some(contains) = filter.contains.as_deref() {
+            let pattern = escape_like_pattern(contains);
+            query = query.filter(
+                sql::<Bool>("(COALESCE(scope, '') LIKE ")
+                    .bind::<Text, _>(pattern.clone())
+                    .sql(" ESCAPE '\\' OR COALESCE(event_name, '') LIKE ")
+                    .bind::<Text, _>(pattern.clone())
+                    .sql(" ESCAPE '\\' OR COALESCE(severity_text, '') LIKE ")
+                    .bind::<Text, _>(pattern.clone())
+                    .sql(" ESCAPE '\\' OR COALESCE(body_json, '') LIKE ")
+                    .bind::<Text, _>(pattern.clone())
+                    .sql(" ESCAPE '\\' OR attributes_json LIKE ")
+                    .bind::<Text, _>(pattern)
+                    .sql(" ESCAPE '\\')"),
+            );
+        }
+        let limit = filter.limit.clamp(1, 2_000);
+        let offset = i64::try_from(filter.offset).unwrap_or(i64::MAX);
+        let mut rows: Vec<LogRow> = query
             .order((
                 observation_logs::time_unix_ns.asc(),
                 observation_logs::id.asc(),
             ))
-            .limit(limit as i64)
+            .offset(offset)
+            .limit((limit as i64).saturating_add(1))
             .load(&mut *conn)?;
+        let has_more = rows.len() > limit;
+        if has_more {
+            rows.truncate(limit);
+        }
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let body = row
@@ -487,6 +637,8 @@ impl ObservationStore {
             out.push(LogRecord {
                 run_id: row.run_id,
                 obs_seq: row.obs_seq.max(0) as u64,
+                scope: row.scope,
+                event_name: row.event_name,
                 trace_id: row.trace_id,
                 span_id: row.span_id,
                 time_unix_ns: row.time_unix_ns,
@@ -496,7 +648,7 @@ impl ObservationStore {
                 attributes,
             });
         }
-        Ok(Some(out))
+        Ok(Some((out, has_more)))
     }
 }
 
@@ -657,6 +809,19 @@ fn decode_spans(run_id: &str, obs_seq: u64, payload: &[u8]) -> Vec<SpanRecord> {
     spans
 }
 
+fn escape_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('%');
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
+
 fn decode_logs(run_id: &str, obs_seq: u64, payload: &[u8]) -> Vec<LogRecord> {
     let Ok(request) = ExportLogsServiceRequest::decode(payload) else {
         return Vec::new();
@@ -664,6 +829,12 @@ fn decode_logs(run_id: &str, obs_seq: u64, payload: &[u8]) -> Vec<LogRecord> {
     let mut logs = Vec::new();
     for resource_logs in request.resource_logs {
         for scope_logs in resource_logs.scope_logs {
+            let scope = scope_logs
+                .scope
+                .as_ref()
+                .map(|s| s.name.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             for record in scope_logs.log_records {
                 let time = if record.time_unix_nano != 0 {
                     record.time_unix_nano as i64
@@ -673,6 +844,8 @@ fn decode_logs(run_id: &str, obs_seq: u64, payload: &[u8]) -> Vec<LogRecord> {
                 logs.push(LogRecord {
                     run_id: run_id.to_owned(),
                     obs_seq,
+                    scope: scope.clone(),
+                    event_name: (!record.event_name.is_empty()).then_some(record.event_name),
                     trace_id: bytes_to_hex(&record.trace_id),
                     span_id: bytes_to_hex(&record.span_id),
                     time_unix_ns: time,
@@ -739,6 +912,8 @@ struct NewObservationLog<'a> {
     severity_text: Option<&'a str>,
     body_json: Option<&'a str>,
     attributes_json: &'a str,
+    scope: Option<&'a str>,
+    event_name: Option<&'a str>,
 }
 
 #[derive(Queryable, Selectable)]
@@ -846,13 +1021,15 @@ struct LogRow {
     severity_text: Option<String>,
     body_json: Option<String>,
     attributes_json: String,
+    scope: Option<String>,
+    event_name: Option<String>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use opentelemetry_proto::tonic::{
-        common::v1::{ArrayValue, KeyValueList},
+        common::v1::{ArrayValue, InstrumentationScope, KeyValueList},
         logs::v1::{LogRecord as ProtoLogRecord, ResourceLogs, ScopeLogs},
         trace::v1::{ResourceSpans, ScopeSpans, Span, Status},
     };
@@ -917,7 +1094,14 @@ mod tests {
                             kind: 2,
                             start_time_unix_nano: 2_000,
                             end_time_unix_nano: 3_500,
-                            status: None,
+                            attributes: vec![kv(
+                                "mf.node.id",
+                                Some(any_value::Value::StringValue("params".into())),
+                            )],
+                            status: Some(Status {
+                                message: "boom 100%_err".into(),
+                                code: 2,
+                            }),
                             ..Default::default()
                         },
                     ],
@@ -933,18 +1117,23 @@ mod tests {
         let req = ExportLogsServiceRequest {
             resource_logs: vec![ResourceLogs {
                 scope_logs: vec![ScopeLogs {
+                    scope: Some(InstrumentationScope {
+                        name: "mf.workflow".into(),
+                        ..Default::default()
+                    }),
                     log_records: vec![
                         ProtoLogRecord {
                             time_unix_nano: 2_500,
                             severity_number: 9,
                             severity_text: "INFO".into(),
+                            event_name: "mf.node.started".into(),
                             body: Some(AnyValue {
                                 value: Some(any_value::Value::StringValue("started".into())),
                             }),
                             trace_id: vec![0xaa; 16],
                             span_id: vec![0xbb; 8],
                             attributes: vec![kv(
-                                "node",
+                                "mf.node.id",
                                 Some(any_value::Value::StringValue("params".into())),
                             )],
                             ..Default::default()
@@ -954,9 +1143,18 @@ mod tests {
                             observed_time_unix_nano: 3_000,
                             severity_number: 17,
                             severity_text: "ERROR".into(),
+                            event_name: "mf.node.finished".into(),
                             body: Some(AnyValue {
-                                value: Some(any_value::Value::StringValue("failed".into())),
+                                value: Some(any_value::Value::StringValue(
+                                    "failed 50%_case".into(),
+                                )),
                             }),
+                            trace_id: vec![0xaa; 16],
+                            span_id: vec![0xcc; 8],
+                            attributes: vec![kv(
+                                "mf.node.id",
+                                Some(any_value::Value::StringValue("worker".into())),
+                            )],
                             ..Default::default()
                         },
                     ],
@@ -1105,8 +1303,12 @@ mod tests {
         assert!(format!("{store:?}").contains("ObservationStore"));
         assert_eq!(store.max_retained_runs(), 2);
 
-        // Verify Layer 2 span & log queries (unfiltered, filtered, and missing run/wrong flow).
-        let spans = store.query_spans("r1", None, None, 10).unwrap().unwrap();
+        // Verify Layer 2 span & log queries (unfiltered, filtered, paginated, and missing run/wrong flow).
+        let (spans, has_more) = store
+            .query_spans("r1", None, &SpanQuery::default())
+            .unwrap()
+            .unwrap();
+        assert!(!has_more);
         assert_eq!(spans.len(), 2);
         assert_eq!(spans[0].name, "workflow.run");
         assert_eq!(spans[0].duration_ns, 4_000);
@@ -1114,31 +1316,135 @@ mod tests {
         assert_eq!(spans[0].attributes["kv"]["inner"], json!("0fa0"));
         assert_eq!(spans[1].parent_span_id, Some("bb".repeat(8)));
 
-        let filtered_spans = store
-            .query_spans("r1", Some("alpha"), Some("node.exec"), 10)
+        let (page1, more1) = store
+            .query_spans(
+                "r1",
+                None,
+                &SpanQuery {
+                    limit: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(page1.len(), 1);
+        assert!(more1);
+        let (page2, more2) = store
+            .query_spans(
+                "r1",
+                None,
+                &SpanQuery {
+                    offset: 1,
+                    limit: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(page2.len(), 1);
+        assert!(!more2);
+        assert_eq!(page2[0].name, "node.exec");
+
+        let (filtered_spans, _) = store
+            .query_spans(
+                "r1",
+                Some("alpha"),
+                &SpanQuery {
+                    name: Some("node.exec".into()),
+                    trace_id: Some("aa".repeat(16)),
+                    span_id: Some("cc".repeat(8)),
+                    parent_span_id: Some("bb".repeat(8)),
+                    status_code: Some(2),
+                    node_id: Some("params".into()),
+                    min_duration_ns: Some(1_000),
+                    contains: Some("100%_err".into()),
+                    ..Default::default()
+                },
+            )
             .unwrap()
             .unwrap();
         assert_eq!(filtered_spans.len(), 1);
+        let (no_slow, _) = store
+            .query_spans(
+                "r1",
+                Some("alpha"),
+                &SpanQuery {
+                    min_duration_ns: Some(3_000),
+                    node_id: Some("params".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(no_slow.is_empty());
         assert!(
             store
-                .query_spans("r1", Some("other"), None, 10)
+                .query_spans("r1", Some("other"), &SpanQuery::default())
                 .unwrap()
                 .is_none()
         );
 
-        let all_logs = store.query_logs("r1", None, None, 10).unwrap().unwrap();
+        let (all_logs, logs_more) = store
+            .query_logs("r1", None, &LogQuery::default())
+            .unwrap()
+            .unwrap();
+        assert!(!logs_more);
         assert_eq!(all_logs.len(), 2);
+        assert_eq!(all_logs[0].scope.as_deref(), Some("mf.workflow"));
+        assert_eq!(all_logs[0].event_name.as_deref(), Some("mf.node.started"));
         assert_eq!(all_logs[0].severity_text.as_deref(), Some("INFO"));
         assert_eq!(all_logs[1].time_unix_ns, 3_000);
-        let err_logs = store
-            .query_logs("r1", Some("alpha"), Some(17), 10)
+
+        let (err_logs, _) = store
+            .query_logs(
+                "r1",
+                Some("alpha"),
+                &LogQuery {
+                    scope: Some("mf.workflow".into()),
+                    event_name: Some("mf.node.finished".into()),
+                    severity_min: Some(17),
+                    trace_id: Some("aa".repeat(16)),
+                    span_id: Some("cc".repeat(8)),
+                    node_id: Some("worker".into()),
+                    contains: Some("50%_case".into()),
+                    ..Default::default()
+                },
+            )
             .unwrap()
             .unwrap();
         assert_eq!(err_logs.len(), 1);
-        assert_eq!(err_logs[0].body, Some(json!("failed")));
+        assert_eq!(err_logs[0].body, Some(json!("failed 50%_case")));
+
+        let (log_p1, log_more1) = store
+            .query_logs(
+                "r1",
+                None,
+                &LogQuery {
+                    limit: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(log_p1.len(), 1);
+        assert!(log_more1);
+        let (log_p2, log_more2) = store
+            .query_logs(
+                "r1",
+                None,
+                &LogQuery {
+                    offset: 1,
+                    limit: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(log_p2.len(), 1);
+        assert!(!log_more2);
         assert!(
             store
-                .query_logs("missing", None, None, 10)
+                .query_logs("missing", None, &LogQuery::default())
                 .unwrap()
                 .is_none()
         );

@@ -5,6 +5,7 @@ use crate::server::{
     chat_hub::{ChatHub, ChatHubError, SessionSubscribeResult},
     multi_flow_hub::{MultiFlowHub, MultiFlowHubError},
     observation::{ObservationBuffer, ObservationUpdate},
+    observation_store::{LogQuery, SpanQuery},
     workflow_hub::WorkflowHub,
 };
 use axum::{
@@ -704,19 +705,163 @@ async fn get_flow_run_output(
 #[derive(Deserialize)]
 struct SpansQuery {
     name: Option<String>,
+    trace_id: Option<String>,
+    span_id: Option<String>,
+    parent_span_id: Option<String>,
+    status: Option<String>,
+    status_code: Option<i32>,
+    node_id: Option<String>,
+    min_duration_ns: Option<i64>,
+    contains: Option<String>,
+    #[serde(default)]
+    offset: usize,
     #[serde(default = "default_trace_limit")]
     limit: usize,
 }
 
 #[derive(Deserialize)]
 struct LogsQuery {
+    scope: Option<String>,
+    event_name: Option<String>,
+    severity: Option<String>,
     severity_min: Option<i32>,
+    trace_id: Option<String>,
+    span_id: Option<String>,
+    node_id: Option<String>,
+    contains: Option<String>,
+    #[serde(default)]
+    offset: usize,
     #[serde(default = "default_trace_limit")]
     limit: usize,
 }
 
 fn default_trace_limit() -> usize {
     200
+}
+
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|s| !s.is_empty())
+}
+
+fn parse_span_status(raw: &str) -> Result<i32, ApiError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "unset" => Ok(0),
+        "ok" => Ok(1),
+        "error" => Ok(2),
+        _ => Err(api_error(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::BadRequest,
+            format!("invalid span status `{raw}`; expected one of: unset, ok, error"),
+        )),
+    }
+}
+
+fn parse_log_severity(raw: &str) -> Result<i32, ApiError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "trace" => Ok(1),
+        "debug" => Ok(5),
+        "info" => Ok(9),
+        "warn" | "warning" => Ok(13),
+        "error" => Ok(17),
+        "fatal" => Ok(21),
+        _ => Err(api_error(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::BadRequest,
+            format!(
+                "invalid log severity `{raw}`; expected one of: trace, debug, info, warn, error, fatal"
+            ),
+        )),
+    }
+}
+
+impl SpansQuery {
+    fn into_filter(self) -> Result<SpanQuery, ApiError> {
+        let parsed_status = non_empty(self.status)
+            .as_deref()
+            .map(parse_span_status)
+            .transpose()?;
+        if let Some(code) = self.status_code
+            && !(0..=2).contains(&code)
+        {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                ErrorCode::BadRequest,
+                format!("invalid status_code `{code}`; expected 0 (unset), 1 (ok), or 2 (error)"),
+            ));
+        }
+        let status_code = match (parsed_status, self.status_code) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    ErrorCode::BadRequest,
+                    "conflicting `status` and `status_code` query parameters",
+                ));
+            }
+            (Some(a), _) => Some(a),
+            (None, b) => b,
+        };
+        if let Some(min_dur) = self.min_duration_ns
+            && min_dur < 0
+        {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                ErrorCode::BadRequest,
+                "`min_duration_ns` must be nonnegative",
+            ));
+        }
+        Ok(SpanQuery {
+            name: non_empty(self.name),
+            trace_id: non_empty(self.trace_id),
+            span_id: non_empty(self.span_id),
+            parent_span_id: non_empty(self.parent_span_id),
+            status_code,
+            node_id: non_empty(self.node_id),
+            min_duration_ns: self.min_duration_ns,
+            contains: non_empty(self.contains),
+            offset: self.offset,
+            limit: self.limit.clamp(1, 2_000),
+        })
+    }
+}
+
+impl LogsQuery {
+    fn into_filter(self) -> Result<LogQuery, ApiError> {
+        let parsed_severity = non_empty(self.severity)
+            .as_deref()
+            .map(parse_log_severity)
+            .transpose()?;
+        if let Some(sev) = self.severity_min
+            && !(0..=24).contains(&sev)
+        {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                ErrorCode::BadRequest,
+                format!("invalid severity_min `{sev}`; expected an integer from 0 to 24"),
+            ));
+        }
+        let severity_min = match (parsed_severity, self.severity_min) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    ErrorCode::BadRequest,
+                    "conflicting `severity` and `severity_min` query parameters",
+                ));
+            }
+            (Some(a), _) => Some(a),
+            (None, b) => b,
+        };
+        Ok(LogQuery {
+            scope: non_empty(self.scope),
+            event_name: non_empty(self.event_name),
+            severity_min,
+            trace_id: non_empty(self.trace_id),
+            span_id: non_empty(self.span_id),
+            node_id: non_empty(self.node_id),
+            contains: non_empty(self.contains),
+            offset: self.offset,
+            limit: self.limit.clamp(1, 2_000),
+        })
+    }
 }
 
 async fn get_flow_run_spans(
@@ -726,10 +871,10 @@ async fn get_flow_run_spans(
     Query(query): Query<SpansQuery>,
 ) -> Result<Json<RunSpansReply>, ApiError> {
     require_auth(&state, &headers)?;
+    let filter = query.into_filter()?;
     let hub = Arc::clone(state.backend.hub());
-    let limit = query.limit.clamp(1, 2_000);
     let reply = run_blocking(
-        move || hub.query_run_spans(&run_id, Some(&flow), query.name.as_deref(), limit),
+        move || hub.query_run_spans(&run_id, Some(&flow), &filter),
         map_multi_flow_error,
     )
     .await?;
@@ -743,10 +888,10 @@ async fn get_flow_run_logs(
     Query(query): Query<LogsQuery>,
 ) -> Result<Json<RunLogsReply>, ApiError> {
     require_auth(&state, &headers)?;
+    let filter = query.into_filter()?;
     let hub = Arc::clone(state.backend.hub());
-    let limit = query.limit.clamp(1, 2_000);
     let reply = run_blocking(
-        move || hub.query_run_logs(&run_id, Some(&flow), query.severity_min, limit),
+        move || hub.query_run_logs(&run_id, Some(&flow), &filter),
         map_multi_flow_error,
     )
     .await?;
@@ -993,9 +1138,9 @@ async fn get_run_spans(
 ) -> Result<Json<RunSpansReply>, ApiError> {
     require_auth(&state, &headers)?;
     let multi = require_workflow_or_multi(&state)?;
-    let limit = query.limit.clamp(1, 2_000);
+    let filter = query.into_filter()?;
     let reply = run_blocking(
-        move || multi.query_run_spans(&run_id, None, query.name.as_deref(), limit),
+        move || multi.query_run_spans(&run_id, None, &filter),
         map_multi_flow_error,
     )
     .await?;
@@ -1010,9 +1155,9 @@ async fn get_run_logs(
 ) -> Result<Json<RunLogsReply>, ApiError> {
     require_auth(&state, &headers)?;
     let multi = require_workflow_or_multi(&state)?;
-    let limit = query.limit.clamp(1, 2_000);
+    let filter = query.into_filter()?;
     let reply = run_blocking(
-        move || multi.query_run_logs(&run_id, None, query.severity_min, limit),
+        move || multi.query_run_logs(&run_id, None, &filter),
         map_multi_flow_error,
     )
     .await?;

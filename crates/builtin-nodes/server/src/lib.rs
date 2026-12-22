@@ -15,9 +15,11 @@ pub use chat::{
     prepare_chat_list_sessions, prepare_chat_messages, prepare_chat_submit_turn,
 };
 pub use runs::{
-    RUN_CANCEL_KIND, RUN_GET_KIND, RUN_LIST_KIND, RUN_START_KIND, RunCancelInputs,
-    RunCancelOutputs, RunGetInputs, RunGetOutputs, RunListInputs, RunListOutputs, RunStartInputs,
-    RunStartOutputs, prepare_run_cancel, prepare_run_get, prepare_run_list, prepare_run_start,
+    RUN_CANCEL_KIND, RUN_GET_KIND, RUN_LIST_KIND, RUN_LOGS_KIND, RUN_SPANS_KIND, RUN_START_KIND,
+    RunCancelInputs, RunCancelOutputs, RunGetInputs, RunGetOutputs, RunListInputs, RunListOutputs,
+    RunLogsInputs, RunLogsOutputs, RunSpansInputs, RunSpansOutputs, RunStartInputs,
+    RunStartOutputs, prepare_run_cancel, prepare_run_get, prepare_run_list, prepare_run_logs,
+    prepare_run_spans, prepare_run_start,
 };
 pub use schedules::{
     SCHEDULE_CREATE_KIND, SCHEDULE_DELETE_KIND, SCHEDULE_GET_KIND, SCHEDULE_LIST_KIND,
@@ -366,6 +368,16 @@ pub(crate) fn validate_path_segment(
         }
     );
     Ok(())
+}
+
+pub(crate) fn encode_query_component(raw: &str) -> String {
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    serializer.append_pair("v", raw);
+    serializer
+        .finish()
+        .strip_prefix("v=")
+        .unwrap_or_default()
+        .to_owned()
 }
 
 pub(crate) fn nullable<T>(value: Option<T>) -> Nullable<T> {
@@ -1319,6 +1331,315 @@ mod tests {
             let _entered = rt.enter();
             let bound = transport::bind(async { 42usize }).unwrap();
             assert_eq!(rt.block_on(bound), 42);
+        }
+    }
+
+    #[test]
+    fn run_spans_and_run_logs_encode_filters_paginate_and_validate_inputs() {
+        use mf_runtime::NodeRegistry;
+
+        let registry = NodeRegistry::from_inventory().unwrap();
+        let mut ctx = ExecutionContext::default();
+
+        let responses = vec![
+            (
+                200,
+                json!({
+                    "run_id": "run-1",
+                    "has_more": true,
+                    "spans": [{
+                        "run_id": "run-1",
+                        "obs_seq": 1,
+                        "trace_id": "aa".repeat(16),
+                        "span_id": "bb".repeat(8),
+                        "parent_span_id": "cc".repeat(8),
+                        "name": "mf.node",
+                        "kind": 1,
+                        "start_time_unix_ns": 100,
+                        "end_time_unix_ns": 500,
+                        "duration_ns": 400,
+                        "status_code": 2,
+                        "status_message": "boom",
+                        "attributes": { "mf.node.id": "params" }
+                    }]
+                })
+                .to_string(),
+            ),
+            (
+                200,
+                json!({
+                    "run_id": "run-1",
+                    "has_more": false,
+                    "spans": []
+                })
+                .to_string(),
+            ),
+            (
+                200,
+                json!({
+                    "run_id": "run-1",
+                    "has_more": true,
+                    "logs": [{
+                        "run_id": "run-1",
+                        "obs_seq": 2,
+                        "scope": "mf.workflow",
+                        "event_name": "mf.node.finished",
+                        "trace_id": "aa".repeat(16),
+                        "span_id": "bb".repeat(8),
+                        "time_unix_ns": 250,
+                        "severity_number": 17,
+                        "severity_text": "ERROR",
+                        "body": "disk full",
+                        "attributes": { "mf.node.id": "params" }
+                    }]
+                })
+                .to_string(),
+            ),
+            (
+                200,
+                json!({
+                    "run_id": "run-1",
+                    "has_more": false,
+                    "logs": []
+                })
+                .to_string(),
+            ),
+        ];
+        let (base, handle) = spawn_mock_http(responses);
+        let cfg = json!({ "endpoint": base });
+
+        // 1. run_spans with flow + all filters + pagination.
+        let spans_out = registry
+            .get(RUN_SPANS_KIND)
+            .unwrap()
+            .instantiate(cfg.clone())
+            .unwrap()
+            .execution
+            .as_task_node()
+            .unwrap()
+            .execute(
+                Inputs::from([
+                    ("run_id".into(), ValueRef::from("run-1")),
+                    ("flow".into(), ValueRef::from("alpha")),
+                    ("name".into(), ValueRef::from("mf.node")),
+                    ("trace_id".into(), ValueRef::from("aa".repeat(16))),
+                    ("span_id".into(), ValueRef::from("bb".repeat(8))),
+                    ("parent_span_id".into(), ValueRef::from("cc".repeat(8))),
+                    ("status".into(), ValueRef::from("ERROR")),
+                    ("status_code".into(), ValueRef::from(2_i64)),
+                    ("node_id".into(), ValueRef::from("params")),
+                    ("min_duration_ns".into(), ValueRef::from(100_i64)),
+                    ("contains".into(), ValueRef::from("a&b c")),
+                    ("offset".into(), ValueRef::from(5_u64)),
+                    ("limit".into(), ValueRef::from(1_u64)),
+                ]),
+                &mut ctx,
+            )
+            .unwrap()
+            .outputs;
+        assert_eq!(spans_out["run_id"].as_str(), Some("run-1"));
+        assert_eq!(spans_out["count"].as_u64(), Some(1));
+        assert_eq!(spans_out["has_more"].as_bool(), Some(true));
+        assert_eq!(spans_out["next_offset"].as_u64(), Some(6));
+        assert_eq!(spans_out["spans"].as_array().unwrap().len(), 1);
+
+        // 2. run_spans with top-level route + unset/ok status aliases + has_more=false.
+        let spans_empty = registry
+            .get(RUN_SPANS_KIND)
+            .unwrap()
+            .instantiate(cfg.clone())
+            .unwrap()
+            .execution
+            .as_task_node()
+            .unwrap()
+            .execute(
+                Inputs::from([
+                    ("run_id".into(), ValueRef::from("run-1")),
+                    ("status".into(), ValueRef::from("ok")),
+                ]),
+                &mut ctx,
+            )
+            .unwrap()
+            .outputs;
+        assert_eq!(spans_empty["count"].as_u64(), Some(0));
+        assert_eq!(spans_empty["has_more"].as_bool(), Some(false));
+        assert!(spans_empty["next_offset"].is_null());
+
+        // 3. run_logs with flow + all filters + pagination.
+        let logs_out = registry
+            .get(RUN_LOGS_KIND)
+            .unwrap()
+            .instantiate(cfg.clone())
+            .unwrap()
+            .execution
+            .as_task_node()
+            .unwrap()
+            .execute(
+                Inputs::from([
+                    ("run_id".into(), ValueRef::from("run-1")),
+                    ("flow".into(), ValueRef::from("alpha")),
+                    ("scope".into(), ValueRef::from("mf.workflow")),
+                    ("event_name".into(), ValueRef::from("mf.node.finished")),
+                    ("severity".into(), ValueRef::from("error")),
+                    ("severity_min".into(), ValueRef::from(17_i64)),
+                    ("trace_id".into(), ValueRef::from("aa".repeat(16))),
+                    ("span_id".into(), ValueRef::from("bb".repeat(8))),
+                    ("node_id".into(), ValueRef::from("params")),
+                    ("contains".into(), ValueRef::from("disk full")),
+                    ("offset".into(), ValueRef::from(2_u64)),
+                    ("limit".into(), ValueRef::from(1_u64)),
+                ]),
+                &mut ctx,
+            )
+            .unwrap()
+            .outputs;
+        assert_eq!(logs_out["run_id"].as_str(), Some("run-1"));
+        assert_eq!(logs_out["count"].as_u64(), Some(1));
+        assert_eq!(logs_out["has_more"].as_bool(), Some(true));
+        assert_eq!(logs_out["next_offset"].as_u64(), Some(3));
+        assert_eq!(logs_out["logs"].as_array().unwrap().len(), 1);
+
+        // 4. run_logs top-level route + warning alias + has_more=false.
+        let logs_empty = registry
+            .get(RUN_LOGS_KIND)
+            .unwrap()
+            .instantiate(cfg.clone())
+            .unwrap()
+            .execution
+            .as_task_node()
+            .unwrap()
+            .execute(
+                Inputs::from([
+                    ("run_id".into(), ValueRef::from("run-1")),
+                    ("severity".into(), ValueRef::from("warning")),
+                ]),
+                &mut ctx,
+            )
+            .unwrap()
+            .outputs;
+        assert_eq!(logs_empty["count"].as_u64(), Some(0));
+        assert_eq!(logs_empty["has_more"].as_bool(), Some(false));
+        assert!(logs_empty["next_offset"].is_null());
+
+        let seen = handle.join().unwrap();
+        assert!(seen[0].starts_with("GET /api/v1/flows/alpha/runs/run-1/spans?"));
+        assert!(seen[0].contains("name=mf.node"));
+        assert!(seen[0].contains("status_code=2"));
+        assert!(seen[0].contains("node_id=params"));
+        assert!(seen[0].contains("min_duration_ns=100"));
+        assert!(seen[0].contains("contains=a%26b+c"));
+        assert!(seen[0].contains("offset=5"));
+        assert!(seen[0].contains("limit=1"));
+
+        assert!(seen[1].starts_with("GET /api/v1/runs/run-1/spans?status_code=1&limit=200 "));
+
+        assert!(seen[2].starts_with("GET /api/v1/flows/alpha/runs/run-1/logs?"));
+        assert!(seen[2].contains("scope=mf.workflow"));
+        assert!(seen[2].contains("event_name=mf.node.finished"));
+        assert!(seen[2].contains("severity_min=17"));
+        assert!(seen[2].contains("node_id=params"));
+        assert!(seen[2].contains("contains=disk+full"));
+        assert!(seen[2].contains("offset=2"));
+        assert!(seen[2].contains("limit=1"));
+
+        assert!(seen[3].starts_with("GET /api/v1/runs/run-1/logs?severity_min=13&limit=200 "));
+
+        // Validation error branches for run_spans and run_logs.
+        for (kind, inputs) in [
+            (
+                RUN_SPANS_KIND,
+                Inputs::from([("run_id".into(), ValueRef::from("../escape"))]),
+            ),
+            (
+                RUN_SPANS_KIND,
+                Inputs::from([
+                    ("run_id".into(), ValueRef::from("run-1")),
+                    ("limit".into(), ValueRef::from(0_u64)),
+                ]),
+            ),
+            (
+                RUN_SPANS_KIND,
+                Inputs::from([
+                    ("run_id".into(), ValueRef::from("run-1")),
+                    ("limit".into(), ValueRef::from(2_001_u64)),
+                ]),
+            ),
+            (
+                RUN_SPANS_KIND,
+                Inputs::from([
+                    ("run_id".into(), ValueRef::from("run-1")),
+                    ("status".into(), ValueRef::from("unknown")),
+                ]),
+            ),
+            (
+                RUN_SPANS_KIND,
+                Inputs::from([
+                    ("run_id".into(), ValueRef::from("run-1")),
+                    ("status_code".into(), ValueRef::from(3_i64)),
+                ]),
+            ),
+            (
+                RUN_SPANS_KIND,
+                Inputs::from([
+                    ("run_id".into(), ValueRef::from("run-1")),
+                    ("status".into(), ValueRef::from("ok")),
+                    ("status_code".into(), ValueRef::from(2_i64)),
+                ]),
+            ),
+            (
+                RUN_SPANS_KIND,
+                Inputs::from([
+                    ("run_id".into(), ValueRef::from("run-1")),
+                    ("min_duration_ns".into(), ValueRef::from(-1_i64)),
+                ]),
+            ),
+            (
+                RUN_LOGS_KIND,
+                Inputs::from([("run_id".into(), ValueRef::from("bad/id"))]),
+            ),
+            (
+                RUN_LOGS_KIND,
+                Inputs::from([
+                    ("run_id".into(), ValueRef::from("run-1")),
+                    ("limit".into(), ValueRef::from(0_u64)),
+                ]),
+            ),
+            (
+                RUN_LOGS_KIND,
+                Inputs::from([
+                    ("run_id".into(), ValueRef::from("run-1")),
+                    ("severity".into(), ValueRef::from("verbose")),
+                ]),
+            ),
+            (
+                RUN_LOGS_KIND,
+                Inputs::from([
+                    ("run_id".into(), ValueRef::from("run-1")),
+                    ("severity_min".into(), ValueRef::from(25_i64)),
+                ]),
+            ),
+            (
+                RUN_LOGS_KIND,
+                Inputs::from([
+                    ("run_id".into(), ValueRef::from("run-1")),
+                    ("severity".into(), ValueRef::from("info")),
+                    ("severity_min".into(), ValueRef::from(17_i64)),
+                ]),
+            ),
+        ] {
+            assert!(
+                registry
+                    .get(kind)
+                    .unwrap()
+                    .instantiate(cfg.clone())
+                    .unwrap()
+                    .execution
+                    .as_task_node()
+                    .unwrap()
+                    .execute(inputs, &mut ctx)
+                    .is_err(),
+                "expected validation error for {kind}"
+            );
         }
     }
 }
