@@ -8,6 +8,7 @@ pub mod observation;
 mod observation_schema;
 pub mod observation_store;
 pub mod schedule_expr;
+pub mod scheduler;
 pub mod workflow_hub;
 
 use auth::{AuthConfig, WsTicketStore};
