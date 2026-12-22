@@ -429,6 +429,7 @@ PY
     runtime.block_on(client.reload()).unwrap();
     let v2_after = runtime.block_on(client.get_run(&active_v2)).unwrap();
     assert_eq!(v2_after.state, RunState::Cancelled);
+    assert_eq!(v2_after.capture_error, None);
 
     let active_v3 = {
         let listed = runtime.block_on(client.list_runs()).unwrap().runs;
