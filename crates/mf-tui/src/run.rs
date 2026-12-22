@@ -886,7 +886,8 @@ impl LocalRun {
         let Some((status, at)) = self.exited else {
             return Ok(None);
         };
-        if (view.stdout_open || view.stderr_open || self.capture.processing())
+        if !self.capture.is_stopped()
+            && (view.stdout_open || view.stderr_open || self.capture.processing())
             && (at.elapsed() < DRAIN_TIMEOUT || self.capture.records_pending())
         {
             return Ok(None);
@@ -910,7 +911,7 @@ impl LocalRun {
         if let Some(error) = rpc_error {
             capture.record_failure(CallbackSnafu.into_error(error));
         }
-        if capture.stdout.is_some() {
+        if self.interrupted_at.is_none() && capture.stdout.is_some() {
             capture.record_failure(OpenPipeSnafu.build());
         }
         capture.stdout = None;
@@ -1167,7 +1168,13 @@ impl CaptureWorker {
     }
 
     fn cancel(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        if self.record_mode {
+            self.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
     }
 
     fn processing(&self) -> bool {
@@ -4250,6 +4257,115 @@ assert not reply.readline()
             assert!(outcome.stdout.is_empty());
             assert_eq!(cancellation.failure().is_some(), parent);
         }
+    }
+
+    #[test]
+    fn cancelled_finite_run_drains_shutdown_stderr_without_open_pipe_error() {
+        let mut command = Command::new("python3");
+        command.arg("-c").arg(
+            "import signal, sys, time\n\
+             def on_int(*_): print('shutting down cleanly', file=sys.stderr, flush=True); sys.exit(130)\n\
+             signal.signal(signal.SIGINT, on_int)\n\
+             print('ready', file=sys.stderr, flush=True)\n\
+             time.sleep(20)\n",
+        );
+        let mut run = LocalRun::start(command, scope_fixture(), RunId::new(), 1024).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !run.capture.view().stderr_tail.contains("ready") {
+            assert!(run.poll().unwrap().is_none() && Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let cancelled_at = Instant::now();
+        run.cancel();
+        let outcome = wait_for_outcome(&mut run);
+        assert!(outcome.interrupted);
+        assert!(
+            outcome.capture_error.is_none(),
+            "{:?}",
+            outcome.capture_error
+        );
+        assert!(outcome.capture_failure.is_none());
+        assert!(outcome.stderr.contains("shutting down cleanly"));
+        assert!(cancelled_at.elapsed() < DRAIN_TIMEOUT);
+    }
+
+    #[test]
+    fn cancelled_finite_run_killed_with_sigkill_omits_open_pipe_error() {
+        let mut command = Command::new("python3");
+        command.arg("-c").arg(
+            "import signal, sys, time\n\
+             signal.signal(signal.SIGINT, signal.SIG_IGN)\n\
+             print('ready', file=sys.stderr, flush=True)\n\
+             time.sleep(20)\n",
+        );
+        let mut run = LocalRun::start(command, scope_fixture(), RunId::new(), 1024).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !run.capture.view().stderr_tail.contains("ready") {
+            assert!(run.poll().unwrap().is_none() && Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        run.cancel();
+        let outcome = wait_for_outcome(&mut run);
+        assert!(outcome.interrupted);
+        assert_eq!(outcome.status.signal(), Some(9));
+        assert!(
+            outcome.capture_error.is_none(),
+            "{:?}",
+            outcome.capture_error
+        );
+        assert!(outcome.capture_failure.is_none());
+    }
+
+    #[test]
+    fn cancelled_idle_stream_run_omits_open_pipe_error() {
+        let mut command = Command::new("python3");
+        command.arg("-c").arg(
+            "import signal, sys, time\n\
+             signal.signal(signal.SIGINT, lambda *_: sys.exit(130))\n\
+             print('ready', file=sys.stderr, flush=True)\n\
+             time.sleep(20)\n",
+        );
+        let mut run =
+            LocalRun::start_stream(command, scope_fixture(), RunId::new(), Default::default())
+                .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !run.capture.view().stderr_tail.contains("ready") {
+            assert!(run.poll().unwrap().is_none() && Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let cancelled_at = Instant::now();
+        run.cancel();
+        let outcome = wait_for_outcome(&mut run);
+        assert!(outcome.interrupted);
+        assert!(
+            outcome.capture_error.is_none(),
+            "{:?}",
+            outcome.capture_error
+        );
+        assert!(outcome.capture_failure.is_none());
+        assert!(cancelled_at.elapsed() < DRAIN_TIMEOUT);
+    }
+
+    #[test]
+    fn uncancelled_run_with_leaked_stdout_descendant_reports_open_pipe_error() {
+        let mut command = Command::new("python3");
+        command.arg("-c").arg(
+            "import subprocess, sys\n\
+             subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(1.5)'], start_new_session=True, stdout=sys.stdout)\n\
+             print('{\"ok\":true}', flush=True)\n",
+        );
+        let mut run = LocalRun::start(command, scope_fixture(), RunId::new(), 1024).unwrap();
+        let outcome = wait_for_outcome(&mut run);
+        assert!(!outcome.interrupted);
+        assert!(outcome.status.success());
+        assert!(matches!(
+            outcome.capture_failure.as_deref(),
+            Some(CaptureFailure::OpenPipe)
+        ));
+        assert_eq!(
+            outcome.capture_error.as_deref(),
+            Some("stdout pipe remained open after the drain deadline")
+        );
     }
     use mf_runtime::StdinRequirement;
     use mf_telemetry::{
