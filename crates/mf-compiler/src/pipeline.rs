@@ -1935,5 +1935,73 @@ mf_runtime::register_builtin_flow!("feature", builtin);
         validate_actor_stdin_nodes(&entry_file, &def, ["core"], &bindings).unwrap();
         let err = validate_actor_stdin_nodes(&entry_file, &def, ["ext"], &bindings).unwrap_err();
         assert!(err.to_string().contains("stdin ownership"), "{err}");
+
+        // Exercise compile_actor_project early error stages (missing definition, output clobber, invalid JSON)
+        // and build_thin_runner failure reporting.
+        let support = local_support();
+        let missing = dir.path().join("does-not-exist.json");
+        assert!(
+            compile_project_with_mode(
+                &CompileRequest {
+                    definition: &missing,
+                    output: &dir.path().join("out"),
+                    locked: false,
+                    build_dir: None,
+                    support: &support,
+                },
+                &RunnerOptions { telemetry: false },
+                CompileMode::Actor,
+                &ActorCompileOptions::default(),
+            )
+            .is_err()
+        );
+        assert!(
+            compile_project_with_mode(
+                &CompileRequest {
+                    definition: &entry_file,
+                    output: &entry_file,
+                    locked: false,
+                    build_dir: None,
+                    support: &support,
+                },
+                &RunnerOptions { telemetry: false },
+                CompileMode::Actor,
+                &ActorCompileOptions::default(),
+            )
+            .is_err()
+        );
+        let bad_json = dir.path().join("bad.json");
+        fs::write(&bad_json, "{").unwrap();
+        assert!(
+            compile_project_with_mode(
+                &CompileRequest {
+                    definition: &bad_json,
+                    output: &dir.path().join("out2"),
+                    locked: false,
+                    build_dir: None,
+                    support: &support,
+                },
+                &RunnerOptions { telemetry: false },
+                CompileMode::Actor,
+                &ActorCompileOptions::default(),
+            )
+            .is_err()
+        );
+
+        let broken_thin = dir.path().join("broken-thin");
+        fs::create_dir_all(broken_thin.join("src")).unwrap();
+        fs::write(
+            broken_thin.join("Cargo.toml"),
+            "[package]\nname = \"mf-generated-workflow\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(broken_thin.join("Cargo.lock"), "version = 4\n").unwrap();
+        fs::write(
+            broken_thin.join("src/main.rs"),
+            "fn main() { invalid syntax",
+        )
+        .unwrap();
+        let err = build_thin_runner(&broken_thin, true).unwrap_err();
+        assert_eq!(err.stage, "Cargo build");
     }
 }

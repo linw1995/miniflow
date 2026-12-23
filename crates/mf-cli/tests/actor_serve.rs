@@ -111,6 +111,7 @@ fn multi_flow_server_compiles_in_actor_mode_and_shares_warm_resident_actor() {
     );
 
     let actors_after_first = hub.actor_hub().list_actors();
+    assert_eq!(format!("{:?}", hub.actor_hub()), "ActorHub");
     assert_eq!(actors_after_first.len(), 1);
     assert_eq!(actors_after_first[0].package, "mfn-code");
     let first_socket = actors_after_first[0].socket_path.clone();

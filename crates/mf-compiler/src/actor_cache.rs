@@ -833,5 +833,46 @@ mod tests {
             parse_cargo_build_output(cargo_stdout.as_bytes(), "mf-generated-workflow").unwrap();
         assert_eq!(exe, Some(PathBuf::from("/tmp/runner")));
         assert!(fresh);
+
+        // ensure_actor_binary with locked=true copies the flow lock and surfaces cargo build failures.
+        #[cfg(unix)]
+        {
+            let broken_dir = dir.path().join("broken-node");
+            fs::create_dir_all(broken_dir.join("src")).unwrap();
+            fs::write(
+                broken_dir.join("Cargo.toml"),
+                "[package]\nname = \"broken-node\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nnonexistent-mf-actor-dep = \"99.99.99\"\n",
+            )
+            .unwrap();
+            fs::write(broken_dir.join("src/lib.rs"), "").unwrap();
+            let fake_lock = dir.path().join("flow.lock");
+            fs::write(&fake_lock, "version = 4\n").unwrap();
+            let broken_dep = NodeDependency {
+                package: "broken-node".into(),
+                version: None,
+                git: None,
+                rev: None,
+                path: Some(broken_dir),
+                default_features: true,
+                features: vec![],
+            };
+            let broken_cache = dir.path().join("broken-cache");
+            let err = ensure_actor_binary(
+                "broken",
+                &broken_dep,
+                &SupportPackages::Local {
+                    crates_dir: Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .parent()
+                        .unwrap()
+                        .to_owned(),
+                },
+                Some(&fake_lock),
+                true,
+                Some(dir.path()),
+                Some(&broken_cache),
+            )
+            .unwrap_err();
+            assert!(matches!(err, ActorCacheError::Build { .. }), "{err}");
+        }
     }
 }

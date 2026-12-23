@@ -2003,4 +2003,307 @@ mod tests {
         );
         host_thread.join().unwrap();
     }
+
+    #[test]
+    fn actor_handles_malformed_wire_values_bad_emit_acks_and_binary_resolution_fallbacks() {
+        use crate::registry::DynamicNodeProvider;
+        use std::path::Path;
+
+        let bad_wire = || -> crate::callback::WireValues {
+            serde_json::from_value(json!({"values": {}, "private": [["ghost"]]})).unwrap()
+        };
+        let bad_refs = || ActorContextRefs {
+            values: bad_wire(),
+            skipped: BTreeSet::new(),
+        };
+
+        // 1. Host rejects malformed WireValues inputs & context_refs across all 4 execution ops,
+        //    plus wrong EmitAck sequence number in ActorEmissionSink.
+        let mut host_reg = NodeRegistry::default();
+        for reg in &TEST_REGISTRATIONS {
+            host_reg.register(reg).unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("wire-err.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let shutdown = StreamCancellation::default();
+        let host_shutdown = shutdown.clone();
+        let host_thread = thread::spawn(move || {
+            host::serve_listener(listener, Arc::new(host_reg), host_shutdown).unwrap();
+        });
+
+        {
+            let mut raw = std::os::unix::net::UnixStream::connect(&socket_path).unwrap();
+            transport::configure_socket(&raw).unwrap();
+            let mut raw_reader = std::io::BufReader::new(raw.try_clone().unwrap());
+            let mut send_recv = |request_id: u64, payload: ActorRequestPayload| {
+                transport::write_frame(
+                    &mut raw,
+                    &ActorRequest {
+                        request_id,
+                        payload,
+                    },
+                    MAX_ACTOR_DATA_FRAME,
+                    None,
+                )
+                .unwrap();
+                transport::read_frame::<ActorResponse>(&mut raw_reader, MAX_ACTOR_DATA_FRAME, None)
+                    .unwrap()
+                    .unwrap()
+                    .payload
+            };
+            let mut prepare_id = |req_id: u64, kind: &str, cfg: Value| -> u64 {
+                let ActorResponsePayload::PrepareReply {
+                    instance_id: Some(id),
+                    ..
+                } = send_recv(
+                    req_id,
+                    ActorRequestPayload::Prepare {
+                        kind: kind.into(),
+                        config: cfg,
+                        instantiate: true,
+                    },
+                )
+                else {
+                    panic!("expected PrepareReply for {kind}");
+                };
+                id
+            };
+            let task_id = prepare_id(1, "test.actor.echo", json!({"prefix": "p"}));
+            let ts_id = prepare_id(2, "test.actor.task_stream", json!({}));
+            let ev_id = prepare_id(3, "test.actor.batch", json!({}));
+            let st_id = prepare_id(4, "test.actor.range", json!({}));
+
+            // Invalid inputs + invalid context_refs across all 4 ops.
+            for (req_id, payload) in [
+                (
+                    10,
+                    ActorRequestPayload::InvokeTask {
+                        instance_id: task_id,
+                        inputs: bad_wire(),
+                        context_refs: ActorContextRefs::default(),
+                        trace: ActorTraceContext::default(),
+                    },
+                ),
+                (
+                    11,
+                    ActorRequestPayload::InvokeTask {
+                        instance_id: task_id,
+                        inputs: crate::callback::WireValues::encode(&Inputs::new()),
+                        context_refs: bad_refs(),
+                        trace: ActorTraceContext::default(),
+                    },
+                ),
+                (
+                    12,
+                    ActorRequestPayload::InvokeTaskStream {
+                        instance_id: ts_id,
+                        inputs: bad_wire(),
+                        context_refs: ActorContextRefs::default(),
+                        emit_connected: false,
+                        trace: ActorTraceContext::default(),
+                    },
+                ),
+                (
+                    13,
+                    ActorRequestPayload::OnEvent {
+                        instance_id: ev_id,
+                        event: ActorEvent::Input {
+                            inputs: bad_wire(),
+                            context_refs: ActorContextRefs::default(),
+                        },
+                        now_secs: 0,
+                        now_nanos: 0,
+                        trace: ActorTraceContext::default(),
+                    },
+                ),
+                (
+                    14,
+                    ActorRequestPayload::StartStream {
+                        instance_id: st_id,
+                        inputs: bad_wire(),
+                        context_refs: ActorContextRefs::default(),
+                        trace: ActorTraceContext::default(),
+                    },
+                ),
+            ] {
+                assert!(matches!(
+                    send_recv(req_id, payload),
+                    ActorResponsePayload::Error { .. }
+                ));
+            }
+
+            // Trigger wrong EmitAck sequence on StartStream so ActorEmissionSink rejects ack 99 != 0.
+            transport::write_frame(
+                &mut raw,
+                &ActorRequest {
+                    request_id: 20,
+                    payload: ActorRequestPayload::StartStream {
+                        instance_id: st_id,
+                        inputs: crate::callback::WireValues::encode(&Inputs::from([(
+                            "n".into(),
+                            1i64.into(),
+                        )])),
+                        context_refs: ActorContextRefs::default(),
+                        trace: ActorTraceContext::default(),
+                    },
+                },
+                MAX_ACTOR_DATA_FRAME,
+                None,
+            )
+            .unwrap();
+            let first =
+                transport::read_frame::<ActorResponse>(&mut raw_reader, MAX_ACTOR_DATA_FRAME, None)
+                    .unwrap()
+                    .unwrap();
+            assert!(matches!(
+                first.payload,
+                ActorResponsePayload::Emit { seq: 0, .. }
+            ));
+            transport::write_frame(
+                &mut raw,
+                &ActorRequest {
+                    request_id: 21,
+                    payload: ActorRequestPayload::EmitAck {
+                        target_request_id: 20,
+                        seq: 99,
+                    },
+                },
+                MAX_ACTOR_CONTROL_FRAME,
+                None,
+            )
+            .unwrap();
+            let second =
+                transport::read_frame::<ActorResponse>(&mut raw_reader, MAX_ACTOR_DATA_FRAME, None)
+                    .unwrap()
+                    .unwrap();
+            assert!(matches!(second.payload, ActorResponsePayload::Error { .. }));
+        }
+
+        shutdown.cancel(
+            crate::StreamExecutionSnafu {
+                message: "done".to_owned(),
+            }
+            .build(),
+        );
+        host_thread.join().unwrap();
+
+        // 2. Client TaskStream & Stream proxies handle malformed Emit decode and abrupt disconnect.
+        let (client_sock, mut server_sock) = std::os::unix::net::UnixStream::pair().unwrap();
+        transport::configure_socket(&server_sock).unwrap();
+        let conn = client::ActorConnection::from_stream(client_sock).unwrap();
+        let mock_thread = thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(server_sock.try_clone().unwrap());
+            let mut send = |request_id: u64, payload: ActorResponsePayload| {
+                transport::write_frame(
+                    &mut server_sock,
+                    &ActorResponse {
+                        request_id,
+                        payload,
+                    },
+                    MAX_ACTOR_DATA_FRAME,
+                    None,
+                )
+                .unwrap();
+            };
+            for (kind, id) in [
+                (ActorExecutorKind::TaskStream, 1),
+                (ActorExecutorKind::Stream, 2),
+            ] {
+                let req =
+                    transport::read_frame::<ActorRequest>(&mut reader, MAX_ACTOR_DATA_FRAME, None)
+                        .unwrap()
+                        .unwrap();
+                send(
+                    req.request_id,
+                    ActorResponsePayload::PrepareReply {
+                        metadata: SerializedNodeMetadata::default(),
+                        executor_kind: kind,
+                        supports_success_dependencies: false,
+                        instance_id: Some(id),
+                        buffered_items: None,
+                    },
+                );
+            }
+            // Reply to InvokeTaskStream and StartStream with malformed Emit WireValues.
+            for _ in 0..2 {
+                let req =
+                    transport::read_frame::<ActorRequest>(&mut reader, MAX_ACTOR_DATA_FRAME, None)
+                        .unwrap()
+                        .unwrap();
+                send(
+                    req.request_id,
+                    ActorResponsePayload::Emit {
+                        seq: 0,
+                        result: SerializedNodeResult {
+                            outputs: bad_wire(),
+                            skipped: BTreeSet::new(),
+                            loop_summary: None,
+                        },
+                    },
+                );
+                // Consume the Cancel sent by the proxy.
+                let _ =
+                    transport::read_frame::<ActorRequest>(&mut reader, MAX_ACTOR_DATA_FRAME, None);
+            }
+            // Read one more InvokeTaskStream and close socket abruptly to exercise recv_response Disconnected.
+            let _ = transport::read_frame::<ActorRequest>(&mut reader, MAX_ACTOR_DATA_FRAME, None);
+        });
+
+        let ts = client::ActorNodeProvider::new("m.ts", conn.clone(), true)
+            .instantiate(json!({}))
+            .unwrap();
+        let st = client::ActorNodeProvider::new("m.st", conn.clone(), true)
+            .instantiate(json!({}))
+            .unwrap();
+        let mut ctx = ExecutionContext::default();
+        let mut sink = DisconnectedSink;
+        assert!(
+            ts.execution
+                .as_task_node()
+                .unwrap()
+                .execute_with_sink(Inputs::new(), &mut ctx, &mut sink)
+                .is_err()
+        );
+        let NodeExecution::Stream(mut st_node) = st.execution else {
+            panic!("expected stream");
+        };
+        let mut emitter = Emitter::new("st", &[], StreamCancellation::default(), &mut sink);
+        assert!(
+            st_node
+                .execute(Inputs::new(), &mut ctx, &mut emitter)
+                .is_err()
+        );
+        // Abrupt disconnect mid-InvokeTaskStream exercises Disconnected -> map_actor_error(other).
+        assert!(
+            ts.execution
+                .as_task_node()
+                .unwrap()
+                .execute_with_sink(Inputs::new(), &mut ctx, &mut sink)
+                .is_err()
+        );
+        conn.close_transport();
+        mock_thread.join().unwrap();
+
+        // 3. resolve_actor_binary fallback search across adjacent & default_binary + missing error.
+        let fake_runner = dir.path().join("my-runner");
+        let default_bin = dir.path().join("mf-actor-fallback");
+        std::fs::write(&default_bin, b"bin").unwrap();
+        let binding = ActorBinding {
+            package: "fallback".into(),
+            fingerprint: "fp-fall".into(),
+            kinds: vec!["fallback.op".into()],
+            default_binary: default_bin.to_string_lossy().into_owned(),
+            contract_hash: "h".into(),
+        };
+        assert_eq!(
+            client::resolve_actor_binary(&binding, Some(&fake_runner)).unwrap(),
+            default_bin
+        );
+        let missing_binding = ActorBinding {
+            default_binary: dir.path().join("nope").to_string_lossy().into_owned(),
+            ..binding
+        };
+        assert!(client::resolve_actor_binary(&missing_binding, Some(Path::new("/tmp/r"))).is_err());
+    }
 }
