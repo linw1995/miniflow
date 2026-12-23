@@ -1,6 +1,7 @@
 //! Multi-run workflow service coordinator for `mf run <exe> --serve` and `--tui`.
 
 use crate::server::{
+    actor_hub::{ActorHub, ActorHubError},
     observation::{DEFAULT_MAX_OBSERVATION_BYTES, ObservationBuffer, unix_ms},
     observation_store::{FinishedObservationRun, ObservationStore, StartedObservationRun},
 };
@@ -61,6 +62,8 @@ pub enum WorkflowHubError {
     Capacity { limit: usize },
     #[snafu(display("run `{run_id}` not found"))]
     RunNotFound { run_id: String },
+    #[snafu(transparent)]
+    ActorHub { source: ActorHubError },
     #[snafu(display("workflow service is closed"))]
     Closed,
 }
@@ -102,6 +105,7 @@ pub struct WorkflowHubConfig {
     pub flow_name: Option<String>,
     pub event_sink: Option<broadcast::Sender<WsServerMessage>>,
     pub observation_store: Option<Arc<ObservationStore>>,
+    pub actor_hub: Option<Arc<ActorHub>>,
 }
 
 impl WorkflowHubConfig {
@@ -120,6 +124,7 @@ impl WorkflowHubConfig {
             flow_name: None,
             event_sink: None,
             observation_store: None,
+            actor_hub: None,
         }
     }
 }
@@ -459,6 +464,13 @@ impl WorkflowHub {
         }
         if let Some(file) = &arg_file {
             command.arg("--inputs-file").arg(file.path());
+        }
+        if let Some(actor_hub) = &self.config.actor_hub {
+            actor_hub.prepare_command(
+                &mut command,
+                loaded.runner.executable(),
+                &loaded.runner.manifest().descriptor.actor_bindings,
+            )?;
         }
 
         let summary = RunSummary {

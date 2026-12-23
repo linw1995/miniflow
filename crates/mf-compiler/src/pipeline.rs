@@ -1,5 +1,6 @@
 use crate::{
-    BuildGuard, BuildInputs, RunnerOptions, SupportPackages, atomic_copy, validate_runtime_identity,
+    ActorCompileOptions, BuildGuard, BuildInputs, CompileMode, RunnerOptions, SupportPackages,
+    atomic_copy, validate_runtime_identity,
 };
 use snafu::{IntoError, ResultExt, Snafu};
 use std::{
@@ -51,6 +52,492 @@ pub struct CompileRequest<'a> {
 
 pub fn compile_project(request: &CompileRequest<'_>) -> Result<PathBuf, PipelineError> {
     compile_project_with_options(request, &RunnerOptions::default())
+}
+
+/// Compiles a workflow in either `Static` (single standalone binary) or `Actor` (Thin Runner +
+/// pre-compiled reusable Node Actors) distribution mode.
+pub fn compile_project_with_mode(
+    request: &CompileRequest<'_>,
+    options: &RunnerOptions,
+    mode: CompileMode,
+    actor: &ActorCompileOptions,
+) -> Result<PathBuf, PipelineError> {
+    match mode {
+        CompileMode::Static => compile_project_with_options(request, options),
+        CompileMode::Actor => {
+            #[cfg(all(feature = "actor", unix))]
+            {
+                compile_actor_project(request, options, actor)
+            }
+            #[cfg(not(all(feature = "actor", unix)))]
+            {
+                let _ = actor;
+                Err(failure(
+                    "actor compilation",
+                    request.definition,
+                    "actor compilation mode requires Linux or macOS with the `actor` compiler feature",
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "actor", unix))]
+fn compile_actor_project(
+    request: &CompileRequest<'_>,
+    options: &RunnerOptions,
+    actor_options: &ActorCompileOptions,
+) -> Result<PathBuf, PipelineError> {
+    let inputs = at(
+        "input resolution",
+        request.definition,
+        BuildInputs::new(request.definition),
+    )?;
+    let output = at(
+        "output validation",
+        request.definition,
+        inputs.check_output(request.output),
+    )?;
+    if request.locked && !inputs.lock.is_file() {
+        return Err(failure(
+            "dependency resolution",
+            &inputs.definition,
+            format!(
+                "--locked requires an existing dependency lock at {:?}",
+                inputs.lock
+            ),
+        ));
+    }
+
+    // Discover nested Flow sources and dependencies in-process using inlined mfn-core.
+    let mut discovery_registry = mf_runtime::NodeRegistry::default();
+    at(
+        "core provider registration",
+        &inputs.definition,
+        mfn_core::register_into(&mut discovery_registry),
+    )?;
+
+    let mut builtin_catalog = BTreeMap::new();
+    let mut discovery = at(
+        "Flow source discovery",
+        &inputs.definition,
+        crate::FlowDiscovery::load_with_builtin_catalog(
+            &inputs.definition,
+            &discovery_registry,
+            builtin_catalog.clone(),
+            BTreeSet::new(),
+        ),
+    )?;
+    for _ in 0..64 {
+        check_source_destinations(&inputs, &output, &discovery.sources)?;
+        let selected_packages: BTreeSet<_> = discovery
+            .definition
+            .dependencies
+            .values()
+            .map(|dep| dep.package.clone())
+            .collect();
+        let changed = at(
+            "public builtin catalog",
+            &inputs.definition,
+            crate::flow_sources::snapshot_pending_builtins(
+                &discovery.pending,
+                &selected_packages,
+                &mut builtin_catalog,
+            ),
+        )?;
+        if !changed {
+            break;
+        }
+        discovery = at(
+            "Flow source discovery",
+            &inputs.definition,
+            crate::FlowDiscovery::load_with_builtin_catalog(
+                &inputs.definition,
+                &discovery_registry,
+                builtin_catalog.clone(),
+                selected_packages,
+            ),
+        )?;
+    }
+
+    let selected_packages: BTreeSet<_> = discovery
+        .definition
+        .dependencies
+        .values()
+        .map(|dep| dep.package.clone())
+        .collect();
+    let has_core = selected_packages.contains("mfn-core");
+
+    // Prepare reusable Node Actor binaries for all non-core dependencies.
+    let mut compile_registry = mf_runtime::NodeRegistry::default();
+    if has_core {
+        at(
+            "core provider registration",
+            &inputs.definition,
+            mfn_core::register_into(&mut compile_registry),
+        )?;
+    }
+
+    let mut spawned_actors = Vec::new();
+    let mut actor_bindings = Vec::new();
+    let mut cached_actors = Vec::new();
+    let mut seen_packages = BTreeSet::new();
+
+    for (alias, dep) in &discovery.definition.dependencies {
+        if dep.package == "mfn-core" {
+            continue;
+        }
+        if !seen_packages.insert(dep.package.clone()) {
+            continue;
+        }
+        let cached = at(
+            "actor build",
+            &inputs.definition,
+            crate::actor_cache::ensure_actor_binary(
+                alias,
+                dep,
+                request.support,
+                Some(&inputs.lock),
+                request.locked,
+                inputs.definition.parent(),
+                actor_options.actor_cache_dir.as_deref(),
+            ),
+        )?;
+        eprintln!(
+            "{} Node Actor `{}` ({})",
+            if cached.reused { "reused" } else { "built" },
+            cached.package,
+            cached.fingerprint,
+        );
+
+        let spawned = at(
+            "actor reflection",
+            &cached.binary_path,
+            mf_runtime::actor::client::SpawnedActor::spawn(&cached.package, &cached.binary_path),
+        )?;
+        let conn = spawned.connection();
+        let (remote_version, capabilities) =
+            at("actor reflection", &cached.binary_path, conn.describe())?;
+        if remote_version != mf_runtime::actor::runtime_version() {
+            return Err(failure(
+                "actor reflection",
+                &cached.binary_path,
+                format!(
+                    "actor `{}` runtime version `{remote_version}` differs from compiler `{}`",
+                    cached.package,
+                    mf_runtime::actor::runtime_version()
+                ),
+            ));
+        }
+        let mut kinds = Vec::with_capacity(capabilities.len());
+        for cap in capabilities {
+            if cap.accepts_subgraphs || cap.has_flow_bindings {
+                return Err(failure(
+                    "actor reflection",
+                    &cached.binary_path,
+                    format!(
+                        "node `{}` from `{}` requires in-process subgraph/flow-binding support; use `--mode static`",
+                        cap.kind, cached.package
+                    ),
+                ));
+            }
+            let provider = std::sync::Arc::new(mf_runtime::actor::client::ActorNodeProvider::new(
+                cap.kind.clone(),
+                conn.clone(),
+                false,
+            ));
+            at(
+                "actor registration",
+                &inputs.definition,
+                compile_registry.register_dynamic(provider),
+            )?;
+            kinds.push(cap.kind);
+        }
+        kinds.sort();
+        let contract_hash =
+            crate::actor_cache::actor_contract_hash(&cached.package, &cached.fingerprint, &kinds);
+        actor_bindings.push(mf_runtime::ActorBinding {
+            package: cached.package.clone(),
+            fingerprint: cached.fingerprint.clone(),
+            kinds,
+            default_binary: cached.binary_path.to_string_lossy().into_owned(),
+            contract_hash,
+        });
+        cached_actors.push(cached);
+        spawned_actors.push(spawned);
+    }
+
+    // Strict resolution + planning + codegen entirely in-process (no build.rs, no probe binary).
+    let mut resolved = at(
+        "Flow source resolution",
+        &inputs.definition,
+        crate::FlowDiscovery::resolve_with_builtin_catalog(
+            &inputs.definition,
+            &compile_registry,
+            builtin_catalog,
+            selected_packages,
+        ),
+    )?;
+    resolved.sources.insert(inputs.definition.clone());
+    check_source_destinations(&inputs, &output, &resolved.sources)?;
+
+    let plan = at(
+        "structural validation",
+        &inputs.definition,
+        crate::compiler::plan_resolved_workflow(&resolved),
+    )?;
+    let artifacts = at(
+        "code generation",
+        &inputs.definition,
+        plan.generate_actor_artifacts(
+            &compile_registry,
+            crate::CodegenOptions::default(),
+            "mfn_core",
+        ),
+    )?;
+
+    // Release temporary compilation-time actors as soon as metadata reflection finishes.
+    drop(compile_registry);
+    drop(spawned_actors);
+
+    // Reject stdin ownership on external Actor nodes (only inlined mfn-core nodes can own process stdin).
+    for stdin_node_id in artifacts.manifest.descriptor.input_schema.stdin.keys() {
+        if let Some(node) = resolved
+            .definition
+            .nodes
+            .iter()
+            .find(|node| node.id.as_str() == stdin_node_id)
+            && !mfn_core::KINDS.contains(&node.kind.as_str())
+        {
+            return Err(failure(
+                "actor validation",
+                &inputs.definition,
+                format!(
+                    "node `{}` (`{}`) requires process stdin ownership which is unsupported across out-of-process actors; use `--mode static`",
+                    node.id, node.kind
+                ),
+            ));
+        }
+    }
+
+    let (entry, resources) = capture_definition_resources(&inputs, &resolved.sources)?;
+    let mut manifest = artifacts.manifest;
+    let streaming = manifest.definition.execution.is_some();
+    manifest.definition = at(
+        "manifest definition",
+        &inputs.definition,
+        mf_runtime::WorkflowDefinition::from_json(resources.get(&entry).ok_or_else(|| {
+            failure(
+                "manifest definition",
+                &inputs.definition,
+                "missing root definition resource",
+            )
+        })?),
+    )?;
+    manifest.entry = entry;
+    manifest.sources = resources;
+    manifest.descriptor.actor_bindings = actor_bindings;
+    let manifest_bytes = at("manifest encoding", &inputs.definition, manifest.to_bytes())?;
+
+    // Open and lock the shared Thin Runner project directory.
+    let thin_project = match (request.build_dir, &actor_options.thin_runner_cache_dir) {
+        (Some(explicit), _) => explicit.to_owned(),
+        (None, Some(override_dir)) => override_dir.clone(),
+        (None, None) => at(
+            "thin runner cache",
+            &inputs.definition,
+            crate::actor_cache::default_thin_runner_cache_dir(
+                inputs.definition.parent(),
+                options.telemetry,
+            ),
+        )?,
+    };
+    at(
+        "thin runner cache",
+        &thin_project,
+        fs::create_dir_all(&thin_project),
+    )?;
+    let thin_project = at(
+        "thin runner cache",
+        &thin_project,
+        fs::canonicalize(&thin_project),
+    )?;
+    let guard_path = thin_project.with_file_name(format!(
+        ".{}.mf-thin-guard",
+        thin_project
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+    ));
+    let _thin_guard = at(
+        "thin runner lock",
+        &thin_project,
+        BuildGuard::acquire(&guard_path),
+    )?;
+
+    at(
+        "thin runner generation",
+        &thin_project,
+        crate::dependency_project::write_thin_runner_project(
+            &thin_project,
+            &artifacts.rust_source,
+            &manifest_bytes,
+            streaming,
+            has_core,
+            request.support,
+            options,
+        ),
+    )?;
+
+    let executable = build_thin_runner(&thin_project, request.locked)?;
+    at(
+        "executable installation",
+        &thin_project,
+        atomic_copy(&executable, &output),
+    )?;
+
+    if actor_options.bundle_actors && !cached_actors.is_empty() {
+        let output_name = output.file_name().and_then(|s| s.to_str()).ok_or_else(|| {
+            failure(
+                "actor bundling",
+                &output,
+                "output executable name must be valid UTF-8 for --bundle-actors",
+            )
+        })?;
+        let bundle_dir = output.with_file_name(format!("{output_name}.actors"));
+        for cached in &cached_actors {
+            let dest_dir = bundle_dir.join(&cached.fingerprint);
+            at("actor bundling", &dest_dir, fs::create_dir_all(&dest_dir))?;
+            let dest = dest_dir.join(format!("mf-actor-{}", cached.package));
+            at(
+                "actor bundling",
+                &dest,
+                atomic_copy(&cached.binary_path, &dest),
+            )?;
+        }
+    }
+
+    Ok(thin_project)
+}
+
+#[cfg(all(feature = "actor", unix))]
+fn capture_definition_resources(
+    inputs: &BuildInputs,
+    sources: &BTreeSet<PathBuf>,
+) -> Result<(String, BTreeMap<String, String>), PipelineError> {
+    let mut resource_root = inputs
+        .definition
+        .parent()
+        .expect("root definition has a parent");
+    while !sources
+        .iter()
+        .all(|source| source.starts_with(resource_root))
+    {
+        resource_root = resource_root.parent().ok_or_else(|| {
+            failure(
+                "definition resource identity",
+                &inputs.definition,
+                "definition resources must share a filesystem root",
+            )
+        })?;
+    }
+    let resource_name = |path: &Path| {
+        let components = path
+            .strip_prefix(resource_root)
+            .expect("checked resource root")
+            .components()
+            .map(|part| part.as_os_str().to_str())
+            .collect::<Option<Vec<_>>>();
+        at(
+            "definition resource identity",
+            path,
+            components.map(|parts| parts.join("/")).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "definition resource paths must be UTF-8",
+                )
+            }),
+        )
+    };
+    let mut resources = BTreeMap::new();
+    for path in sources {
+        resources.insert(
+            resource_name(path)?,
+            at(
+                "definition resource capture",
+                path,
+                fs::read_to_string(path),
+            )?,
+        );
+    }
+    let entry = resource_name(&inputs.definition)?;
+    Ok((entry, resources))
+}
+
+#[cfg(all(feature = "actor", unix))]
+fn build_thin_runner(project: &Path, offline: bool) -> Result<PathBuf, PipelineError> {
+    let mut command = cargo_command(project);
+    command.args([
+        "build",
+        "--release",
+        "--message-format=json-render-diagnostics",
+    ]);
+    if offline && project.join("Cargo.lock").is_file() {
+        command.arg("--offline");
+    }
+    let mut child = at(
+        "Cargo build",
+        project,
+        command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn(),
+    )?;
+    let mut executable = None;
+    let stream = child.stdout.take().unwrap();
+    let mut stream_error = None;
+    for line in io::BufReader::new(stream).lines() {
+        let line = match line {
+            Ok(line) => line,
+            Err(error) => {
+                stream_error = Some(error);
+                break;
+            }
+        };
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
+            if value["reason"] == "compiler-artifact"
+                && value["target"]["name"] == "mf-generated-workflow"
+            {
+                executable = value["executable"].as_str().map(PathBuf::from);
+                if value["fresh"] == true {
+                    eprintln!("reused compiled thin runner");
+                }
+            }
+            if let Some(rendered) = value["message"]["rendered"].as_str() {
+                eprint!("{rendered}");
+            }
+        } else {
+            eprintln!("{line}");
+        }
+    }
+    let status = at("Cargo build", project, child.wait())?;
+    if let Some(error) = stream_error {
+        return at("Cargo diagnostics", project, Err(error));
+    }
+    if !status.success() {
+        return Err(failure(
+            "Cargo build",
+            project,
+            format!("Cargo build failed with {status}"),
+        ));
+    }
+    executable.filter(|path| path.is_file()).ok_or_else(|| {
+        failure(
+            "Cargo build",
+            project,
+            "Cargo did not produce a thin runner executable",
+        )
+    })
 }
 
 pub fn compile_project_with_options(

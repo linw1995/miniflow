@@ -1,6 +1,9 @@
 use crate::NodeRegistration;
 use snafu::Snafu;
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// Keeps application-owned Flow definitions discoverable without compiler dependencies on providers.
 pub struct BuiltinFlowRegistration {
@@ -123,9 +126,128 @@ impl std::fmt::Debug for RegisteredFlow {
     }
 }
 
+/// A dynamically registered node provider (such as an out-of-process Node Actor proxy).
+pub trait DynamicNodeProvider: Send + Sync + std::fmt::Debug {
+    fn kind(&self) -> &str;
+    fn instantiate(
+        &self,
+        config: serde_json::Value,
+    ) -> Result<crate::PreparedNode, crate::NodeBuildError>;
+}
+
+/// Either a statically linked inventory registration or a dynamic provider (e.g. Node Actor).
+#[derive(Clone, Copy, Debug)]
+pub enum ResolvedNodeProvider<'a> {
+    Static(&'static NodeRegistration),
+    Dynamic(&'a Arc<dyn DynamicNodeProvider>),
+}
+
+/// Owned provider handle retained by reusable operator factories (e.g. callable stream subgraphs).
+#[derive(Clone, Debug)]
+pub enum OwnedNodeProvider {
+    Static(&'static NodeRegistration),
+    Dynamic(Arc<dyn DynamicNodeProvider>),
+}
+
+impl OwnedNodeProvider {
+    pub fn as_ref(&self) -> ResolvedNodeProvider<'_> {
+        match self {
+            Self::Static(reg) => ResolvedNodeProvider::Static(reg),
+            Self::Dynamic(provider) => ResolvedNodeProvider::Dynamic(provider),
+        }
+    }
+}
+
+impl<'a> ResolvedNodeProvider<'a> {
+    pub fn to_owned(self) -> OwnedNodeProvider {
+        match self {
+            Self::Static(reg) => OwnedNodeProvider::Static(reg),
+            Self::Dynamic(provider) => OwnedNodeProvider::Dynamic(Arc::clone(provider)),
+        }
+    }
+
+    pub fn kind(&self) -> &str {
+        match self {
+            Self::Static(reg) => reg.kind,
+            Self::Dynamic(provider) => provider.kind(),
+        }
+    }
+
+    pub fn accepts_subgraphs(&self) -> bool {
+        match self {
+            Self::Static(reg) => reg.accepts_subgraphs(),
+            Self::Dynamic(_) => false,
+        }
+    }
+
+    pub fn subgraph_scope(&self) -> Option<crate::SubgraphScope> {
+        match self {
+            Self::Static(reg) => reg.subgraph_scope(),
+            Self::Dynamic(_) => None,
+        }
+    }
+
+    pub fn flow_parameters(
+        &self,
+        config: &serde_json::Value,
+    ) -> BTreeMap<String, serde_json::Value> {
+        match self {
+            Self::Static(reg) => reg.flow_parameters(config),
+            Self::Dynamic(_) => BTreeMap::new(),
+        }
+    }
+
+    pub fn compiled_bindings(&self, config: &serde_json::Value) -> BTreeSet<String> {
+        match self {
+            Self::Static(reg) => reg.compiled_bindings(config),
+            Self::Dynamic(_) => BTreeSet::new(),
+        }
+    }
+
+    pub fn validate_flow_parameters(
+        &self,
+        node: &crate::NodeDefinition,
+        inherited_version: crate::WorkflowDefinitionVersion,
+    ) -> Result<BTreeMap<String, crate::WorkflowDefinition>, crate::NodeBuildError> {
+        match self {
+            Self::Static(reg) => reg.validate_flow_parameters(node, inherited_version),
+            Self::Dynamic(_) => Ok(BTreeMap::new()),
+        }
+    }
+
+    pub fn instantiate(
+        &self,
+        config: serde_json::Value,
+    ) -> Result<crate::PreparedNode, crate::NodeBuildError> {
+        match self {
+            Self::Static(reg) => reg.instantiate(config),
+            Self::Dynamic(provider) => provider.instantiate(config),
+        }
+    }
+
+    pub fn instantiate_subgraphs(
+        &self,
+        id: &str,
+        config: serde_json::Value,
+        arguments: BTreeMap<String, crate::PreparedSubgraph>,
+    ) -> Result<crate::PreparedNode, crate::NodeBuildError> {
+        match self {
+            Self::Static(reg) => reg.instantiate_subgraphs(id, config, arguments),
+            Self::Dynamic(provider) => crate::NodeInvalidSubgraphSnafu {
+                message: format!(
+                    "node `{}` does not accept prepared Flow arguments",
+                    provider.kind()
+                ),
+            }
+            .fail(),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct NodeRegistry {
     registrations: BTreeMap<&'static str, &'static NodeRegistration>,
+    dynamic: BTreeMap<String, Arc<dyn DynamicNodeProvider>>,
     flows: BTreeMap<String, RegisteredFlow>,
     callbacks: BTreeMap<Vec<String>, (String, crate::callback::HostCallback)>,
 }
@@ -211,6 +333,12 @@ impl NodeRegistry {
                 kind: registration.kind
             }
         );
+        snafu::ensure!(
+            !self.dynamic.contains_key(registration.kind),
+            DuplicateKindSnafu {
+                kind: registration.kind
+            }
+        );
         let std::collections::btree_map::Entry::Vacant(entry) =
             self.registrations.entry(registration.kind)
         else {
@@ -223,12 +351,45 @@ impl NodeRegistry {
         Ok(())
     }
 
+    /// Registers a dynamically backed node provider (such as an out-of-process Node Actor).
+    pub fn register_dynamic(
+        &mut self,
+        provider: Arc<dyn DynamicNodeProvider>,
+    ) -> Result<(), NodeRegistryError> {
+        let kind = provider.kind();
+        snafu::ensure!(
+            !matches!(
+                kind,
+                crate::EXIT_LOOP_KIND
+                    | crate::LOOP_SOURCE_ID
+                    | crate::ASSIGN_KIND
+                    | crate::ROOT_SOURCE_ID
+                    | crate::PORTAL_SOURCE_ID
+            ),
+            ReservedKindSnafu { kind }
+        );
+        snafu::ensure!(
+            !self.registrations.contains_key(kind) && !self.dynamic.contains_key(kind),
+            DuplicateKindSnafu { kind }
+        );
+        self.dynamic.insert(kind.to_owned(), provider);
+        Ok(())
+    }
+
     pub fn from_inventory() -> Result<Self, NodeRegistryError> {
         Self::from_registrations(inventory::iter::<NodeRegistration>)
     }
 
     pub fn get(&self, kind: &str) -> Option<&'static NodeRegistration> {
         self.registrations.get(kind).copied()
+    }
+
+    /// Resolves either a statically registered or dynamically backed node provider.
+    pub fn resolve(&self, kind: &str) -> Option<ResolvedNodeProvider<'_>> {
+        if let Some(registration) = self.registrations.get(kind) {
+            return Some(ResolvedNodeProvider::Static(registration));
+        }
+        self.dynamic.get(kind).map(ResolvedNodeProvider::Dynamic)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &'static NodeRegistration> + '_ {
@@ -243,7 +404,8 @@ impl NodeRegistry {
     pub fn flow_extractors(
         &self,
     ) -> BTreeMap<String, fn(&serde_json::Value) -> BTreeMap<String, serde_json::Value>> {
-        self.iter()
+        let mut extractors: BTreeMap<_, _> = self
+            .iter()
             .map(|registration| {
                 let extractor: fn(&serde_json::Value) -> BTreeMap<String, serde_json::Value> =
                     match registration.factory.base() {
@@ -254,7 +416,11 @@ impl NodeRegistry {
                     };
                 (registration.kind.to_owned(), extractor)
             })
-            .collect()
+            .collect();
+        for kind in self.dynamic.keys() {
+            extractors.insert(kind.clone(), |_| BTreeMap::new());
+        }
+        extractors
     }
 
     pub fn flow_bindings(

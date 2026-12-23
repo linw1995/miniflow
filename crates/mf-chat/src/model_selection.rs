@@ -1061,6 +1061,7 @@ mod tests {
                 input_schema,
                 node_targets: Vec::new(),
                 callbacks: Default::default(),
+                actor_bindings: Vec::new(),
             },
         };
         ChatContract::from_manifest(&manifest).unwrap()

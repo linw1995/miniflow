@@ -383,3 +383,37 @@ body-local nodes, synthetic scope controls, and `mf run --tui --node` are not su
 Direct manifest inspection continues to describe whole-flow startup and observation; target selection does
 not expand the manifest interface. See [isolated observations](observability.md#isolated-task-observations)
 for selected-operation identity, counts, and opt-in snapshots.
+
+## Actor distribution mode
+
+In addition to the default single-binary `--mode static` compilation, `mf compile` supports `--mode actor` on Linux
+and macOS to accelerate workflow iteration and share warm node runtimes across workflows:
+
+```sh
+mf compile examples/cel-scalar.json --output ./cel-scalar --mode actor
+./cel-scalar
+
+mf compile examples/cel-scalar.json --output ./cel-scalar --mode actor --bundle-actors
+mf actor list
+mf actor clean
+```
+
+In `--mode actor`:
+
+- `mfn-core` (including `loop.run`, `iteration.run`, `workflow.call`, and `builtin.readline`) stays inlined inside a
+  lightweight Thin Runner executable whose Cargo dependencies are fixed and shared across all Actor-mode workflows.
+- Every other node provider crate (`mfn-code`, `mfn-llm`, `mfn-coding`, `mfn-deepseek`, `mfn-server`, and third-party
+  crates) is compiled once per dependency fingerprint into a reusable Node Actor binary.
+- Cache locations automatically separate local development crates from shared remote dependencies (with no special CLI build required):
+  - Local `path` node dependencies cache under the enclosing Cargo workspace's `target/mf-actors/`, and workflows inside a Cargo project cache their shared Thin Runner under `target/mf-thin-runner/` (Git-ignored and cleaned by `cargo clean`).
+  - Remote registry/git node dependencies share the user cache directory (`~/Library/Caches/miniflow/actors` on macOS or `$XDG_CACHE_HOME/miniflow/actors` on Linux) across all projects; standalone workflows outside any Cargo project also cache their Thin Runner under the user cache directory.
+  - `mf actor list` and `mf actor clean` inspect or clean both the current Cargo project's `[local]` cache and the `[global]` user cache.
+  - `MF_ACTOR_CACHE_DIR` and `MF_THIN_RUNNER_CACHE_DIR` override either default.
+- When run directly (`./flow` or `mf run ./flow`), the Thin Runner resolves each required Node Actor binary from
+  `MF_ACTOR_DIR`, an adjacent `./<flow>.actors/` bundle directory (populated by `--bundle-actors`), or the local actor
+  cache, spawns private Unix-socket actor processes, and shuts them down cleanly on exit or signal.
+- When hosted by `mf serve` (including dynamic `POST /api/v1/flows/compile` with `"mode": "actor"` or
+  `mf serve --default-compile-mode actor`), the server's `ActorHub` keeps required Node Actors resident across runs
+  and flows and restarts them automatically on failure.
+- Custom out-of-process `SubgraphNode` / `WithFlowBindings` providers and external `stdin`-owning nodes remain
+  exclusive to `--mode static`.

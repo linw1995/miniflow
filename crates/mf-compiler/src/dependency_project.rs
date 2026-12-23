@@ -11,6 +11,27 @@ pub enum SupportPackages {
     Local { crates_dir: PathBuf },
 }
 
+/// Distribution mode selected by `mf compile`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompileMode {
+    /// Traditional single self-contained native binary statically linking all node providers.
+    #[default]
+    Static,
+    /// Lightweight Thin Runner (inlining `mfn-core`) paired with pre-compiled reusable Node Actors.
+    Actor,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ActorCompileOptions {
+    /// Copy required Node Actor binaries into `<output>.actors/` alongside the Thin Runner.
+    pub bundle_actors: bool,
+    /// Optional explicit Node Actor cache directory.
+    pub actor_cache_dir: Option<PathBuf>,
+    /// Optional explicit shared Thin Runner build cache directory.
+    pub thin_runner_cache_dir: Option<PathBuf>,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct RunnerOptions {
     pub telemetry: bool,
@@ -594,6 +615,454 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     write_project_files(
         project,
         &[("Cargo.toml", &manifest), ("src/main.rs", &main)],
+    )
+}
+
+/// Generates a standalone Node Actor host Cargo project wrapping one provider dependency crate.
+pub fn write_actor_host_project(
+    project: &Path,
+    alias: &str,
+    dependency: &crate::NodeDependency,
+    support: &SupportPackages,
+) -> Result<(), DependencyProjectError> {
+    dependency
+        .validate()
+        .context(DependencyValidationSnafu { alias })?;
+    let runtime_source = match support {
+        SupportPackages::Registry => format!(
+            "version = {}",
+            quoted(&format!("^{}", env!("CARGO_PKG_VERSION")))
+        ),
+        SupportPackages::Local { crates_dir } => format!(
+            "path = {}",
+            quoted(&path_string(&crates_dir.join("mf-runtime"))?)
+        ),
+    };
+    let mut fields = vec![format!("package = {}", quoted(&dependency.package))];
+    if let Some(version) = &dependency.version {
+        fields.push(format!("version = {}", quoted(version)));
+    }
+    if let Some(git) = &dependency.git {
+        fields.push(format!("git = {}", quoted(git)));
+    }
+    if let Some(rev) = &dependency.rev {
+        fields.push(format!("rev = {}", quoted(rev)));
+    }
+    if let Some(path) = &dependency.path {
+        fields.push(format!("path = {}", quoted(&path_string(path)?)));
+    }
+    fields.push(format!(
+        "default-features = {}",
+        dependency.default_features
+    ));
+    let features: Vec<_> = dependency.features.iter().map(|f| quoted(f)).collect();
+    fields.push(format!("features = [{}]", features.join(", ")));
+
+    let bin_name = format!("mf-actor-{}", dependency.package);
+    let manifest = format!(
+        "[package]\nname = {}\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n\n[dependencies]\nmf-runtime = {{ {runtime_source}, default-features = false }}\nnode_0 = {{ {} }}\n",
+        quoted(&bin_name),
+        fields.join(", "),
+    );
+    let main = "extern crate node_0 as _;\n\nfn main() -> std::process::ExitCode {\n    #[cfg(unix)]\n    {\n        mf_runtime::actor::host::main()\n    }\n    #[cfg(not(unix))]\n    {\n        eprintln!(\"Node Actor host requires Linux or macOS\");\n        std::process::ExitCode::FAILURE\n    }\n}\n";
+    write_project_files(project, &[("Cargo.toml", &manifest), ("src/main.rs", main)])
+}
+
+/// Generates a zero-`build.rs` Thin Runner project whose Cargo dependencies are fixed across all
+/// Actor-mode workflows, allowing a single shared Cargo target cache.
+pub fn write_thin_runner_project(
+    project: &Path,
+    workflow_rust_source: &str,
+    manifest_bytes: &[u8],
+    streaming: bool,
+    include_core: bool,
+    support: &SupportPackages,
+    options: &RunnerOptions,
+) -> Result<(), DependencyProjectError> {
+    let mut features = Vec::new();
+    if options.telemetry {
+        features.push("\"telemetry\"");
+    }
+    let default_features = features.join(", ");
+    let mut cargo_toml = format!(
+        "[package]\nname = \"mf-generated-workflow\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n\n[features]\ndefault = [{default_features}]\ntelemetry = [\"mf-telemetry/otlp\"]\n\n[dependencies]\nserde_json = \"1.0.151\"\nsnafu = \"0.9.2\"\n"
+    );
+    for (package, rel_path) in [
+        ("mf-runtime", "mf-runtime"),
+        ("mfn-core", "builtin-nodes/core"),
+        ("mf-telemetry", "mf-telemetry"),
+    ] {
+        let source = match support {
+            SupportPackages::Registry => format!(
+                "version = {}",
+                quoted(&format!("^{}", env!("CARGO_PKG_VERSION")))
+            ),
+            SupportPackages::Local { crates_dir } => format!(
+                "path = {}",
+                quoted(&path_string(&crates_dir.join(rel_path))?)
+            ),
+        };
+        cargo_toml.push_str(&format!(
+            "{package} = {{ {source}, default-features = false }}\n"
+        ));
+    }
+
+    let main = render_thin_runner_main(streaming, include_core);
+    write_project_files(
+        project,
+        &[
+            ("Cargo.toml", &cargo_toml),
+            ("src/main.rs", &main),
+            ("src/workflow.rs", workflow_rust_source),
+        ],
+    )?;
+    crate::state::write_if_changed(&project.join("workflow-manifest.bin"), manifest_bytes)
+        .context(StateSnafu)?;
+    Ok(())
+}
+
+fn render_thin_runner_main(streaming: bool, include_core: bool) -> String {
+    let dispatch = if streaming {
+        "execute_stream(invocation.inputs, invocation.verbose, registry, &stdio, execution)"
+    } else {
+        "let outputs = execute(invocation.inputs, invocation.verbose, &registry, &execution, &stdio)?;\n            Ok(stdio.write_output(outputs, &execution)?)"
+    };
+    let selected_prepare = if streaming {
+        r#"let prepared = workflow::prepare_stream(&registry).inspect_err(|error| {
+                if let Some(observation) = state.observation_mut() { observation.preparation_failed_unattributed(error.to_string()); }
+            })?;
+            workflow_manifest()?.validate_prepared_schema(prepared.plan().input_schema())?;
+            let task = target.bind_stream(&prepared, workflow::compiled_node_index(&target.id)?)?;
+            mf_runtime::FlowRuntime::default().execute_target_in_context(&task, state, inputs, context)?"#
+    } else {
+        r#"let flow = workflow::prepare_workflow(&registry, state.observation_mut())?;
+            workflow_manifest()?.validate_prepared_schema(flow.input_schema())?;
+            let task = target.bind_flow(&flow, workflow::compiled_node_index(&target.id)?)?;
+            mf_runtime::FlowRuntime::default().execute_target_in_context(&task, state, inputs, context)?"#
+    };
+    let mode_fn = if streaming {
+        r#"
+fn execute_stream(arguments: mf_runtime::WorkflowArguments, verbose: u8, registry: mf_runtime::NodeRegistry, stdio: &mf_runtime::RunnerStdio, cancellation: mf_runtime::StreamCancellation) -> Result<(), Box<dyn std::error::Error>> {
+    let telemetry = RunnerObservation::new(stdio);
+    let observer = telemetry.observer(verbose);
+    let run_id = run_id(stdio);
+    let observation = observer.and_then(|observer| {
+        let setup = (|| -> Result<_, Box<dyn std::error::Error>> {
+            Ok(observer.start_stream(workflow_manifest()?.description()?, run_id)?)
+        })();
+        telemetry.observation(setup)
+    });
+    #[cfg(feature = "telemetry")]
+    let snapshots = if capture_requested() {
+        let setup = (|| -> Result<_, Box<dyn std::error::Error>> {
+            snapshot_recorder_for_id(workflow_manifest()?.workflow_id()?, run_id)
+        })();
+        match setup {
+            Ok(recording) => Some(recording),
+            Err(error) => { stdio.warn(format_args!("data capture unavailable: {error}")); None }
+        }
+    } else { None };
+    #[cfg(not(feature = "telemetry"))]
+    let snapshots: Option<SnapshotExport> = {
+        if capture_requested() { stdio.warn(format_args!("data capture unavailable: telemetry-enabled build required")); }
+        None
+    };
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let _context = observation.as_ref().map(mf_runtime::StreamObservation::enter);
+        let prepared = workflow::prepare_stream(&registry).inspect_err(|error| {
+            if let Some(observation) = &observation { observation.preparation_failed(error.to_string()); }
+        })?;
+        workflow_manifest()?.validate_prepared_schema(prepared.plan().input_schema())?;
+        prepared.plan().input_schema().validate(&arguments)?;
+        let instance = mf_runtime::FlowRuntime::default().start_stream(prepared, mf_runtime::StreamOptions { observation: observation.clone(), snapshots: snapshots.as_ref().map(SnapshotExport::recorder), arguments, portals: stdio.portals().clone(), cancellation, ..Default::default() })?;
+        stdio.run(instance)?;
+        Ok(())
+    })();
+    if let (Err(error), Some(observation)) = (&result, &observation) { observation.preparation_failed(error.to_string()); }
+    if let Some(snapshots) = snapshots {
+        snapshots.finish();
+        snapshots.report_diagnostic(stdio);
+    }
+    result
+}
+"#
+    } else {
+        r#"
+fn execute(arguments: mf_runtime::WorkflowArguments, verbose: u8, registry: &mf_runtime::NodeRegistry, cancellation: &mf_runtime::StreamCancellation, stdio: &mf_runtime::RunnerStdio) -> Result<mf_runtime::FlowOutputs, Box<dyn std::error::Error>> {
+    let telemetry = RunnerObservation::new(stdio);
+    let observer = telemetry.observer(verbose);
+    let Some(observer) = observer else {
+        if capture_requested() {
+            #[cfg(feature = "telemetry")]
+            stdio.warn(format_args!("data history unavailable: configure an OTLP logs endpoint"));
+            #[cfg(not(feature = "telemetry"))]
+            stdio.warn(format_args!("data history unavailable: recompile the runner without --no-telemetry"));
+        }
+        return execute_workflow(None, None, arguments, registry, cancellation, stdio);
+    };
+    let description = workflow_manifest()?.description()?;
+    #[cfg(feature = "telemetry")]
+    let workflow_id = description.workflow_id.clone();
+    let run_id = run_id(stdio);
+    let observation = telemetry.observation(observer.start_with_description(description, run_id));
+    #[cfg(feature = "telemetry")]
+    let snapshots = if capture_requested() {
+        if telemetry.providers.is_some() {
+            match snapshot_recorder_for_id(workflow_id, run_id) {
+                Ok(recorder) => Some(recorder),
+                Err(error) => { stdio.warn(format_args!("data history unavailable: {error}")); None }
+            }
+        } else {
+            stdio.warn(format_args!("data history unavailable: configure an OTLP logs endpoint"));
+            None
+        }
+    } else { None };
+    #[cfg(not(feature = "telemetry"))]
+    let snapshots = {
+        if capture_requested() { stdio.warn(format_args!("data history unavailable: recompile the runner without --no-telemetry")); }
+        None
+    };
+    execute_workflow(observation, snapshots, arguments, registry, cancellation, stdio)
+}
+
+fn execute_workflow(observation: Option<mf_runtime::RunObservation>, snapshots: Option<SnapshotExport>, arguments: mf_runtime::WorkflowArguments, registry: &mf_runtime::NodeRegistry, cancellation: &mf_runtime::StreamCancellation, stdio: &mf_runtime::RunnerStdio) -> Result<mf_runtime::FlowOutputs, Box<dyn std::error::Error>> {
+    let result = mf_runtime::ExecutionContext::run(observation, |state| -> Result<_, Box<dyn std::error::Error>> {
+        state.set_cancellation(cancellation.clone());
+        state.set_workflow_arguments(arguments);
+        state.set_portals(stdio.portals().clone());
+        if let Some(snapshots) = &snapshots { state.set_snapshot_recorder(snapshots.recorder()); }
+        let flow = workflow::prepare_workflow(registry, state.observation_mut())?;
+        workflow_manifest()?.validate_prepared_schema(flow.input_schema())?;
+        Ok(mf_runtime::FlowRuntime::default().execute_in_context(&flow, state)?)
+    });
+    if let Some(snapshots) = snapshots {
+        snapshots.finish();
+        snapshots.report_diagnostic(stdio);
+    }
+    result
+}
+"#
+    };
+
+    format!(
+        r#"extern crate mfn_core;
+mod workflow;
+
+const INCLUDE_CORE: bool = {include_core};
+
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".mf_manifest"))]
+#[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mf_manifest"))]
+static WORKFLOW_MANIFEST: [u8; include_bytes!("../workflow-manifest.bin").len()] =
+    *include_bytes!("../workflow-manifest.bin");
+
+fn workflow_manifest() -> Result<mf_runtime::WorkflowManifest, mf_runtime::WorkflowManifestError> {{
+    mf_runtime::WorkflowManifest::from_bytes(&WORKFLOW_MANIFEST)
+}}
+
+fn main() -> std::process::ExitCode {{
+    #[cfg(unix)]
+    let mut signals = match mf_runtime::RunnerSignals::new() {{
+        Ok(signals) => signals,
+        Err(error) => {{
+            eprintln!("{{error}}");
+            return std::process::ExitCode::FAILURE;
+        }}
+    }};
+    let result = run(#[cfg(unix)] &mut signals);
+    let code = match result {{
+        Ok(code) => code,
+        Err(error) => {{
+            if let Some(mf_runtime::RunnerArgumentError::Cli {{ source }}) = error.downcast_ref() {{
+                let _ = source.print();
+                std::process::ExitCode::from(source.exit_code() as u8)
+            }} else {{
+                eprintln!("{{error}}");
+                std::process::ExitCode::FAILURE
+            }}
+        }}
+    }};
+    #[cfg(unix)]
+    let code = signals.exit_code().unwrap_or(code);
+    code
+}}
+
+fn run(#[cfg(unix)] signals: &mut mf_runtime::RunnerSignals) -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {{
+    let descriptor = workflow_manifest()?.descriptor;
+    let targets = descriptor.node_targets;
+    let actor_bindings = descriptor.actor_bindings;
+    let schema = workflow::compiled_input_schema();
+    let command = mf_runtime::RunnerCommand::parse(std::env::args_os().skip(1), &schema, &targets)?;
+    let cancellation = mf_runtime::StreamCancellation::default();
+    #[cfg(unix)]
+    signals.bind(cancellation.clone())?;
+    let mut stdio = mf_runtime::RunnerStdio::claim()?;
+    let isolated = Default::default();
+    let sites = if command.isolated() {{ &isolated }} else {{ &descriptor.callbacks }};
+    #[cfg(unix)]
+    let (callbacks, inputs) = stdio.attach_host(sites, &cancellation)?;
+    #[cfg(not(unix))]
+    let (callbacks, inputs) = Default::default();
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {{
+        let invocation = command.resolve_with_inputs(inputs)?;
+        let mut registry = mf_runtime::NodeRegistry::default();
+        if INCLUDE_CORE {{
+            mfn_core::register_into(&mut registry)?;
+        }}
+        #[cfg(unix)]
+        let _actor_session = mf_runtime::actor::client::ActorSession::connect_for_runner(
+            &actor_bindings,
+            &mut registry,
+        )?;
+        registry.bind_callbacks(sites, &[], &callbacks)?;
+        let execution = cancellation.child();
+        if let Some(id) = invocation.node.as_deref() {{
+            let target = mf_runtime::NodeTarget::find(&targets, id)?;
+            return execute_selected(target, invocation.inputs, invocation.context, invocation.verbose, registry, &stdio, execution);
+        }}
+        {dispatch}
+    }})();
+    let code = match result {{
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) if cancellation.failure().is_some() => return Err(error),
+        Err(error) => {{
+            stdio.diagnostic(mf_runtime::DiagnosticLevel::Error, format_args!("{{error}}"))?;
+            std::process::ExitCode::FAILURE
+        }}
+    }};
+    stdio.finish()?;
+    Ok(code)
+}}
+
+struct RunnerObservation<'a> {{
+    stdio: &'a mf_runtime::RunnerStdio,
+    #[cfg(feature = "telemetry")]
+    providers: Option<mf_telemetry::otlp::TelemetryProviders>,
+}}
+
+impl<'a> RunnerObservation<'a> {{
+    fn new(stdio: &'a mf_runtime::RunnerStdio) -> Self {{
+        #[cfg(feature = "telemetry")]
+        let providers = match mf_telemetry::otlp::TelemetryProviders::from_env() {{
+            Ok(providers) => providers,
+            Err(error) => {{ stdio.warn(format_args!("telemetry export unavailable: {{error}}")); None }}
+        }};
+        Self {{ stdio, #[cfg(feature = "telemetry")] providers }}
+    }}
+
+    fn observation<T, E: std::fmt::Display>(&self, result: Result<T, E>) -> Option<T> {{
+        match result {{
+            Ok(observation) => Some(observation),
+            Err(error) => {{ self.stdio.warn(format_args!("telemetry observation unavailable: {{error}}")); None }}
+        }}
+    }}
+
+    fn observer(&self, verbose: u8) -> Option<mf_telemetry::observation::Observer> {{
+        #[cfg(feature = "telemetry")]
+        if let Some(providers) = &self.providers {{ return Some(providers.observer_with_verbosity(verbose)); }}
+        (verbose > 0).then(|| mf_telemetry::observation::Observer::stderr(verbose))
+    }}
+}}
+
+impl Drop for RunnerObservation<'_> {{
+    fn drop(&mut self) {{
+        #[cfg(feature = "telemetry")]
+        if let Some(providers) = self.providers.take() {{
+            for error in providers.shutdown() {{ self.stdio.warn(format_args!("telemetry export incomplete: {{error}}")); }}
+        }}
+    }}
+}}
+
+fn execute_selected(
+    target: &mf_runtime::NodeTarget,
+    inputs: mf_runtime::WorkflowArguments,
+    context: mf_runtime::WorkflowArguments,
+    verbose: u8,
+    registry: mf_runtime::NodeRegistry,
+    stdio: &mf_runtime::RunnerStdio,
+    cancellation: mf_runtime::StreamCancellation,
+) -> Result<(), Box<dyn std::error::Error>> {{
+    let telemetry = RunnerObservation::new(stdio);
+    let observer = telemetry.observer(verbose);
+    let run_id = run_id(stdio);
+    let observation = observer.and_then(|observer| telemetry.observation(target.start_observation(&observer, run_id)));
+    #[cfg(feature = "telemetry")]
+    let snapshots = if capture_requested() {{
+        match snapshot_recorder_for_id(target.description.workflow_id.clone(), run_id) {{
+            Ok(recorder) => Some(recorder),
+            Err(error) => {{ stdio.warn(format_args!("data history unavailable: {{error}}")); None }}
+        }}
+    }} else {{ None }};
+    #[cfg(not(feature = "telemetry"))]
+    let snapshots: Option<SnapshotExport> = {{
+        if capture_requested() {{ stdio.warn(format_args!("data history unavailable: recompile the runner without --no-telemetry")); }}
+        None
+    }};
+    let result = mf_runtime::ExecutionContext::run(observation, |state| -> Result<(), Box<dyn std::error::Error>> {{
+        state.set_cancellation(cancellation.clone());
+        state.set_portals(stdio.portals().clone());
+        if let Some(snapshots) = &snapshots {{ state.set_snapshot_recorder(snapshots.recorder()); }}
+        let outputs = {{
+            {selected_prepare}
+        }};
+        stdio.write_output(outputs, &cancellation).inspect_err(|error| {{
+            if let Some(observation) = state.observation_mut() {{ observation.output_selection_failed(error.to_string()); }}
+        }})?;
+        Ok(())
+    }});
+    if let Some(snapshots) = snapshots {{
+        snapshots.finish();
+        snapshots.report_diagnostic(stdio);
+    }}
+    result
+}}
+
+fn run_id(stdio: &mf_runtime::RunnerStdio) -> mf_telemetry::identity::RunId {{
+    match std::env::var("MF_RUN_ID") {{
+        Ok(value) => match mf_telemetry::identity::RunId::try_from(value) {{
+            Ok(id) => id,
+            Err(error) => {{
+                stdio.warn(format_args!("invalid MF_RUN_ID: {{error}}; using a new run ID"));
+                mf_telemetry::identity::RunId::new()
+            }}
+        }},
+        Err(std::env::VarError::NotPresent) => mf_telemetry::identity::RunId::new(),
+        Err(error) => {{
+            stdio.warn(format_args!("invalid MF_RUN_ID: {{error}}; using a new run ID"));
+            mf_telemetry::identity::RunId::new()
+        }}
+    }}
+}}
+
+fn capture_requested() -> bool {{
+    std::env::var(mf_telemetry::SNAPSHOT_CAPTURE_ENV).is_ok_and(|value| value == "1")
+}}
+
+struct SnapshotExport(mf_telemetry::capture::SnapshotPublisher);
+
+impl SnapshotExport {{
+    fn recorder(&self) -> mf_runtime::SnapshotRecorder {{
+        let publisher = self.0.clone();
+        mf_runtime::SnapshotRecorder::new(move |event| publisher.record(event))
+    }}
+    fn finish(&self) {{ self.0.finish(); }}
+    fn report_diagnostic(&self, stdio: &mf_runtime::RunnerStdio) {{
+        if let Some(error) = self.0.diagnostic() {{
+            stdio.warn(format_args!("data history incomplete: {{error}}"));
+        }}
+    }}
+}}
+
+#[cfg(feature = "telemetry")]
+fn snapshot_recorder_for_id(workflow_id: mf_telemetry::identity::WorkflowId, run_id: mf_telemetry::identity::RunId) -> Result<SnapshotExport, Box<dyn std::error::Error>> {{
+    let mut exporter = mf_telemetry::otlp::SnapshotExporter::from_env(workflow_id, run_id)?;
+    Ok(SnapshotExport(mf_telemetry::capture::SnapshotPublisher::new(move |record| {{
+        let complete = record["record"] == "end";
+        exporter.emit(record)?;
+        if complete {{ exporter.finish()?; }}
+        Ok(())
+    }})?))
+}}
+{mode_fn}"#
     )
 }
 

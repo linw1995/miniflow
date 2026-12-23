@@ -1,3 +1,4 @@
+pub mod actor;
 mod callable_stream;
 pub mod callback;
 #[cfg(unix)]
@@ -45,6 +46,9 @@ mod worker;
 mod workflow_inputs;
 mod workflow_manifest;
 
+pub use actor::{
+    ACTOR_DIR_ENV, ACTOR_HUB_ENV, ACTOR_SOCKET_ENV, ActorBinding, ActorError, ActorHubGrant,
+};
 pub use callable_stream::StreamOperatorFactories;
 #[cfg(feature = "async")]
 pub use cancellation::Cancelled;
@@ -124,8 +128,8 @@ pub use node_target::{
 pub use number::{compare_json_numbers, number_to_f64, number_to_i64, number_to_u64};
 pub use portals::{WorkflowPortalsError, portal_scope};
 pub use registry::{
-    BuiltinFlowRegistration, BuiltinFlowRegistry, BuiltinFlowRegistryError, NodeRegistry,
-    NodeRegistryError, RegisteredFlow,
+    BuiltinFlowRegistration, BuiltinFlowRegistry, BuiltinFlowRegistryError, DynamicNodeProvider,
+    NodeRegistry, NodeRegistryError, OwnedNodeProvider, RegisteredFlow, ResolvedNodeProvider,
 };
 pub use runner::{NodeExecutionSnafu, SuccessDependencySnafu, WorkflowRunError};
 #[doc(hidden)]

@@ -6,6 +6,8 @@ pub use flow_sources::{
     discover_flows_with_registry, load_embedded_workflow, load_workflow,
     load_workflow_with_registry, resolve_flows, resolve_flows_with_registry,
 };
+#[cfg(feature = "actor")]
+mod actor_cache;
 #[cfg(feature = "codegen")]
 mod cache;
 #[cfg(feature = "codegen")]
@@ -57,6 +59,13 @@ macro_rules! embed_workflow {
     };
 }
 
+#[cfg(feature = "actor")]
+pub use actor_cache::{
+    ACTOR_CACHE_DIR_ENV, ActorCacheError, CachedActor, CachedActorInfo, THIN_RUNNER_CACHE_DIR_ENV,
+    actor_cache_root_for_dependency, clean_cached_actors, default_thin_runner_cache_dir,
+    find_cargo_workspace_root, fingerprint_dependency, global_actor_cache_root, list_cached_actors,
+    local_actor_cache_root,
+};
 #[cfg(feature = "codegen")]
 pub use cache::{BuildDirectory, CacheError, default_build_directory};
 #[cfg(feature = "codegen")]
@@ -72,8 +81,9 @@ pub use compiler::{
 };
 #[cfg(feature = "codegen")]
 pub use dependency_project::{
-    DependencyProjectError, RunnerOptions, SupportPackages, write_dependency_project,
-    write_dependency_project_with_options,
+    ActorCompileOptions, CompileMode, DependencyProjectError, RunnerOptions, SupportPackages,
+    write_actor_host_project, write_dependency_project, write_dependency_project_with_options,
+    write_thin_runner_project,
 };
 #[cfg(feature = "codegen")]
 pub use embedding::{EmbedRequest, EmbeddingError, embed_workflows};
@@ -97,8 +107,8 @@ pub use mf_runtime::{IterationErrorPolicy, IterationMode};
 pub use mf_runtime::{NodeExecution, PreparedStream, StreamExecution, StreamLimits};
 #[cfg(feature = "codegen")]
 pub use pipeline::{
-    CompileRequest, PipelineError, cargo_command, compile_project, compile_project_with_options,
-    resolve_project,
+    CompileRequest, PipelineError, cargo_command, compile_project, compile_project_with_mode,
+    compile_project_with_options, resolve_project,
 };
 #[cfg(feature = "codegen")]
 pub use plan::{CodegenOptions, GeneratedWorkflowArtifacts};

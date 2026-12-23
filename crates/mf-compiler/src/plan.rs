@@ -402,6 +402,25 @@ impl CompiledWorkflow {
         registry: &mf_runtime::NodeRegistry,
         options: CodegenOptions,
     ) -> Result<GeneratedWorkflowArtifacts, PlanError> {
+        self.generate_artifacts_with_core_crate(registry, options, None)
+    }
+
+    /// Emits immutable layouts for an Actor-mode Thin Runner with `mfn-core` inlined under `core_crate`.
+    pub fn generate_actor_artifacts(
+        &self,
+        registry: &mf_runtime::NodeRegistry,
+        options: CodegenOptions,
+        core_crate: &'static str,
+    ) -> Result<GeneratedWorkflowArtifacts, PlanError> {
+        self.generate_artifacts_with_core_crate(registry, options, Some(core_crate))
+    }
+
+    fn generate_artifacts_with_core_crate(
+        &self,
+        registry: &mf_runtime::NodeRegistry,
+        options: CodegenOptions,
+        core_crate: Option<&'static str>,
+    ) -> Result<GeneratedWorkflowArtifacts, PlanError> {
         ensure!(
             self.graph.execution_order
                 == crate::compiler::structural_order_graph(&self.graph.definition)?,
@@ -421,7 +440,7 @@ impl CompiledWorkflow {
         resolved.graph.definition =
             crate::compiler::resolve_execution(&self.graph.definition, &nodes)?;
         resolved.graph.execution_order = order.clone();
-        resolved.generate_resolved_artifacts(nodes, order, body_layouts, options)
+        resolved.generate_resolved_artifacts(nodes, order, body_layouts, options, core_crate)
     }
 
     fn generate_resolved_artifacts(
@@ -430,6 +449,7 @@ impl CompiledWorkflow {
         order: Vec<DefinitionId>,
         mut body_layouts: crate::compiler::ScopeLayouts,
         options: CodegenOptions,
+        core_crate: Option<&'static str>,
     ) -> Result<GeneratedWorkflowArtifacts, PlanError> {
         let node_targets = self.node_targets(&nodes)?;
         let flow = crate::FlowBuilder::prepare(
@@ -551,6 +571,7 @@ impl CompiledWorkflow {
                 &flow,
                 &typed_plan,
                 &scheduled,
+                core_crate,
             )?);
             layouts.push(task_layout_tokens(
                 &self.graph.definition,
@@ -660,6 +681,7 @@ fn typed_preparation_tokens(
     flow: &mf_runtime::Flow,
     plan: &crate::TypedPlan,
     scheduled: &crate::fixed::ScheduledScopes,
+    core_crate: Option<&'static str>,
 ) -> Result<TokenStream, PlanError> {
     let typed_positions: BTreeSet<_> = plan
         .segments
@@ -674,21 +696,27 @@ fn typed_preparation_tokens(
             .typed_generation
             .as_ref()
             .expect("planned typed provider");
-        let alias = generation
-            .constructor
-            .dependency_alias(&workflow.graph.definition.dependencies)
-            .with_context(|_| TypedConstructorSnafu {
-                definition_id: node.definition_id.clone(),
-            })?;
-        // Dependency projects deliberately use ordinal Rust crate names, independently of user aliases.
-        let index = workflow
-            .graph
-            .definition
-            .dependencies
-            .keys()
-            .position(|key| key == alias)
-            .expect("selected alias");
-        let provider = format_ident!("node_{index}");
+        let provider = if let Some(core_crate) = core_crate
+            && generation.constructor.package == "mfn-core"
+        {
+            format_ident!("{core_crate}")
+        } else {
+            let alias = generation
+                .constructor
+                .dependency_alias(&workflow.graph.definition.dependencies)
+                .with_context(|_| TypedConstructorSnafu {
+                    definition_id: node.definition_id.clone(),
+                })?;
+            // Dependency projects deliberately use ordinal Rust crate names, independently of user aliases.
+            let index = workflow
+                .graph
+                .definition
+                .dependencies
+                .keys()
+                .position(|key| key == alias)
+                .expect("selected alias");
+            format_ident!("node_{index}")
+        };
         let parts: Vec<_> = generation
             .constructor
             .path

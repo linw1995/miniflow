@@ -165,6 +165,29 @@ impl RunnerInvocation<'_> {
         run_id: Option<RunId>,
         tap: Option<crate::receiver::OtlpTap>,
         observe: impl FnOnce(LocalObservation),
+        consume: impl FnMut(&mut dyn Iterator<Item = NodeValues>) -> Result<(), E>,
+        should_cancel: impl FnMut() -> bool,
+    ) -> Result<RunnerCompletion<E>, RunnerError> {
+        self.run_batches_with_tap_and_actors(
+            cancellation,
+            run_id,
+            tap,
+            None,
+            observe,
+            consume,
+            should_cancel,
+        )
+    }
+
+    /// Consume available records in wire order, optionally passing an `ActorHubGrant` for hosted Actors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_batches_with_tap_and_actors<E>(
+        self,
+        cancellation: StreamCancellation,
+        run_id: Option<RunId>,
+        tap: Option<crate::receiver::OtlpTap>,
+        actor_grant: Option<&mf_runtime::ActorHubGrant>,
+        observe: impl FnOnce(LocalObservation),
         mut consume: impl FnMut(&mut dyn Iterator<Item = NodeValues>) -> Result<(), E>,
         mut should_cancel: impl FnMut() -> bool,
     ) -> Result<RunnerCompletion<E>, RunnerError> {
@@ -205,6 +228,11 @@ impl RunnerInvocation<'_> {
             mf_telemetry::SNAPSHOT_CAPTURE_ENV,
             if self.snapshots { "1" } else { "0" },
         );
+        command.env_remove(mf_runtime::ACTOR_HUB_ENV);
+        if let Some(grant) = actor_grant {
+            let encoded = serde_json::to_string(grant).context(ArgumentsSnafu)?;
+            command.env(mf_runtime::ACTOR_HUB_ENV, encoded);
+        }
         let run_id = run_id.unwrap_or_default();
         let description = self.runner.description.clone();
         let mut run = LocalRun::start_invocation_with_tap(

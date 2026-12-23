@@ -1491,7 +1491,7 @@ fn resolve_inline_scopes(
         if context.relations.instruction(&node.id).is_some() {
             continue;
         }
-        let Some(registration) = registry.get(&node.kind) else {
+        let Some(registration) = registry.resolve(&node.kind) else {
             // No receiving callback means no authority to discover child fields.
             // Preparation still requires this provider unless a host Call owns it.
             continue;
@@ -2370,11 +2370,11 @@ pub fn resolve_nodes(
     Ok(nodes)
 }
 
-fn registration_for(
+fn registration_for<'a>(
     node: &crate::NodeDefinition,
-    registry: &NodeRegistry,
-) -> Result<&'static crate::NodeRegistration, WorkflowCompileError> {
-    let Some(registration) = registry.get(&node.kind) else {
+    registry: &'a NodeRegistry,
+) -> Result<mf_runtime::ResolvedNodeProvider<'a>, WorkflowCompileError> {
+    let Some(registration) = registry.resolve(&node.kind) else {
         return UnknownNodeKindSnafu {
             definition_id: node.id.clone(),
             kind: node.kind.clone(),

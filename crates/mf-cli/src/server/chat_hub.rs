@@ -1,6 +1,7 @@
 //! Multi-client, multi-session Chat Service hub hosted inside `mf-cli`.
 
 use crate::server::{
+    actor_hub::ActorHub,
     observation::{DEFAULT_MAX_OBSERVATION_BYTES, ObservationBuffer, unix_ms},
     observation_store::{FinishedObservationRun, ObservationStore, StartedObservationRun},
 };
@@ -123,6 +124,7 @@ pub struct ChatHubConfig {
     pub flow_name: Option<String>,
     pub global_sink: Option<broadcast::Sender<WsServerMessage>>,
     pub observation_store: Option<Arc<ObservationStore>>,
+    pub actor_hub: Option<Arc<ActorHub>>,
 }
 
 impl ChatHubConfig {
@@ -135,6 +137,7 @@ impl ChatHubConfig {
             flow_name: None,
             global_sink: None,
             observation_store: None,
+            actor_hub: None,
         }
     }
 }
@@ -1976,6 +1979,7 @@ impl ChatHub {
             obs_buffer: obs_buffer.clone(),
             draft_writer: Arc::clone(&draft_writer),
             captured: Arc::clone(&captured),
+            actor_hub: self.config.actor_hub.clone(),
         };
 
         let request = mf_chat::nodes::BeginTurnInputs {
@@ -2490,6 +2494,7 @@ struct ServerExternalBackend {
     obs_buffer: ObservationBuffer,
     draft_writer: Arc<Mutex<Option<DraftWriter>>>,
     captured: Arc<Mutex<Option<CapturedTurn>>>,
+    actor_hub: Option<Arc<ActorHub>>,
 }
 
 impl ServerExternalBackend {
@@ -2552,6 +2557,19 @@ impl mf_chat::ConversationBackend for ServerExternalBackend {
         callbacks: mf_runtime::callback::HostCallbacks,
     ) -> Result<ConversationResult, ChatError> {
         let mut decoder = mf_chat::contract::ConversationOutputDecoder::new(&self.launch.contract);
+        let actor_grant = match &self.actor_hub {
+            Some(hub) => hub
+                .ensure_bindings(
+                    self.launch.runner.executable(),
+                    &self.launch.runner.manifest().descriptor.actor_bindings,
+                )
+                .boxed()
+                .context(mf_chat::BackendSnafu {
+                    outcome: TurnExit::Failed,
+                    reply: None,
+                })?,
+            None => None,
+        };
         let execution = RunnerInvocation {
             runner: &self.launch.runner,
             arguments: context.workflow_arguments(),
@@ -2560,10 +2578,11 @@ impl mf_chat::ConversationBackend for ServerExternalBackend {
             host_io: Some(context.portals()),
             callbacks,
         }
-        .run_batches_with_tap(
+        .run_batches_with_tap_and_actors(
             context.cancellation(),
             Some(self.obs_run_id),
             Some(self.obs_buffer.tap()),
+            actor_grant.as_ref(),
             |_local_obs| {
                 // Publish this turn's ObservationBuffer to the session slot and live subscribers.
                 {
@@ -5232,6 +5251,7 @@ fn main() {{
             ),
             draft_writer: Arc::new(Mutex::new(None)),
             captured: Arc::new(Mutex::new(None)),
+            actor_hub: None,
         };
         let req = mf_chat::ConversationInputs {
             messages: vec![ChatMessage::User {

@@ -1,6 +1,7 @@
 //! Unified multi-flow registry and coordinator hosting mixed workflow and chat flows.
 
 use crate::server::{
+    actor_hub::ActorHub,
     chat_hub::{ChatHub, ChatHubConfig, ChatHubError},
     observation::{DEFAULT_MAX_OBSERVATION_BYTES, ObservationBuffer, unix_ms},
     observation_store::{
@@ -17,14 +18,15 @@ use crate::server::{
 use axum::http::StatusCode;
 use fs2::FileExt;
 use mf_compiler::{
-    CompileRequest, PipelineError, RunnerOptions, SupportPackages, compile_project_with_options,
+    ActorCompileOptions, CompileMode as CompilerMode, CompileRequest, PipelineError, RunnerOptions,
+    SupportPackages, compile_project_with_mode,
 };
 use mf_protocol::{
     ErrorCode, ErrorReply, GlobalEvent, PROTOCOL_VERSION, ReloadReply, ServerInfo, ServerMode,
     WsServerMessage,
     flows::{
-        CompileFlowRequest, FlowInfo, FlowKind, FlowReloadReply, RegisterFlowRequest,
-        UnregisterFlowReply,
+        CompileFlowRequest, CompileMode as ProtocolCompileMode, FlowInfo, FlowKind,
+        FlowReloadReply, RegisterFlowRequest, UnregisterFlowReply,
     },
     schedules::{
         CreateScheduleRequest, DeleteScheduleReply, ScheduleInfo, ScheduleListReply,
@@ -53,6 +55,20 @@ use tokio::sync::broadcast;
 const PERSISTENCE_VERSION: u32 = 1;
 const DEFAULT_MAX_CONCURRENT_RUNS: usize = 4;
 const DEFAULT_MAX_ACTIVE_SESSIONS: usize = 4;
+
+fn protocol_to_compiler_mode(mode: ProtocolCompileMode) -> CompilerMode {
+    match mode {
+        ProtocolCompileMode::Static => CompilerMode::Static,
+        ProtocolCompileMode::Actor => CompilerMode::Actor,
+    }
+}
+
+fn compiler_to_protocol_mode(mode: CompilerMode) -> ProtocolCompileMode {
+    match mode {
+        CompilerMode::Static => ProtocolCompileMode::Static,
+        CompilerMode::Actor => ProtocolCompileMode::Actor,
+    }
+}
 
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub(crate)))]
@@ -212,6 +228,8 @@ pub struct MultiFlowHubConfig {
     pub restart_max_backoff: Duration,
     pub restart_backoff_reset_after: Duration,
     pub support_packages: SupportPackages,
+    /// Default distribution mode when `CompileFlowRequest.mode` is omitted (`static` by default).
+    pub default_compile_mode: CompilerMode,
 }
 
 impl Default for MultiFlowHubConfig {
@@ -227,6 +245,7 @@ impl Default for MultiFlowHubConfig {
             restart_max_backoff: DEFAULT_RESTART_MAX_BACKOFF,
             restart_backoff_reset_after: DEFAULT_RESTART_BACKOFF_RESET_AFTER,
             support_packages: crate::support_packages(),
+            default_compile_mode: CompilerMode::Static,
         }
     }
 }
@@ -250,6 +269,10 @@ struct PersistedFlow {
     locked: bool,
     #[serde(default = "default_telemetry")]
     telemetry: bool,
+    #[serde(default)]
+    compile_mode: ProtocolCompileMode,
+    #[serde(default)]
+    bundle_actors: bool,
     #[serde(default)]
     arguments: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -395,6 +418,8 @@ pub struct MultiFlowHub {
     restart_backoff_reset_after: Duration,
     startup_cli_flows: BTreeSet<String>,
     support_packages: SupportPackages,
+    default_compile_mode: CompilerMode,
+    actor_hub: Arc<ActorHub>,
     storage: StorageBacking,
     observation_store: Option<Arc<ObservationStore>>,
     schedules: Arc<ScheduleHub>,
@@ -439,6 +464,8 @@ impl MultiFlowHub {
             restart_backoff_reset_after: config.restart_backoff_reset_after,
             startup_cli_flows,
             support_packages: config.support_packages,
+            default_compile_mode: config.default_compile_mode,
+            actor_hub: Arc::new(ActorHub::new()),
             storage,
             observation_store,
             schedules,
@@ -528,6 +555,8 @@ impl MultiFlowHub {
                 build_dir: None,
                 locked: false,
                 telemetry: true,
+                compile_mode: ProtocolCompileMode::Static,
+                bundle_actors: false,
                 arguments,
                 inputs: spec.run_options.inputs,
                 inputs_file: spec.run_options.inputs_file,
@@ -576,6 +605,8 @@ impl MultiFlowHub {
             build_dir: None,
             locked: false,
             telemetry: true,
+            compile_mode: ProtocolCompileMode::Static,
+            bundle_actors: false,
             arguments: Vec::new(),
             inputs: None,
             inputs_file: None,
@@ -609,6 +640,8 @@ impl MultiFlowHub {
             restart_backoff_reset_after: DEFAULT_RESTART_BACKOFF_RESET_AFTER,
             startup_cli_flows: BTreeSet::new(),
             support_packages: crate::support_packages(),
+            default_compile_mode: CompilerMode::Static,
+            actor_hub: Arc::new(ActorHub::new()),
             storage: StorageBacking {
                 persist_dir: None,
                 ephemeral_dir: None,
@@ -642,6 +675,8 @@ impl MultiFlowHub {
             build_dir: None,
             locked: false,
             telemetry: true,
+            compile_mode: ProtocolCompileMode::Static,
+            bundle_actors: false,
             arguments: Vec::new(),
             inputs: None,
             inputs_file: None,
@@ -675,6 +710,8 @@ impl MultiFlowHub {
             restart_backoff_reset_after: DEFAULT_RESTART_BACKOFF_RESET_AFTER,
             startup_cli_flows: BTreeSet::new(),
             support_packages: crate::support_packages(),
+            default_compile_mode: CompilerMode::Static,
+            actor_hub: Arc::new(ActorHub::new()),
             storage: StorageBacking {
                 persist_dir: None,
                 ephemeral_dir: None,
@@ -1169,6 +1206,8 @@ impl MultiFlowHub {
             build_dir: None,
             locked: false,
             telemetry: true,
+            compile_mode: ProtocolCompileMode::Static,
+            bundle_actors: false,
             arguments: request.arguments,
             inputs: request.inputs,
             inputs_file: request.inputs_file.map(PathBuf::from),
@@ -1242,21 +1281,40 @@ impl MultiFlowHub {
             }
         };
 
-        let build_dir = match request.build_dir {
-            Some(path) if !path.trim().is_empty() => PathBuf::from(path),
-            _ => work_root.join("builds").join(&request.name),
+        let resolved_mode = request
+            .mode
+            .map(protocol_to_compiler_mode)
+            .unwrap_or(self.default_compile_mode);
+        let persisted_mode = compiler_to_protocol_mode(resolved_mode);
+        let explicit_build_dir = request
+            .build_dir
+            .as_deref()
+            .filter(|path| !path.trim().is_empty())
+            .map(PathBuf::from);
+        let static_build_dir = explicit_build_dir
+            .clone()
+            .unwrap_or_else(|| work_root.join("builds").join(&request.name));
+        let build_dir_arg = match resolved_mode {
+            CompilerMode::Static => Some(static_build_dir.as_path()),
+            // In actor mode, let the compiler reuse the shared Thin Runner cache unless overridden.
+            CompilerMode::Actor => explicit_build_dir.as_deref(),
         };
 
-        compile_project_with_options(
+        compile_project_with_mode(
             &CompileRequest {
                 definition: &definition_path,
                 output: &output_path,
                 locked: request.locked,
-                build_dir: Some(&build_dir),
+                build_dir: build_dir_arg,
                 support: &self.support_packages,
             },
             &RunnerOptions {
                 telemetry: request.telemetry,
+            },
+            resolved_mode,
+            &ActorCompileOptions {
+                bundle_actors: request.bundle_actors,
+                ..Default::default()
             },
         )
         .context(CompileSnafu {
@@ -1268,9 +1326,14 @@ impl MultiFlowHub {
             kind: request.kind,
             executable: output_path,
             definition: Some(definition_path),
-            build_dir: Some(build_dir),
+            build_dir: match resolved_mode {
+                CompilerMode::Static => Some(static_build_dir),
+                CompilerMode::Actor => explicit_build_dir,
+            },
             locked: request.locked,
             telemetry: request.telemetry,
+            compile_mode: persisted_mode,
+            bundle_actors: request.bundle_actors,
             arguments: request.arguments,
             inputs: request.inputs,
             inputs_file: request.inputs_file.map(PathBuf::from),
@@ -1348,6 +1411,8 @@ impl MultiFlowHub {
                     entry.record.build_dir.clone(),
                     entry.record.locked,
                     entry.record.telemetry,
+                    protocol_to_compiler_mode(entry.record.compile_mode),
+                    entry.record.bundle_actors,
                 ))
             } else {
                 None
@@ -1355,8 +1420,10 @@ impl MultiFlowHub {
             (entry.backend.clone(), spec)
         };
 
-        if let Some((definition, output, build_dir, locked, telemetry)) = compile_spec {
-            compile_project_with_options(
+        if let Some((definition, output, build_dir, locked, telemetry, mode, bundle_actors)) =
+            compile_spec
+        {
+            compile_project_with_mode(
                 &CompileRequest {
                     definition: &definition,
                     output: &output,
@@ -1365,6 +1432,11 @@ impl MultiFlowHub {
                     support: &self.support_packages,
                 },
                 &RunnerOptions { telemetry },
+                mode,
+                &ActorCompileOptions {
+                    bundle_actors,
+                    ..Default::default()
+                },
             )
             .context(CompileSnafu {
                 name: name.to_owned(),
@@ -1510,6 +1582,11 @@ impl MultiFlowHub {
         }
     }
 
+    /// Returns the shared resident `ActorHub` supervising Node Actors across all hosted flows.
+    pub fn actor_hub(&self) -> &Arc<ActorHub> {
+        &self.actor_hub
+    }
+
     pub fn shutdown(&self) {
         self.schedules.shutdown();
         let removed: Vec<RegisteredFlow> = {
@@ -1523,6 +1600,7 @@ impl MultiFlowHub {
         for flow in removed {
             flow.backend.shutdown();
         }
+        self.actor_hub.shutdown();
     }
 
     fn acquire_in_progress(&self, name: &str) -> Result<InProgressGuard, MultiFlowHubError> {
@@ -1686,6 +1764,7 @@ impl MultiFlowHub {
                 config.flow_name = Some(record.name.clone());
                 config.event_sink = Some(self.runs_tx.clone());
                 config.observation_store = self.observation_store.clone();
+                config.actor_hub = Some(Arc::clone(&self.actor_hub));
                 let hub = WorkflowHub::open(config)?;
                 Ok(FlowBackend::Workflow(hub))
             }
@@ -1722,6 +1801,7 @@ impl MultiFlowHub {
                 config.flow_name = Some(record.name.clone());
                 config.global_sink = Some(self.global_tx.clone());
                 config.observation_store = self.observation_store.clone();
+                config.actor_hub = Some(Arc::clone(&self.actor_hub));
                 let hub = ChatHub::open(config)?;
                 Ok(FlowBackend::Chat(hub))
             }
@@ -2324,6 +2404,8 @@ mod tests {
             build_dir: None,
             locked: false,
             telemetry: true,
+            mode: None,
+            bundle_actors: false,
             arguments: vec![],
             inputs: None,
             inputs_file: None,
