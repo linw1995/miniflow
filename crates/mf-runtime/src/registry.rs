@@ -822,4 +822,76 @@ mod tests {
             ));
         }
     }
+
+    #[derive(Debug)]
+    struct TestDynamicProvider(&'static str);
+
+    impl DynamicNodeProvider for TestDynamicProvider {
+        fn kind(&self) -> &str {
+            self.0
+        }
+
+        fn instantiate(&self, config: Value) -> Result<crate::PreparedNode, crate::NodeBuildError> {
+            first_factory(config)
+        }
+    }
+
+    #[test]
+    fn dynamic_providers_resolve_validate_and_enforce_uniqueness() {
+        let mut registry = NodeRegistry::default();
+        assert!(matches!(
+            registry.register_dynamic(Arc::new(TestDynamicProvider(crate::ROOT_SOURCE_ID))),
+            Err(NodeRegistryError::ReservedKind { .. })
+        ));
+
+        registry
+            .register_dynamic(Arc::new(TestDynamicProvider("test.dynamic")))
+            .unwrap();
+        assert!(matches!(
+            registry.register_dynamic(Arc::new(TestDynamicProvider("test.dynamic"))),
+            Err(NodeRegistryError::DuplicateKind { ref kind }) if kind == "test.dynamic"
+        ));
+
+        // Collision between static and dynamic registrations in both orders.
+        static DYNAMIC_COLLISION: NodeRegistration = NodeRegistration {
+            kind: "test.dynamic",
+            factory: crate::NodeFactory::Plain(first_factory),
+        };
+        assert!(matches!(
+            registry.register(&DYNAMIC_COLLISION),
+            Err(NodeRegistryError::DuplicateKind { ref kind }) if kind == "test.dynamic"
+        ));
+        registry.register(&FIRST).unwrap();
+        assert!(matches!(
+            registry.register_dynamic(Arc::new(TestDynamicProvider(FIRST.kind))),
+            Err(NodeRegistryError::DuplicateKind { ref kind }) if kind == FIRST.kind
+        ));
+
+        let resolved = registry.resolve("test.dynamic").unwrap();
+        assert_eq!(resolved.kind(), "test.dynamic");
+        assert!(!resolved.accepts_subgraphs());
+        assert_eq!(resolved.subgraph_scope(), None);
+        assert!(resolved.flow_parameters(&Value::Null).is_empty());
+        assert!(resolved.compiled_bindings(&Value::Null).is_empty());
+        let node_def = crate::NodeDefinition {
+            id: "n".into(),
+            kind: "test.dynamic".into(),
+            config: Value::Null,
+        };
+        assert!(
+            resolved
+                .validate_flow_parameters(&node_def, crate::WorkflowDefinitionVersion::V2026_11_28)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(resolved.instantiate(Value::Null).is_ok());
+        assert!(
+            resolved
+                .instantiate_subgraphs("n", Value::Null, BTreeMap::new())
+                .is_err()
+        );
+
+        let owned = resolved.to_owned();
+        assert_eq!(owned.as_ref().kind(), "test.dynamic");
+    }
 }

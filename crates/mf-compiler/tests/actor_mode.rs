@@ -26,6 +26,12 @@ fn local_support() -> SupportPackages {
     }
 }
 
+fn preserve_coverage_binary(binary: &Path, name: &str) {
+    if let Some(coverage) = std::env::var_os("MF_COVERAGE_BINARIES_DIR") {
+        fs::copy(binary, Path::new(&coverage).join(name)).unwrap();
+    }
+}
+
 fn run_json(exe: &Path, args: &[&str]) -> Value {
     let output = Command::new(exe)
         .args(args)
@@ -138,7 +144,7 @@ fn actor_mode_matches_static_mode_and_supports_bundle_and_isolated_node() {
             definition: &stream_def,
             output: &stream_actor_exe,
             locked: false,
-            build_dir: None,
+            build_dir: Some(&thin_cache),
             support: &support,
         },
         &RunnerOptions { telemetry: false },
@@ -175,15 +181,65 @@ fn actor_mode_matches_static_mode_and_supports_bundle_and_isolated_node() {
         ]
     );
 
-    // 4. Delete the global actor cache and verify the bundled cel-scalar-actor STILL runs via its adjacent `.actors/` directory!
+    // Preserve executed instrumented Actor and Thin Runner binaries for grcov before deleting caches.
+    preserve_coverage_binary(&cached[0].binary_path, "mf-actor-mode-mfn-code");
+    preserve_coverage_binary(&cel_actor_exe, "mf-actor-mode-cel-scalar");
+    preserve_coverage_binary(&loop_actor_exe, "mf-actor-mode-loop");
+    preserve_coverage_binary(&stream_actor_exe, "mf-actor-mode-stream-batch");
+
+    // 4. Delete the global actor cache and verify:
+    //    (a) bundled cel-scalar-actor STILL runs via its adjacent `.actors/` directory,
+    //    (b) unbundled loop-actor runs when pointed at `MF_ACTOR_DIR`, and
+    //    (c) unbundled loop-actor fails cleanly when neither cache nor `MF_ACTOR_DIR` provides the binary.
     fs::remove_dir_all(&actor_cache).unwrap();
     assert_eq!(
         run_json(&cel_actor_exe, &[]),
         serde_json::json!({"doubled": 42})
     );
+    let override_out = Command::new(&loop_actor_exe)
+        .env("MF_ACTOR_DIR", &bundled_dir)
+        .output()
+        .expect("run loop actor with MF_ACTOR_DIR");
+    assert!(
+        override_out.status.success(),
+        "loop actor with MF_ACTOR_DIR failed: {}",
+        String::from_utf8_lossy(&override_out.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&override_out.stdout).unwrap(),
+        serde_json::json!({"count": 3})
+    );
+    let missing_out = Command::new(&loop_actor_exe)
+        .env_remove("MF_ACTOR_DIR")
+        .output()
+        .expect("run loop actor without cached actor");
+    assert!(
+        !missing_out.status.success(),
+        "expected missing actor binary to fail"
+    );
 
-    // 5. Verify static mode remains completely intact.
-    let hello_def = repo_root().join("examples/hello-workflow.json");
+    // 5. Verify static mode remains completely intact (use an isolated copy so repo examples/*.lock is untouched).
+    let hello_def = workspace.path().join("hello-static.json");
+    fs::write(
+        &hello_def,
+        serde_json::json!({
+            "version": "2026-10-03",
+            "dependencies": {
+                "core": {
+                    "package": "mfn-core",
+                    "path": repo_root().join("crates/builtin-nodes/core")
+                }
+            },
+            "nodes": [
+                { "id": "value", "kind": "builtin.constant", "config": { "value": 42 } }
+            ],
+            "outputs": [
+                { "name": "answer", "node": "value", "port": "value" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
     let hello_static_exe = workspace.path().join("hello-static");
     let static_build = workspace.path().join("hello-static-build");
     compile_project_with_options(
@@ -201,4 +257,47 @@ fn actor_mode_matches_static_mode_and_supports_bundle_and_isolated_node() {
         run_json(&hello_static_exe, &[]),
         serde_json::json!({"answer": 42})
     );
+}
+
+#[test]
+fn actor_mode_rejects_missing_lock_missing_core_callback_and_source_clobber() {
+    let workspace = tempfile::tempdir().unwrap();
+    let support = local_support();
+    let cel_def = repo_root().join("examples/cel-scalar.json");
+    let out = workspace.path().join("out-runner");
+
+    // --locked without an adjacent flow.lock fails cleanly at dependency resolution.
+    let err = compile_project_with_mode(
+        &CompileRequest {
+            definition: &cel_def,
+            output: &out,
+            locked: true,
+            build_dir: None,
+            support: &support,
+        },
+        &RunnerOptions { telemetry: false },
+        CompileMode::Actor,
+        &ActorCompileOptions {
+            register_core: Some(mfn_core::register_into),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("--locked"), "{err}");
+
+    // Omitting `register_core` for a workflow that uses `mfn-core` fails cleanly.
+    let err = compile_project_with_mode(
+        &CompileRequest {
+            definition: &cel_def,
+            output: &out,
+            locked: false,
+            build_dir: None,
+            support: &support,
+        },
+        &RunnerOptions { telemetry: false },
+        CompileMode::Actor,
+        &ActorCompileOptions::default(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("register_core"), "{err}");
 }

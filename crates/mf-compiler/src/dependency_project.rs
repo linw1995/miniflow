@@ -1325,4 +1325,61 @@ mod tests {
         let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert!(crate::validate_runtime_identity(&metadata).is_err());
     }
+
+    #[test]
+    fn writes_actor_host_and_thin_runner_projects_for_registry_and_git_sources() {
+        let root = tempfile::tempdir().unwrap();
+        let registry_dir = root.path().join("actor-registry");
+        let registry_dep = crate::NodeDependency {
+            package: "example-node".into(),
+            version: Some("0.2.0".into()),
+            git: None,
+            rev: None,
+            path: None,
+            default_features: false,
+            features: vec!["alpha".into()],
+        };
+        write_actor_host_project(
+            &registry_dir,
+            "example",
+            &registry_dep,
+            &SupportPackages::Registry,
+        )
+        .unwrap();
+        let registry_manifest = fs::read_to_string(registry_dir.join("Cargo.toml")).unwrap();
+        assert!(registry_manifest.contains("name = \"mf-actor-example-node\""));
+        assert!(registry_manifest.contains("version = \"0.2.0\""));
+        assert!(registry_manifest.contains("features = [\"alpha\"]"));
+
+        let git_dir = root.path().join("actor-git");
+        let git_dep = crate::NodeDependency {
+            package: "git-node".into(),
+            version: None,
+            git: Some("https://example.com/git-node.git".into()),
+            rev: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            path: None,
+            default_features: true,
+            features: vec![],
+        };
+        write_actor_host_project(&git_dir, "git", &git_dep, &SupportPackages::Registry).unwrap();
+        let git_manifest = fs::read_to_string(git_dir.join("Cargo.toml")).unwrap();
+        assert!(git_manifest.contains("git = \"https://example.com/git-node.git\""));
+        assert!(git_manifest.contains("rev = \"0123456789abcdef0123456789abcdef01234567\""));
+
+        let thin_dir = root.path().join("thin-runner");
+        write_thin_runner_project(
+            &thin_dir,
+            "pub fn generated_stub() {}\n",
+            b"manifest-bytes",
+            false,
+            true,
+            &SupportPackages::Registry,
+            &RunnerOptions { telemetry: true },
+        )
+        .unwrap();
+        let thin_manifest = fs::read_to_string(thin_dir.join("Cargo.toml")).unwrap();
+        assert!(thin_manifest.contains("default = [\"telemetry\"]"));
+        assert!(thin_manifest.contains("mf-runtime = { version = "));
+        assert!(thin_dir.join("workflow-manifest.bin").is_file());
+    }
 }

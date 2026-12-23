@@ -643,5 +643,126 @@ mod tests {
         // Outside any Cargo project, remote and thin-runner caches resolve to the user cache root.
         let outside = tempfile::tempdir().unwrap();
         assert_eq!(find_cargo_workspace_root(outside.path()), None);
+
+        // Single-package Cargo project without `[workspace]` resolves to the package root.
+        let pkg_root = outside.path().join("solo-pkg");
+        let pkg_src = pkg_root.join("src");
+        fs::create_dir_all(&pkg_src).unwrap();
+        fs::write(
+            pkg_root.join("Cargo.toml"),
+            "[package]\nname = \"solo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(pkg_src.join("lib.rs"), "pub fn x() -> u32 { 1 }\n").unwrap();
+        assert_eq!(
+            find_cargo_workspace_root(&pkg_src.join("lib.rs")),
+            Some(fs::canonicalize(&pkg_root).unwrap())
+        );
+        if env::var_os(THIN_RUNNER_CACHE_DIR_ENV).is_none() {
+            assert!(
+                default_thin_runner_cache_dir(Some(&pkg_src), true)
+                    .unwrap()
+                    .starts_with(
+                        fs::canonicalize(&pkg_root)
+                            .unwrap()
+                            .join("target/mf-thin-runner/telemetry")
+                    )
+            );
+            assert!(
+                default_thin_runner_cache_dir(None, false)
+                    .unwrap()
+                    .ends_with(format!(
+                        "{}-{THIN_RUNNER_LAYOUT_VERSION}",
+                        env!("CARGO_PKG_VERSION")
+                    ))
+            );
+        }
+    }
+
+    #[test]
+    fn fingerprints_cover_all_dependency_sources_and_list_clean_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let crate_dir = dir.path().join("my-node");
+        fs::create_dir_all(crate_dir.join("src")).unwrap();
+        fs::create_dir_all(crate_dir.join("target")).unwrap();
+        fs::create_dir_all(crate_dir.join(".git")).unwrap();
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"my-node\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(crate_dir.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+        fs::write(crate_dir.join("target/ignored.rs"), "ignored").unwrap();
+        fs::write(crate_dir.join(".git/ignored.rs"), "ignored").unwrap();
+
+        let dep_local = NodeDependency {
+            package: "my-node".into(),
+            version: None,
+            git: None,
+            rev: None,
+            path: Some(crate_dir.clone()),
+            default_features: false,
+            features: vec!["b".into(), "a".into()],
+        };
+        let mut dep_reordered = dep_local.clone();
+        dep_reordered.features = vec!["a".into(), "b".into()];
+        let fp1 = fingerprint_dependency(&dep_local, &SupportPackages::Registry).unwrap();
+        let fp2 = fingerprint_dependency(&dep_reordered, &SupportPackages::Registry).unwrap();
+        assert_eq!(fp1, fp2);
+
+        // Mutating ignored `target/` files does not change the fingerprint; mutating `src/lib.rs` does.
+        fs::write(crate_dir.join("target/ignored.rs"), "changed").unwrap();
+        assert_eq!(
+            fingerprint_dependency(&dep_local, &SupportPackages::Registry).unwrap(),
+            fp1
+        );
+        fs::write(crate_dir.join("src/lib.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
+        let fp3 = fingerprint_dependency(&dep_local, &SupportPackages::Registry).unwrap();
+        assert_ne!(fp1, fp3);
+
+        // Git + version + rev dependency fingerprints.
+        let dep_git = NodeDependency {
+            package: "remote-node".into(),
+            version: Some("1.0.0".into()),
+            git: Some("https://example.com/node.git".into()),
+            rev: Some("deadbeef".into()),
+            path: None,
+            default_features: true,
+            features: vec!["extra".into()],
+        };
+        let fp_git = fingerprint_dependency(&dep_git, &SupportPackages::Registry).unwrap();
+        assert_eq!(fp_git.len(), 24);
+
+        // list_cached_actors & clean_cached_actors across missing, empty, and populated cache roots.
+        let missing = dir.path().join("does-not-exist");
+        assert!(list_cached_actors(Some(&missing)).unwrap().is_empty());
+        assert_eq!(clean_cached_actors(Some(&missing)).unwrap(), 0);
+
+        let cache = dir.path().join("actors");
+        let entry_dir = cache.join("abc123");
+        fs::create_dir_all(&entry_dir).unwrap();
+        fs::create_dir_all(cache.join("incomplete-dir")).unwrap();
+        fs::write(cache.join("stray.lock"), b"lock").unwrap();
+        fs::write(entry_dir.join("mf-actor-demo"), b"binary-bytes").unwrap();
+        let marker = ActorMarker {
+            package: "demo".into(),
+            fingerprint: "abc123".into(),
+            runtime_version: mf_runtime::actor::runtime_version().to_owned(),
+            kinds: vec!["demo.echo".into()],
+        };
+        fs::write(
+            entry_dir.join(ACTOR_MARKER),
+            serde_json::to_vec(&marker).unwrap(),
+        )
+        .unwrap();
+
+        let listed = list_cached_actors(Some(&cache)).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].package, "demo");
+        assert_eq!(listed[0].size_bytes, 12);
+        assert_eq!(listed[0].kinds, vec!["demo.echo"]);
+
+        assert_eq!(clean_cached_actors(Some(&cache)).unwrap(), 1);
+        assert!(list_cached_actors(Some(&cache)).unwrap().is_empty());
     }
 }

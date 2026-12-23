@@ -752,6 +752,12 @@ mod tests {
             emitter: &mut Emitter<'_>,
         ) -> Result<NodeResult, NodeExecutionError> {
             let count = inputs["count"].as_i64().unwrap();
+            if count < 0 {
+                return crate::NodeExecutionFailedSnafu {
+                    message: "negative count".to_owned(),
+                }
+                .fail();
+            }
             for i in 0..count {
                 if emitter.is_connected() {
                     emitter.send(Outputs::from([("chunk".into(), i.into())]).into())?;
@@ -790,6 +796,12 @@ mod tests {
         ) -> Result<EventEffects, NodeExecutionError> {
             match event {
                 NodeEvent::Input(inputs) => {
+                    if inputs["item"].as_i64() == Some(-1) {
+                        return crate::NodeExecutionFailedSnafu {
+                            message: "bad event item".to_owned(),
+                        }
+                        .fail();
+                    }
                     self.items.push(inputs["item"].clone());
                     if self.items.len() >= 2 {
                         let batch = std::mem::take(&mut self.items);
@@ -862,6 +874,12 @@ mod tests {
             emitter: &mut Emitter<'_>,
         ) -> Result<(), NodeExecutionError> {
             let n = inputs["n"].as_i64().unwrap();
+            if n < 0 {
+                return crate::NodeExecutionFailedSnafu {
+                    message: "negative stream length".to_owned(),
+                }
+                .fail();
+            }
             for i in 0..n {
                 emitter.send(Outputs::from([("item".into(), i.into())]).into())?;
             }
@@ -1088,6 +1106,510 @@ mod tests {
             .collect();
         assert_eq!(items, vec![0, 1, 2, 3]);
 
+        conn.shutdown().unwrap();
+        conn.close_transport();
+        host_thread.join().unwrap();
+    }
+
+    struct DisconnectedSink;
+
+    impl EmissionSink for DisconnectedSink {
+        fn is_connected(&self) -> bool {
+            false
+        }
+        fn send(&mut self, _result: NodeResult) -> Result<(), StreamError> {
+            Ok(())
+        }
+    }
+
+    struct FailingSink;
+
+    impl EmissionSink for FailingSink {
+        fn send(&mut self, _result: NodeResult) -> Result<(), StreamError> {
+            Err(crate::StreamExecutionSnafu {
+                message: "sink failed".to_owned(),
+            }
+            .build())
+        }
+    }
+
+    #[test]
+    fn actor_wire_types_error_payloads_and_transport_edges() {
+        // ExecutorKind round-trip.
+        for kind in [
+            ExecutorKind::Task,
+            ExecutorKind::TaskStream,
+            ExecutorKind::Event,
+            ExecutorKind::Stream,
+        ] {
+            let wire = ActorExecutorKind::from(kind);
+            assert_eq!(ExecutorKind::from(wire), kind);
+        }
+
+        // OutputDerivation round-trip across all 4 variants including secret literals.
+        let derivations = vec![
+            OutputDerivation::KnownType {
+                output: "a".into(),
+                value_type: ValueType::String,
+            },
+            OutputDerivation::Literal {
+                output: "b".into(),
+                value: ValueRef::from("plain"),
+            },
+            OutputDerivation::Literal {
+                output: "c".into(),
+                value: ValueRef::from("secret-tok").into_secret(),
+            },
+            OutputDerivation::ForwardInput {
+                output: "d".into(),
+                input: "in_d".into(),
+            },
+            OutputDerivation::CollectInput {
+                output: "e".into(),
+                input: "in_e".into(),
+            },
+        ];
+        for derivation in derivations {
+            let wire = SerializedOutputDerivation::from_runtime(&derivation).unwrap();
+            let round = wire.into_runtime();
+            assert_eq!(round, derivation);
+            if let (
+                OutputDerivation::Literal { value: orig, .. },
+                OutputDerivation::Literal { value: back, .. },
+            ) = (&derivation, &round)
+            {
+                assert_eq!(orig.is_secret(), back.is_secret());
+            }
+        }
+
+        // Error payload classification & reconstruction.
+        let build_err: NodeBuildError = (Box::new(std::io::Error::other("bad config"))
+            as Box<dyn std::error::Error + Send + Sync>)
+            .into();
+        let build_payload = ActorErrorPayload::from_build_error(&build_err);
+        assert_eq!(build_payload.kind, ActorErrorKind::BuildFailed);
+        assert!(
+            build_payload
+                .into_build_error()
+                .to_string()
+                .contains("bad config")
+        );
+
+        let exec_cases = [
+            (
+                crate::NodeBusinessFailedSnafu.into_error(Box::new(std::io::Error::other("biz"))
+                    as Box<dyn std::error::Error + Send + Sync>),
+                ActorErrorKind::BusinessFailed,
+            ),
+            (
+                NodeExecutionError::InputDecode {
+                    source: Box::new(crate::InputDecodeError::MissingField { port: "x".into() }),
+                },
+                ActorErrorKind::InputDecode,
+            ),
+            (
+                NodeExecutionError::OutputEncode {
+                    source: Box::new(crate::OutputEncodeError::InvalidValue {
+                        port: "y".into(),
+                        source: ValueType::String.validate_value(&json!(1)).unwrap_err(),
+                    }),
+                },
+                ActorErrorKind::OutputEncode,
+            ),
+            (
+                crate::NodeExecutionFailedSnafu {
+                    message: "boom".to_owned(),
+                }
+                .build(),
+                ActorErrorKind::ExecutionFailed,
+            ),
+        ];
+        for (err, expected_kind) in exec_cases {
+            let payload = ActorErrorPayload::from_execution_error(&err);
+            assert_eq!(payload.kind, expected_kind);
+            let reconstructed = payload.into_execution_error();
+            if expected_kind == ActorErrorKind::BusinessFailed {
+                assert!(matches!(
+                    reconstructed,
+                    NodeExecutionError::BusinessFailed { .. }
+                ));
+            } else {
+                assert!(matches!(
+                    reconstructed,
+                    NodeExecutionError::ExecutionFailed { .. }
+                ));
+            }
+        }
+        let cancelled = ActorErrorPayload {
+            kind: ActorErrorKind::Cancelled,
+            message: "stopped".into(),
+        }
+        .into_execution_error();
+        assert!(matches!(cancelled, NodeExecutionError::PluginFailed { .. }));
+
+        // Transport edge cases: oversize encode, cancelled write/read, EOF, incomplete, oversize read.
+        let big = json!({"payload": "x".repeat(256)});
+        assert!(transport::encode_frame(&big, 32).is_err());
+
+        let (mut tx, rx) = std::os::unix::net::UnixStream::pair().unwrap();
+        transport::configure_socket(&tx).unwrap();
+        transport::configure_socket(&rx).unwrap();
+        transport::verify_peer_uid(&rx).unwrap();
+        let cancel = StreamCancellation::default();
+        cancel.cancel(
+            crate::StreamExecutionSnafu {
+                message: "pre-cancelled".to_owned(),
+            }
+            .build(),
+        );
+        assert!(transport::write_frame(&mut tx, &json!({"ok": 1}), 1024, Some(&cancel)).is_err());
+        let mut reader = std::io::BufReader::new(rx);
+        assert!(transport::read_frame::<Value>(&mut reader, 1024, Some(&cancel)).is_err());
+
+        // Oversize read frame.
+        {
+            use std::io::Write;
+            let (mut w, r) = std::os::unix::net::UnixStream::pair().unwrap();
+            transport::configure_socket(&r).unwrap();
+            w.write_all(b"{\"a\":\"0123456789abcdef\"}\n").unwrap();
+            let mut r = std::io::BufReader::new(r);
+            assert!(transport::read_frame::<Value>(&mut r, 8, None).is_err());
+        }
+        // Incomplete frame before EOF.
+        {
+            use std::io::Write;
+            let (mut w, r) = std::os::unix::net::UnixStream::pair().unwrap();
+            transport::configure_socket(&r).unwrap();
+            w.write_all(b"{\"partial\":1").unwrap();
+            drop(w);
+            let mut r = std::io::BufReader::new(r);
+            assert!(transport::read_frame::<Value>(&mut r, 1024, None).is_err());
+        }
+        // Clean EOF returns Ok(None).
+        {
+            let (w, r) = std::os::unix::net::UnixStream::pair().unwrap();
+            transport::configure_socket(&r).unwrap();
+            drop(w);
+            let mut r = std::io::BufReader::new(r);
+            assert!(
+                transport::read_frame::<Value>(&mut r, 1024, None)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // ExecutionContext::set_actor_references with portal and skipped entries.
+        let mut ctx = ExecutionContext::default();
+        ctx.set_actor_references(
+            Outputs::from([("%portal.theme".into(), "dark".into())]),
+            BTreeSet::from(["upstream.skipped".into()]),
+        );
+        assert_eq!(
+            ctx.portals().get("theme").and_then(ValueRef::as_str),
+            Some("dark")
+        );
+    }
+
+    #[test]
+    fn actor_host_and_client_handle_protocol_errors_reflection_and_sink_failures() {
+        use crate::registry::DynamicNodeProvider;
+        let mut host_registry = NodeRegistry::default();
+        for reg in &TEST_REGISTRATIONS {
+            host_registry.register(reg).unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("actor-errors.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let shutdown = StreamCancellation::default();
+        let host_shutdown = shutdown.clone();
+        let host_thread = thread::spawn(move || {
+            host::serve_listener(listener, Arc::new(host_registry), host_shutdown).unwrap();
+        });
+
+        let conn = client::ActorConnection::connect(&socket_path).unwrap();
+
+        // Reflection-only provider (instantiate = false) exercises non-instantiating prepare + proxy rejection.
+        let reflect_provider =
+            client::ActorNodeProvider::new("test.actor.echo", conn.clone(), false);
+        let reflected = reflect_provider
+            .instantiate(json!({"prefix": "p"}))
+            .unwrap();
+        assert!(
+            reflected
+                .execution
+                .as_task_node()
+                .unwrap()
+                .execute(Inputs::new(), &mut ExecutionContext::default())
+                .is_err()
+        );
+
+        // Unknown kind prepare fails with BuildFailed.
+        let unknown_provider =
+            client::ActorNodeProvider::new("test.actor.missing", conn.clone(), true);
+        assert!(unknown_provider.instantiate(json!({})).is_err());
+
+        // TaskStream executed without sink, with disconnected sink (DiscardSink), with failing sink, and with execution error.
+        let ts_provider =
+            client::ActorNodeProvider::new("test.actor.task_stream", conn.clone(), true);
+        let ts = ts_provider.instantiate(json!({})).unwrap();
+        let ts_node = ts.execution.as_task_node().unwrap();
+        let mut ctx = ExecutionContext::default();
+        let plain = ts_node
+            .execute(Inputs::from([("count".into(), 2i64.into())]), &mut ctx)
+            .unwrap();
+        assert_eq!(plain.outputs["total"].as_i64(), Some(2));
+        let discarded = ts_node
+            .execute_with_sink(
+                Inputs::from([("count".into(), 2i64.into())]),
+                &mut ctx,
+                &mut DisconnectedSink,
+            )
+            .unwrap();
+        assert_eq!(discarded.outputs["total"].as_i64(), Some(2));
+        assert!(
+            ts_node
+                .execute_with_sink(
+                    Inputs::from([("count".into(), 2i64.into())]),
+                    &mut ctx,
+                    &mut FailingSink,
+                )
+                .is_err()
+        );
+        assert!(
+            ts_node
+                .execute_with_sink(
+                    Inputs::from([("count".into(), (-1i64).into())]),
+                    &mut ctx,
+                    &mut DisconnectedSink,
+                )
+                .is_err()
+        );
+
+        // EventNode Timer, UpstreamClosed, and error propagation.
+        let ev_provider = client::ActorNodeProvider::new("test.actor.batch", conn.clone(), true);
+        let NodeExecution::Event(mut ev) = ev_provider.instantiate(json!({})).unwrap().execution
+        else {
+            panic!("expected event node");
+        };
+        let ev_ctx = EventContext {
+            now: Duration::from_secs(2),
+            input: None,
+        };
+        let _ = ev
+            .on_event(
+                NodeEvent::Input(Inputs::from([("item".into(), 7i64.into())])),
+                &ev_ctx,
+            )
+            .unwrap();
+        let timer_effects = ev.on_event(NodeEvent::Timer, &ev_ctx).unwrap();
+        assert_eq!(timer_effects.emissions.len(), 1);
+        let closed_effects = ev.on_event(NodeEvent::UpstreamClosed, &ev_ctx).unwrap();
+        assert!(closed_effects.emissions.is_empty());
+        assert!(
+            ev.on_event(
+                NodeEvent::Input(Inputs::from([("item".into(), (-1i64).into())])),
+                &ev_ctx,
+            )
+            .is_err()
+        );
+
+        // StreamNode error propagation and sink failure.
+        let st_provider = client::ActorNodeProvider::new("test.actor.range", conn.clone(), true);
+        let st = st_provider.instantiate(json!({})).unwrap();
+        let NodeExecution::Stream(mut st_node) = st.execution else {
+            panic!("expected stream node");
+        };
+        let mut st_ctx = ExecutionContext::default();
+        let mut ok_sink = DisconnectedSink;
+        let mut emitter = Emitter::new(
+            "range",
+            &st.metadata.ports.outputs,
+            StreamCancellation::default(),
+            &mut ok_sink,
+        );
+        assert!(
+            st_node
+                .execute(
+                    Inputs::from([("n".into(), (-1i64).into())]),
+                    &mut st_ctx,
+                    &mut emitter,
+                )
+                .is_err()
+        );
+        let mut bad_sink = FailingSink;
+        let mut bad_emitter = Emitter::new(
+            "range",
+            &st.metadata.ports.outputs,
+            StreamCancellation::default(),
+            &mut bad_sink,
+        );
+        assert!(
+            st_node
+                .execute(
+                    Inputs::from([("n".into(), 2i64.into())]),
+                    &mut st_ctx,
+                    &mut bad_emitter,
+                )
+                .is_err()
+        );
+
+        // Raw protocol error checks: unknown instance IDs & wrong executor kinds on host.
+        {
+            let mut raw = std::os::unix::net::UnixStream::connect(&socket_path).unwrap();
+            transport::configure_socket(&raw).unwrap();
+            let mut raw_reader = std::io::BufReader::new(raw.try_clone().unwrap());
+            let mut send_recv = |request_id: u64,
+                                 payload: ActorRequestPayload|
+             -> ActorResponsePayload {
+                transport::write_frame(
+                    &mut raw,
+                    &ActorRequest {
+                        request_id,
+                        payload,
+                    },
+                    MAX_ACTOR_DATA_FRAME,
+                    None,
+                )
+                .unwrap();
+                transport::read_frame::<ActorResponse>(&mut raw_reader, MAX_ACTOR_DATA_FRAME, None)
+                    .unwrap()
+                    .unwrap()
+                    .payload
+            };
+            // Prepare one Task instance and one Event instance on this connection.
+            let ActorResponsePayload::PrepareReply {
+                instance_id: Some(task_id),
+                ..
+            } = send_recv(
+                1,
+                ActorRequestPayload::Prepare {
+                    kind: "test.actor.echo".into(),
+                    config: json!({"prefix": "p"}),
+                    instantiate: true,
+                },
+            )
+            else {
+                panic!("expected task PrepareReply");
+            };
+            let ActorResponsePayload::PrepareReply {
+                instance_id: Some(event_id),
+                ..
+            } = send_recv(
+                2,
+                ActorRequestPayload::Prepare {
+                    kind: "test.actor.batch".into(),
+                    config: json!({}),
+                    instantiate: true,
+                },
+            )
+            else {
+                panic!("expected event PrepareReply");
+            };
+
+            // Unknown instance IDs across all 4 execution ops.
+            let mk_inputs = || crate::callback::WireValues::encode(&Inputs::new());
+            for (req_id, payload) in [
+                (
+                    10,
+                    ActorRequestPayload::InvokeTask {
+                        instance_id: 9999,
+                        inputs: mk_inputs(),
+                        context_refs: ActorContextRefs::default(),
+                        trace: ActorTraceContext::default(),
+                    },
+                ),
+                (
+                    11,
+                    ActorRequestPayload::InvokeTaskStream {
+                        instance_id: 9999,
+                        inputs: mk_inputs(),
+                        context_refs: ActorContextRefs::default(),
+                        emit_connected: false,
+                        trace: ActorTraceContext::default(),
+                    },
+                ),
+                (
+                    12,
+                    ActorRequestPayload::OnEvent {
+                        instance_id: 9999,
+                        event: ActorEvent::Timer {},
+                        now_secs: 0,
+                        now_nanos: 0,
+                        trace: ActorTraceContext::default(),
+                    },
+                ),
+                (
+                    13,
+                    ActorRequestPayload::StartStream {
+                        instance_id: 9999,
+                        inputs: mk_inputs(),
+                        context_refs: ActorContextRefs::default(),
+                        trace: ActorTraceContext::default(),
+                    },
+                ),
+                // Wrong executor kind mismatches.
+                (
+                    14,
+                    ActorRequestPayload::InvokeTask {
+                        instance_id: event_id,
+                        inputs: mk_inputs(),
+                        context_refs: ActorContextRefs::default(),
+                        trace: ActorTraceContext::default(),
+                    },
+                ),
+                (
+                    15,
+                    ActorRequestPayload::InvokeTaskStream {
+                        instance_id: task_id,
+                        inputs: mk_inputs(),
+                        context_refs: ActorContextRefs::default(),
+                        emit_connected: false,
+                        trace: ActorTraceContext::default(),
+                    },
+                ),
+                (
+                    16,
+                    ActorRequestPayload::OnEvent {
+                        instance_id: task_id,
+                        event: ActorEvent::Timer {},
+                        now_secs: 0,
+                        now_nanos: 0,
+                        trace: ActorTraceContext::default(),
+                    },
+                ),
+                (
+                    17,
+                    ActorRequestPayload::StartStream {
+                        instance_id: task_id,
+                        inputs: mk_inputs(),
+                        context_refs: ActorContextRefs::default(),
+                        trace: ActorTraceContext::default(),
+                    },
+                ),
+            ] {
+                assert!(
+                    matches!(
+                        send_recv(req_id, payload),
+                        ActorResponsePayload::Error { .. }
+                    ),
+                    "expected protocol error for request {req_id}"
+                );
+            }
+            assert!(matches!(
+                send_recv(
+                    18,
+                    ActorRequestPayload::CloseInstance {
+                        instance_id: task_id
+                    }
+                ),
+                ActorResponsePayload::Ok {}
+            ));
+        }
+
+        // Drop proxies before shutting down connection so CloseInstance is also exercised via Drop.
+        drop(ts);
+        drop(ev);
+        drop(st_node);
         conn.shutdown().unwrap();
         conn.close_transport();
         host_thread.join().unwrap();
