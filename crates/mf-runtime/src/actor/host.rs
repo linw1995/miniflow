@@ -500,6 +500,28 @@ fn prepare_node(
     })
 }
 
+fn protocol_error(message: impl Into<String>) -> ActorResponsePayload {
+    ActorResponsePayload::Error {
+        error: ActorErrorPayload {
+            kind: ActorErrorKind::Protocol,
+            message: message.into(),
+        },
+    }
+}
+
+fn decode_inputs_and_context(
+    inputs: crate::callback::WireValues,
+    context_refs: ActorContextRefs,
+    cancel: StreamCancellation,
+) -> Result<(crate::Inputs, ExecutionContext), ActorErrorPayload> {
+    let inputs = inputs.decode().map_err(|error| ActorErrorPayload {
+        kind: ActorErrorKind::Protocol,
+        message: format!("invalid actor inputs: {error}"),
+    })?;
+    let ctx = build_context(context_refs, cancel)?;
+    Ok((inputs, ctx))
+}
+
 fn run_invoke_task(
     state: &HostState,
     instance_id: u64,
@@ -508,39 +530,16 @@ fn run_invoke_task(
     cancel: StreamCancellation,
 ) -> ActorResponsePayload {
     let Some(instance) = state.get_instance(instance_id) else {
-        return ActorResponsePayload::Error {
-            error: ActorErrorPayload {
-                kind: ActorErrorKind::Protocol,
-                message: format!("unknown actor instance {instance_id}"),
-            },
-        };
+        return protocol_error(format!("unknown actor instance {instance_id}"));
     };
-    let inputs = match inputs.decode() {
-        Ok(inputs) => inputs,
-        Err(error) => {
-            return ActorResponsePayload::Error {
-                error: ActorErrorPayload {
-                    kind: ActorErrorKind::Protocol,
-                    message: format!("invalid task inputs: {error}"),
-                },
-            };
-        }
-    };
-    let mut ctx = match build_context(context_refs, cancel.clone()) {
-        Ok(ctx) => ctx,
+    let (inputs, mut ctx) = match decode_inputs_and_context(inputs, context_refs, cancel.clone()) {
+        Ok(pair) => pair,
         Err(error) => return ActorResponsePayload::Error { error },
     };
     let result = match &instance.executor {
         HostedExecutor::Task(task) => task.execute(inputs, &mut ctx),
         HostedExecutor::TaskStream(task) => task.execute(inputs, &mut ctx),
-        _ => {
-            return ActorResponsePayload::Error {
-                error: ActorErrorPayload {
-                    kind: ActorErrorKind::Protocol,
-                    message: format!("actor instance {instance_id} is not a TaskNode"),
-                },
-            };
-        }
+        _ => return protocol_error(format!("actor instance {instance_id} is not a TaskNode")),
     };
     match result {
         Ok(result) => ActorResponsePayload::TaskResult {
@@ -563,34 +562,15 @@ fn run_invoke_task_stream(
     writer: &Arc<Mutex<UnixStream>>,
 ) -> ActorResponsePayload {
     let Some(instance) = state.get_instance(instance_id) else {
-        return ActorResponsePayload::Error {
-            error: ActorErrorPayload {
-                kind: ActorErrorKind::Protocol,
-                message: format!("unknown actor instance {instance_id}"),
-            },
-        };
+        return protocol_error(format!("unknown actor instance {instance_id}"));
     };
     let HostedExecutor::TaskStream(task) = &instance.executor else {
-        return ActorResponsePayload::Error {
-            error: ActorErrorPayload {
-                kind: ActorErrorKind::Protocol,
-                message: format!("actor instance {instance_id} is not a TaskStreamNode"),
-            },
-        };
+        return protocol_error(format!(
+            "actor instance {instance_id} is not a TaskStreamNode"
+        ));
     };
-    let inputs = match inputs.decode() {
-        Ok(inputs) => inputs,
-        Err(error) => {
-            return ActorResponsePayload::Error {
-                error: ActorErrorPayload {
-                    kind: ActorErrorKind::Protocol,
-                    message: format!("invalid task-stream inputs: {error}"),
-                },
-            };
-        }
-    };
-    let mut ctx = match build_context(context_refs, cancel.clone()) {
-        Ok(ctx) => ctx,
+    let (inputs, mut ctx) = match decode_inputs_and_context(inputs, context_refs, cancel.clone()) {
+        Ok(pair) => pair,
         Err(error) => return ActorResponsePayload::Error { error },
     };
     let result = if emit_connected {
@@ -622,41 +602,21 @@ fn run_on_event(
     cancel: StreamCancellation,
 ) -> ActorResponsePayload {
     let Some(instance) = state.get_instance(instance_id) else {
-        return ActorResponsePayload::Error {
-            error: ActorErrorPayload {
-                kind: ActorErrorKind::Protocol,
-                message: format!("unknown actor instance {instance_id}"),
-            },
-        };
+        return protocol_error(format!("unknown actor instance {instance_id}"));
     };
     let HostedExecutor::Event(node) = &instance.executor else {
-        return ActorResponsePayload::Error {
-            error: ActorErrorPayload {
-                kind: ActorErrorKind::Protocol,
-                message: format!("actor instance {instance_id} is not an EventNode"),
-            },
-        };
+        return protocol_error(format!("actor instance {instance_id} is not an EventNode"));
     };
     let (node_event, input_ctx) = match event {
         ActorEvent::Input {
             inputs,
             context_refs,
         } => {
-            let inputs = match inputs.decode() {
-                Ok(inputs) => inputs,
-                Err(error) => {
-                    return ActorResponsePayload::Error {
-                        error: ActorErrorPayload {
-                            kind: ActorErrorKind::Protocol,
-                            message: format!("invalid event inputs: {error}"),
-                        },
-                    };
-                }
-            };
-            let ctx = match build_context(context_refs, cancel.clone()) {
-                Ok(ctx) => ctx,
-                Err(error) => return ActorResponsePayload::Error { error },
-            };
+            let (inputs, ctx) =
+                match decode_inputs_and_context(inputs, context_refs, cancel.clone()) {
+                    Ok(pair) => pair,
+                    Err(error) => return ActorResponsePayload::Error { error },
+                };
             (NodeEvent::Input(inputs), Some(ctx))
         }
         ActorEvent::Timer {} => (NodeEvent::Timer, None),
@@ -703,34 +663,13 @@ fn run_start_stream(
     writer: &Arc<Mutex<UnixStream>>,
 ) -> ActorResponsePayload {
     let Some(instance) = state.get_instance(instance_id) else {
-        return ActorResponsePayload::Error {
-            error: ActorErrorPayload {
-                kind: ActorErrorKind::Protocol,
-                message: format!("unknown actor instance {instance_id}"),
-            },
-        };
+        return protocol_error(format!("unknown actor instance {instance_id}"));
     };
     let HostedExecutor::Stream(stream_node) = &instance.executor else {
-        return ActorResponsePayload::Error {
-            error: ActorErrorPayload {
-                kind: ActorErrorKind::Protocol,
-                message: format!("actor instance {instance_id} is not a StreamNode"),
-            },
-        };
+        return protocol_error(format!("actor instance {instance_id} is not a StreamNode"));
     };
-    let inputs = match inputs.decode() {
-        Ok(inputs) => inputs,
-        Err(error) => {
-            return ActorResponsePayload::Error {
-                error: ActorErrorPayload {
-                    kind: ActorErrorKind::Protocol,
-                    message: format!("invalid stream inputs: {error}"),
-                },
-            };
-        }
-    };
-    let mut ctx = match build_context(context_refs, cancel.clone()) {
-        Ok(ctx) => ctx,
+    let (inputs, mut ctx) = match decode_inputs_and_context(inputs, context_refs, cancel.clone()) {
+        Ok(pair) => pair,
         Err(error) => return ActorResponsePayload::Error { error },
     };
     let mut sink = ActorEmissionSink {
@@ -840,7 +779,17 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn parse_socket_arg() -> Result<PathBuf, ActorError> {
-    let mut args = std::env::args_os().skip(1);
+    parse_socket_arg_from(
+        std::env::args_os().skip(1),
+        std::env::var_os(ACTOR_SOCKET_ENV),
+    )
+}
+
+pub(crate) fn parse_socket_arg_from(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+    env_socket: Option<std::ffi::OsString>,
+) -> Result<PathBuf, ActorError> {
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         if arg == "--socket" {
             let path = args.next().ok_or_else(|| {
@@ -855,7 +804,7 @@ fn parse_socket_arg() -> Result<PathBuf, ActorError> {
             return Ok(PathBuf::from(value));
         }
     }
-    if let Some(path) = std::env::var_os(ACTOR_SOCKET_ENV) {
+    if let Some(path) = env_socket {
         return Ok(PathBuf::from(path));
     }
     super::ProtocolSnafu {

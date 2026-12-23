@@ -227,29 +227,17 @@ fn compile_actor_project(
         let conn = spawned.connection();
         let (remote_version, capabilities) =
             at("actor reflection", &cached.binary_path, conn.describe())?;
-        if remote_version != mf_runtime::actor::runtime_version() {
-            return Err(failure(
-                "actor reflection",
-                &cached.binary_path,
-                format!(
-                    "actor `{}` runtime version `{remote_version}` differs from compiler `{}`",
-                    cached.package,
-                    mf_runtime::actor::runtime_version()
-                ),
-            ));
-        }
+        at(
+            "actor reflection",
+            &cached.binary_path,
+            crate::actor_cache::validate_actor_capabilities(
+                &cached.package,
+                &remote_version,
+                &capabilities,
+            ),
+        )?;
         let mut kinds = Vec::with_capacity(capabilities.len());
         for cap in capabilities {
-            if cap.accepts_subgraphs || cap.has_flow_bindings {
-                return Err(failure(
-                    "actor reflection",
-                    &cached.binary_path,
-                    format!(
-                        "node `{}` from `{}` requires in-process subgraph/flow-binding support; use `--mode static`",
-                        cap.kind, cached.package
-                    ),
-                ));
-            }
             let provider = std::sync::Arc::new(mf_runtime::actor::client::ActorNodeProvider::new(
                 cap.kind.clone(),
                 conn.clone(),
@@ -310,42 +298,29 @@ fn compile_actor_project(
     drop(spawned_actors);
 
     // Reject stdin ownership on external Actor nodes (only inlined mfn-core nodes can own process stdin).
-    let actor_kinds: BTreeSet<&str> = actor_bindings
-        .iter()
-        .flat_map(|binding| binding.kinds.iter().map(String::as_str))
-        .collect();
-    for stdin_node_id in artifacts.manifest.descriptor.input_schema.stdin.keys() {
-        if let Some(node) = resolved
-            .definition
-            .nodes
-            .iter()
-            .find(|node| node.id.as_str() == stdin_node_id)
-            && actor_kinds.contains(node.kind.as_str())
-        {
-            return Err(failure(
-                "actor validation",
-                &inputs.definition,
-                format!(
-                    "node `{}` (`{}`) requires process stdin ownership which is unsupported across out-of-process actors; use `--mode static`",
-                    node.id, node.kind
-                ),
-            ));
-        }
-    }
+    validate_actor_stdin_nodes(
+        &inputs.definition,
+        &resolved.definition,
+        artifacts
+            .manifest
+            .descriptor
+            .input_schema
+            .stdin
+            .keys()
+            .map(String::as_str),
+        &actor_bindings,
+    )?;
 
     let (entry, resources) = capture_definition_resources(&inputs, &resolved.sources)?;
     let mut manifest = artifacts.manifest;
     let streaming = manifest.definition.execution.is_some();
+    let root_source = resources
+        .get(&entry)
+        .expect("root definition is always included in resolved sources");
     manifest.definition = at(
         "manifest definition",
         &inputs.definition,
-        mf_runtime::WorkflowDefinition::from_json(resources.get(&entry).ok_or_else(|| {
-            failure(
-                "manifest definition",
-                &inputs.definition,
-                "missing root definition resource",
-            )
-        })?),
+        mf_runtime::WorkflowDefinition::from_json(root_source),
     )?;
     manifest.entry = entry;
     manifest.sources = resources;
@@ -434,6 +409,37 @@ fn compile_actor_project(
 }
 
 #[cfg(all(feature = "actor", unix))]
+fn validate_actor_stdin_nodes<'a>(
+    definition_path: &Path,
+    definition: &mf_runtime::WorkflowDefinition,
+    stdin_node_ids: impl IntoIterator<Item = &'a str>,
+    actor_bindings: &[mf_runtime::ActorBinding],
+) -> Result<(), PipelineError> {
+    let actor_kinds: BTreeSet<&str> = actor_bindings
+        .iter()
+        .flat_map(|binding| binding.kinds.iter().map(String::as_str))
+        .collect();
+    for stdin_node_id in stdin_node_ids {
+        if let Some(node) = definition
+            .nodes
+            .iter()
+            .find(|node| node.id.as_str() == stdin_node_id)
+            && actor_kinds.contains(node.kind.as_str())
+        {
+            return Err(failure(
+                "actor validation",
+                definition_path,
+                format!(
+                    "node `{}` (`{}`) requires process stdin ownership which is unsupported across out-of-process actors; use `--mode static`",
+                    node.id, node.kind
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "actor", unix))]
 fn capture_definition_resources(
     inputs: &BuildInputs,
     sources: &BTreeSet<PathBuf>,
@@ -506,36 +512,15 @@ fn build_thin_runner(project: &Path, offline: bool) -> Result<PathBuf, PipelineE
             .stderr(Stdio::inherit())
             .spawn(),
     )?;
-    let mut executable = None;
     let stream = child.stdout.take().unwrap();
-    let mut stream_error = None;
-    for line in io::BufReader::new(stream).lines() {
-        let line = match line {
-            Ok(line) => line,
-            Err(error) => {
-                stream_error = Some(error);
-                break;
-            }
-        };
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
-            if value["reason"] == "compiler-artifact"
-                && value["target"]["name"] == "mf-generated-workflow"
-            {
-                executable = value["executable"].as_str().map(PathBuf::from);
-                if value["fresh"] == true {
-                    eprintln!("reused compiled thin runner");
-                }
-            }
-            if let Some(rendered) = value["message"]["rendered"].as_str() {
-                eprint!("{rendered}");
-            }
-        } else {
-            eprintln!("{line}");
-        }
-    }
+    let parsed = crate::actor_cache::parse_cargo_build_output(
+        io::BufReader::new(stream),
+        "mf-generated-workflow",
+    );
     let status = at("Cargo build", project, child.wait())?;
-    if let Some(error) = stream_error {
-        return at("Cargo diagnostics", project, Err(error));
+    let (executable, fresh) = at("Cargo diagnostics", project, parsed)?;
+    if fresh {
+        eprintln!("reused compiled thin runner");
     }
     if !status.success() {
         return Err(failure(
@@ -1912,5 +1897,43 @@ mf_runtime::register_builtin_flow!("feature", builtin);
             "an unlocked provider build script executed"
         );
         assert_eq!(fs::read(&inputs.lock).unwrap(), authoritative_lock);
+    }
+
+    #[cfg(all(feature = "actor", unix))]
+    #[test]
+    fn actor_stdin_validation_and_resource_capture_handle_sibling_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry_dir = dir.path().join("a");
+        let sibling_dir = dir.path().join("b");
+        fs::create_dir_all(&entry_dir).unwrap();
+        fs::create_dir_all(&sibling_dir).unwrap();
+        let entry_file = entry_dir.join("root.json");
+        let sibling_file = sibling_dir.join("child.json");
+        fs::write(&entry_file, r#"{"version":"2026-10-03","nodes":[]}"#).unwrap();
+        fs::write(&sibling_file, r#"{"version":"2026-10-03","nodes":[]}"#).unwrap();
+
+        let inputs = BuildInputs::new(&entry_file).unwrap();
+        let sources = BTreeSet::from([
+            inputs.definition.clone(),
+            fs::canonicalize(&sibling_file).unwrap(),
+        ]);
+        let (entry, resources) = capture_definition_resources(&inputs, &sources).unwrap();
+        assert_eq!(entry, "a/root.json");
+        assert!(resources.contains_key("b/child.json"));
+
+        let def = mf_runtime::WorkflowDefinition::from_json(
+            r#"{"version":"2026-10-03","nodes":[{"id":"ext","kind":"ext.stdin"},{"id":"core","kind":"builtin.readline"}]}"#,
+        )
+        .unwrap();
+        let bindings = vec![mf_runtime::ActorBinding {
+            package: "ext".into(),
+            fingerprint: "fp".into(),
+            kinds: vec!["ext.stdin".into()],
+            default_binary: "/tmp/ext".into(),
+            contract_hash: "h".into(),
+        }];
+        validate_actor_stdin_nodes(&entry_file, &def, ["core"], &bindings).unwrap();
+        let err = validate_actor_stdin_nodes(&entry_file, &def, ["ext"], &bindings).unwrap_err();
+        assert!(err.to_string().contains("stdin ownership"), "{err}");
     }
 }

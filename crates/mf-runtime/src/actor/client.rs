@@ -152,46 +152,23 @@ impl ActorConnection {
         self.inner.pending.lock().unwrap().remove(&request_id);
     }
 
-    pub fn health(&self) -> Result<(), ActorError> {
-        let (id, rx) = self.start_request(
-            ActorRequestPayload::Health {},
-            MAX_ACTOR_CONTROL_FRAME,
-            None,
-        )?;
+    fn expect_ok(&self, payload: ActorRequestPayload, op: &str) -> Result<(), ActorError> {
+        let (id, rx) = self.start_request(payload, MAX_ACTOR_CONTROL_FRAME, None)?;
         let reply = self.recv_response(id, &rx, None);
         self.finish_request(id);
         match reply? {
             ActorResponsePayload::Ok {} => Ok(()),
-            ActorResponsePayload::Error { error } => Err(ActorError::Remote {
-                kind: error.kind,
-                message: error.message,
-            }),
-            _ => ProtocolSnafu {
-                reason: "unexpected response to Health".to_owned(),
-            }
-            .fail(),
+            ActorResponsePayload::Error { error } => Err(remote_error(error)),
+            _ => Err(unexpected_reply(op)),
         }
     }
 
+    pub fn health(&self) -> Result<(), ActorError> {
+        self.expect_ok(ActorRequestPayload::Health {}, "Health")
+    }
+
     pub fn shutdown(&self) -> Result<(), ActorError> {
-        let (id, rx) = self.start_request(
-            ActorRequestPayload::Shutdown {},
-            MAX_ACTOR_CONTROL_FRAME,
-            None,
-        )?;
-        let reply = self.recv_response(id, &rx, None);
-        self.finish_request(id);
-        match reply? {
-            ActorResponsePayload::Ok {} => Ok(()),
-            ActorResponsePayload::Error { error } => Err(ActorError::Remote {
-                kind: error.kind,
-                message: error.message,
-            }),
-            _ => ProtocolSnafu {
-                reason: "unexpected response to Shutdown".to_owned(),
-            }
-            .fail(),
-        }
+        self.expect_ok(ActorRequestPayload::Shutdown {}, "Shutdown")
     }
 
     pub fn describe(&self) -> Result<(String, Vec<KindCapability>), ActorError> {
@@ -207,14 +184,8 @@ impl ActorConnection {
                 runtime_version,
                 kinds,
             } => Ok((runtime_version, kinds)),
-            ActorResponsePayload::Error { error } => Err(ActorError::Remote {
-                kind: error.kind,
-                message: error.message,
-            }),
-            _ => ProtocolSnafu {
-                reason: "unexpected response to Describe".to_owned(),
-            }
-            .fail(),
+            ActorResponsePayload::Error { error } => Err(remote_error(error)),
+            _ => Err(unexpected_reply("Describe")),
         }
     }
 
@@ -252,13 +223,10 @@ impl ActorConnection {
                 buffered_items,
             }),
             ActorResponsePayload::Error { error } => Err(error.into_build_error()),
-            _ => Err(Box::<dyn std::error::Error + Send + Sync>::from(
-                ProtocolSnafu {
-                    reason: format!("unexpected response to Prepare for `{kind}`"),
-                }
-                .build(),
-            )
-            .into()),
+            _ => Err(
+                Box::<dyn std::error::Error + Send + Sync>::from(unexpected_reply("Prepare"))
+                    .into(),
+            ),
         }
     }
 
@@ -286,6 +254,20 @@ impl ActorConnection {
             let _ = handle.join();
         }
     }
+}
+
+fn remote_error(error: super::ActorErrorPayload) -> ActorError {
+    ActorError::Remote {
+        kind: error.kind,
+        message: error.message,
+    }
+}
+
+fn unexpected_reply(op: &str) -> ActorError {
+    ProtocolSnafu {
+        reason: format!("unexpected response to {op}"),
+    }
+    .build()
 }
 
 pub struct PreparedActorReply {
@@ -926,19 +908,33 @@ impl ActorSession {
         bindings: &[ActorBinding],
         registry: &mut NodeRegistry,
     ) -> Result<Self, ActorError> {
+        let hub_grant = read_hub_grant_from_env()?;
+        let runner_exe = std::env::current_exe().ok();
+        Self::connect_with_grant(
+            bindings,
+            hub_grant.as_ref(),
+            runner_exe.as_deref(),
+            registry,
+        )
+    }
+
+    pub(crate) fn connect_with_grant(
+        bindings: &[ActorBinding],
+        hub_grant: Option<&ActorHubGrant>,
+        runner_exe: Option<&Path>,
+        registry: &mut NodeRegistry,
+    ) -> Result<Self, ActorError> {
         if bindings.is_empty() {
             return Ok(Self {
                 connections: Vec::new(),
                 spawned: Vec::new(),
             });
         }
-        let hub_grant = read_hub_grant_from_env()?;
-        let runner_exe = std::env::current_exe().ok();
         let mut connections = Vec::with_capacity(bindings.len());
         let mut spawned = Vec::new();
 
         for binding in bindings {
-            let conn = if let Some(grant) = &hub_grant {
+            let conn = if let Some(grant) = hub_grant {
                 let socket = grant.sockets.get(&binding.fingerprint).ok_or_else(|| {
                     ProtocolSnafu {
                         reason: format!(
@@ -956,7 +952,7 @@ impl ActorSession {
                 );
                 ActorConnection::connect(socket)?
             } else {
-                let binary = resolve_actor_binary(binding, runner_exe.as_deref())?;
+                let binary = resolve_actor_binary(binding, runner_exe)?;
                 let actor = SpawnedActor::spawn(&binding.package, &binary)?;
                 let conn = actor.connection();
                 spawned.push(actor);
@@ -1017,8 +1013,15 @@ fn read_hub_grant_from_env() -> Result<Option<ActorHubGrant>, ActorError> {
     let Some(value) = std::env::var_os(ACTOR_HUB_ENV) else {
         return Ok(None);
     };
-    let grant: ActorHubGrant = crate::decode_unique_json(value.as_bytes()).context(CodecSnafu)?;
-    if grant.parent != unsafe { libc::getppid() } as u32 {
+    parse_hub_grant_bytes(value.as_bytes(), unsafe { libc::getppid() } as u32)
+}
+
+pub(crate) fn parse_hub_grant_bytes(
+    bytes: &[u8],
+    current_ppid: u32,
+) -> Result<Option<ActorHubGrant>, ActorError> {
+    let grant: ActorHubGrant = crate::decode_unique_json(bytes).context(CodecSnafu)?;
+    if grant.parent != current_ppid {
         return Ok(None);
     }
     Ok(Some(grant))

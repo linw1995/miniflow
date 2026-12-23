@@ -893,5 +893,10 @@ mod tests {
 
         let owned = resolved.to_owned();
         assert_eq!(owned.as_ref().kind(), "test.dynamic");
+
+        let static_resolved = registry.resolve(FIRST.kind).unwrap();
+        assert_eq!(static_resolved.kind(), FIRST.kind);
+        assert_eq!(static_resolved.subgraph_scope(), None);
+        assert!(static_resolved.flow_parameters(&Value::Null).is_empty());
     }
 }

@@ -1614,4 +1614,393 @@ mod tests {
         conn.close_transport();
         host_thread.join().unwrap();
     }
+
+    #[test]
+    fn actor_client_handles_unexpected_replies_disconnects_sessions_and_cli_args() {
+        use crate::registry::DynamicNodeProvider;
+        use std::{ffi::OsString, path::Path};
+
+        // Host CLI socket argument parsing across all forms.
+        assert_eq!(
+            host::parse_socket_arg_from(
+                [OsString::from("--socket"), OsString::from("/tmp/a.sock")],
+                None
+            )
+            .unwrap(),
+            PathBuf::from("/tmp/a.sock")
+        );
+        assert_eq!(
+            host::parse_socket_arg_from([OsString::from("--socket=/tmp/b.sock")], None).unwrap(),
+            PathBuf::from("/tmp/b.sock")
+        );
+        assert_eq!(
+            host::parse_socket_arg_from(
+                Vec::<OsString>::new(),
+                Some(OsString::from("/tmp/c.sock"))
+            )
+            .unwrap(),
+            PathBuf::from("/tmp/c.sock")
+        );
+        assert!(host::parse_socket_arg_from([OsString::from("--socket")], None).is_err());
+        assert!(host::parse_socket_arg_from(Vec::<OsString>::new(), None).is_err());
+
+        // parse_hub_grant_bytes ignores grants belonging to a different parent PID.
+        let grant_json = serde_json::to_vec(&ActorHubGrant {
+            parent: 42,
+            sockets: BTreeMap::new(),
+        })
+        .unwrap();
+        assert!(
+            client::parse_hub_grant_bytes(&grant_json, 99)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            client::parse_hub_grant_bytes(&grant_json, 42)
+                .unwrap()
+                .is_some()
+        );
+
+        // SpawnedActor failure paths: non-existent binary & early exit.
+        assert!(
+            client::SpawnedActor::spawn("missing", Path::new("/nonexistent/mf-actor")).is_err()
+        );
+        let false_bin = if Path::new("/usr/bin/false").is_file() {
+            Path::new("/usr/bin/false")
+        } else {
+            Path::new("/bin/false")
+        };
+        assert!(client::SpawnedActor::spawn("early-exit", false_bin).is_err());
+
+        // Mock peer returning remote errors, unexpected replies, and disconnecting abruptly.
+        let (client_sock, mut server_sock) = std::os::unix::net::UnixStream::pair().unwrap();
+        transport::configure_socket(&server_sock).unwrap();
+        let conn = client::ActorConnection::from_stream(client_sock).unwrap();
+        assert_eq!(format!("{conn:?}"), "ActorConnection");
+
+        let server_thread = thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(server_sock.try_clone().unwrap());
+            let mut send = |request_id: u64, payload: ActorResponsePayload| {
+                transport::write_frame(
+                    &mut server_sock,
+                    &ActorResponse {
+                        request_id,
+                        payload,
+                    },
+                    MAX_ACTOR_DATA_FRAME,
+                    None,
+                )
+                .unwrap();
+            };
+            let remote_err = |msg: &str| ActorResponsePayload::Error {
+                error: ActorErrorPayload {
+                    kind: ActorErrorKind::ExecutionFailed,
+                    message: msg.to_owned(),
+                },
+            };
+            // 1-3: Error replies to Health, Shutdown, Describe.
+            for expected_msg in ["h", "s", "d"] {
+                let req =
+                    transport::read_frame::<ActorRequest>(&mut reader, MAX_ACTOR_DATA_FRAME, None)
+                        .unwrap()
+                        .unwrap();
+                send(req.request_id, remote_err(expected_msg));
+            }
+            // 4-7: Unexpected replies to Health, Shutdown, Describe, Prepare.
+            for _ in 0..4 {
+                let req =
+                    transport::read_frame::<ActorRequest>(&mut reader, MAX_ACTOR_DATA_FRAME, None)
+                        .unwrap()
+                        .unwrap();
+                send(req.request_id, ActorResponsePayload::StreamFinished {});
+            }
+            // 8-11: Prepare valid proxies for Task, TaskStream, Event, Stream, then reply with unexpected frames.
+            for (kind, id) in [
+                (ActorExecutorKind::Task, 101),
+                (ActorExecutorKind::TaskStream, 102),
+                (ActorExecutorKind::Event, 103),
+                (ActorExecutorKind::Stream, 104),
+            ] {
+                let req =
+                    transport::read_frame::<ActorRequest>(&mut reader, MAX_ACTOR_DATA_FRAME, None)
+                        .unwrap()
+                        .unwrap();
+                let metadata = SerializedNodeMetadata {
+                    context_references: vec![
+                        SerializedContextReference {
+                            output: "dup.ref".into(),
+                            label: "dup".into(),
+                        },
+                        SerializedContextReference {
+                            output: "dup.ref".into(),
+                            label: "dup2".into(),
+                        },
+                        SerializedContextReference {
+                            output: "skipped.ref".into(),
+                            label: "skip".into(),
+                        },
+                        SerializedContextReference {
+                            output: "missing.ref".into(),
+                            label: "miss".into(),
+                        },
+                    ],
+                    ..Default::default()
+                };
+                send(
+                    req.request_id,
+                    ActorResponsePayload::PrepareReply {
+                        metadata,
+                        executor_kind: kind,
+                        supports_success_dependencies: true,
+                        instance_id: Some(id),
+                        buffered_items: Some(0),
+                    },
+                );
+            }
+            // Unexpected reply to InvokeTask, InvokeTaskStream, OnEvent, StartStream.
+            for _ in 0..4 {
+                let req =
+                    transport::read_frame::<ActorRequest>(&mut reader, MAX_ACTOR_DATA_FRAME, None)
+                        .unwrap()
+                        .unwrap();
+                let unexpected = match req.payload {
+                    ActorRequestPayload::StartStream { .. } => ActorResponsePayload::Ok {},
+                    _ => ActorResponsePayload::StreamFinished {},
+                };
+                send(req.request_id, unexpected);
+            }
+            // Read one final request and close without replying so client observes Disconnected.
+            let _ = transport::read_frame::<ActorRequest>(&mut reader, MAX_ACTOR_DATA_FRAME, None);
+        });
+
+        assert!(conn.health().is_err());
+        assert!(conn.shutdown().is_err());
+        assert!(conn.describe().is_err());
+        assert!(conn.health().is_err());
+        assert!(conn.shutdown().is_err());
+        assert!(conn.describe().is_err());
+        assert!(conn.prepare("x", json!({}), true).is_err());
+
+        let task_node = client::ActorNodeProvider::new("m.task", conn.clone(), true)
+            .instantiate(json!({}))
+            .unwrap();
+        let ts_node = client::ActorNodeProvider::new("m.ts", conn.clone(), true)
+            .instantiate(json!({}))
+            .unwrap();
+        let ev_node = client::ActorNodeProvider::new("m.ev", conn.clone(), true)
+            .instantiate(json!({}))
+            .unwrap();
+        let st_node = client::ActorNodeProvider::new("m.st", conn.clone(), true)
+            .instantiate(json!({}))
+            .unwrap();
+
+        assert!(
+            ts_node
+                .execution
+                .as_task_node()
+                .unwrap()
+                .supports_success_dependencies()
+        );
+
+        let mut ctx = ExecutionContext::default();
+        ctx.set_actor_references(
+            Outputs::from([("dup.ref".into(), "val".into())]),
+            BTreeSet::from(["skipped.ref".into()]),
+        );
+        assert!(
+            task_node
+                .execution
+                .as_task_node()
+                .unwrap()
+                .execute(Inputs::new(), &mut ctx)
+                .is_err()
+        );
+        assert!(
+            ts_node
+                .execution
+                .as_task_node()
+                .unwrap()
+                .execute_with_sink(Inputs::new(), &mut ctx, &mut DisconnectedSink)
+                .is_err()
+        );
+        let NodeExecution::Event(mut ev) = ev_node.execution else {
+            panic!("expected event");
+        };
+        assert!(
+            ev.on_event(
+                NodeEvent::Input(Inputs::new()),
+                &EventContext {
+                    now: Duration::ZERO,
+                    input: Some(&ctx),
+                },
+            )
+            .is_err()
+        );
+        let NodeExecution::Stream(mut st) = st_node.execution else {
+            panic!("expected stream");
+        };
+        let mut sink = DisconnectedSink;
+        let mut emitter = Emitter::new("st", &[], StreamCancellation::default(), &mut sink);
+        assert!(st.execute(Inputs::new(), &mut ctx, &mut emitter).is_err());
+
+        // Triggers abrupt disconnect on mock peer.
+        assert!(matches!(conn.health(), Err(ActorError::Disconnected)));
+        // Sending after closed triggers closed-connection error in start_request.
+        assert!(conn.health().is_err());
+        conn.close_transport();
+        server_thread.join().unwrap();
+
+        // ActorSession::connect_for_runner with empty bindings & connect_with_grant error paths.
+        let mut reg = NodeRegistry::default();
+        let empty_session = client::ActorSession::connect_for_runner(&[], &mut reg).unwrap();
+        drop(empty_session);
+
+        // serve_socket_path with pre-existing stale socket file + ActorSession grant validation.
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("stale.sock");
+        std::fs::write(&socket_path, b"stale").unwrap();
+        let mut host_reg = NodeRegistry::default();
+        host_reg.register(&TEST_REGISTRATIONS[0]).unwrap();
+        let shutdown = StreamCancellation::default();
+        let serve_sock = socket_path.clone();
+        let serve_shutdown = shutdown.clone();
+        let host_thread = thread::spawn(move || {
+            host::serve_socket_path(&serve_sock, Arc::new(host_reg), serve_shutdown).unwrap();
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !socket_path.exists()
+            || std::os::unix::net::UnixStream::connect(&socket_path).is_err()
+        {
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let binding = ActorBinding {
+            package: "test-pkg".into(),
+            fingerprint: "fp1".into(),
+            kinds: vec!["test.actor.echo".into()],
+            default_binary: "/nonexistent".into(),
+            contract_hash: "h".into(),
+        };
+        // Missing fingerprint in grant.
+        let empty_grant = ActorHubGrant {
+            parent: 1,
+            sockets: BTreeMap::new(),
+        };
+        assert!(
+            client::ActorSession::connect_with_grant(
+                std::slice::from_ref(&binding),
+                Some(&empty_grant),
+                None,
+                &mut NodeRegistry::default(),
+            )
+            .is_err()
+        );
+        // Relative socket path in grant.
+        let rel_grant = ActorHubGrant {
+            parent: 1,
+            sockets: BTreeMap::from([("fp1".into(), PathBuf::from("relative.sock"))]),
+        };
+        assert!(
+            client::ActorSession::connect_with_grant(
+                std::slice::from_ref(&binding),
+                Some(&rel_grant),
+                None,
+                &mut NodeRegistry::default(),
+            )
+            .is_err()
+        );
+        // Missing expected kind from actor.
+        let ok_grant = ActorHubGrant {
+            parent: 1,
+            sockets: BTreeMap::from([("fp1".into(), socket_path.clone())]),
+        };
+        let mut missing_kind_binding = binding.clone();
+        missing_kind_binding.kinds = vec!["test.actor.nonexistent".into()];
+        assert!(
+            client::ActorSession::connect_with_grant(
+                &[missing_kind_binding],
+                Some(&ok_grant),
+                None,
+                &mut NodeRegistry::default(),
+            )
+            .is_err()
+        );
+        // Duplicate kind registration fails cleanly.
+        let mut dup_reg = NodeRegistry::default();
+        dup_reg.register(&TEST_REGISTRATIONS[0]).unwrap();
+        assert!(
+            client::ActorSession::connect_with_grant(
+                std::slice::from_ref(&binding),
+                Some(&ok_grant),
+                None,
+                &mut dup_reg,
+            )
+            .is_err()
+        );
+        // Valid grant connects and registers dynamic provider.
+        let mut live_reg = NodeRegistry::default();
+        let session = client::ActorSession::connect_with_grant(
+            &[binding],
+            Some(&ok_grant),
+            None,
+            &mut live_reg,
+        )
+        .unwrap();
+        assert!(live_reg.resolve("test.actor.echo").is_some());
+        drop(session);
+
+        // Wrong runtime version reported by a mock UnixListener socket.
+        let bad_ver_sock = dir.path().join("bad-ver.sock");
+        let bad_listener = UnixListener::bind(&bad_ver_sock).unwrap();
+        let bad_thread = thread::spawn(move || {
+            let (mut s, _) = bad_listener.accept().unwrap();
+            transport::configure_socket(&s).unwrap();
+            let mut r = std::io::BufReader::new(s.try_clone().unwrap());
+            let req = transport::read_frame::<ActorRequest>(&mut r, MAX_ACTOR_CONTROL_FRAME, None)
+                .unwrap()
+                .unwrap();
+            transport::write_frame(
+                &mut s,
+                &ActorResponse {
+                    request_id: req.request_id,
+                    payload: ActorResponsePayload::DescribeReply {
+                        runtime_version: "0.0.0-mismatch".into(),
+                        kinds: vec![],
+                    },
+                },
+                MAX_ACTOR_CONTROL_FRAME,
+                None,
+            )
+            .unwrap();
+        });
+        let bad_grant = ActorHubGrant {
+            parent: 1,
+            sockets: BTreeMap::from([("fp1".into(), bad_ver_sock)]),
+        };
+        assert!(
+            client::ActorSession::connect_with_grant(
+                &[ActorBinding {
+                    package: "bad".into(),
+                    fingerprint: "fp1".into(),
+                    kinds: vec![],
+                    default_binary: "/nonexistent".into(),
+                    contract_hash: "h".into(),
+                }],
+                Some(&bad_grant),
+                None,
+                &mut NodeRegistry::default(),
+            )
+            .is_err()
+        );
+        bad_thread.join().unwrap();
+
+        shutdown.cancel(
+            crate::StreamExecutionSnafu {
+                message: "done".to_owned(),
+            }
+            .build(),
+        );
+        host_thread.join().unwrap();
+    }
 }

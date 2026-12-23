@@ -412,24 +412,7 @@ pub fn ensure_actor_binary(
         package: dependency.package.clone(),
     })?;
     spawned.shutdown();
-    if remote_version != expected_runtime {
-        return BuildSnafu {
-            package: dependency.package.clone(),
-            reason: format!(
-                "built actor runtime version `{remote_version}` differs from compiler `{expected_runtime}`"
-            ),
-        }
-        .fail();
-    }
-    for cap in &capabilities {
-        if cap.accepts_subgraphs || cap.has_flow_bindings {
-            return UnsupportedSubgraphActorSnafu {
-                package: dependency.package.clone(),
-                kind: cap.kind.clone(),
-            }
-            .fail();
-        }
-    }
+    validate_actor_capabilities(&dependency.package, &remote_version, &capabilities)?;
     let kinds: Vec<String> = capabilities.into_iter().map(|cap| cap.kind).collect();
     let marker = ActorMarker {
         package: dependency.package.clone(),
@@ -449,6 +432,56 @@ pub fn ensure_actor_binary(
         kinds,
         reused: false,
     })
+}
+
+pub(crate) fn validate_actor_capabilities(
+    package: &str,
+    remote_version: &str,
+    capabilities: &[mf_runtime::actor::KindCapability],
+) -> Result<(), ActorCacheError> {
+    let expected_runtime = mf_runtime::actor::runtime_version();
+    if remote_version != expected_runtime {
+        return BuildSnafu {
+            package: package.to_owned(),
+            reason: format!(
+                "actor runtime version `{remote_version}` differs from compiler `{expected_runtime}`"
+            ),
+        }
+        .fail();
+    }
+    for cap in capabilities {
+        if cap.accepts_subgraphs || cap.has_flow_bindings {
+            return UnsupportedSubgraphActorSnafu {
+                package: package.to_owned(),
+                kind: cap.kind.clone(),
+            }
+            .fail();
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_cargo_build_output<R: BufRead>(
+    reader: R,
+    target_name: &str,
+) -> Result<(Option<PathBuf>, bool), io::Error> {
+    let mut executable = None;
+    let mut fresh = false;
+    for line in reader.lines() {
+        let line = line?;
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
+            if value["reason"] == "compiler-artifact" && value["target"]["name"] == target_name {
+                executable = value["executable"].as_str().map(PathBuf::from);
+                fresh = value["fresh"] == true;
+            }
+            if let Some(rendered) = value["message"]["rendered"].as_str() {
+                eprint!("{rendered}");
+            }
+        } else {
+            eprintln!("{line}");
+        }
+    }
+    Ok((executable, fresh))
 }
 
 fn build_actor_project(
@@ -474,21 +507,9 @@ fn build_actor_project(
         .stderr(Stdio::inherit())
         .spawn()
         .map_err(|error| format!("could not launch cargo: {error}"))?;
-    let mut executable = None;
     let stream = child.stdout.take().expect("piped stdout");
-    for line in io::BufReader::new(stream).lines() {
-        let line = line.map_err(|error| format!("could not read cargo output: {error}"))?;
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
-            if value["reason"] == "compiler-artifact" && value["target"]["name"] == bin_name {
-                executable = value["executable"].as_str().map(PathBuf::from);
-            }
-            if let Some(rendered) = value["message"]["rendered"].as_str() {
-                eprint!("{rendered}");
-            }
-        } else {
-            eprintln!("{line}");
-        }
-    }
+    let (executable, _) = parse_cargo_build_output(io::BufReader::new(stream), bin_name)
+        .map_err(|error| format!("could not read cargo output: {error}"))?;
     let status = child
         .wait()
         .map_err(|error| format!("could not wait for cargo: {error}"))?;
@@ -764,5 +785,53 @@ mod tests {
 
         assert_eq!(clean_cached_actors(Some(&cache)).unwrap(), 1);
         assert!(list_cached_actors(Some(&cache)).unwrap().is_empty());
+
+        // Capability validation: ok, runtime version mismatch, subgraph & flow-binding rejection.
+        let ok_cap = mf_runtime::actor::KindCapability {
+            kind: "demo.task".into(),
+            accepts_subgraphs: false,
+            has_flow_bindings: false,
+        };
+        validate_actor_capabilities("demo", mf_runtime::actor::runtime_version(), &[ok_cap])
+            .unwrap();
+        assert!(matches!(
+            validate_actor_capabilities("demo", "0.0.0-mismatch", &[]),
+            Err(ActorCacheError::Build { .. })
+        ));
+        assert!(matches!(
+            validate_actor_capabilities(
+                "demo",
+                mf_runtime::actor::runtime_version(),
+                &[mf_runtime::actor::KindCapability {
+                    kind: "demo.loop".into(),
+                    accepts_subgraphs: true,
+                    has_flow_bindings: false,
+                }]
+            ),
+            Err(ActorCacheError::UnsupportedSubgraphActor { .. })
+        ));
+        assert!(matches!(
+            validate_actor_capabilities(
+                "demo",
+                mf_runtime::actor::runtime_version(),
+                &[mf_runtime::actor::KindCapability {
+                    kind: "demo.bound".into(),
+                    accepts_subgraphs: false,
+                    has_flow_bindings: true,
+                }]
+            ),
+            Err(ActorCacheError::UnsupportedSubgraphActor { .. })
+        ));
+
+        // Cargo JSON stream parser handles artifacts, fresh reuse, diagnostics, and plain lines.
+        let cargo_stdout = concat!(
+            "plain warning line\n",
+            "{\"reason\":\"compiler-message\",\"message\":{\"rendered\":\"note: ok\\n\"}}\n",
+            "{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"mf-generated-workflow\"},\"executable\":\"/tmp/runner\",\"fresh\":true}\n",
+        );
+        let (exe, fresh) =
+            parse_cargo_build_output(cargo_stdout.as_bytes(), "mf-generated-workflow").unwrap();
+        assert_eq!(exe, Some(PathBuf::from("/tmp/runner")));
+        assert!(fresh);
     }
 }
