@@ -946,6 +946,8 @@ fn multi_flow_server_compiles_inline_definition_and_executes_runs() {
         build_dir: None,
         locked: false,
         telemetry: true,
+        mode: None,
+        bundle_actors: false,
         arguments: vec![],
         inputs: None,
         inputs_file: None,

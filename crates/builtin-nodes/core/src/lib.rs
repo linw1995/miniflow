@@ -31,6 +31,35 @@ pub use object::{KIND as OBJECT_KIND, ObjectBuildError, ObjectExecutionError};
 pub use parameters::KIND as PARAMETERS_KIND;
 pub use router::{KIND as ROUTER_KIND, RouterBuildError};
 
+/// All node kinds registered by `mfn-core`.
+pub const KINDS: &[&str] = &[
+    ASSERT_KIND,
+    BATCH_KIND,
+    mf_runtime::CALL_KIND,
+    CONSTANT_KIND,
+    IDENTITY_KIND,
+    IF_ELSE_KIND,
+    ITERATION_KIND,
+    LOOP_KIND,
+    OBJECT_KIND,
+    PARAMETERS_KIND,
+    "builtin.readline",
+    ROUTER_KIND,
+];
+
+/// Registers only `mfn-core`'s built-in node kinds into `registry`, without pulling in
+/// unrelated provider crates that may also be linked into the current process.
+pub fn register_into(
+    registry: &mut mf_runtime::NodeRegistry,
+) -> Result<(), mf_runtime::NodeRegistryError> {
+    for registration in inventory::iter::<mf_runtime::NodeRegistration> {
+        if KINDS.contains(&registration.kind) {
+            registry.register(registration)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,5 +142,24 @@ mod tests {
         ports
             .validate_derivations("identity", &node.metadata.output_derivations)
             .unwrap();
+    }
+
+    #[test]
+    fn kinds_list_matches_all_inventory_registrations() {
+        let mut expected: Vec<_> = NodeRegistry::from_inventory()
+            .unwrap()
+            .iter()
+            .map(|reg| reg.kind)
+            .collect();
+        expected.sort();
+        let mut declared = KINDS.to_vec();
+        declared.sort();
+        assert_eq!(declared, expected);
+
+        let mut core_only = NodeRegistry::default();
+        register_into(&mut core_only).unwrap();
+        let mut registered: Vec<_> = core_only.iter().map(|reg| reg.kind).collect();
+        registered.sort();
+        assert_eq!(registered, expected);
     }
 }

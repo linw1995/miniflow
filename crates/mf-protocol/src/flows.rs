@@ -15,6 +15,15 @@ pub enum FlowKind {
     Chat,
 }
 
+/// Distribution compilation mode requested for a workflow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompileMode {
+    #[default]
+    Static,
+    Actor,
+}
+
 /// Metadata and capabilities of a single flow registered on the server.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FlowInfo {
@@ -98,6 +107,12 @@ pub struct CompileFlowRequest {
     pub locked: bool,
     #[serde(default = "default_telemetry")]
     pub telemetry: bool,
+    /// Distribution mode (`static` or `actor`). Defaults to the server's configured mode (`static`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<CompileMode>,
+    /// Copy required Node Actor binaries into `<output>.actors/` when compiling in `actor` mode.
+    #[serde(default)]
+    pub bundle_actors: bool,
     #[serde(default)]
     pub arguments: Vec<String>,
     #[serde(default)]

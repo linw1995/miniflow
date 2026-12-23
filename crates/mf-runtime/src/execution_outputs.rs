@@ -88,6 +88,11 @@ impl ExecutionOutputs {
         self.writes.insert_mut(id, OutputEntry::Value(value));
     }
 
+    /// Marks an external context reference as explicitly skipped.
+    pub fn set_skipped(&mut self, id: String) {
+        self.writes.insert_mut(id, OutputEntry::Skipped);
+    }
+
     fn entry(&self, id: &str) -> Option<&OutputEntry> {
         if let Some(entry) = self.writes.get(id) {
             return Some(entry);

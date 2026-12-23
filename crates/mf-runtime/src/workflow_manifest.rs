@@ -39,6 +39,8 @@ pub struct RunnerDescriptor {
     pub node_targets: Vec<crate::NodeTarget>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub callbacks: crate::callback::CallbackSites,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actor_bindings: Vec<crate::ActorBinding>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -133,6 +135,7 @@ impl WorkflowManifest {
                 input_schema,
                 node_targets: Vec::new(),
                 callbacks: crate::callback::callback_sites(graph),
+                actor_bindings: Vec::new(),
             },
         };
         manifest.validate()?;
@@ -334,6 +337,23 @@ impl WorkflowManifest {
             }
             .validate_for_description(&target.description)
             .context(InterfaceSnafu)?;
+        }
+        let mut seen_fingerprints = BTreeSet::new();
+        let mut seen_actor_kinds = BTreeSet::new();
+        for binding in &self.descriptor.actor_bindings {
+            ensure!(
+                !binding.package.trim().is_empty()
+                    && !binding.fingerprint.trim().is_empty()
+                    && !binding.kinds.is_empty()
+                    && seen_fingerprints.insert(&binding.fingerprint)
+                    && binding
+                        .kinds
+                        .iter()
+                        .all(|kind| !kind.trim().is_empty() && seen_actor_kinds.insert(kind)),
+                ProjectionSnafu {
+                    message: "actor binding must declare a unique fingerprint and non-overlapping kinds"
+                }
+            );
         }
         self.interface_for(&description)
             .validate_for_description(&description)

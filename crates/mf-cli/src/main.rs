@@ -1,6 +1,10 @@
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use mf_chat as _;
-use mf_compiler::{CompileRequest, PipelineError, RunnerOptions, compile_project_with_options};
+use mf_compiler::{
+    ACTOR_CACHE_DIR_ENV, ActorCacheError, ActorCompileOptions, CompileMode, CompileRequest,
+    PipelineError, RunnerOptions, clean_cached_actors, compile_project_with_mode,
+    global_actor_cache_root, list_cached_actors, local_actor_cache_root,
+};
 #[cfg(unix)]
 use snafu::OptionExt;
 use snafu::{ResultExt, Snafu};
@@ -8,6 +12,30 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+enum CliCompileMode {
+    #[default]
+    Static,
+    Actor,
+}
+
+impl From<CliCompileMode> for CompileMode {
+    fn from(mode: CliCompileMode) -> Self {
+        match mode {
+            CliCompileMode::Static => Self::Static,
+            CliCompileMode::Actor => Self::Actor,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum ActorCommand {
+    /// List pre-compiled Node Actors in the local cache.
+    List,
+    /// Remove all cached Node Actor binaries and build artifacts.
+    Clean,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 enum CliRestartPolicy {
@@ -43,7 +71,7 @@ impl Cli {
         // Global Count arguments overwrite parent counts when repeated in a subcommand.
         let local = match &self.command {
             Command::Compile(options) => options.verbose,
-            Command::Flows { .. } | Command::Attach { .. } => 0,
+            Command::Actor { .. } | Command::Flows { .. } | Command::Attach { .. } => 0,
             Command::Run { verbose, .. } | Command::Serve { verbose, .. } => *verbose,
         };
         self.verbose.saturating_add(local).min(3)
@@ -54,6 +82,11 @@ impl Cli {
 enum Command {
     /// Compile a workflow definition into a native executable.
     Compile(CompileOptions),
+    /// Inspect or clean cached pre-compiled Node Actors.
+    Actor {
+        #[command(subcommand)]
+        command: ActorCommand,
+    },
     /// List linked built-in Flows, or inspect one without executing it.
     Flows {
         /// Qualified built-in Flow name, such as mf-chat.agent.
@@ -186,6 +219,9 @@ enum Command {
         /// Maximum concurrent active sessions allowed per registered chat flow.
         #[arg(long, value_name = "N")]
         max_active_sessions: Option<usize>,
+        /// Default compilation distribution mode for dynamic `POST /api/v1/flows/compile` requests.
+        #[arg(long, value_enum, value_name = "MODE", default_value_t = CliCompileMode::Static)]
+        default_compile_mode: CliCompileMode,
         /// Bind a TCP address for remote/local attachment (e.g. 127.0.0.1:8787).
         #[arg(long, value_name = "ADDR")]
         listen: Option<String>,
@@ -238,6 +274,8 @@ enum CliError {
     Builtin { source: BuiltinFlowError },
     #[snafu(transparent)]
     Build { source: PipelineError },
+    #[snafu(transparent)]
+    ActorCache { source: ActorCacheError },
     #[cfg(unix)]
     #[snafu(transparent)]
     Run { source: mf_tui::run::RunError },
@@ -401,6 +439,12 @@ struct CompileOptions {
     /// Directory for reusable generated sources and build artifacts.
     #[arg(long, value_name = "PATH")]
     build_dir: Option<PathBuf>,
+    /// Distribution compilation mode: `static` (single binary) or `actor` (Thin Runner + Node Actors).
+    #[arg(long, value_enum, value_name = "MODE", default_value_t = CliCompileMode::Static)]
+    mode: CliCompileMode,
+    /// Copy required Node Actor binaries into `<output>.actors/` alongside the Thin Runner (actor mode only).
+    #[arg(long)]
+    bundle_actors: bool,
 }
 
 fn main() -> ExitCode {
@@ -442,6 +486,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             compile(options, verbose > 0)?;
             Ok(0)
         }
+        Command::Actor { command } => run_actor_command(command),
         Command::Flows { name } => flows(name),
         Command::Serve {
             flows,
@@ -452,6 +497,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             no_persist,
             max_concurrent_runs,
             max_active_sessions,
+            default_compile_mode,
             listen,
             socket,
             token,
@@ -462,7 +508,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
         } => {
             #[cfg(unix)]
             {
-                let (hub_config, bind, auth, printed_token) = prepare_serve_config(
+                let (mut hub_config, bind, auth, printed_token) = prepare_serve_config(
                     verbose,
                     flows,
                     autostart_flows,
@@ -479,6 +525,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                     generate_token,
                     no_auth,
                 )?;
+                hub_config.default_compile_mode = default_compile_mode.into();
                 run_multi_flow_serve(hub_config, bind, auth, printed_token)
             }
             #[cfg(not(unix))]
@@ -493,6 +540,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                     no_persist,
                     max_concurrent_runs,
                     max_active_sessions,
+                    default_compile_mode,
                     listen,
                     socket,
                     token,
@@ -1466,16 +1514,83 @@ fn chat_database_help() -> String {
     help
 }
 
+fn actor_cache_scopes() -> Result<Vec<(&'static str, PathBuf)>, CliError> {
+    if std::env::var_os(ACTOR_CACHE_DIR_ENV).is_some() {
+        return Ok(vec![("override", global_actor_cache_root()?)]);
+    }
+    let mut scopes = Vec::new();
+    if let Ok(cwd) = std::env::current_dir()
+        && let Some(local_root) = local_actor_cache_root(&cwd)
+    {
+        scopes.push(("local", local_root));
+    }
+    let global_root = global_actor_cache_root()?;
+    if scopes.iter().all(|(_, existing)| existing != &global_root) {
+        scopes.push(("global", global_root));
+    }
+    Ok(scopes)
+}
+
+fn run_actor_command(command: ActorCommand) -> Result<u8, CliError> {
+    let scopes = actor_cache_scopes()?;
+    let mut stdout = io::stdout().lock();
+    match command {
+        ActorCommand::List => {
+            let mut printed = false;
+            for (scope, root) in scopes {
+                for actor in list_cached_actors(Some(&root))? {
+                    printed = true;
+                    writeln!(
+                        stdout,
+                        "[{scope}] {} ({}) runtime={} size={}B kinds=[{}] path={}",
+                        actor.package,
+                        actor.fingerprint,
+                        actor.runtime_version,
+                        actor.size_bytes,
+                        actor.kinds.join(", "),
+                        actor.binary_path.display()
+                    )
+                    .context(HelpOutputSnafu)?;
+                }
+            }
+            if !printed {
+                writeln!(stdout, "no cached Node Actors").context(HelpOutputSnafu)?;
+            }
+            Ok(0)
+        }
+        ActorCommand::Clean => {
+            let mut removed = 0usize;
+            for (_, root) in scopes {
+                removed += clean_cached_actors(Some(&root))?;
+            }
+            writeln!(stdout, "removed {removed} cached Node Actor(s)").context(HelpOutputSnafu)?;
+            Ok(0)
+        }
+    }
+}
+
 fn compile(options: CompileOptions, verbose: bool) -> Result<(), CliError> {
+    let mode: CompileMode = options.mode.into();
+    #[cfg(unix)]
+    if options.bundle_actors && mode != CompileMode::Actor {
+        return OptionsSnafu {
+            message: "--bundle-actors requires --mode actor",
+        }
+        .fail();
+    }
     let support = mf_cli::support_packages();
     let started = std::time::Instant::now();
     if verbose {
         eprintln!(
-            "[verbose] compiling {:?} to {:?} (locked={}, telemetry={}, support={support:?})",
-            options.definition, options.output, options.locked, options.telemetry
+            "[verbose] compiling {:?} to {:?} (mode={mode:?}, bundle_actors={}, locked={}, telemetry={}, support={support:?})",
+            options.definition,
+            options.output,
+            options.bundle_actors,
+            options.locked,
+            options.telemetry
         );
     }
-    let project = compile_project_with_options(
+    let project = compile_project_with_mode(
         &CompileRequest {
             definition: &options.definition,
             output: &options.output,
@@ -1485,6 +1600,12 @@ fn compile(options: CompileOptions, verbose: bool) -> Result<(), CliError> {
         },
         &RunnerOptions {
             telemetry: options.telemetry,
+        },
+        mode,
+        &ActorCompileOptions {
+            bundle_actors: options.bundle_actors,
+            register_core: Some(mfn_core::register_into),
+            ..Default::default()
         },
     )?;
     if verbose {
@@ -2801,5 +2922,65 @@ fn main() {{ std::hint::black_box(&MANIFEST); }}
             .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn parses_actor_compile_mode_bundle_and_subcommands() {
+        let default_compile =
+            Cli::try_parse_from(["mf", "compile", "flow.json", "--output", "./flow"]).unwrap();
+        assert!(matches!(
+            default_compile.command,
+            Command::Compile(CompileOptions {
+                mode: CliCompileMode::Static,
+                bundle_actors: false,
+                ..
+            })
+        ));
+
+        let actor_compile = Cli::try_parse_from([
+            "mf",
+            "compile",
+            "flow.json",
+            "--output",
+            "./flow",
+            "--mode",
+            "actor",
+            "--bundle-actors",
+        ])
+        .unwrap();
+        assert!(matches!(
+            actor_compile.command,
+            Command::Compile(CompileOptions {
+                mode: CliCompileMode::Actor,
+                bundle_actors: true,
+                ..
+            })
+        ));
+
+        let actor_list = Cli::try_parse_from(["mf", "actor", "list"]).unwrap();
+        assert!(matches!(
+            actor_list.command,
+            Command::Actor {
+                command: ActorCommand::List
+            }
+        ));
+
+        let actor_clean = Cli::try_parse_from(["mf", "actor", "clean"]).unwrap();
+        assert!(matches!(
+            actor_clean.command,
+            Command::Actor {
+                command: ActorCommand::Clean
+            }
+        ));
+
+        let serve_actor =
+            Cli::try_parse_from(["mf", "serve", "--default-compile-mode", "actor"]).unwrap();
+        assert!(matches!(
+            serve_actor.command,
+            Command::Serve {
+                default_compile_mode: CliCompileMode::Actor,
+                ..
+            }
+        ));
     }
 }

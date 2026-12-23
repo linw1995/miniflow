@@ -2,15 +2,15 @@
 
 use crate::{
     DefinitionId, EmissionSink, ExecutionContext, FlowOutputs, NodeBuildError, NodeContract,
-    NodeExecution, NodeRegistration, PreparedNode, PreparedStream, PreparedSubgraph, StreamPlan,
-    TaskStreamExecutor, WorkflowRunError,
+    NodeExecution, OwnedNodeProvider, PreparedNode, PreparedStream, PreparedSubgraph,
+    ResolvedNodeProvider, StreamPlan, TaskStreamExecutor, WorkflowRunError,
 };
 use serde_json::Value;
 use snafu::{OptionExt, ResultExt, ensure};
 use std::{collections::BTreeMap, sync::Arc};
 
 struct Recipe {
-    registration: NodeRegistration,
+    provider: OwnedNodeProvider,
     config: Value,
     children: BTreeMap<String, PreparedSubgraph>,
     declared: NodeContract,
@@ -20,7 +20,7 @@ struct Recipe {
 impl Recipe {
     fn create(&self, id: &DefinitionId) -> Result<NodeExecution, NodeBuildError> {
         let node = instantiate(
-            &self.registration,
+            self.provider.as_ref(),
             id,
             self.config.clone(),
             self.children.clone(),
@@ -37,7 +37,7 @@ impl Recipe {
 }
 
 fn instantiate(
-    registration: &NodeRegistration,
+    registration: ResolvedNodeProvider<'_>,
     id: &DefinitionId,
     config: Value,
     children: BTreeMap<String, PreparedSubgraph>,
@@ -56,7 +56,7 @@ pub struct StreamOperatorFactories(BTreeMap<DefinitionId, Recipe>);
 impl StreamOperatorFactories {
     pub fn prepare(
         &mut self,
-        registration: &NodeRegistration,
+        registration: ResolvedNodeProvider<'_>,
         id: &DefinitionId,
         config: &Value,
         children: BTreeMap<String, PreparedSubgraph>,
@@ -69,7 +69,7 @@ impl StreamOperatorFactories {
             self.0.insert(
                 id.clone(),
                 Recipe {
-                    registration: *registration,
+                    provider: registration.to_owned(),
                     config: config.clone(),
                     children,
                     declared: (&node.metadata).into(),

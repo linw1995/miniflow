@@ -937,10 +937,12 @@ fn validate_compiled_providers(
             );
             continue;
         }
-        let registration = registry.get(&node.kind).with_context(|| UnknownKindSnafu {
-            definition_id: node.id.clone(),
-            kind: node.kind.clone(),
-        })?;
+        let registration = registry
+            .resolve(&node.kind)
+            .with_context(|| UnknownKindSnafu {
+                definition_id: node.id.clone(),
+                kind: node.kind.clone(),
+            })?;
         let fields = registration.compiled_bindings(&node.config);
         ensure!(
             fields

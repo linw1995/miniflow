@@ -77,14 +77,14 @@ pub enum BindError {
     Identity { source: mf_telemetry::ContractError },
 }
 
-pub fn configuration(
-    registry: &NodeRegistry,
+pub fn configuration<'a>(
+    registry: &'a NodeRegistry,
     id: &str,
     kind: &str,
     json: &str,
     bindings: &[&str],
-) -> Result<(&'static crate::NodeRegistration, serde_json::Value), BindError> {
-    let registration = registry.get(kind).with_context(|| UnknownSnafu {
+) -> Result<(crate::ResolvedNodeProvider<'a>, serde_json::Value), BindError> {
+    let registration = registry.resolve(kind).with_context(|| UnknownSnafu {
         definition_id: DefinitionId::from(id),
         kind,
     })?;
@@ -105,7 +105,7 @@ pub fn configuration(
 }
 
 pub fn instantiate(
-    registration: &crate::NodeRegistration,
+    registration: crate::ResolvedNodeProvider<'_>,
     id: &str,
     config: serde_json::Value,
     children: BTreeMap<String, PreparedSubgraph>,

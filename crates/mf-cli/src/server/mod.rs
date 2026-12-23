@@ -1,5 +1,6 @@
 //! Unified HTTP + WebSocket server hosting workflow services and chat sessions.
 
+pub mod actor_hub;
 pub mod auth;
 pub mod chat_hub;
 pub mod http;
@@ -84,10 +85,13 @@ pub struct RunningServer {
 impl RunningServer {
     /// Start a hosted workflow service (`mf run <exe> --serve` / `--tui`).
     pub fn start_workflow(
-        hub_config: WorkflowHubConfig,
+        mut hub_config: WorkflowHubConfig,
         bind: BindConfig,
         auth: AuthConfig,
     ) -> Result<(Self, Arc<WorkflowHub>), ServerError> {
+        if hub_config.actor_hub.is_none() {
+            hub_config.actor_hub = Some(Arc::new(actor_hub::ActorHub::new()));
+        }
         let hub = WorkflowHub::open(hub_config)?;
         let server =
             Self::start_with_backend(ServerBackend::workflow(Arc::clone(&hub)), bind, auth, None)?;
@@ -100,11 +104,14 @@ impl RunningServer {
 
     /// Start a hosted multi-client chat service (`mf run <exe> --chat [--serve] [--web]`).
     pub fn start_chat(
-        hub_config: ChatHubConfig,
+        mut hub_config: ChatHubConfig,
         bind: BindConfig,
         auth: AuthConfig,
         extra_routes: Option<axum::Router>,
     ) -> Result<(Self, Arc<ChatHub>), ServerError> {
+        if hub_config.actor_hub.is_none() {
+            hub_config.actor_hub = Some(Arc::new(actor_hub::ActorHub::new()));
+        }
         let hub = ChatHub::open(hub_config)?;
         let server = Self::start_with_backend(
             ServerBackend::chat(Arc::clone(&hub)),

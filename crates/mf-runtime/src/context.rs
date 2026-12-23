@@ -405,6 +405,22 @@ impl ExecutionContext {
         self.portals = portals;
     }
 
+    /// Populates declared upstream context references (and skipped markers) for a remote Actor call.
+    pub fn set_actor_references(&mut self, values: Outputs, skipped: BTreeSet<String>) {
+        let mut portals = BTreeMap::new();
+        for (key, value) in &values {
+            if let Some(portal_name) = key.strip_prefix("%portal.") {
+                portals.insert(portal_name.to_owned(), value.clone());
+            }
+        }
+        self.portals = portals;
+        let mut outputs = ExecutionOutputs::from_values(values);
+        for key in skipped {
+            outputs.set_skipped(key);
+        }
+        self.outputs = outputs;
+    }
+
     /// Borrows the portal values supplied by the host or the nearest ancestor call.
     pub fn portals(&self) -> &BTreeMap<String, crate::ValueRef> {
         &self.portals
