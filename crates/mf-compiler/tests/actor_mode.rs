@@ -51,6 +51,7 @@ fn actor_mode_matches_static_mode_and_supports_bundle_and_isolated_node() {
         bundle_actors: true,
         actor_cache_dir: Some(actor_cache.clone()),
         thin_runner_cache_dir: Some(thin_cache.clone()),
+        register_core: Some(mfn_core::register_into),
     };
 
     // 1. Compile cel-scalar (mfn-core inline + mfn-code as Node Actor) and verify parity with static mode.
@@ -114,6 +115,7 @@ fn actor_mode_matches_static_mode_and_supports_bundle_and_isolated_node() {
             bundle_actors: false,
             actor_cache_dir: Some(actor_cache.clone()),
             thin_runner_cache_dir: Some(thin_cache.clone()),
+            register_core: Some(mfn_core::register_into),
         },
     )
     .expect("compile loop in actor mode");
@@ -145,6 +147,7 @@ fn actor_mode_matches_static_mode_and_supports_bundle_and_isolated_node() {
             bundle_actors: false,
             actor_cache_dir: Some(actor_cache.clone()),
             thin_runner_cache_dir: Some(thin_cache.clone()),
+            register_core: Some(mfn_core::register_into),
         },
     )
     .expect("compile stream-batch in actor mode");

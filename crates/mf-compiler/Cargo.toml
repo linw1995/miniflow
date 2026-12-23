@@ -9,7 +9,7 @@ description = "Workflow validation and native code generation for miniflow"
 [features]
 default = ["codegen"]
 codegen = ["dep:prettyplease", "dep:proc-macro2", "dep:quote", "dep:syn", "dep:tempfile", "dep:toml"]
-actor = ["codegen", "dep:mfn-core", "dep:sha2"]
+actor = ["codegen", "dep:sha2"]
 
 [[example]]
 name = "benchmark_graph"
@@ -25,7 +25,6 @@ mf-runtime.workspace = true
 mf-telemetry.workspace = true
 
 # Rust source generation, enabled by the codegen feature.
-mfn-core = { workspace = true, optional = true }
 prettyplease = { workspace = true, optional = true }
 proc-macro2 = { workspace = true, optional = true }
 quote = { workspace = true, optional = true }

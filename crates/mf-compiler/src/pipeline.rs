@@ -109,13 +109,15 @@ fn compile_actor_project(
         ));
     }
 
-    // Discover nested Flow sources and dependencies in-process using inlined mfn-core.
+    // Discover nested Flow sources and dependencies in-process using caller-supplied inlined mfn-core.
     let mut discovery_registry = mf_runtime::NodeRegistry::default();
-    at(
-        "core provider registration",
-        &inputs.definition,
-        mfn_core::register_into(&mut discovery_registry),
-    )?;
+    if let Some(register_core) = actor_options.register_core {
+        at(
+            "core provider registration",
+            &inputs.definition,
+            register_core(&mut discovery_registry),
+        )?;
+    }
 
     let mut builtin_catalog = BTreeMap::new();
     let mut discovery = at(
@@ -171,10 +173,17 @@ fn compile_actor_project(
     // Prepare reusable Node Actor binaries for all non-core dependencies.
     let mut compile_registry = mf_runtime::NodeRegistry::default();
     if has_core {
+        let Some(register_core) = actor_options.register_core else {
+            return Err(failure(
+                "core provider registration",
+                &inputs.definition,
+                "actor compilation of workflows depending on `mfn-core` requires `ActorCompileOptions::register_core`",
+            ));
+        };
         at(
             "core provider registration",
             &inputs.definition,
-            mfn_core::register_into(&mut compile_registry),
+            register_core(&mut compile_registry),
         )?;
     }
 
@@ -301,13 +310,17 @@ fn compile_actor_project(
     drop(spawned_actors);
 
     // Reject stdin ownership on external Actor nodes (only inlined mfn-core nodes can own process stdin).
+    let actor_kinds: BTreeSet<&str> = actor_bindings
+        .iter()
+        .flat_map(|binding| binding.kinds.iter().map(String::as_str))
+        .collect();
     for stdin_node_id in artifacts.manifest.descriptor.input_schema.stdin.keys() {
         if let Some(node) = resolved
             .definition
             .nodes
             .iter()
             .find(|node| node.id.as_str() == stdin_node_id)
-            && !mfn_core::KINDS.contains(&node.kind.as_str())
+            && actor_kinds.contains(node.kind.as_str())
         {
             return Err(failure(
                 "actor validation",

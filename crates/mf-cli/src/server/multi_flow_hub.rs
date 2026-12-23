@@ -1314,6 +1314,7 @@ impl MultiFlowHub {
             resolved_mode,
             &ActorCompileOptions {
                 bundle_actors: request.bundle_actors,
+                register_core: Some(mfn_core::register_into),
                 ..Default::default()
             },
         )
@@ -1435,6 +1436,7 @@ impl MultiFlowHub {
                 mode,
                 &ActorCompileOptions {
                     bundle_actors,
+                    register_core: Some(mfn_core::register_into),
                     ..Default::default()
                 },
             )

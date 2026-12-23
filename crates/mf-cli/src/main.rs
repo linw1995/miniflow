@@ -1604,6 +1604,7 @@ fn compile(options: CompileOptions, verbose: bool) -> Result<(), CliError> {
         mode,
         &ActorCompileOptions {
             bundle_actors: options.bundle_actors,
+            register_core: Some(mfn_core::register_into),
             ..Default::default()
         },
     )?;

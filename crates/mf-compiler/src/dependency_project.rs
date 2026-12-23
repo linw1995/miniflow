@@ -22,6 +22,10 @@ pub enum CompileMode {
     Actor,
 }
 
+/// Callback registering inlined `mfn-core` nodes into a [`mf_runtime::NodeRegistry`].
+pub type CoreRegistryFn =
+    fn(&mut mf_runtime::NodeRegistry) -> Result<(), mf_runtime::NodeRegistryError>;
+
 #[derive(Clone, Debug, Default)]
 pub struct ActorCompileOptions {
     /// Copy required Node Actor binaries into `<output>.actors/` alongside the Thin Runner.
@@ -30,6 +34,11 @@ pub struct ActorCompileOptions {
     pub actor_cache_dir: Option<PathBuf>,
     /// Optional explicit shared Thin Runner build cache directory.
     pub thin_runner_cache_dir: Option<PathBuf>,
+    /// Optional registration callback for inlined `mfn-core` nodes during actor-mode compilation.
+    ///
+    /// Keeping core provider registration caller-supplied ensures `mf-compiler` links no node
+    /// provider crates into `NodeRegistry::from_inventory()`, even under `--all-features`.
+    pub register_core: Option<CoreRegistryFn>,
 }
 
 #[derive(Clone, Copy, Debug)]

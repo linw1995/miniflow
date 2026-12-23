@@ -4537,6 +4537,7 @@ dependencies = [
  "mf-telemetry",
  "mf-tui",
  "mf-web",
+ "mfn-core",
  "mfn-deepseek",
  "mfn-llm",
  "mfn-server",

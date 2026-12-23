@@ -81,9 +81,9 @@ pub use compiler::{
 };
 #[cfg(feature = "codegen")]
 pub use dependency_project::{
-    ActorCompileOptions, CompileMode, DependencyProjectError, RunnerOptions, SupportPackages,
-    write_actor_host_project, write_dependency_project, write_dependency_project_with_options,
-    write_thin_runner_project,
+    ActorCompileOptions, CompileMode, CoreRegistryFn, DependencyProjectError, RunnerOptions,
+    SupportPackages, write_actor_host_project, write_dependency_project,
+    write_dependency_project_with_options, write_thin_runner_project,
 };
 #[cfg(feature = "codegen")]
 pub use embedding::{EmbedRequest, EmbeddingError, embed_workflows};
