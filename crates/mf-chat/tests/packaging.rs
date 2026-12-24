@@ -90,6 +90,7 @@ fn packaged_inputs_include_workflows_migrations_and_host_fixture() {
         "workflows/agent.json",
         "workflows/agent-request.json",
         "workflows/agent-turn.json",
+        "workflows/tool-auto-review.json",
         "workflows/tool-catalog.json",
         "workflows/tool-uses.json",
         "workflows/conversation.json",

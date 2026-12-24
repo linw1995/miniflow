@@ -81,6 +81,51 @@
             "type": "uint",
             "default": 300000,
             "secret": false
+          },
+          "auto_review": {
+            "type": "bool",
+            "default": false,
+            "secret": false
+          },
+          "review_tools": {
+            "type": {
+              "list": "string"
+            },
+            "default": [
+              "bash",
+              "edit",
+              "write"
+            ],
+            "secret": false
+          },
+          "review_model": {
+            "type": "string",
+            "default": "",
+            "secret": false
+          },
+          "review_base_url": {
+            "type": "string",
+            "default": "",
+            "secret": false
+          },
+          "review_api_key": {
+            "type": "string",
+            "default": ""
+          },
+          "review_timeout_ms": {
+            "type": "uint",
+            "default": 60000,
+            "secret": false
+          },
+          "review_extra_policy": {
+            "type": "string",
+            "default": "",
+            "secret": false
+          },
+          "review_read_only_inspect": {
+            "type": "bool",
+            "default": true,
+            "secret": false
           }
         }
       }
@@ -125,6 +170,59 @@
       }
     },
     {
+      "id": "review_endpoint",
+      "kind": "builtin.code",
+      "config": {
+        "language": "cel",
+        "inputs": {
+          "model": "string",
+          "base_url": "string",
+          "review_model": "string",
+          "review_base_url": "string"
+        },
+        "code": {
+          "model": "review_model.trim() != '' ? review_model.trim() : model",
+          "base_url": "review_base_url.trim() != '' ? review_base_url.trim() : base_url"
+        }
+      },
+      "inputs": {
+        "model": {
+          "$ref": "params.model"
+        },
+        "base_url": {
+          "$ref": "params.base_url"
+        },
+        "review_model": {
+          "$ref": "params.review_model"
+        },
+        "review_base_url": {
+          "$ref": "params.review_base_url"
+        }
+      }
+    },
+    {
+      "id": "review_auth",
+      "kind": "builtin.code",
+      "config": {
+        "language": "cel",
+        "inputs": {
+          "api_key": "string",
+          "review_api_key": "string"
+        },
+        "code": {
+          "api_key": "review_api_key != '' ? review_api_key : api_key"
+        }
+      },
+      "inputs": {
+        "api_key": {
+          "$ref": "params.api_key"
+        },
+        "review_api_key": {
+          "$ref": "params.review_api_key"
+        }
+      }
+    },
+    {
       "id": "workspace_tools",
       "kind": "workflow.call",
       "config": {
@@ -133,6 +231,30 @@
       "inputs": {
         "params.workspace_root": {
           "$ref": "params.workspace_root"
+        },
+        "params.auto_review": {
+          "$ref": "params.auto_review"
+        },
+        "params.review_tools": {
+          "$ref": "params.review_tools"
+        },
+        "params.review_model": {
+          "$ref": "review_endpoint.model"
+        },
+        "params.review_base_url": {
+          "$ref": "review_endpoint.base_url"
+        },
+        "params.review_api_key": {
+          "$ref": "review_auth.api_key"
+        },
+        "params.review_timeout_ms": {
+          "$ref": "params.review_timeout_ms"
+        },
+        "params.review_extra_policy": {
+          "$ref": "params.review_extra_policy"
+        },
+        "params.review_read_only_inspect": {
+          "$ref": "params.review_read_only_inspect"
         }
       }
     },

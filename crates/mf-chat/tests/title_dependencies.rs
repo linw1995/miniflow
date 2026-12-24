@@ -181,6 +181,10 @@ fn registered_flow_dependencies_match_the_chat_cargo_manifest() {
             include_str!("../workflows/terminal-tool-dispatch.json"),
         ),
         (
+            "mf-chat.tool-auto-review",
+            include_str!("../workflows/tool-auto-review.json"),
+        ),
+        (
             "mf-chat.tool-catalog",
             include_str!("../workflows/tool-catalog.json"),
         ),

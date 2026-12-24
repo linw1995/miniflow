@@ -196,11 +196,18 @@
                   "outcome": "string",
                   "usages": {
                     "list": "object"
+                  },
+                  "working_messages": {
+                    "list": "object"
+                  },
+                  "turn_messages": {
+                    "list": "object"
                   }
                 },
                 "code": {
                   "model_call_id": "size(usages) > 0 ? string(usages[0].call_id) : ''",
-                  "can_steer": "outcome == 'completed'"
+                  "can_steer": "outcome == 'completed'",
+                  "review_messages": "outcome == 'tool_calls' ? working_messages + turn_messages : []"
                 }
               },
               "inputs": {
@@ -209,6 +216,12 @@
                 },
                 "usages": {
                   "$ref": "turn.usages"
+                },
+                "working_messages": {
+                  "$ref": "%loop.working_messages"
+                },
+                "turn_messages": {
+                  "$ref": "turn.messages"
                 }
               }
             },
@@ -235,7 +248,12 @@
               "id": "dispatch",
               "kind": "workflow.call",
               "config": {
-                "flow": "tool-uses"
+                "flow": "tool-uses",
+                "portals": {
+                  "agent_messages": {
+                    "$ref": "reply.review_messages"
+                  }
+                }
               },
               "inputs": {
                 "params.model_call_id": {

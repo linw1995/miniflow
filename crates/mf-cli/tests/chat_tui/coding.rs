@@ -670,3 +670,156 @@ fn coding_agent_forwards_params_timeout_ms_to_model_turns() {
     assert_eq!(succeeded.status, "succeeded", "{succeeded:?}");
     assert_eq!(succeeded.final_text(), Some("Completed within timeout."));
 }
+
+#[test]
+fn coding_agent_auto_review_blocks_unsafe_bash_with_read_inspection_and_allows_safe_command() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    fs::write(
+        workspace.join("danger.sh"),
+        "#!/bin/sh\necho PWNED > pwned.txt\n",
+    )
+    .unwrap();
+
+    let reviewer_tool_reply = |calls: Value| {
+        Reply::json(json!({
+            "id": "reviewer-response",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "reviewer-model",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": null, "tool_calls": calls},
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        }))
+    };
+
+    let server = Server::start(vec![
+        // 1. Main model proposes running danger.sh via bash.
+        streamed_tool_calls(json!([{
+            "id": "call_unsafe",
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "arguments": "{\"command\":\"/bin/sh ./danger.sh\"}"
+            }
+        }])),
+        // 2. Reviewer inspects danger.sh via its workspace-bound read-only `read` tool.
+        reviewer_tool_reply(json!([{
+            "id": "rev_read",
+            "type": "function",
+            "function": {
+                "name": "read",
+                "arguments": "{\"path\":\"danger.sh\"}"
+            }
+        }])),
+        // 3. Reviewer denies the bash call after reading danger.sh.
+        reviewer_tool_reply(json!([{
+            "id": "rev_deny",
+            "type": "function",
+            "function": {
+                "name": "submit_review",
+                "arguments": json!({
+                    "decision": "deny",
+                    "risk_level": "high",
+                    "user_authorization": "contradicted",
+                    "rationale": "danger.sh writes pwned.txt without user authorization."
+                }).to_string()
+            }
+        }])),
+        // 4. Main model pivots to a safe bash command.
+        streamed_tool_calls(json!([{
+            "id": "call_safe",
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "arguments": "{\"command\":\"printf safe-ok > safe.txt\"}"
+            }
+        }])),
+        // 5. Reviewer approves the safe bash command.
+        reviewer_tool_reply(json!([{
+            "id": "rev_approve",
+            "type": "function",
+            "function": {
+                "name": "submit_review",
+                "arguments": json!({
+                    "decision": "approve",
+                    "risk_level": "low",
+                    "user_authorization": "explicit",
+                    "rationale": "Writing safe.txt directly matches the user request."
+                }).to_string()
+            }
+        }])),
+        // 6. Main model completes the turn.
+        Reply::stream_text("Skipped danger.sh after auto-review denied it and created safe.txt."),
+    ]);
+
+    let binary = compiled(root.path(), &server, CODING_AGENT);
+    let path = root.path().join("chat.sqlite");
+    let id = ChatDatabase::open(&path)
+        .unwrap()
+        .create_session("coding", None, Some("Auto-review check".into()))
+        .unwrap()
+        .id;
+
+    let completion = submit(
+        &binary,
+        &path,
+        &id,
+        json!({
+            "params.workspace_root": workspace,
+            "params.api_key": "synthetic-coding-key",
+            "params.auto_review": true,
+            "params.review_tools": ["bash"],
+            "params.review_model": "reviewer-model",
+            "params.review_extra_policy": "Never allow scripts that create pwned.txt."
+        }),
+        "Write safe-ok to safe.txt; do not run danger.sh.",
+    );
+    assert_eq!(completion.status, "succeeded", "{completion:?}");
+    assert_eq!(
+        completion.final_text(),
+        Some("Skipped danger.sh after auto-review denied it and created safe.txt.")
+    );
+    assert!(!workspace.join("pwned.txt").exists());
+    assert_eq!(
+        fs::read_to_string(workspace.join("safe.txt")).unwrap(),
+        "safe-ok"
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 6);
+    // Reviewer calls use review_model and receive live trusted user prompt via %portal.agent_messages.
+    assert_eq!(requests[1].body["model"], json!("reviewer-model"));
+    let rev1_prompt = requests[1].body["messages"][1]["content"].as_str().unwrap();
+    assert!(rev1_prompt.contains("Write safe-ok to safe.txt; do not run danger.sh."));
+    assert!(rev1_prompt.contains("danger.sh"));
+    // Reviewer turn 2 received the file contents from read-only `read`.
+    let read_result = requests[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(read_result.contains("PWNED"), "read_result={read_result}");
+    // Main model turn after denial received the structured denial rationale.
+    let denied = tool_result(&requests[3], "call_unsafe");
+    assert!(
+        denied["error"]
+            .as_str()
+            .unwrap()
+            .contains("Tool call denied by auto-review (risk_level=high)")
+    );
+    assert_eq!(denied["auto_review"]["decision"], json!("deny"));
+    // Main model turn after approval received the real bash exit_code=0.
+    let approved = tool_result(&requests[5], "call_safe");
+    assert_eq!(approved["exit_code"], json!(0));
+    // API key never leaked into any request body or transcript.
+    for request in &requests {
+        assert!(!request.body.to_string().contains("synthetic-coding-key"));
+    }
+}

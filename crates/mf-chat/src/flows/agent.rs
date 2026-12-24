@@ -56,6 +56,14 @@ pub fn terminal_agent_definition() -> Result<WorkflowDefinition, DefinitionParse
     )))
 }
 
+/// Evaluate a pending tool call against trusted user intent and security policy (fail-closed).
+pub fn tool_auto_review_definition() -> Result<WorkflowDefinition, DefinitionParseError> {
+    WorkflowDefinition::from_json(include_str!(concat!(
+        env!("OUT_DIR"),
+        "/tool-auto-review.json"
+    )))
+}
+
 mf_runtime::register_builtin_flow!("tool-catalog", tool_catalog_definition);
 mf_runtime::register_builtin_flow!("tool-uses", tool_uses_definition);
 mf_runtime::register_builtin_flow!("agent-request", agent_request_definition);
@@ -64,6 +72,7 @@ mf_runtime::register_builtin_flow!("agent", agent_definition);
 mf_runtime::register_builtin_flow!("terminal-tool-catalog", terminal_tool_catalog_definition);
 mf_runtime::register_builtin_flow!("terminal-tool-dispatch", terminal_tool_dispatch_definition);
 mf_runtime::register_builtin_flow!("terminal-agent", terminal_agent_definition);
+mf_runtime::register_builtin_flow!("tool-auto-review", tool_auto_review_definition);
 
 #[cfg(test)]
 mod tests {
@@ -232,5 +241,59 @@ mod tests {
         }
         assert!(terminal_tool_catalog_definition().is_ok());
         assert!(terminal_tool_dispatch_definition().is_ok());
+    }
+
+    #[test]
+    fn tool_auto_review_exposes_fixed_guardian_contract() {
+        let definition = tool_auto_review_definition().unwrap();
+        let params = definition
+            .nodes
+            .iter()
+            .find(|node| node.id.as_str() == "params")
+            .unwrap();
+        assert_eq!(
+            params.config["parameters"]["tool_name"]["type"],
+            json!("string")
+        );
+        assert_eq!(
+            params.config["parameters"]["arguments"]["type"],
+            json!("object")
+        );
+        assert_eq!(
+            params.config["parameters"]["tools"]["type"],
+            json!({"map": "flow"})
+        );
+        assert!(
+            params.config["parameters"]["tools"]
+                .get("default")
+                .is_none()
+        );
+        assert_eq!(
+            params.config["parameters"]["deny_risk_levels"]["default"],
+            json!(["high", "critical"])
+        );
+        for required_output in [
+            "approved",
+            "decision",
+            "risk_level",
+            "user_authorization",
+            "rationale",
+            "status",
+            "usages",
+        ] {
+            assert!(
+                definition
+                    .outputs
+                    .iter()
+                    .any(|output| output.name == required_output && !output.optional),
+                "missing required output `{required_output}`"
+            );
+        }
+        assert!(
+            definition
+                .outputs
+                .iter()
+                .any(|output| output.name == "error" && output.optional)
+        );
     }
 }

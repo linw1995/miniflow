@@ -694,7 +694,7 @@ fn documented_examples_compile_and_produce_expected_outputs() {
             } else if name == "chat-subagent-flow.json" {
                 assert_agent_layouts(&executable, &["researcher"], true);
             } else if name == CODING_AGENT {
-                assert_agent_layouts(&executable, &["bash", "edit", "read", "write"], false);
+                assert_agent_layouts(&executable, &["bash", "edit", "read", "write"], true);
             } else {
                 assert_agent_layouts(&executable, &["calculator"], false);
             }

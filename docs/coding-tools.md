@@ -207,3 +207,39 @@ workspace notice. Tool rounds reuse that request prefix. A workspace switch repl
 rule set; old rule bodies are neither reread from history nor added to `append` or SQLite as
 instructions. The provider receives the paths and contents, so only enable sources you trust and
 intend to share. More specific subdirectory rules are not globally injected.
+
+### Automated tool-call review (auto-review)
+
+The coding chat Flow supports optional pre-execution tool-call review backed by the reusable
+`mf-chat.tool-auto-review` built-in Flow (`crates/mf-chat/workflows/tool-auto-review.json`). It is
+disabled by default (`--params.auto_review false`) and requires no external CLI binary:
+
+```sh
+nix develop --command cargo run -p mf-cli --features development-support -- \
+  run target/chat-coding --chat --chat-db "$demo/chat.sqlite" \
+  --params.workspace_root "$(cd "$demo/workspace" && pwd -P)" \
+  --params.model your-model \
+  --params.auto_review true \
+  --params.review_model your-reviewer-model
+```
+
+When enabled, [review-gate.json](../examples/agent-coding/review-gate.json) intercepts matching
+calls (`--params.review_tools`, default `["bash", "edit", "write"]`, skipping read-only `read`)
+before the underlying `mfn-coding` tool executes:
+
+- **Live transcript inheritance:** `mf-chat.agent` publishes the current turn's conversation
+  transcript through the scoped `agent_messages` portal during tool dispatch. `mf-chat.tool-auto-review`
+  separates trusted messages (`system`, `user`) from untrusted content (`assistant`, `tool`) and
+  applies message and character budgets before evaluating the pending call.
+- **Read-only workspace inspection:** With `--params.review_read_only_inspect true` (default), the
+  reviewer receives the workspace-confined `coding-read` Flow so it can inspect referenced local
+  scripts or files before issuing a verdict. Inspected file contents remain untrusted evidence.
+- **Structured fail-closed verdicts:** The reviewer uses `mf-chat.terminal-agent` with the
+  schema-validated `submit_review` terminal tool (`decision`, `risk_level`, `user_authorization`,
+  `rationale`). Any reviewer error, timeout, retry exhaustion, or risk level at or above the
+  configured deny threshold (`high`, `critical`) fails closed, skips tool execution, and returns a
+  structured denial object to the primary model.
+- **Reviewer overrides:** Set `--params.review_model`, `--params.review_base_url`,
+  `--params.review_api_key`, `--params.review_timeout_ms` (default `60000`), and
+  `--params.review_extra_policy` to customize the reviewer model, endpoint, or policy rules
+  independently of the primary coding model.
