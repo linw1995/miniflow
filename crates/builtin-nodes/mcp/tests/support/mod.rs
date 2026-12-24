@@ -40,13 +40,6 @@ pub enum ToolOutcome {
         code: i64,
         message: String,
     },
-    HttpError {
-        status: u16,
-        body: String,
-    },
-    Redirect {
-        location: String,
-    },
     Delay {
         duration: Duration,
         result: Value,
@@ -185,28 +178,12 @@ fn handle_connection(
         }
     }
 
-    if request.method == "GET" {
-        write_http(
-            &mut socket,
-            405,
-            &[("Content-Type", "text/plain")],
-            b"Method Not Allowed",
-        );
-        return;
-    }
-
     if request.method == "DELETE" {
         write_http(&mut socket, 200, &[], b"");
         return;
     }
 
     let Some(body) = request.body else {
-        write_http(
-            &mut socket,
-            400,
-            &[("Content-Type", "text/plain")],
-            b"empty body",
-        );
         return;
     };
 
@@ -214,14 +191,7 @@ fn handle_connection(
         .get("method")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let id = body.get("id").cloned();
-
-    if method == "notifications/initialized" || method == "notifications/cancelled" {
-        write_http(&mut socket, 202, &[], b"");
-        return;
-    }
-
-    let Some(id) = id else {
+    let Some(id) = body.get("id").cloned() else {
         write_http(&mut socket, 202, &[], b"");
         return;
     };
@@ -304,19 +274,7 @@ fn handle_connection(
             let progress_token = body.pointer("/params/_meta/progressToken").cloned();
 
             match (config.call_handler)(name, &args) {
-                ToolOutcome::Json(result) => {
-                    let payload = json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": result,
-                    });
-                    write_http(
-                        &mut socket,
-                        200,
-                        &[("Content-Type", "application/json")],
-                        payload.to_string().as_bytes(),
-                    );
-                }
+                ToolOutcome::Json(result) => write_jsonrpc_result(&mut socket, id, result),
                 ToolOutcome::Sse { progress, result } => {
                     let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
                     if socket.write_all(header.as_bytes()).is_err() {
@@ -376,52 +334,15 @@ fn handle_connection(
                         payload.to_string().as_bytes(),
                     );
                 }
-                ToolOutcome::HttpError { status, body } => {
-                    write_http(
-                        &mut socket,
-                        status,
-                        &[("Content-Type", "text/plain")],
-                        body.as_bytes(),
-                    );
-                }
-                ToolOutcome::Redirect { location } => {
-                    write_http(&mut socket, 302, &[("Location", location.as_str())], b"");
-                }
                 ToolOutcome::Delay { duration, result } => {
                     sleep_interruptible(duration, shutdown);
-                    if shutdown.load(Ordering::SeqCst) {
-                        return;
+                    if !shutdown.load(Ordering::SeqCst) {
+                        write_jsonrpc_result(&mut socket, id, result);
                     }
-                    let payload = json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": result,
-                    });
-                    write_http(
-                        &mut socket,
-                        200,
-                        &[("Content-Type", "application/json")],
-                        payload.to_string().as_bytes(),
-                    );
                 }
             }
         }
-        other => {
-            let payload = json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {
-                    "code": -32601,
-                    "message": format!("unsupported method `{other}`"),
-                }
-            });
-            write_http(
-                &mut socket,
-                200,
-                &[("Content-Type", "application/json")],
-                payload.to_string().as_bytes(),
-            );
-        }
+        _ => {}
     }
 }
 
@@ -458,7 +379,6 @@ fn read_http_request(socket: &mut std::net::TcpStream) -> Option<CapturedRequest
 
     let mut headers = BTreeMap::new();
     let mut content_length = 0usize;
-    let mut chunked = false;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
             let lower = name.trim().to_ascii_lowercase();
@@ -466,39 +386,24 @@ fn read_http_request(socket: &mut std::net::TcpStream) -> Option<CapturedRequest
             if lower == "content-length" {
                 content_length = val.parse().unwrap_or(0);
             }
-            if lower == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
-                chunked = true;
-            }
             headers.insert(lower, val);
         }
     }
 
     let body_start = header_end + 4;
-    let raw_body = if chunked {
-        while !bytes[body_start..].windows(5).any(|w| w == b"0\r\n\r\n") {
-            let count = match socket.read(&mut buffer) {
-                Ok(0) | Err(_) => break,
-                Ok(count) => count,
-            };
-            bytes.extend_from_slice(&buffer[..count]);
+    while bytes.len() < body_start + content_length {
+        let Ok(count) = socket.read(&mut buffer) else {
+            break;
+        };
+        if count == 0 {
+            break;
         }
-        decode_chunked(&bytes[body_start..])
-    } else {
-        while bytes.len() < body_start + content_length {
-            let count = match socket.read(&mut buffer) {
-                Ok(0) | Err(_) => break,
-                Ok(count) => count,
-            };
-            bytes.extend_from_slice(&buffer[..count]);
-        }
-        bytes[body_start..(body_start + content_length).min(bytes.len())].to_vec()
-    };
-
-    let body = if raw_body.is_empty() {
-        None
-    } else {
-        serde_json::from_slice(&raw_body).ok()
-    };
+        bytes.extend_from_slice(&buffer[..count]);
+    }
+    let raw_body = &bytes[body_start..(body_start + content_length).min(bytes.len())];
+    let body = (!raw_body.is_empty())
+        .then(|| serde_json::from_slice(raw_body).ok())
+        .flatten();
 
     Some(CapturedRequest {
         method,
@@ -508,19 +413,18 @@ fn read_http_request(socket: &mut std::net::TcpStream) -> Option<CapturedRequest
     })
 }
 
-fn decode_chunked(mut input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    while let Some(pos) = input.windows(2).position(|w| w == b"\r\n") {
-        let size_str = std::str::from_utf8(&input[..pos]).unwrap_or("0").trim();
-        let size = usize::from_str_radix(size_str, 16).unwrap_or(0);
-        input = &input[pos + 2..];
-        if size == 0 || input.len() < size {
-            break;
-        }
-        out.extend_from_slice(&input[..size]);
-        input = &input[(size + 2).min(input.len())..];
-    }
-    out
+fn write_jsonrpc_result(socket: &mut std::net::TcpStream, id: Value, result: Value) {
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    });
+    write_http(
+        socket,
+        200,
+        &[("Content-Type", "application/json")],
+        payload.to_string().as_bytes(),
+    );
 }
 
 fn write_http(
@@ -533,10 +437,7 @@ fn write_http(
         200 => "OK",
         202 => "Accepted",
         302 => "Found",
-        400 => "Bad Request",
         401 => "Unauthorized",
-        405 => "Method Not Allowed",
-        500 => "Internal Server Error",
         _ => "Mock",
     };
     let mut response = format!(

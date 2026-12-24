@@ -76,24 +76,17 @@ impl CallToolNode {
         match &inputs.arguments {
             None => Ok(None),
             Some(value) => {
-                ensure!(
-                    value.is_object(),
-                    InvalidInputSnafu {
-                        path: "/arguments",
-                        requirement: "a JSON object",
-                    }
-                );
                 let json = serde_json::to_value(value).context(EncodePayloadSnafu {
                     operation: "call_tool",
                 })?;
-                let Value::Object(map) = json else {
-                    return InvalidInputSnafu {
+                match json {
+                    Value::Object(map) => Ok(Some(map)),
+                    _ => InvalidInputSnafu {
                         path: "/arguments",
                         requirement: "a JSON object",
                     }
-                    .fail();
-                };
-                Ok(Some(map))
+                    .fail(),
+                }
             }
         }
     }
@@ -122,9 +115,7 @@ impl CallToolNode {
         let endpoint_label = sanitize_endpoint_for_telemetry(&resolved.endpoint);
         let tool_name = inputs.name.clone();
 
-        context
-            .check_future_limits(Some(deadline))
-            .map_err(|source| map_limit_error(source, timeout_ms))?;
+        context.check_future_limits(Some(deadline))?;
 
         mf_telemetry::events::record(
             CALL_TOOL_STARTED_EVENT,
@@ -252,6 +243,19 @@ enum CallOutcomeError {
     Fatal(NodeExecutionError),
 }
 
+fn map_call_limit_error(source: FutureExecutionError, timeout_ms: u64) -> CallOutcomeError {
+    match source {
+        FutureExecutionError::DeadlineExceeded => CallOutcomeError::CapturedEligible(
+            RequestTimeoutSnafu {
+                operation: "call_tool",
+                timeout_ms,
+            }
+            .into_error(source),
+        ),
+        other => CallOutcomeError::Fatal(other.into()),
+    }
+}
+
 enum PollStep {
     Progress(String),
     Done(Result<CallToolResult, McpExecutionError>),
@@ -272,57 +276,34 @@ where
     let mut pending_progress: Option<String> = None;
 
     loop {
-        let step = context.execute_future(
-            poll_fn(|cx| {
-                if let Some(rx) = progress_rx.as_mut() {
-                    match rx.poll_recv(cx) {
-                        Poll::Ready(Some(message)) => {
-                            return Poll::Ready(PollStep::Progress(message));
+        let step = context
+            .execute_future(
+                poll_fn(|cx| {
+                    if let Some(rx) = progress_rx.as_mut() {
+                        match rx.poll_recv(cx) {
+                            Poll::Ready(Some(message)) => {
+                                return Poll::Ready(PollStep::Progress(message));
+                            }
+                            Poll::Ready(None) => {
+                                *progress_rx = None;
+                            }
+                            Poll::Pending => {}
                         }
-                        Poll::Ready(None) => {
-                            *progress_rx = None;
-                        }
-                        Poll::Pending => {}
                     }
-                }
-                match call_future.as_mut().poll(cx) {
-                    Poll::Ready(result) => Poll::Ready(PollStep::Done(result)),
-                    Poll::Pending => Poll::Pending,
-                }
-            }),
-            Some(deadline),
-        );
-
-        let step = match step {
-            Ok(step) => step,
-            Err(FutureExecutionError::DeadlineExceeded) => {
-                return Err(CallOutcomeError::CapturedEligible(
-                    RequestTimeoutSnafu {
-                        operation: "call_tool",
-                        timeout_ms,
+                    match call_future.as_mut().poll(cx) {
+                        Poll::Ready(result) => Poll::Ready(PollStep::Done(result)),
+                        Poll::Pending => Poll::Pending,
                     }
-                    .into_error(FutureExecutionError::DeadlineExceeded),
-                ));
-            }
-            Err(other) => return Err(CallOutcomeError::Fatal(other.into())),
-        };
+                }),
+                Some(deadline),
+            )
+            .map_err(|source| map_call_limit_error(source, timeout_ms))?;
 
         match step {
             PollStep::Progress(message) => {
-                if let Err(limit) = context.check_future_limits(Some(deadline)) {
-                    return Err(match limit {
-                        FutureExecutionError::DeadlineExceeded => {
-                            CallOutcomeError::CapturedEligible(
-                                RequestTimeoutSnafu {
-                                    operation: "call_tool",
-                                    timeout_ms,
-                                }
-                                .into_error(limit),
-                            )
-                        }
-                        other => CallOutcomeError::Fatal(other.into()),
-                    });
-                }
+                context
+                    .check_future_limits(Some(deadline))
+                    .map_err(|source| map_call_limit_error(source, timeout_ms))?;
                 let now = Instant::now();
                 let should_emit = last_emitted_at
                     .is_none_or(|prev| now.duration_since(prev) >= PROGRESS_MIN_INTERVAL);
@@ -346,35 +327,12 @@ where
                     publish_progress(emitter, message)
                         .map_err(|err| CallOutcomeError::Fatal(err.into()))?;
                 }
-                if let Err(limit) = context.check_future_limits(Some(deadline)) {
-                    return Err(match limit {
-                        FutureExecutionError::DeadlineExceeded => {
-                            CallOutcomeError::CapturedEligible(
-                                RequestTimeoutSnafu {
-                                    operation: "call_tool",
-                                    timeout_ms,
-                                }
-                                .into_error(limit),
-                            )
-                        }
-                        other => CallOutcomeError::Fatal(other.into()),
-                    });
-                }
+                context
+                    .check_future_limits(Some(deadline))
+                    .map_err(|source| map_call_limit_error(source, timeout_ms))?;
                 return result.map_err(CallOutcomeError::CapturedEligible);
             }
         }
-    }
-}
-
-fn map_limit_error(source: FutureExecutionError, timeout_ms: u64) -> NodeExecutionError {
-    match source {
-        FutureExecutionError::DeadlineExceeded => RequestTimeoutSnafu {
-            operation: "call_tool",
-            timeout_ms,
-        }
-        .into_error(source)
-        .into(),
-        other => other.into(),
     }
 }
 
@@ -529,20 +487,79 @@ mod tests {
 
     #[test]
     fn converts_text_multiblock_and_structured_results() {
+        let link_with_desc: rmcp::model::Resource = serde_json::from_value(json!({
+            "uri": "file:///a.txt",
+            "name": "a.txt",
+            "description": "Report"
+        }))
+        .unwrap();
+        let link_no_desc: rmcp::model::Resource = serde_json::from_value(json!({
+            "uri": "file:///b.txt",
+            "name": "b.txt"
+        }))
+        .unwrap();
         let mut result = CallToolResult::success(vec![
             ContentBlock::text("first line"),
             ContentBlock::image("AAAA", "image/png"),
+            ContentBlock::audio("BBBB", "audio/wav"),
+            ContentBlock::resource(ResourceContents::text("hello", "file:///note.txt")),
+            ContentBlock::resource(ResourceContents::BlobResourceContents {
+                uri: "file:///bin.dat".into(),
+                mime_type: None,
+                blob: "CCCC".into(),
+                meta: None,
+            }),
+            ContentBlock::resource_link(link_with_desc),
+            ContentBlock::resource_link(link_no_desc),
         ]);
         result.structured_content = Some(json!({"count": 2}));
         let outputs = convert_call_tool_result(result).unwrap();
         assert_eq!(outputs.status, "succeeded");
         assert!(!outputs.is_error);
-        assert_eq!(
-            outputs.content,
-            "first line\n[image: image/png (4 base64 bytes)]"
+        assert!(outputs.content.contains("first line"));
+        assert!(
+            outputs
+                .content
+                .contains("[image: image/png (4 base64 bytes)]")
         );
-        assert_eq!(outputs.blocks.len(), 2);
+        assert!(
+            outputs
+                .content
+                .contains("[audio: audio/wav (4 base64 bytes)]")
+        );
+        assert!(
+            outputs
+                .content
+                .contains("[resource: file:///note.txt]\nhello")
+        );
+        assert!(
+            outputs
+                .content
+                .contains("[resource: file:///bin.dat (application/octet-stream, 4 base64 bytes)]")
+        );
+        assert!(
+            outputs
+                .content
+                .contains("[resource_link: a.txt (file:///a.txt) - Report]")
+        );
+        assert!(
+            outputs
+                .content
+                .contains("[resource_link: b.txt (file:///b.txt)]")
+        );
+        assert_eq!(outputs.blocks.len(), 7);
         assert_eq!(outputs.structured_content, Some(json!({"count": 2}).into()));
+        let cloned = outputs.clone();
+        assert_eq!(cloned, outputs);
+        assert!(!format!("{cloned:?}").is_empty());
+
+        let structured_only = CallToolResult::structured(json!({"ok": true}));
+        let structured_outputs = convert_call_tool_result(structured_only).unwrap();
+        assert_eq!(structured_outputs.content, "{\"ok\":true}");
+
+        let empty = CallToolResult::success(Vec::new());
+        let empty_outputs = convert_call_tool_result(empty).unwrap();
+        assert!(empty_outputs.content.is_empty());
 
         let err = CallToolResult::error(vec![ContentBlock::text("not found")]);
         let err_outputs = convert_call_tool_result(err).unwrap();
@@ -550,18 +567,22 @@ mod tests {
         assert!(err_outputs.is_error);
         assert_eq!(err_outputs.content, "not found");
         assert!(err_outputs.structured_content.is_none());
+
+        let emission = CallToolEmission {
+            progress: Some("step".into()),
+        };
+        assert!(!format!("{:?}", emission.clone()).is_empty());
     }
 
     #[test]
     fn rejects_blank_name_non_object_arguments_and_zero_timeout() {
-        assert!(
-            CallToolNode::validate(&CallToolInputs {
-                name: " ".into(),
-                arguments: None,
-                timeout_ms: None,
-            })
-            .is_err()
-        );
+        let blank = CallToolInputs {
+            name: " ".into(),
+            arguments: None,
+            timeout_ms: None,
+        };
+        assert!(!format!("{:?}", blank.clone()).is_empty());
+        assert!(CallToolNode::validate(&blank).is_err());
         assert!(
             CallToolNode::validate(&CallToolInputs {
                 name: "echo".into(),

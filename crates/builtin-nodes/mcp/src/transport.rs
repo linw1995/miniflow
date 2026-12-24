@@ -40,3 +40,22 @@ pub(crate) fn bind<F: Future>(
         .await
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_handle_reuses_current_tokio_reactor() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let handle = runtime_handle().unwrap();
+            let value = bind(async { 42 }).unwrap().await;
+            assert_eq!(value, 42);
+            drop(handle);
+        });
+    }
+}

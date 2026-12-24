@@ -195,15 +195,21 @@ fn call_tool_streams_sse_progress_and_returns_structured_and_text_results() {
                 progress: vec![
                     ProgressEvent {
                         progress: 1.0,
-                        total: Some(2.0),
+                        total: Some(3.0),
                         message: Some("compiling".into()),
                         delay: Duration::from_millis(10),
                     },
                     ProgressEvent {
                         progress: 2.0,
-                        total: Some(2.0),
+                        total: Some(3.0),
+                        message: Some("optimizing".into()),
+                        delay: Duration::from_millis(5),
+                    },
+                    ProgressEvent {
+                        progress: 3.0,
+                        total: Some(3.0),
                         message: Some("linking".into()),
-                        delay: Duration::from_millis(120),
+                        delay: Duration::from_millis(5),
                     },
                 ],
                 result: json!({
@@ -248,12 +254,12 @@ fn call_tool_streams_sse_progress_and_returns_structured_and_text_results() {
         .filter_map(|item| item.outputs.get("progress").and_then(ValueRef::as_str))
         .collect();
     assert!(
-        progress_messages.contains(&"[1/2] compiling"),
+        progress_messages.contains(&"[1/3] compiling"),
         "expected progress emissions, got {progress_messages:?}"
     );
     assert!(
-        progress_messages.contains(&"[2/2] linking"),
-        "expected final progress emission, got {progress_messages:?}"
+        progress_messages.contains(&"[3/3] linking"),
+        "expected final progress emission flushed on completion, got {progress_messages:?}"
     );
 }
 
@@ -328,21 +334,83 @@ fn redirect_and_timeout_are_rejected_cleanly() {
     assert!(execute_task(&node, Inputs::new(), &mut ExecutionContext::default()).is_err());
 
     let slow_server = McpMockServer::start(McpMockConfig {
+        init_delay: Duration::from_millis(400),
         call_handler: Box::new(|_, _| ToolOutcome::Delay {
             duration: Duration::from_secs(5),
             result: json!({"content": [{"type": "text", "text": "late"}]}),
         }),
         ..Default::default()
     });
-    let node = prepare_call_tool(json!({
+    let list_node = prepare_list_tools(json!({
         "endpoint": slow_server.endpoint,
-        "timeout_ms": 200
+        "timeout_ms": 150
+    }))
+    .unwrap();
+    let list_err =
+        execute_task(&list_node, Inputs::new(), &mut ExecutionContext::default()).unwrap_err();
+    assert!(
+        list_err.to_string().contains("timed out after 150 ms"),
+        "{list_err}"
+    );
+
+    let mut pre_ctx = ExecutionContext::default();
+    let pre_cancel = StreamCancellation::default();
+    pre_cancel.cancel(
+        StreamExecutionSnafu {
+            message: "cancelled list",
+        }
+        .build(),
+    );
+    pre_ctx.set_cancellation(pre_cancel);
+    let cancelled = execute_task(&list_node, Inputs::new(), &mut pre_ctx).unwrap_err();
+    assert!(
+        cancelled.to_string().contains("cancelled list"),
+        "{cancelled}"
+    );
+
+    let fast_server = McpMockServer::start(McpMockConfig {
+        session_id: None,
+        call_handler: Box::new(|_, _| ToolOutcome::Delay {
+            duration: Duration::from_secs(5),
+            result: json!({"content": [{"type": "text", "text": "late"}]}),
+        }),
+        ..Default::default()
+    });
+    let list_no_routes = prepare_list_tools(json!({"endpoint": fast_server.endpoint})).unwrap();
+    let list_res = execute_task(
+        &list_no_routes,
+        Inputs::new(),
+        &mut ExecutionContext::default(),
+    )
+    .unwrap();
+    assert!(list_res.skipped.contains("routes"));
+
+    let auth_server = McpMockServer::start(McpMockConfig {
+        require_bearer: Some("expected-secret".into()),
+        ..Default::default()
+    });
+    let unauth_node = prepare_list_tools(json!({"endpoint": auth_server.endpoint})).unwrap();
+    assert!(
+        execute_task(
+            &unauth_node,
+            Inputs::new(),
+            &mut ExecutionContext::default()
+        )
+        .is_err()
+    );
+
+    let node = prepare_call_tool(json!({
+        "endpoint": fast_server.endpoint,
+        "timeout_ms": 5000
     }))
     .unwrap();
     let started = Instant::now();
     let err = execute_task(
         &node,
-        Inputs::from([("name".into(), "slow".into())]),
+        Inputs::from([
+            ("name".into(), "slow".into()),
+            ("timeout_ms".into(), 200u64.into()),
+        ]),
         &mut ExecutionContext::default(),
     )
     .unwrap_err();

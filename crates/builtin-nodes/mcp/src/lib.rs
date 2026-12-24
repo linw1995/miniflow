@@ -520,13 +520,14 @@ mod tests {
 
     #[test]
     fn configuration_accepts_valid_endpoints_defaults_and_custom_headers() {
-        let resolved = parse_config(json!({
+        let valid = json!({
             "endpoint": "https://mcp.example.test/v1/mcp",
             "headers": {"X-Tenant": "acme"},
             "timeout_ms": 5000,
             "capture_errors": true
-        }))
-        .unwrap();
+        });
+        validate_config(valid.clone()).unwrap();
+        let resolved = parse_config(valid).unwrap();
         assert_eq!(resolved.endpoint, "https://mcp.example.test/v1/mcp");
         assert_eq!(resolved.timeout_ms, 5000);
         assert!(resolved.capture_errors);
@@ -539,6 +540,7 @@ mod tests {
     fn configuration_rejects_unknown_fields_literal_tokens_and_reserved_headers() {
         for invalid in [
             json!({}),
+            json!({"endpoint": "   "}),
             json!({"endpoint": "/mcp"}),
             json!({"endpoint": "ftp://example.test/mcp"}),
             json!({"endpoint": "https://user:pass@example.test/mcp"}),
@@ -548,11 +550,19 @@ mod tests {
             json!({"endpoint": "https://example.test/mcp", "token_env": "BAD=NAME"}),
             json!({
                 "endpoint": "https://example.test/mcp",
+                "token_env": {"$ref": "params.token_env"}
+            }),
+            json!({
+                "endpoint": "https://example.test/mcp",
                 "token": {"$ref": "params.token"},
                 "token_env": "MCP_TOKEN"
             }),
             json!({"endpoint": "https://example.test/mcp", "timeout_ms": 0}),
             json!({"endpoint": "https://example.test/mcp", "unknown": true}),
+            json!({
+                "endpoint": "https://example.test/mcp",
+                "headers": "not-an-object"
+            }),
             json!({
                 "endpoint": "https://example.test/mcp",
                 "headers": {"Authorization": "Bearer secret"}
@@ -564,6 +574,10 @@ mod tests {
             json!({
                 "endpoint": "https://example.test/mcp",
                 "headers": {"Bad Header": "value"}
+            }),
+            json!({
+                "endpoint": "https://example.test/mcp",
+                "headers": {"X-Bad": "line1\nline2"}
             }),
         ] {
             assert!(
@@ -591,5 +605,67 @@ mod tests {
         assert!(refs.iter().any(|r| r.output == "params.token"));
         assert!(refs.iter().any(|r| r.output == "params.trace_id"));
         assert!(refs.iter().any(|r| r.output == "params.timeout_ms"));
+
+        let dynamic = PreparedConfig::parse(json!({
+            "endpoint": "https://mcp.example.test/mcp",
+            "headers": {"$ref": "params.headers"}
+        }))
+        .unwrap();
+        assert!(
+            dynamic
+                .references()
+                .iter()
+                .any(|r| r.output == "params.headers")
+        );
+        let mut ctx = ExecutionContext::default();
+        ctx.set_actor_references(
+            mf_runtime::Outputs::from([(
+                "params.headers".into(),
+                json!({"X-Dynamic": "yes"}).into(),
+            )]),
+            std::collections::BTreeSet::new(),
+        );
+        let resolved = dynamic.resolve(&ctx).unwrap();
+        assert_eq!(resolved.headers.len(), 1);
+        assert_eq!(resolved.headers[0].0.as_str(), "x-dynamic");
+        assert_eq!(resolved.headers[0].1.to_str().unwrap(), "yes");
+    }
+
+    #[test]
+    fn resolve_token_reads_env_and_errors_format_cleanly() {
+        let missing = parse_config(json!({
+            "endpoint": "https://mcp.example.test/mcp",
+            "token_env": "MFN_MCP_TEST_MISSING_ENV_VAR_9F8E"
+        }))
+        .unwrap();
+        let err = missing.resolve_token().unwrap_err();
+        assert!(format!("{err:?}").contains("MFN_MCP_TEST_MISSING_ENV_VAR_9F8E"));
+        let node_err: NodeExecutionError = err.into();
+        assert!(node_err.to_string().contains("credential variable"));
+
+        let var_name = "MFN_MCP_TEST_TOKEN_ENV_VALUE";
+        // SAFETY: unit test uses a unique process-local test variable name.
+        unsafe { std::env::set_var(var_name, "   ") };
+        let empty = parse_config(json!({
+            "endpoint": "https://mcp.example.test/mcp",
+            "token_env": var_name
+        }))
+        .unwrap();
+        assert!(matches!(
+            empty.resolve_token(),
+            Err(McpExecutionError::EmptyCredentials { .. })
+        ));
+        unsafe { std::env::set_var(var_name, "  secret-from-env  ") };
+        assert_eq!(
+            empty.resolve_token().unwrap().as_deref(),
+            Some("secret-from-env")
+        );
+        unsafe { std::env::remove_var(var_name) };
+
+        assert_eq!(
+            sanitize_endpoint_for_telemetry("https://mcp.example.test/v1?secret=1#frag"),
+            "https://mcp.example.test/v1"
+        );
+        assert_eq!(sanitize_endpoint_for_telemetry("not a url"), "<invalid>");
     }
 }

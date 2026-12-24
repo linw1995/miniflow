@@ -1,7 +1,7 @@
 use crate::{
-    DeadlineRangeSnafu, DuplicateToolNameSnafu, ExportedNameCollisionSnafu, InvalidInputSnafu,
-    InvalidResponseSnafu, LIST_TOOLS_FINISHED_EVENT, LIST_TOOLS_STARTED_EVENT, McpExecutionError,
-    PreparedConfig, RequestTimeoutSnafu,
+    DeadlineRangeSnafu, DuplicateToolNameSnafu, EncodePayloadSnafu, ExportedNameCollisionSnafu,
+    InvalidInputSnafu, InvalidResponseSnafu, LIST_TOOLS_FINISHED_EVENT, LIST_TOOLS_STARTED_EVENT,
+    McpExecutionError, PreparedConfig, RequestTimeoutSnafu,
     client::{McpClient, close_service, map_service_error},
     sanitize_endpoint_for_telemetry, transport,
 };
@@ -11,7 +11,7 @@ use mf_runtime::{
     ValueRef,
 };
 use serde_json::{Map, Value};
-use snafu::{IntoError, OptionExt, ensure};
+use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
@@ -290,12 +290,8 @@ pub(crate) fn project_tools(
             .annotations
             .map(|ann| serde_json::to_value(ann).map(ValueRef::from))
             .transpose()
-            .map_err(|_| {
-                InvalidResponseSnafu {
-                    operation: "list_tools",
-                    requirement: "serializable tool annotations",
-                }
-                .build()
+            .context(EncodePayloadSnafu {
+                operation: "list_tools",
             })?;
         let description = tool
             .description
@@ -483,5 +479,82 @@ mod tests {
             bad_schema,
             Err(McpExecutionError::InvalidResponse { .. })
         ));
+
+        let blank_name = project_tools(
+            vec![sample_tool("   ", json!({"type": "object"}))],
+            &ListToolsInputs::default(),
+        );
+        assert!(matches!(
+            blank_name,
+            Err(McpExecutionError::InvalidResponse { .. })
+        ));
+
+        let duplicate = project_tools(
+            vec![
+                sample_tool("dup", json!({"type": "object"})),
+                sample_tool("dup", json!({"type": "object"})),
+            ],
+            &ListToolsInputs::default(),
+        );
+        assert!(matches!(
+            duplicate,
+            Err(McpExecutionError::DuplicateToolName { .. })
+        ));
+
+        let overlong = project_tools(
+            vec![sample_tool(&"a".repeat(65), json!({"type": "object"}))],
+            &ListToolsInputs::default(),
+        );
+        assert!(matches!(
+            overlong,
+            Err(McpExecutionError::InvalidResponse { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_inputs_and_allowed_filter_cover_edge_cases() {
+        for invalid in [
+            ListToolsInputs {
+                allowed_tools: Some(vec![" ".into()]),
+                ..Default::default()
+            },
+            ListToolsInputs {
+                denied_tools: Some(vec!["".into()]),
+                ..Default::default()
+            },
+            ListToolsInputs {
+                name_prefix: Some("bad prefix!".into()),
+                ..Default::default()
+            },
+            ListToolsInputs {
+                name_prefix: Some("a".repeat(64)),
+                ..Default::default()
+            },
+            ListToolsInputs {
+                dispatcher: Some("  ".into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(ListToolsNode::validate(&invalid).is_err(), "{invalid:?}");
+        }
+
+        let mut annotated = sample_tool("keep", json!({"type": "object"}));
+        annotated.annotations = Some(rmcp::model::ToolAnnotations::new().read_only(true));
+        let outputs = project_tools(
+            vec![annotated, sample_tool("skip", json!({"type": "object"}))],
+            &ListToolsInputs {
+                allowed_tools: Some(vec!["keep".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(outputs.tools.len(), 1);
+        assert_eq!(outputs.tools[0].name, "keep");
+        assert!(outputs.tools[0].annotations.is_some());
+        assert!(outputs.routes.is_none());
+        let cloned = outputs.clone();
+        assert_eq!(cloned.tools, outputs.tools);
+        assert_eq!(cloned.definitions, outputs.definitions);
+        assert!(!format!("{cloned:?}").is_empty());
     }
 }

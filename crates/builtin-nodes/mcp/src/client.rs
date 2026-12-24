@@ -153,3 +153,28 @@ pub(crate) fn map_service_error(
 }
 
 use snafu::IntoError;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn format_progress_handles_totals_fractions_and_missing_messages() {
+        let bare: ProgressNotificationParam = serde_json::from_value(json!({
+            "progressToken": 1,
+            "progress": 1.5
+        }))
+        .unwrap();
+        assert_eq!(format_progress(&bare), "progress: 1.5");
+
+        let full: ProgressNotificationParam = serde_json::from_value(json!({
+            "progressToken": 1,
+            "progress": 2.0,
+            "total": 4.0,
+            "message": "  working  "
+        }))
+        .unwrap();
+        assert_eq!(format_progress(&full), "[2/4] working");
+    }
+}
