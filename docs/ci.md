@@ -73,8 +73,10 @@ default CI and local graph signatures remain compatible.
 Instrumented dependency caches are keyed by toolchain, manifests, coverage settings,
 and compiled package scope; exact hits avoid uploading the same dependencies again.
 Generated-project dependency and vendor seeds under `target/coverage-fixtures` use
-stable toolchain, manifest, and cache-layout keys. Packaged-project builds use a
-separate source-keyed cache, so source changes do not re-upload the dependency seed.
+stable toolchain, manifest, and cache-layout keys. Packaged-project builds also use
+manifest- and layout-scoped keys (content digests invalidate changed workspace
+crates without re-uploading the dependency seed on every source edit), and PR plans
+restore only the fixture caches needed by the selected tests.
 Both remain outside the instrumented target's identity cleanup.
 Older caches within the same layout version and runner platform remain dependency
 seeds. Compiler/flag identities, Cargo fingerprints, workspace cleanup, and packaged
