@@ -11349,7 +11349,8 @@ mod tests {
     fn copy_shortcuts_commands_message_focus_tools_and_mouse_headers_copy_verbatim() {
         let root = tempfile::tempdir().unwrap();
         let launch = super::super::tests::launch(root.path());
-        let mut view = ChatView::new(launch.runner.description()).unwrap();
+        let description = launch.runner.description().clone();
+        let mut view = ChatView::new(&description).unwrap();
         view.show_execution = false;
         let (clipboard, copied) = RecordingClipboard::new();
         view.clipboard = Box::new(clipboard);
@@ -11626,7 +11627,135 @@ mod tests {
         assert_eq!(view.mode, Mode::Input);
         view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
         assert_eq!(view.mode, Mode::Browse);
+
+        // Browse mode: dragging past viewport edges auto-scrolls; 'y' copies selection;
+        // first Esc clears selection, second Esc returns to Input.
+        let vp = view.transcript.borrow().viewport;
+        view.scroll.set(2);
+        view.mouse(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), 0, body_row),
+            &controller,
+        );
+        view.mouse(
+            mouse_event(
+                MouseEventKind::Drag(MouseButton::Left),
+                2,
+                vp.y.saturating_sub(1),
+            ),
+            &controller,
+        );
+        view.mouse(
+            mouse_event(MouseEventKind::Drag(MouseButton::Left), 5, vp.bottom()),
+            &controller,
+        );
+        view.mouse(
+            mouse_event(MouseEventKind::Drag(MouseButton::Left), 5, body_row),
+            &controller,
+        );
+        view.mouse(
+            mouse_event(MouseEventKind::Up(MouseButton::Left), 5, body_row),
+            &controller,
+        );
+        let browse_before = copied.lock().unwrap().len();
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(copied.lock().unwrap().len(), browse_before + 1);
+        view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
+        assert!(!view.transcript.borrow().has_selection());
+        assert_eq!(view.mode, Mode::Browse);
+        view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
+        assert_eq!(view.mode, Mode::Input);
+
+        // Clipboard failure during transcript selection copy surfaces an error notice.
+        view.mouse(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), 0, body_row),
+            &controller,
+        );
+        view.mouse(
+            mouse_event(MouseEventKind::Drag(MouseButton::Left), 5, body_row),
+            &controller,
+        );
+        view.mouse(
+            mouse_event(MouseEventKind::Up(MouseButton::Left), 5, body_row),
+            &controller,
+        );
+        let prev_clip =
+            std::mem::replace(&mut view.clipboard, Box::new(RecordingClipboard::failing()));
+        assert!(view.copy_transcript_selection(false));
+        assert!(
+            view.notice.contains("Could not copy selection"),
+            "{}",
+            view.notice
+        );
+        view.clipboard = prev_clip;
+        view.transcript.borrow_mut().clear_selection();
+
+        // Clicking empty space below the last transcript row starts a clean drag without panicking.
+        view.mouse(
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                0,
+                vp.bottom().saturating_sub(1),
+            ),
+            &controller,
+        );
+        view.mouse(
+            mouse_event(
+                MouseEventKind::Up(MouseButton::Left),
+                0,
+                vp.bottom().saturating_sub(1),
+            ),
+            &controller,
+        );
+
+        // Mode::Inspect routes selection copy keys (Ctrl+C, Ctrl+Y, 'y', Esc) to ObservationView.
+        let mut inspect_term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let inspect_reader = crate::receiver::ObservationReader::detached(
+            description,
+            mf_telemetry::identity::RunId::new(),
+        )
+        .unwrap();
+        view.inspector
+            .draw_observation(
+                &mut inspect_term,
+                &inspect_reader,
+                &crate::run::CaptureView::default(),
+                Duration::ZERO,
+                None,
+                crate::run::Presentation::Preview,
+            )
+            .unwrap();
+        view.mode = Mode::Inspect;
+        view.mouse(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), 0, 22),
+            &controller,
+        );
+        view.mouse(
+            mouse_event(MouseEventKind::Drag(MouseButton::Left), 5, 22),
+            &controller,
+        );
+        view.mouse(
+            mouse_event(MouseEventKind::Up(MouseButton::Left), 5, 22),
+            &controller,
+        );
+        assert!(!view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            &controller,
+        ));
+        assert!(!view.key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &controller,
+        ));
+        assert!(!view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &controller,
+        ));
+        assert!(!view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller));
+        assert_eq!(view.mode, Mode::Inspect);
         view.mode = Mode::Input;
+        view.scroll.set(0);
 
         let before_count = copied.lock().unwrap().len();
         // Clicking the role header copies the message verbatim.
@@ -11775,6 +11904,82 @@ mod tests {
         assert_eq!(
             copied.lock().unwrap().last().map(String::as_str),
             Some("Investigate bug")
+        );
+
+        // Drag-selecting sub-agent body text, edge auto-scroll, right-click copy, Ctrl+C/y/Esc.
+        let sub_body_row = you_row + 1;
+        let sub_vp = view.subagent_transcript.borrow().viewport;
+        view.subagent_scroll.set(2);
+        view.mouse(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), 0, sub_body_row),
+            &controller,
+        );
+        view.mouse(
+            mouse_event(
+                MouseEventKind::Drag(MouseButton::Left),
+                3,
+                sub_vp.y.saturating_sub(1),
+            ),
+            &controller,
+        );
+        view.mouse(
+            mouse_event(MouseEventKind::Drag(MouseButton::Left), 3, sub_vp.bottom()),
+            &controller,
+        );
+        view.mouse(
+            mouse_event(MouseEventKind::Drag(MouseButton::Left), 10, sub_body_row),
+            &controller,
+        );
+        view.mouse(
+            mouse_event(MouseEventKind::Up(MouseButton::Left), 10, sub_body_row),
+            &controller,
+        );
+        assert!(view.subagent_transcript.borrow().has_selection());
+        let sub_before = copied.lock().unwrap().len();
+        view.mouse(
+            mouse_event(MouseEventKind::Down(MouseButton::Right), 4, sub_body_row),
+            &controller,
+        );
+        assert_eq!(copied.lock().unwrap().len(), sub_before + 1);
+        assert_eq!(
+            copied.lock().unwrap().last().map(String::as_str),
+            Some("Investigate")
+        );
+        view.key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &controller,
+        );
+        assert_eq!(copied.lock().unwrap().len(), sub_before + 2);
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(copied.lock().unwrap().len(), sub_before + 3);
+        // Esc clears sub-agent selection without popping Mode::SubAgent.
+        view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
+        assert!(!view.subagent_transcript.borrow().has_selection());
+        assert_eq!(view.mode, Mode::SubAgent);
+        // Clicking outside sub-agent viewport (header row 0) clears selection cleanly.
+        view.mouse(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), 0, 0),
+            &controller,
+        );
+        // Clicking empty bottom area inside sub-agent viewport starts/finishes safely.
+        view.mouse(
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                0,
+                sub_vp.bottom().saturating_sub(1),
+            ),
+            &controller,
+        );
+        view.mouse(
+            mouse_event(
+                MouseEventKind::Up(MouseButton::Left),
+                0,
+                sub_vp.bottom().saturating_sub(1),
+            ),
+            &controller,
         );
 
         // Live sub-agent tool copy (arguments when no result yet) and persisted sub-agent copy.
@@ -13254,15 +13459,49 @@ mod tests {
             KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE),
             &controller,
         );
-        assert!(!view.mouse(
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: 10,
-                row: 10,
-                modifiers: KeyModifiers::NONE,
-            },
+        // Render Mode::Schedules and verify viewport drag selection + right-click/y/Ctrl+Y/Ctrl+C/Esc.
+        let (sched_clip, sched_copied) = RecordingClipboard::new();
+        view.clipboard = Box::new(sched_clip);
+        let sched_screen = render(&view, 100, 28);
+        let sched_row = sched_screen
+            .lines()
+            .position(|line| line.contains("Schedules"))
+            .unwrap() as u16;
+        for ev in [
+            mouse_event(MouseEventKind::Down(MouseButton::Left), 0, sched_row),
+            mouse_event(MouseEventKind::Drag(MouseButton::Left), 40, sched_row),
+            mouse_event(MouseEventKind::Up(MouseButton::Left), 40, sched_row),
+            mouse_event(MouseEventKind::Down(MouseButton::Right), 20, sched_row),
+        ] {
+            assert!(!view.mouse(ev, &controller));
+        }
+        assert_eq!(sched_copied.lock().unwrap().len(), 1);
+        assert!(
+            view.schedules_notice
+                .as_deref()
+                .is_some_and(|n| n.starts_with("Copied selection (")),
+            "{:?}",
+            view.schedules_notice
+        );
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
             &controller,
-        ));
+        );
+        assert_eq!(sched_copied.lock().unwrap().len(), 2);
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(sched_copied.lock().unwrap().len(), 3);
+        view.key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &controller,
+        );
+        assert_eq!(sched_copied.lock().unwrap().len(), 4);
+        // First Esc clears Schedules selection while keeping Mode::Schedules open.
+        view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
+        assert!(!view.schedules_selection.borrow().has_selection());
+        assert_eq!(view.mode, Mode::Schedules);
 
         // Enter on schedule with last_session_id closes modal and triggers Load.
         view.selected = 1;

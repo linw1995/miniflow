@@ -2070,6 +2070,29 @@ mod tests {
             "{:?}",
             app.notice
         );
+        // Plain 'y' and Ctrl+Y also copy the active selection.
+        assert!(
+            !handle_terminal_event(
+                &mut app,
+                Event::Key(key_press(KeyCode::Char('y'))),
+                &mut terminal,
+                &runtime,
+                &dead_http,
+            )
+            .unwrap()
+        );
+        assert_eq!(copied.lock().unwrap().len(), 2);
+        assert!(
+            !handle_terminal_event(
+                &mut app,
+                Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+                &mut terminal,
+                &runtime,
+                &dead_http,
+            )
+            .unwrap()
+        );
+        assert_eq!(copied.lock().unwrap().len(), 3);
         assert!(
             !handle_terminal_event(
                 &mut app,

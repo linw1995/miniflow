@@ -665,11 +665,11 @@ impl Transcript {
 }
 
 fn entry_logical_lines(entry: &Entry) -> Vec<(DocumentLine, String)> {
-    if entry.loaded || entry.source.is_none() {
+    if entry.loaded {
         return entry.document.logical_lines();
     }
     let Some((source, format)) = entry.source.as_ref() else {
-        return Vec::new();
+        return entry.document.logical_lines();
     };
     let mut doc = Document::default();
     match source.load() {
@@ -1217,5 +1217,92 @@ mod tests {
             t.selection.head.as_ref().map(|p| p.key.as_str()),
             Some("canonical:first")
         );
+
+        // Empty / outside-viewport edge cases, auto-scroll deltas, reverse multi-entry drag,
+        // blank-line highlight, and evicted Markdown/Json extraction.
+        let mut empty = Transcript::default();
+        assert!(!empty.start_selection_at(0, 0));
+        assert_eq!(empty.drag_selection_to(0, 0), 0);
+        empty.finish_selection();
+        empty.viewport = Rect::new(0, 1, 12, 3);
+        assert!(!empty.start_selection_at(0, 0));
+        assert!(!empty.start_selection_at(0, 1));
+
+        let (staged_rich, _) = mf_chat::display::stage(vec![
+            mf_chat::ChatMessage::Assistant {
+                content: "para one\n\npara two".into(),
+                tool_calls: None,
+                metadata: None,
+            },
+            mf_chat::ChatMessage::User {
+                content: "{\"k\":1}".into(),
+                metadata: None,
+            },
+            mf_chat::ChatMessage::User {
+                content: "tail1\ntail2\ntail3\ntail4\ntail5".into(),
+                metadata: None,
+            },
+        ]);
+        let mut rich = Transcript::default();
+        let vp = Rect::new(0, 1, 20, 4);
+        let mut rich_term = Terminal::with_options(
+            TestBackend::new(20, 6),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 20, 6)),
+            },
+        )
+        .unwrap();
+        let draw_rich = |t: &mut Transcript, term: &mut Terminal<_>, scroll| {
+            t.begin(vp.width);
+            t.deferred("md".into(), staged_rich[0].content(), Format::Markdown);
+            t.deferred("json".into(), staged_rich[1].content(), Format::Json);
+            t.deferred("tail".into(), staged_rich[2].content(), Format::Literal);
+            let mut next = 0;
+            term.draw(|frame| {
+                next = t.render_images(frame, vp, scroll, false);
+            })
+            .unwrap();
+            next
+        };
+        let top_scroll = draw_rich(&mut rich, &mut rich_term, 20);
+        // Reverse drag from json row (row 4 in screen, inset 3) up to md row 0 (screen row 1).
+        assert!(rich.start_selection_at(5, 4));
+        assert_eq!(rich.drag_selection_to(0, 0), 1); // above viewport -> scroll up
+        assert_eq!(rich.drag_selection_to(5, 5), -1); // below viewport -> scroll down
+        assert_eq!(rich.drag_selection_to(0, 1), 0); // back to "para one"
+        rich.finish_selection();
+        let _ = draw_rich(&mut rich, &mut rich_term, top_scroll);
+        // Blank gap line between para one and para two is highlighted at column 0.
+        assert!(
+            rich_term.backend().buffer()[(0, 2)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        // Evict md and json by scrolling to tail, then extract across both evicted formats.
+        let _ = draw_rich(&mut rich, &mut rich_term, 0);
+        assert!(rich.entries["md"].document.row(0).is_none());
+        let extracted = rich.extract_selection().unwrap();
+        assert!(extracted.contains("para one\n\npara two"), "{extracted}");
+        assert!(extracted.contains("{\"k\":1"), "{extracted}");
+
+        // Starting outside viewport clears prior selection and returns true.
+        assert!(rich.start_selection_at(0, 0));
+        assert!(!rich.has_selection());
+
+        // Short transcript clicking below last row snaps to end of last line; UTF-8 clamp helper.
+        let mut short = Transcript::default();
+        short.begin(20);
+        short.literal("only".into(), "hi", Style::default());
+        rich_term
+            .draw(|frame| {
+                short.render_images(frame, vp, 0, false);
+            })
+            .unwrap();
+        assert!(short.start_selection_at(0, 1));
+        assert_eq!(short.drag_selection_to(10, 4), 0);
+        short.finish_selection();
+        assert_eq!(short.extract_selection().as_deref(), Some("hi"));
+        assert_eq!(clamp_char_boundary("你好", 1), 0);
+        assert_eq!(clamp_char_boundary("你好", 3), 3);
     }
 }

@@ -9117,16 +9117,87 @@ assert not reply.readline()
         let screen = buffer_text(terminal.backend().buffer());
         assert!(screen.contains("Copied selection (11 chars)"), "{screen}");
 
-        // Ctrl+Y and Esc handle copy and clear without exiting.
+        // Ctrl+Y, plain 'y', and Esc handle copy and clear without exiting.
         assert!(view.handle_copy_key(&crossterm::event::KeyEvent::new(
             KeyCode::Char('y'),
             KeyModifiers::CONTROL,
         )));
         assert_eq!(copied.lock().unwrap().len(), 2);
         assert!(view.handle_copy_key(&crossterm::event::KeyEvent::new(
+            KeyCode::Char('y'),
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(copied.lock().unwrap().len(), 3);
+
+        // Traces view renders the copy_notice badge on the top-right row.
+        view.state.traces.visible = true;
+        view.draw_observation(
+            &mut terminal,
+            &reader,
+            &CaptureView::default(),
+            Duration::ZERO,
+            None,
+            Presentation::Preview,
+        )
+        .unwrap();
+        let traces_screen = buffer_text(terminal.backend().buffer());
+        assert!(
+            traces_screen.contains("Copied selection (11 chars)"),
+            "{traces_screen}"
+        );
+
+        // PreviewSession::handle and handle_supervise_events honor active copy keys.
+        let mut preview = PreviewSession::new(description.clone()).unwrap();
+        preview.view.clipboard = Box::new(RecordingClip(Arc::clone(&copied)));
+        preview.draw(&mut terminal).unwrap();
+        preview
+            .handle(
+                Event::Mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, row)),
+                &mut terminal,
+            )
+            .unwrap();
+        preview
+            .handle(
+                Event::Mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 5, row)),
+                &mut terminal,
+            )
+            .unwrap();
+        preview
+            .handle(
+                Event::Mouse(mouse(MouseEventKind::Up(MouseButton::Left), 5, row)),
+                &mut terminal,
+            )
+            .unwrap();
+        assert_eq!(
+            preview
+                .handle(
+                    Event::Key(crossterm::event::KeyEvent::new(
+                        KeyCode::Char('c'),
+                        KeyModifiers::CONTROL,
+                    )),
+                    &mut terminal,
+                )
+                .unwrap(),
+            None
+        );
+        assert_eq!(copied.lock().unwrap().len(), 4);
+
+        let mut events = vec![Event::Key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('y'),
+            KeyModifiers::CONTROL,
+        ))];
+        assert_eq!(
+            handle_supervise_events(&mut events, &mut preview.view, &reader, true, &mut terminal)
+                .unwrap(),
+            SuperviseControl::Continue
+        );
+        assert_eq!(copied.lock().unwrap().len(), 5);
+
+        assert!(view.handle_copy_key(&crossterm::event::KeyEvent::new(
             KeyCode::Esc,
             KeyModifiers::NONE,
         )));
         assert!(!view.selection.has_selection());
+        assert!(!view.copy_selection());
     }
 }

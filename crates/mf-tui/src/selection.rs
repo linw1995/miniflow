@@ -336,5 +336,68 @@ mod tests {
             })
             .unwrap();
         assert!(!sel.has_selection());
+
+        // Drag/up/right-click without active selection or drag return Pass.
+        assert_eq!(
+            sel.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 2, 0)),
+            SelectionMouseOutcome::Pass
+        );
+        assert_eq!(
+            sel.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 2, 0)),
+            SelectionMouseOutcome::Pass
+        );
+        assert_eq!(
+            sel.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Right), 2, 0)),
+            SelectionMouseOutcome::Pass
+        );
+
+        // Wide-character start snapping: dragging from trailing half of '你' (col 2) to col 3.
+        terminal
+            .draw(|frame| {
+                frame.render_widget(Paragraph::new("a你好b\n     "), frame.area());
+                sel.capture_and_highlight(frame);
+            })
+            .unwrap();
+        sel.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 2, 0));
+        sel.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 3, 0));
+        sel.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 3, 0));
+        assert_eq!(sel.extract_text().as_deref(), Some("你好"));
+        terminal
+            .draw(|frame| {
+                frame.render_widget(Paragraph::new("a你好b\n     "), frame.area());
+                sel.capture_and_highlight(frame);
+            })
+            .unwrap();
+        assert!(
+            terminal.backend().buffer()[(1, 0)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+
+        // Clicking outside buffer area clears active selection (Updated) and passes when already empty.
+        assert_eq!(
+            sel.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 99, 99)),
+            SelectionMouseOutcome::Updated
+        );
+        assert!(!sel.has_selection());
+        assert_eq!(
+            sel.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 99, 99)),
+            SelectionMouseOutcome::Pass
+        );
+
+        // Selecting only whitespace yields None.
+        sel.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 1));
+        sel.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 4, 1));
+        sel.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 4, 1));
+        assert_eq!(sel.extract_text(), None);
+
+        // Empty buffer area handles clamp safely.
+        let mut empty = Terminal::new(TestBackend::new(0, 0)).unwrap();
+        empty
+            .draw(|frame| {
+                sel.capture_and_highlight(frame);
+            })
+            .unwrap();
+        assert_eq!(sel.clamp(Position::new(0, 0)), None);
     }
 }

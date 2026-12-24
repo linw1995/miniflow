@@ -2963,6 +2963,73 @@ mod tests {
             "{:?}",
             app.notice
         );
+        // Ctrl+Y, plain 'y', and Esc handle active selection in RemoteWorkflowApp.
+        assert!(
+            !handle_terminal_event(
+                &mut app,
+                Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+                &mut terminal,
+                &runtime,
+                &dead_http,
+                &ws,
+            )
+            .unwrap()
+        );
+        assert_eq!(copied.lock().unwrap().len(), 2);
+        assert!(
+            !handle_terminal_event(
+                &mut app,
+                Event::Key(key_press(KeyCode::Char('y'))),
+                &mut terminal,
+                &runtime,
+                &dead_http,
+                &ws,
+            )
+            .unwrap()
+        );
+        assert_eq!(copied.lock().unwrap().len(), 3);
+        assert!(
+            !handle_terminal_event(
+                &mut app,
+                Event::Key(key_press(KeyCode::Esc)),
+                &mut terminal,
+                &runtime,
+                &dead_http,
+                &ws,
+            )
+            .unwrap()
+        );
+        assert!(!app.selection.has_selection());
+
+        // LocalEmbedded mode routes mouse selection and copy keys to ObservationView.
+        app.mode = AttachMode::LocalEmbedded;
+        app.draw(&mut terminal).unwrap();
+        for ev in [
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: 0,
+                row: 22,
+                modifiers: KeyModifiers::NONE,
+            }),
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+                column: 5,
+                row: 22,
+                modifiers: KeyModifiers::NONE,
+            }),
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(crossterm::event::MouseButton::Left),
+                column: 5,
+                row: 22,
+                modifiers: KeyModifiers::NONE,
+            }),
+            Event::Key(key_press(KeyCode::Esc)),
+        ] {
+            assert!(
+                !handle_terminal_event(&mut app, ev, &mut terminal, &runtime, &dead_http, &ws)
+                    .unwrap()
+            );
+        }
 
         drop(ws);
         server_task.abort();

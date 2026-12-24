@@ -1301,4 +1301,41 @@ mod tests {
         assert!(output.contains("\\u{1b}[2J    value"));
         assert!(output.contains("link (https://example.com)"));
     }
+
+    #[test]
+    fn logical_lines_and_visual_row_selection_helpers_handle_gaps_indents_and_empty_rows() {
+        let mut document = Document::default();
+        document.update("### A longer heading that wraps\n\nsecond block");
+        let _ = document.layout(12);
+        let logical = document.logical_lines();
+        // Multi-block document includes the blank inter-block gap line.
+        assert!(
+            logical
+                .iter()
+                .any(|(pos, text)| !pos.is_content && text.is_empty())
+        );
+        assert!(logical.iter().any(|(_, text)| text == "second block"));
+
+        // Row 1 is the wrapped continuation line of the heading (with continuation indent > 0).
+        let (_, _, cont) = document.row_details(1).unwrap();
+        assert!(cont.indent > 0);
+        // Column inside indent snaps to start of continuation row; column past end snaps to byte_end.
+        assert_eq!(visual_row_point(cont, 0), (cont.byte, cont.byte));
+        assert_eq!(visual_row_point(cont, 99), (cont.byte_end, cont.byte_end));
+        // Highlighting inside continuation row skips indent cells and handles empty/no-overlap ranges.
+        assert_eq!(visual_row_highlight_cols(cont, 0..0, 12), None);
+        assert_eq!(visual_row_highlight_cols(cont, 0..cont.byte, 12), None);
+        let cols = visual_row_highlight_cols(cont, cont.byte..cont.byte_end, 12).unwrap();
+        assert!(cols.start >= cont.indent as u16);
+
+        // Empty visual row returns (0, 0) and None highlight.
+        let empty = VisualRow {
+            byte: 0,
+            byte_end: 0,
+            indent: 0,
+            line: Line::default(),
+        };
+        assert_eq!(visual_row_point(&empty, 3), (0, 0));
+        assert_eq!(visual_row_highlight_cols(&empty, 0..5, 12), None);
+    }
 }
