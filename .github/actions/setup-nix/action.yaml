@@ -23,3 +23,4 @@ runs:
           ${{ inputs.cache-key-name == 'test' && format('nix-store-{0}-{1}-check-', runner.os, runner.arch) || '' }}
         gc-max-store-size-linux: 8G
         gc-max-store-size-macos: 8G
+        save: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}

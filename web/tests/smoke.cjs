@@ -173,6 +173,7 @@ function attachWireObserver(page, origin) {
     submission: null,
     followups: [],
     preview: [],
+    eventSeq: 0,
   };
 
   function notify(kind, payload) {
@@ -259,7 +260,15 @@ function attachWireObserver(page, origin) {
     }
   }
 
-  function applySnapshot(snap) {
+  function applySnapshot(snap, { allowSameSeq = true } = {}) {
+    const sessionId = snap.session?.id || null;
+    const seq = typeof snap.event_seq === "number" ? snap.event_seq : 0;
+    if (sessionId && sessionId === live.sessionId) {
+      if (allowSameSeq ? seq < live.eventSeq : seq <= live.eventSeq) return;
+      live.eventSeq = Math.max(live.eventSeq, seq);
+    } else {
+      live.eventSeq = seq;
+    }
     const nextTurn = snap.active_invocation?.turn_id || null;
     const keepPreview = snap.phase === "running"
       && live.phase === "running"
@@ -267,7 +276,7 @@ function attachWireObserver(page, origin) {
       && live.turn === nextTurn
       && (!snap.preview?.segments?.length)
       && live.preview.length > 0;
-    live.sessionId = snap.session?.id || null;
+    live.sessionId = sessionId;
     live.turn = nextTurn;
     live.phase = snap.phase;
     live.submission = snap.phase === "running" ? snap.active_prompt : null;
@@ -311,7 +320,7 @@ function attachWireObserver(page, origin) {
       const start = Number(reqUrl.searchParams.get("start") || 0);
       notify("messages", { sessionId, block: Math.floor(start / HISTORY_BLOCK), ...body });
     } else if (r.request().method() === "POST" && /^\/api\/v1\/sessions\/[^/]+\/(turns|queue)$/.test(reqUrl.pathname)) {
-      if (body.snapshot) applySnapshot(body.snapshot);
+      if (body.snapshot) applySnapshot(body.snapshot, { allowSameSeq: false });
     }
   });
 
@@ -325,7 +334,13 @@ function attachWireObserver(page, origin) {
       } else if (msg.kind === "session_snapshot" && msg.snapshot) {
         applySnapshot(msg.snapshot);
       } else if (msg.kind === "session_event" && msg.envelope) {
-        const { session_id, event } = msg.envelope;
+        const { session_id, seq, event } = msg.envelope;
+        if (session_id && session_id !== live.sessionId) {
+          live.eventSeq = typeof seq === "number" ? seq : 0;
+        } else if (typeof seq === "number") {
+          if (seq < live.eventSeq) return;
+          live.eventSeq = seq;
+        }
         if (event.kind === "submitted") {
           const sameTurn = live.phase === "running" && live.turn === event.invocation.turn_id;
           live.sessionId = session_id;

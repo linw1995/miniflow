@@ -25,6 +25,7 @@ runs:
           printf 'key=%s\n' "$(printf '%s' "$packages" | sha256sum | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
         SCRIPT
     - name: Cache instrumented dependencies
+      if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
       uses: actions/cache@v6
       with:
         path: |
@@ -36,8 +37,20 @@ runs:
           coverage-deps-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.lock', 'scripts/run-cov.sh', 'scripts/coverage-rustc.sh', '.github/actions/cache-coverage/action.yaml') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}-
           coverage-deps-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.lock', 'scripts/run-cov.sh', 'scripts/coverage-rustc.sh', '.github/actions/cache-coverage/action.yaml') }}-
           coverage-deps-v4-${{ runner.os }}-${{ runner.arch }}-
+    - name: Restore instrumented dependencies
+      if: github.ref != 'refs/heads/main' || github.event_name == 'pull_request'
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          target/coverage/build/debug
+          target/coverage/build/.mf-coverage-identity
+        key: coverage-deps-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.lock', 'scripts/run-cov.sh', 'scripts/coverage-rustc.sh', '.github/actions/cache-coverage/action.yaml') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}-${{ steps.scope.outputs.key }}
+        restore-keys: |
+          coverage-deps-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.lock', 'scripts/run-cov.sh', 'scripts/coverage-rustc.sh', '.github/actions/cache-coverage/action.yaml') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}-
+          coverage-deps-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.lock', 'scripts/run-cov.sh', 'scripts/coverage-rustc.sh', '.github/actions/cache-coverage/action.yaml') }}-
+          coverage-deps-v4-${{ runner.os }}-${{ runner.arch }}-
     - name: Cache generated-project dependencies
-      if: steps.scope.outputs.fixture == 'true'
+      if: steps.scope.outputs.fixture == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
       uses: actions/cache@v6
       with:
         path: |
@@ -48,8 +61,19 @@ runs:
         restore-keys: |
           coverage-fixture-deps-v5-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.lock', 'scripts/run-cov.sh', 'scripts/coverage-rustc.sh', 'scripts/nextest-build-cache.py', 'scripts/nextest-cargo.sh', 'scripts/cargo_cache.py', '.github/actions/cache-coverage/action.yaml') }}-
           coverage-fixture-deps-v5-${{ runner.os }}-${{ runner.arch }}-
+    - name: Restore generated-project dependencies
+      if: steps.scope.outputs.fixture == 'true' && (github.ref != 'refs/heads/main' || github.event_name == 'pull_request')
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          target/coverage-fixtures/target
+          target/coverage-fixtures/vendor
+        key: coverage-fixture-deps-v5-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.lock', 'scripts/run-cov.sh', 'scripts/coverage-rustc.sh', 'scripts/nextest-build-cache.py', 'scripts/nextest-cargo.sh', 'scripts/cargo_cache.py', '.github/actions/cache-coverage/action.yaml') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+        restore-keys: |
+          coverage-fixture-deps-v5-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.lock', 'scripts/run-cov.sh', 'scripts/coverage-rustc.sh', 'scripts/nextest-build-cache.py', 'scripts/nextest-cargo.sh', 'scripts/cargo_cache.py', '.github/actions/cache-coverage/action.yaml') }}-
+          coverage-fixture-deps-v5-${{ runner.os }}-${{ runner.arch }}-
     - name: Cache packaged-project builds
-      if: steps.scope.outputs.packaged == 'true'
+      if: steps.scope.outputs.packaged == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
       uses: actions/cache@v6
       with:
         path: |
@@ -60,9 +84,28 @@ runs:
         restore-keys: |
           coverage-packaged-v6-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.lock', 'scripts/run-cov.sh', 'scripts/coverage-rustc.sh', 'scripts/nextest-build-cache.py', 'scripts/nextest-cargo.sh', 'scripts/cargo_cache.py', '.github/actions/cache-coverage/action.yaml') }}-
           coverage-packaged-v6-${{ runner.os }}-${{ runner.arch }}-
+    - name: Restore packaged-project builds
+      if: steps.scope.outputs.packaged == 'true' && (github.ref != 'refs/heads/main' || github.event_name == 'pull_request')
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          target/coverage-fixtures/packaged-target
+        key: coverage-packaged-v6-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.lock', 'scripts/run-cov.sh', 'scripts/coverage-rustc.sh', 'scripts/nextest-build-cache.py', 'scripts/nextest-cargo.sh', 'scripts/cargo_cache.py', '.github/actions/cache-coverage/action.yaml') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+        restore-keys: |
+          coverage-packaged-v6-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.lock', 'scripts/run-cov.sh', 'scripts/coverage-rustc.sh', 'scripts/nextest-build-cache.py', 'scripts/nextest-cargo.sh', 'scripts/cargo_cache.py', '.github/actions/cache-coverage/action.yaml') }}-
+          coverage-packaged-v6-${{ runner.os }}-${{ runner.arch }}-
     - name: Cache optimized dependencies
-      if: steps.scope.outputs.optimized == 'true'
+      if: steps.scope.outputs.optimized == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
       uses: actions/cache@v6
+      with:
+        path: target/coverage-fixtures/optimized
+        key: coverage-optimized-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.lock', 'scripts/run-cov.sh', 'scripts/coverage-rustc.sh', 'scripts/nextest-build-cache.py', 'scripts/cargo_cache.py', '.github/actions/cache-coverage/action.yaml') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+        restore-keys: |
+          coverage-optimized-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.lock', 'scripts/run-cov.sh', 'scripts/coverage-rustc.sh', 'scripts/nextest-build-cache.py', 'scripts/cargo_cache.py', '.github/actions/cache-coverage/action.yaml') }}-
+          coverage-optimized-v4-${{ runner.os }}-${{ runner.arch }}-
+    - name: Restore optimized dependencies
+      if: steps.scope.outputs.optimized == 'true' && (github.ref != 'refs/heads/main' || github.event_name == 'pull_request')
+      uses: actions/cache/restore@v6
       with:
         path: target/coverage-fixtures/optimized
         key: coverage-optimized-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.lock', 'scripts/run-cov.sh', 'scripts/coverage-rustc.sh', 'scripts/nextest-build-cache.py', 'scripts/cargo_cache.py', '.github/actions/cache-coverage/action.yaml') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
