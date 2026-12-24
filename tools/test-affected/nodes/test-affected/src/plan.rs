@@ -576,6 +576,7 @@ fn deferred_input(path: &str) -> bool {
                 | "scripts/test_nightly_tests.py"
                 | "scripts/check_semantic_title.py"
                 | "scripts/run-cov.sh"
+                | "scripts/coverage-rustc.sh"
                 | "scripts/test_coverage.py"
                 | "scripts/coverage_selection.py"
                 | "scripts/test_coverage_selection.py"

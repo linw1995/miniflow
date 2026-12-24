@@ -65,6 +65,7 @@
               ./scripts/cargo_cache.py
               ./scripts/nextest-cargo.sh
               ./scripts/profraw-wrapper.sh
+              ./scripts/coverage-rustc.sh
               ./scripts/pr_validation.py
               ./scripts/coverage_selection.py
               ./LICENSE
