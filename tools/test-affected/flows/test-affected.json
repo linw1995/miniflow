@@ -1674,7 +1674,7 @@
       "kind": "builtin.constant",
       "config": {
         "value": {
-          "schema_version": 1,
+          "schema_version": 2,
           "workflow": "CI.yaml",
           "branch": "main"
         }
