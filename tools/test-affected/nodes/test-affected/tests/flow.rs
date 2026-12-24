@@ -444,7 +444,7 @@ fn unified_flow_replays_ci_evidence_and_keeps_local_execution_offline() {
         writer.index(&manifest, root).unwrap();
         path
     };
-    let graph_metadata = |commit: &str, run: u64| json!({"commit_sha":commit,"run_id":run.to_string(),"attempt":1,"schema_version":1,"signature":graph_signature});
+    let graph_metadata = |commit: &str, run: u64| json!({"commit_sha":commit,"run_id":run.to_string(),"attempt":1,"schema_version":2,"signature":graph_signature});
     let record = |id: u64, head: &str, merge: &str| {
         let tree =
             git::command(origin, "git", &["rev-parse", &format!("{merge}^{{tree}}")]).unwrap();
@@ -822,7 +822,7 @@ fn unified_flow_replays_ci_evidence_and_keeps_local_execution_offline() {
                 assert_eq!(graph["commit"], graph_commit, "{case}");
                 assert_eq!(graph["run_id"], graph_run, "{case}");
                 assert_eq!(graph["attempt"], 1, "{case}");
-                assert_eq!(graph["schema_version"], 1, "{case}");
+                assert_eq!(graph["schema_version"], 2, "{case}");
                 assert!(graph["reason"].is_null(), "{case}");
                 // Test-only app changes do not query the graph. Production
                 // core changes still record uncovered or lagging ranges.

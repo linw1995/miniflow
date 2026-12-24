@@ -1,7 +1,8 @@
 // Kept in sync with the bundled SQLite migration.
 
 diesel::table! {
-    records (commit_sha) {
+    records (id) {
+        id -> BigInt,
         commit_sha -> Text,
         run_id -> Text,
         attempt -> BigInt,
@@ -30,8 +31,8 @@ diesel::table! {
 // The coverage table has no SQL primary key; Diesel requires declaring one,
 // so the macro names the full row. Nothing queries coverage by key.
 diesel::table! {
-    coverage (commit_sha, file_id, line_start, line_end, test_id) {
-        commit_sha -> Text,
+    coverage (record_id, file_id, line_start, line_end, test_id) {
+        record_id -> BigInt,
         file_id -> BigInt,
         line_start -> BigInt,
         line_end -> BigInt,
@@ -39,7 +40,7 @@ diesel::table! {
     }
 }
 
-diesel::joinable!(coverage -> records (commit_sha));
+diesel::joinable!(coverage -> records (record_id));
 diesel::joinable!(coverage -> files (file_id));
 diesel::joinable!(coverage -> tests (test_id));
 diesel::allow_tables_to_appear_in_same_query!(records, tests, files, coverage);

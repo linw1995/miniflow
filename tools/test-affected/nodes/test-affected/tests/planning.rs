@@ -593,7 +593,7 @@ fn records_coverage_graph_provenance_and_degradation_reasons() {
     assert_eq!(graph.commit.as_deref(), Some(base.as_str()));
     assert_eq!(graph.run_id.as_deref(), Some("7"));
     assert_eq!(graph.attempt, Some(3));
-    assert_eq!(graph.schema_version, Some(1));
+    assert_eq!(graph.schema_version, Some(2));
     assert!(graph.reason.is_none());
     assert_eq!(graph.widened.len(), 1);
     assert_eq!(graph.widened[0].file, "core/src/lib.rs");
