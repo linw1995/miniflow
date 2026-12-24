@@ -6,7 +6,7 @@ inputs:
     required: false
     default: ""
   cache-source:
-    description: Include repository sources when caching Nix build results.
+    description: Cache key scope ('true' for sources, 'deps' for Cargo manifests/lockfile, 'false' for environment only).
     required: false
     default: "true"
 runs:
@@ -15,7 +15,7 @@ runs:
     - uses: nixbuild/nix-quick-install-action@v36
     - uses: nix-community/cache-nix-action@v7
       with:
-        primary-key: nix-store-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key-name || github.job }}-${{ hashFiles('rust-toolchain.toml', 'flake.nix', 'flake.lock', '.github/actions/setup-nix/action.yaml') }}-${{ inputs.cache-source == 'true' && hashFiles('Cargo.lock', 'Cargo.toml', '.pre-commit-config.yaml', '.markdownlint.yaml', 'src/**', 'crates/**', 'scripts/**', '.github/**/*.yaml') || 'environment' }}
+        primary-key: nix-store-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key-name || github.job }}-${{ hashFiles('rust-toolchain.toml', 'flake.nix', 'flake.lock', '.github/actions/setup-nix/action.yaml') }}-${{ inputs.cache-source == 'true' && hashFiles('Cargo.lock', 'Cargo.toml', '.pre-commit-config.yaml', '.markdownlint.yaml', 'src/**', 'crates/**', 'scripts/**', '.github/**/*.yaml') || (inputs.cache-source == 'deps' && format('deps-{0}', hashFiles('Cargo.lock', '**/Cargo.toml')) || 'environment') }}
         # Nix validates store paths, so older sources and toolchains are safe seeds.
         restore-prefixes-first-match: |
           nix-store-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key-name || github.job }}-

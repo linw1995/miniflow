@@ -67,6 +67,9 @@ jobs:
         with:
           ref: ${{ inputs.merge_sha || github.sha }}
       - uses: ./.github/actions/setup-nix
+        with:
+          cache-key-name: check
+          cache-source: "deps"
       - name: Check formatting and workflows
         run: |
           nix build --no-link -L \
@@ -74,6 +77,9 @@ jobs:
             '.#checks.x86_64-linux.workflows'
       - name: Build package and run Clippy
         run: |
+          mkdir -p "$RUNNER_TEMP/nix-gc-roots"
+          nix build --out-link "$RUNNER_TEMP/nix-gc-roots/check-deps" -L \
+            '.#legacyPackages.x86_64-linux.check-deps'
           nix build --no-link -L \
             '.#checks.x86_64-linux.miniflow' \
             '.#checks.x86_64-linux.clippy'
