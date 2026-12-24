@@ -420,7 +420,9 @@ existing root dependency/configuration deferrals. Local selectors never fetch;
 only CI orchestration may retrieve a recorded merge object.
 
 CI invokes the compiled Flow through `mf`. Its native planning executables are cached by
-source, manifest, definition, and pinned-toolchain identity; cache misses rebuild them and
+planner-relevant source (`tools/test-affected/`, runtime, compiler, `mfn-core`, `mfn-code`,
+and `mf-cli` sources), manifest, definition, and pinned-toolchain identity, avoiding rebuilds
+on unrelated crate or test edits; cache misses rebuild them and
 cannot alter selected scope. A separate cache retains Cargo dependencies for both the CLI
 and generated planning runner across source revisions. It prefers matching manifests and
 lockfiles, then falls back within the same pinned toolchain and build configuration.
