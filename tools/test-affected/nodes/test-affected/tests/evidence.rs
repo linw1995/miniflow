@@ -414,6 +414,22 @@ fn downloads_artifact_members_to_disk_with_bounded_metadata() {
             .instantiate(json!({"members":["graph.sqlite"],"metadata_member":"other.json"}))
             .is_err()
     );
+    assert!(
+        registry
+            .get("github.download")
+            .unwrap()
+            .instantiate(json!({"members":["graph.sqlite"],"max_member_bytes":256 * 1024 * 1024}))
+            .is_ok()
+    );
+    assert!(
+        registry
+            .get("github.download")
+            .unwrap()
+            .instantiate(
+                json!({"members":["graph.sqlite"],"max_member_bytes":512 * 1024 * 1024 + 1})
+            )
+            .is_err()
+    );
 }
 
 #[test]

@@ -324,7 +324,7 @@ impl Default for DownloadConfig {
             required: true,
             timeout_ms: 30_000,
             max_bytes: 256 * 1024 * 1024,
-            max_member_bytes: 64 * 1024 * 1024,
+            max_member_bytes: 256 * 1024 * 1024,
             members: Vec::new(),
             metadata_member: None,
         }
@@ -475,7 +475,7 @@ fn download_factory(config: Value) -> Result<PreparedNode, NodeBuildError> {
     );
     ensure!(
         (1..=1024 * 1024 * 1024).contains(&config.max_bytes)
-            && (1..=256 * 1024 * 1024).contains(&config.max_member_bytes),
+            && (1..=512 * 1024 * 1024).contains(&config.max_member_bytes),
         InvalidSnafu {
             message: "invalid artifact byte limits"
         }
