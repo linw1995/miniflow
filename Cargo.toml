@@ -27,6 +27,7 @@ mfn-coding = { path = "crates/builtin-nodes/coding", version = "0.1.0" }
 mfn-core = { path = "crates/builtin-nodes/core", version = "0.1.0" }
 mfn-deepseek = { path = "crates/builtin-nodes/deepseek", version = "0.1.0" }
 mfn-llm = { path = "crates/builtin-nodes/llm", version = "0.1.0" }
+mfn-mcp = { path = "crates/builtin-nodes/mcp", version = "0.1.0" }
 mfn-server = { path = "crates/builtin-nodes/server", version = "0.1.0" }
 
 # Serialization and error reporting.
@@ -74,6 +75,7 @@ hyper-util = { version = "0.1.21", default-features = false }
 reqwest = { version = "0.13.5", default-features = false }
 rig-core = { version = "=0.47.1", default-features = false }
 rig-reqwest = { version = "=0.47.1", default-features = false }
+rmcp = { version = "3.17.0", default-features = false }
 tokio = { version = "1.53.1", default-features = false }
 tokio-tungstenite = { version = "0.29.0", default-features = false }
 url = "2.5.8"

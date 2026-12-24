@@ -1,0 +1,111 @@
+{
+  "version": "2026-11-28",
+  "dependencies": {
+    "core": {
+      "package": "mfn-core",
+      "path": "../crates/builtin-nodes/core"
+    },
+    "mcp": {
+      "package": "mfn-mcp",
+      "path": "../crates/builtin-nodes/mcp"
+    }
+  },
+  "nodes": [
+    {
+      "id": "params",
+      "kind": "builtin.parameters",
+      "config": {
+        "parameters": {
+          "endpoint": {
+            "type": "string",
+            "secret": false
+          },
+          "token": {
+            "type": "string",
+            "env": "MCP_TOKEN",
+            "default": ""
+          },
+          "name": {
+            "type": "string",
+            "secret": false
+          },
+          "arguments": {
+            "type": "object",
+            "default": {},
+            "secret": false
+          }
+        }
+      }
+    },
+    {
+      "id": "call",
+      "kind": "builtin.mcp.call_tool",
+      "config": {
+        "endpoint": {
+          "$ref": "params.endpoint"
+        },
+        "token": {
+          "$ref": "params.token"
+        }
+      },
+      "inputs": {
+        "name": {
+          "$ref": "params.name"
+        },
+        "arguments": {
+          "$ref": "params.arguments"
+        }
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from_node": "params",
+      "to_node": "call"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "progress",
+      "node": "call",
+      "port": "progress",
+      "optional": true
+    },
+    {
+      "name": "status",
+      "node": "call",
+      "port": "status"
+    },
+    {
+      "name": "is_error",
+      "node": "call",
+      "port": "is_error"
+    },
+    {
+      "name": "content",
+      "node": "call",
+      "port": "content"
+    },
+    {
+      "name": "blocks",
+      "node": "call",
+      "port": "blocks"
+    },
+    {
+      "name": "structured_content",
+      "node": "call",
+      "port": "structured_content",
+      "optional": true
+    }
+  ],
+  "clusters": [
+    {
+      "label": "MCP tool call",
+      "annotation": "Resolve the MCP Streamable HTTP endpoint and credential before invoking one tool.",
+      "nodes": [
+        "params",
+        "call"
+      ]
+    }
+  ]
+}

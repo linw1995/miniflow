@@ -675,6 +675,17 @@ The same Agent handles empty, single-tool, and multi-tool collections. For no to
 `tools` and `tool_properties` objects with `builtin.object` and `fields: {}`; there is no separate
 empty-Agent definition.
 
+`mf-chat.agent` also accepts optional `params.dynamic_tools: List(Object)` (default `[]`) and
+`params.dynamic_tool_routes: Map(Object)` (default `{}`) for runtime-discovered external tools such as
+[MCP Streamable HTTP tools](#mcp-streamable-http-client). Each dynamic tool entry supplies `name`,
+`description`, and an object `input_schema`; its matching route entry supplies `dispatcher` (a static
+Flow key in `params.tools`), `tool_name` (the remote tool name), and `input_schema`. Before the first
+model request, the Agent asserts that dynamic tool names are unique, match `dynamic_tool_routes`, and
+do not collide with `tool_properties`. During dispatch, `mf-chat.tool-uses` validates arguments against
+each route's `input_schema` with CEL `json.validate` and routes valid calls through `builtin.router`
+to the compiled `dispatcher` Flow with `{"name": tool_name, "arguments": call.arguments}`, preserving
+`progress` stream forwarding without breaking static Flow provenance.
+
 ### Structured Agent with Terminal Tool Calls (`mf-chat.terminal-agent`)
 
 When a workflow needs a validated JSON payload from a model—especially weaker models that struggle to
@@ -981,6 +992,8 @@ Declare the package for each built-in kind you use. `mfn-core` provides the basi
 | `mfn-llm` | [`builtin.llm`](#llm-configuration-and-conversation-values) | Model, endpoint, credential reference, generation parameters, deadline, and reply limit | Required `messages`; optional `tools` and `tool_results` | Current assistant `message`; required `text`, `outcome`, and `tool_calls`; optional `usage` and `finish_reason` |
 | `mfn-llm` | [`llm.model_info`](#read-only-model-discovery-and-metadata-lookup) | Model, endpoint, credential reference, deadline, and `capture_errors` | None | Required `status`, `model`, and `info`; optional `context_window`, `max_output_tokens`, and `error` |
 | `mfn-llm` | [`llm.list_models`](#read-only-model-discovery-and-metadata-lookup) | Endpoint, credential reference, deadline, and `capture_errors` | None | Required `status` and `models`; optional `error` |
+| `mfn-mcp` | [`builtin.mcp.list_tools`](#mcp-streamable-http-client) | Streamable HTTP `endpoint`, credential reference, optional custom `headers`, and `timeout_ms` | Optional `allowed_tools`, `denied_tools`, `name_prefix`, and `dispatcher` | `tools`, `definitions`, `name_map`, and optional `routes` |
+| `mfn-mcp` | [`builtin.mcp.call_tool`](#mcp-streamable-http-client) | Streamable HTTP `endpoint`, credential reference, optional custom `headers`, `timeout_ms`, and `capture_errors` | Required `name`; optional `arguments` and `timeout_ms` | `status`, `is_error`, `content`, `blocks`, optional `structured_content`, and optional `progress` stream |
 
 The built-in Loop is registered as `loop.run`. Its settings belong in the node's ordinary `config`
 object, including the complete Flow definition in `config.body`. See [Structured Loop](#structured-loop) for its body and control kinds.
@@ -1463,6 +1476,49 @@ that retains the failed call in its transcript. Cancellation, other runtime fail
 credential lookup, transport errors, and response-decoding failures remain execution errors. The
 HTTP client never retries automatically; any further tool request must come from the model or
 caller Flow.
+
+### MCP Streamable HTTP client
+
+The opt-in `mfn-mcp` package registers `builtin.mcp.list_tools` and `builtin.mcp.call_tool` using
+the official Rust MCP SDK (`rmcp`) over the Streamable HTTP transport. Declare `mfn-mcp` in the
+Flow's `dependencies` to link it. See [the standalone MCP call example](../examples/mcp-call.json)
+and [the MCP chat Agent example](../examples/chat-mcp-flow.json).
+
+Both nodes accept this configuration:
+
+```json
+{
+  "endpoint": "https://mcp.example.test/mcp",
+  "token_env": "MCP_TOKEN",
+  "headers": {
+    "X-Tenant": "acme"
+  },
+  "timeout_ms": 30000,
+  "capture_errors": false
+}
+```
+
+`endpoint` must be an absolute HTTP or HTTPS URL without embedded credentials or fragments and
+accepts configuration templates. `token` and `token_env` are mutually exclusive: `token` requires a
+runtime template reference (literal credentials are rejected), and `token_env` requires a literal
+environment-variable name read only during execution. `headers` accepts custom non-reserved HTTP
+headers (individual values or the whole map may use templates); `Authorization`, `Accept`,
+`Content-Type`, `Host`, `Mcp-Session-Id`, `Mcp-Protocol-Version`, and `Last-Event-Id` are rejected.
+HTTP redirects and automatic retries are disabled. Preparation performs no network I/O or
+credential reads.
+
+`builtin.mcp.list_tools` paginates `tools/list` to completion, applies optional `allowed_tools` and
+`denied_tools` filters against original MCP names, normalizes exported tool names into valid
+1–64 character LLM tool names with optional `name_prefix`, and fails on sanitized name collisions
+or non-object schemas. When optional `dispatcher` is supplied, it also emits `routes` ready to pass
+to `mf-chat.agent`'s `params.dynamic_tool_routes` alongside `definitions` for `params.dynamic_tools`.
+
+`builtin.mcp.call_tool` is a `TypedTaskStreamNode`: when its `progress` stream is connected, it
+attaches a `progressToken` and forwards MCP `notifications/progress` updates incrementally. Server
+tool results with `isError: true` return normally with `status: "tool_error"` and `is_error: true`
+so an Agent can recover. Setting `capture_errors: true` also converts recoverable MCP protocol,
+transport, and timeout failures into `tool_error` outputs, while workflow cancellation and output
+publication errors always abort execution.
 
 ### LLM tool calls
 

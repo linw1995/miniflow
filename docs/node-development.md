@@ -60,6 +60,11 @@ The optional [`mfn-coding`](../crates/builtin-nodes/coding/) package registers i
 shell Tasks under `builtin.coding.*` on Linux and macOS. See [coding tools](coding-tools.md)
 for their contracts and trust boundary.
 
+The optional [`mfn-mcp`](../crates/builtin-nodes/mcp/) package registers `builtin.mcp.list_tools` and
+`builtin.mcp.call_tool` for Streamable HTTP MCP servers using `rmcp`, execution-time configuration
+templates, optional `progress` streaming, and cooperative cancellation. Preparation performs no
+credential reads or network I/O. See [MCP Streamable HTTP client](workflows.md#mcp-streamable-http-client).
+
 Providers can opt execution-only fields into `mf_runtime::ConfigTemplate`. Parse each selected field during
 preparation, validate its `literal()` value when present, and add `references(field_name)` to the prepared
 `NodeMetadata.context_references`. Resolve it against the invocation's `ExecutionContext` and validate the result

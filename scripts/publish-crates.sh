@@ -85,6 +85,7 @@ release_packages=(
   mfn-core
   mfn-code
   mfn-llm
+  mfn-mcp
   mfn-deepseek
   mfn-coding
   mfn-server

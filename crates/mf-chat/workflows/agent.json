@@ -78,6 +78,20 @@
           "review_workspace_root": {
             "type": "string",
             "default": ""
+          },
+          "dynamic_tools": {
+            "type": {
+              "list": "object"
+            },
+            "default": [],
+            "secret": false
+          },
+          "dynamic_tool_routes": {
+            "type": {
+              "map": "object"
+            },
+            "default": {},
+            "secret": false
           }
         }
       }
@@ -113,6 +127,69 @@
       }
     },
     {
+      "id": "merge_tools",
+      "kind": "builtin.code",
+      "config": {
+        "language": "cel",
+        "inputs": {
+          "static_definitions": {
+            "list": "object"
+          },
+          "static_properties": {
+            "map": "object"
+          },
+          "dynamic_tools": {
+            "list": "object"
+          },
+          "dynamic_routes": {
+            "map": "object"
+          }
+        },
+        "code": {
+          "valid": "size(dynamic_tools) == size(dynamic_routes) && dynamic_tools.all(t, 'name' in t && type(t.name) == string && t.name.matches(r'^[A-Za-z0-9_-]{1,64}$') && 'description' in t && type(t.description) == string && 'input_schema' in t && type(t.input_schema) == map && 'type' in t.input_schema && t.input_schema.type == 'object' && !(t.name in static_properties) && t.name in dynamic_routes) && dynamic_routes.all(k, type(dynamic_routes[k]) == map && 'dispatcher' in dynamic_routes[k] && type(dynamic_routes[k].dispatcher) == string && dynamic_routes[k].dispatcher.matches(r'\\S') && 'tool_name' in dynamic_routes[k] && type(dynamic_routes[k].tool_name) == string && dynamic_routes[k].tool_name.matches(r'\\S') && 'input_schema' in dynamic_routes[k] && type(dynamic_routes[k].input_schema) == map && 'type' in dynamic_routes[k].input_schema && dynamic_routes[k].input_schema.type == 'object' && dynamic_tools.exists(t, t.name == k))",
+          "definitions": "static_definitions + dynamic_tools"
+        }
+      },
+      "inputs": {
+        "static_definitions": {
+          "$ref": "catalog.tools"
+        },
+        "static_properties": {
+          "$ref": "params.tool_properties"
+        },
+        "dynamic_tools": {
+          "$ref": "params.dynamic_tools"
+        },
+        "dynamic_routes": {
+          "$ref": "params.dynamic_tool_routes"
+        }
+      }
+    },
+    {
+      "id": "require_dynamic_tools",
+      "kind": "builtin.assert",
+      "config": {
+        "message": "Dynamic tool definitions must be unique, match dynamic_tool_routes, declare object schemas, and not collide with static tools",
+        "condition": {
+          "source": {
+            "output": "merge_tools.valid",
+            "path": ""
+          },
+          "operator": "eq",
+          "value": true
+        }
+      }
+    },
+    {
+      "id": "validated_tool_definitions",
+      "kind": "builtin.identity",
+      "inputs": {
+        "input": {
+          "$ref": "merge_tools.definitions"
+        }
+      }
+    },
+    {
       "id": "repeat",
       "kind": "loop.run",
       "config": {
@@ -133,7 +210,10 @@
           "review_enabled": "bool",
           "review_config": "object",
           "review_workspace_root": "string",
-          "review_api_key": "string"
+          "review_api_key": "string",
+          "dynamic_tool_routes": {
+            "map": "object"
+          }
         },
         "variables": [
           {
@@ -422,6 +502,9 @@
                 },
                 "params.tool_properties": {
                   "$ref": "%loop.tool_properties"
+                },
+                "params.dynamic_tool_routes": {
+                  "$ref": "%loop.dynamic_tool_routes"
                 }
               }
             },
@@ -1168,7 +1251,7 @@
           "$ref": "params.messages"
         },
         "tool_definitions": {
-          "$ref": "catalog.tools"
+          "$ref": "validated_tool_definitions.value"
         },
         "tools": {
           "$ref": "params.tools"
@@ -1199,6 +1282,9 @@
         },
         "review_api_key": {
           "$ref": "params.review_api_key"
+        },
+        "dynamic_tool_routes": {
+          "$ref": "params.dynamic_tool_routes"
         }
       }
     },
@@ -1326,6 +1412,14 @@
   ],
   "edges": [
     {
+      "from_node": "merge_tools",
+      "to_node": "require_dynamic_tools"
+    },
+    {
+      "from_node": "require_dynamic_tools",
+      "to_node": "validated_tool_definitions"
+    },
+    {
       "from_node": "result",
       "to_node": "result_route"
     },
@@ -1348,7 +1442,10 @@
       "nodes": [
         "params",
         "review_config",
-        "catalog"
+        "catalog",
+        "merge_tools",
+        "require_dynamic_tools",
+        "validated_tool_definitions"
       ]
     },
     {
