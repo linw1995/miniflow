@@ -701,8 +701,11 @@ inside expanded bodies. Clicks do not open Details or change history automatical
 the canvas vertically; horizontal wheel events pan horizontally. Mouse input over headers, Details,
 running-node PiPs, the visible minimap, help, or the tracing/log view does not pan or select the
 underlying canvas. These controls also work in the chat inspector, but not the compact read-only Flow
-overview. Dragging and mouse folding are not supported; use the existing keyboard shortcuts to expand
-or collapse bodies.
+overview. Mouse folding is not supported; use the existing keyboard shortcuts to expand
+or collapse bodies. Left-drag across any pane (graph, Details, OTEL traces/logs, or remote
+attach dashboards and modals) to highlight a viewport text selection, then right-click (or
+press `y`, `Ctrl+Y`, or `Ctrl+C` while selected) to copy it to the clipboard; press `Esc` to
+clear the selection.
 When at least two display nodes run concurrently in the current scope, picture-in-picture local graphs
 center on and highlight each running node without changing the main graph's selection, pan state, or
 layout. New PiPs expand upward into their slots over 200 ms. When a PiP is no longer needed, it

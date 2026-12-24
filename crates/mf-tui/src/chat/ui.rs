@@ -1,9 +1,9 @@
-use super::{
+use super::{transcript::Format, *};
+use crate::{
     clipboard::{Clipboard, SystemClipboard},
-    transcript::Format,
-    *,
+    run::{ObservationView, SignalGuard, TerminalGuard, terminal_area},
+    selection::{SelectionMouseOutcome, ViewportSelection, format_copied_notice},
 };
-use crate::run::{ObservationView, SignalGuard, TerminalGuard, terminal_area};
 use crossterm::{
     event::{
         DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyModifiers,
@@ -1590,12 +1590,6 @@ fn push_message_group_copy_target(
     }
 }
 
-fn format_copied_notice(label: &str, text: &str) -> String {
-    let chars = text.chars().count();
-    let unit = if chars == 1 { "char" } else { "chars" };
-    format!("Copied {label} ({chars} {unit})")
-}
-
 fn tool_copy_source_from_group(
     group: &MessageGroup<'_>,
     scope: &str,
@@ -2077,6 +2071,7 @@ struct ChatView {
     confirm_delete_schedule: Option<String>,
     pending_confirmations: Vec<mf_protocol::chat::ToolConfirmationDto>,
     visible_confirmation_id: RefCell<Option<String>>,
+    schedules_selection: RefCell<ViewportSelection>,
 }
 fn format_token_count(tokens: u64) -> String {
     if tokens >= 10_000 {
@@ -2197,6 +2192,7 @@ impl ChatView {
             confirm_delete_schedule: None,
             pending_confirmations: Vec::new(),
             visible_confirmation_id: RefCell::new(None),
+            schedules_selection: RefCell::default(),
         })
     }
     fn apply_controller_state(&mut self, controller: &ChatController) {
@@ -4050,12 +4046,46 @@ impl ChatView {
         }
     }
 
+    fn copy_transcript_selection(&mut self, subagent: bool) -> bool {
+        let extracted = if subagent {
+            self.subagent_transcript.get_mut().extract_selection()
+        } else {
+            self.transcript.get_mut().extract_selection()
+        };
+        let Some(text) = extracted else {
+            return false;
+        };
+        match self.clipboard.copy(&text) {
+            Ok(()) => self.notice = format_copied_notice("selection", &text),
+            Err(error) => self.notice = format!("Could not copy selection: {error}"),
+        }
+        true
+    }
+
+    fn copy_schedules_selection(&mut self) -> bool {
+        let Some(notice) = self
+            .schedules_selection
+            .get_mut()
+            .copy_to(self.clipboard.as_mut())
+        else {
+            return false;
+        };
+        self.schedules_notice = Some(notice);
+        true
+    }
+
     fn copy_last_reply(&mut self) {
+        if self.copy_transcript_selection(false) {
+            return;
+        }
         let targets = self.copyable_messages();
         self.copy_latest_from(&targets);
     }
 
     fn copy_focused_or_latest(&mut self) {
+        if self.copy_transcript_selection(false) {
+            return;
+        }
         let targets = self.copyable_messages();
         if let Some(focused) = self.focused_message.as_deref()
             && let Some(target) = targets.iter().find(|target| target.label_key == focused)
@@ -4082,6 +4112,9 @@ impl ChatView {
     }
 
     fn copy_subagent_focused_or_latest(&mut self) {
+        if self.copy_transcript_selection(true) {
+            return;
+        }
         let targets = self.subagent_copyable_messages();
         if let Some(focused) = self.subagent_focused_message.as_deref()
             && let Some(target) = targets.iter().find(|target| target.label_key == focused)
@@ -4219,7 +4252,14 @@ impl ChatView {
             Mode::Commands | Mode::Sessions | Mode::Models => {
                 self.mouse_popup(mouse.kind, position, controller)
             }
-            Mode::Schedules => false,
+            Mode::Schedules => {
+                if self.schedules_selection.get_mut().handle_mouse(mouse)
+                    == SelectionMouseOutcome::CopyRequested
+                {
+                    self.copy_schedules_selection();
+                }
+                false
+            }
             Mode::Input | Mode::Browse => {
                 self.mouse_chat(mouse.kind, position);
                 false
@@ -4232,8 +4272,48 @@ impl ChatView {
     }
 
     fn mouse_subagent(&mut self, kind: MouseEventKind, position: Position) {
+        match kind {
+            MouseEventKind::Drag(MouseButton::Left)
+                if self.subagent_transcript.get_mut().is_dragging_selection() =>
+            {
+                let auto_scroll = self
+                    .subagent_transcript
+                    .get_mut()
+                    .drag_selection_to(position.x, position.y);
+                if auto_scroll > 0 {
+                    self.subagent_scroll.set(
+                        self.subagent_scroll
+                            .get()
+                            .saturating_add(auto_scroll as usize),
+                    );
+                } else if auto_scroll < 0 {
+                    self.subagent_scroll.set(
+                        self.subagent_scroll
+                            .get()
+                            .saturating_sub((-auto_scroll) as usize),
+                    );
+                }
+                return;
+            }
+            MouseEventKind::Up(MouseButton::Left)
+                if self.subagent_transcript.get_mut().is_dragging_selection() =>
+            {
+                self.subagent_transcript.get_mut().finish_selection();
+                return;
+            }
+            MouseEventKind::Down(MouseButton::Right)
+                if self.subagent_transcript.get_mut().has_selection() =>
+            {
+                self.copy_transcript_selection(true);
+                return;
+            }
+            _ => {}
+        }
         let viewport = self.subagent_transcript.get_mut().viewport;
         if !viewport.contains(position) {
+            if kind == MouseEventKind::Down(MouseButton::Left) {
+                self.subagent_transcript.get_mut().clear_selection();
+            }
             return;
         }
         match kind {
@@ -4257,6 +4337,7 @@ impl ChatView {
                         .iter()
                         .any(|candidate| candidate == &key)
                     {
+                        self.subagent_transcript.get_mut().clear_selection();
                         self.subagent_focused_message = None;
                         self.subagent_focused = Some(key.clone());
                         let expanded = if self.subagent_expanded.remove(&key) {
@@ -4274,9 +4355,17 @@ impl ChatView {
                         {
                             self.subagent_scroll.set(1);
                         }
+                    } else if self.copy_subagent_message_by_key(&key) {
+                        self.subagent_transcript.get_mut().clear_selection();
                     } else {
-                        self.copy_subagent_message_by_key(&key);
+                        self.subagent_transcript
+                            .get_mut()
+                            .start_selection_at(position.x, position.y);
                     }
+                } else {
+                    self.subagent_transcript
+                        .get_mut()
+                        .start_selection_at(position.x, position.y);
                 }
             }
             _ => {}
@@ -4354,6 +4443,35 @@ impl ChatView {
     }
 
     fn mouse_chat(&mut self, kind: MouseEventKind, position: Position) {
+        match kind {
+            MouseEventKind::Drag(MouseButton::Left)
+                if self.transcript.get_mut().is_dragging_selection() =>
+            {
+                let auto_scroll = self
+                    .transcript
+                    .get_mut()
+                    .drag_selection_to(position.x, position.y);
+                if auto_scroll > 0 {
+                    self.scroll_by(true, auto_scroll as usize);
+                } else if auto_scroll < 0 {
+                    self.scroll_by(false, (-auto_scroll) as usize);
+                }
+                return;
+            }
+            MouseEventKind::Up(MouseButton::Left)
+                if self.transcript.get_mut().is_dragging_selection() =>
+            {
+                self.transcript.get_mut().finish_selection();
+                return;
+            }
+            MouseEventKind::Down(MouseButton::Right)
+                if self.transcript.get_mut().has_selection() =>
+            {
+                self.copy_transcript_selection(false);
+                return;
+            }
+            _ => {}
+        }
         let transcript_viewport = self.transcript.get_mut().viewport;
         if transcript_viewport.contains(position) {
             match kind {
@@ -4367,21 +4485,30 @@ impl ChatView {
                         .map(|(key, pos, inset)| (key.to_owned(), pos, inset));
                     if let Some((key, pos, inset)) = hit {
                         if self.tool_keys().iter().any(|candidate| candidate == &key) {
+                            self.transcript.get_mut().clear_selection();
                             self.toggle_tool_at(key, pos, inset);
+                        } else if self.copy_message_by_key(&key) {
+                            self.transcript.get_mut().clear_selection();
                         } else {
-                            self.copy_message_by_key(&key);
+                            self.transcript
+                                .get_mut()
+                                .start_selection_at(position.x, position.y);
                         }
+                    } else {
+                        self.transcript
+                            .get_mut()
+                            .start_selection_at(position.x, position.y);
                     }
                 }
                 _ => {}
             }
             return;
         }
-        if kind == MouseEventKind::Down(MouseButton::Left)
-            && self.mode == Mode::Browse
-            && self.mouse_layout.get().editor.contains(position)
-        {
-            self.mode = Mode::Input;
+        if kind == MouseEventKind::Down(MouseButton::Left) {
+            self.transcript.get_mut().clear_selection();
+            if self.mode == Mode::Browse && self.mouse_layout.get().editor.contains(position) {
+                self.mode = Mode::Input;
+            }
         }
     }
 
@@ -4390,6 +4517,20 @@ impl ChatView {
             match key.code {
                 KeyCode::Char('q') => return true,
                 KeyCode::Char('c') => {
+                    if self.mode == Mode::Inspect && self.inspector.handle_copy_key(&key) {
+                        return false;
+                    }
+                    if !self.running && self.pending.is_none() {
+                        let copied = match self.mode {
+                            Mode::Input | Mode::Browse => self.copy_transcript_selection(false),
+                            Mode::SubAgent => self.copy_transcript_selection(true),
+                            Mode::Schedules => self.copy_schedules_selection(),
+                            _ => false,
+                        };
+                        if copied {
+                            return false;
+                        }
+                    }
                     controller.cancel();
                     self.notice = "Cancellation requested".into();
                     return false;
@@ -4431,6 +4572,14 @@ impl ChatView {
                     self.copy_subagent_focused_or_latest();
                     return false;
                 }
+                KeyCode::Char('y') if self.mode == Mode::Schedules => {
+                    self.copy_schedules_selection();
+                    return false;
+                }
+                KeyCode::Char('y') if self.mode == Mode::Inspect => {
+                    self.inspector.handle_copy_key(&key);
+                    return false;
+                }
                 KeyCode::Char('u') if self.mode == Mode::Input => {
                     self.editor.clear();
                     self.history_nav = None;
@@ -4469,6 +4618,9 @@ impl ChatView {
         }
         match self.mode {
             Mode::Inspect => {
+                if self.inspector.handle_copy_key(&key) {
+                    return false;
+                }
                 if key.code == KeyCode::Esc {
                     if !self.inspector.dismiss_overlay() {
                         self.mode = Mode::Input;
@@ -4583,8 +4735,15 @@ impl ChatView {
                 }
                 match key.code {
                     KeyCode::Esc => {
-                        self.confirm_delete_schedule = None;
-                        self.mode = Mode::Input;
+                        if self.schedules_selection.get_mut().has_selection() {
+                            self.schedules_selection.get_mut().clear();
+                        } else {
+                            self.confirm_delete_schedule = None;
+                            self.mode = Mode::Input;
+                        }
+                    }
+                    KeyCode::Char('y') if self.schedules_selection.get_mut().has_selection() => {
+                        self.copy_schedules_selection();
                     }
                     KeyCode::Up | KeyCode::Char('k') => {
                         self.selected = self.selected.saturating_sub(1);
@@ -4652,7 +4811,13 @@ impl ChatView {
                 }
             }
             Mode::Input => match key.code {
-                KeyCode::Esc => self.mode = Mode::Browse,
+                KeyCode::Esc => {
+                    if self.transcript.get_mut().has_selection() {
+                        self.transcript.get_mut().clear_selection();
+                    } else {
+                        self.mode = Mode::Browse;
+                    }
+                }
                 KeyCode::Up
                     if (self.running || matches!(self.pending, Some(Admission::Queued(_))))
                         && key.modifiers.contains(KeyModifiers::ALT) =>
@@ -4719,7 +4884,17 @@ impl ChatView {
                         self.submit(controller);
                     }
                 }
-                KeyCode::Char('i') | KeyCode::Esc => self.mode = Mode::Input,
+                KeyCode::Char('i') => {
+                    self.transcript.get_mut().clear_selection();
+                    self.mode = Mode::Input;
+                }
+                KeyCode::Esc => {
+                    if self.transcript.get_mut().has_selection() {
+                        self.transcript.get_mut().clear_selection();
+                    } else {
+                        self.mode = Mode::Input;
+                    }
+                }
                 KeyCode::Up => self.scroll_by(true, 1),
                 KeyCode::Down => self.scroll_by(false, 1),
                 KeyCode::PageUp => self.scroll_by(true, 10),
@@ -4728,7 +4903,14 @@ impl ChatView {
                 _ => {}
             },
             Mode::SubAgent => match key.code {
-                KeyCode::Esc | KeyCode::Backspace => self.pop_subagent(),
+                KeyCode::Esc => {
+                    if self.subagent_transcript.get_mut().has_selection() {
+                        self.subagent_transcript.get_mut().clear_selection();
+                    } else {
+                        self.pop_subagent();
+                    }
+                }
+                KeyCode::Backspace => self.pop_subagent(),
                 KeyCode::Tab | KeyCode::Char('j') => self.focus_subagent_tool(false),
                 KeyCode::BackTab | KeyCode::Char('k') => self.focus_subagent_tool(true),
                 KeyCode::Char('[') => self.focus_subagent_message(true),
@@ -5489,6 +5671,11 @@ impl ChatView {
                 "Enter: open session · p: pause/resume · d: delete · g: refresh · Esc: close",
                 self.schedules_notice.as_deref(),
             );
+            self.schedules_selection
+                .borrow_mut()
+                .capture_and_highlight(frame);
+        } else {
+            self.schedules_selection.borrow_mut().clear();
         }
         self.mouse_layout.set(MouseLayout {
             editor: input_area,
@@ -11149,9 +11336,9 @@ mod tests {
     }
 
     impl Clipboard for RecordingClipboard {
-        fn copy(&mut self, text: &str) -> Result<(), super::super::clipboard::ClipboardError> {
+        fn copy(&mut self, text: &str) -> Result<(), crate::clipboard::ClipboardError> {
             if self.fail {
-                return Err(super::super::clipboard::ClipboardError::Unavailable);
+                return Err(crate::clipboard::ClipboardError::Unavailable);
             }
             self.copied.lock().unwrap().push(text.to_owned());
             Ok(())
@@ -11382,7 +11569,66 @@ mod tests {
             mouse_event(MouseEventKind::Down(MouseButton::Left), 2, body_row),
             &controller,
         );
+        view.mouse(
+            mouse_event(MouseEventKind::Up(MouseButton::Left), 2, body_row),
+            &controller,
+        );
         assert_eq!(copied.lock().unwrap().len(), before_count);
+
+        // Dragging across body text highlights a selection; right-click copies only the selection.
+        view.mouse(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), 0, body_row),
+            &controller,
+        );
+        view.mouse(
+            mouse_event(MouseEventKind::Drag(MouseButton::Left), 5, body_row),
+            &controller,
+        );
+        view.mouse(
+            mouse_event(MouseEventKind::Up(MouseButton::Left), 5, body_row),
+            &controller,
+        );
+        assert!(view.transcript.borrow().has_selection());
+        view.mouse(
+            mouse_event(MouseEventKind::Down(MouseButton::Right), 3, body_row),
+            &controller,
+        );
+        assert_eq!(copied.lock().unwrap().len(), before_count + 1);
+        assert_eq!(
+            copied.lock().unwrap().last().map(String::as_str),
+            Some("Please")
+        );
+        assert_eq!(view.notice, "Copied selection (6 chars)");
+
+        // Ctrl+Y and idle Ctrl+C prioritize the active selection over whole-message copy.
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            &controller,
+        );
+        assert_eq!(copied.lock().unwrap().len(), before_count + 2);
+        assert_eq!(
+            copied.lock().unwrap().last().map(String::as_str),
+            Some("Please")
+        );
+        view.key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &controller,
+        );
+        assert_eq!(copied.lock().unwrap().len(), before_count + 3);
+        assert_eq!(
+            copied.lock().unwrap().last().map(String::as_str),
+            Some("Please")
+        );
+
+        // First Esc clears selection without switching mode; second Esc switches to Browse.
+        view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
+        assert!(!view.transcript.borrow().has_selection());
+        assert_eq!(view.mode, Mode::Input);
+        view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
+        assert_eq!(view.mode, Mode::Browse);
+        view.mode = Mode::Input;
+
+        let before_count = copied.lock().unwrap().len();
         // Clicking the role header copies the message verbatim.
         view.mouse(
             mouse_event(MouseEventKind::Down(MouseButton::Left), 0, you_row),

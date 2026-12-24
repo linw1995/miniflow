@@ -1,8 +1,15 @@
 use crate::{
     images::Images,
-    markdown::{Document, Position},
+    markdown::{
+        Document, DocumentLine, Position, VisualRow, visual_row_highlight_cols, visual_row_point,
+    },
 };
-use ratatui::{Frame, layout::Rect, style::Style, text::Line};
+use ratatui::{
+    Frame,
+    layout::Rect,
+    style::{Modifier, Style},
+    text::Line,
+};
 use ratatui_image::picker::Picker;
 use std::{
     collections::BTreeMap,
@@ -38,6 +45,28 @@ impl Entry {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranscriptPoint {
+    pub key: String,
+    pub doc_line: DocumentLine,
+    pub byte_start: usize,
+    pub byte_end: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TranscriptSelection {
+    anchor: Option<TranscriptPoint>,
+    head: Option<TranscriptPoint>,
+    dragging: bool,
+    dragged: bool,
+}
+
+impl TranscriptSelection {
+    fn has_selection(&self) -> bool {
+        self.dragged && self.anchor.is_some() && self.head.is_some()
+    }
+}
+
 #[derive(Default)]
 pub struct Transcript {
     entries: BTreeMap<String, Entry>,
@@ -45,6 +74,7 @@ pub struct Transcript {
     ends: Vec<usize>,
     width: u16,
     anchor: Option<(String, Position, usize)>,
+    selection: TranscriptSelection,
     gaps: Vec<(usize, Range<i64>)>,
     pub history_demand: Option<Range<i64>>,
     pub viewport: Rect,
@@ -69,6 +99,7 @@ impl Transcript {
         self.entries.clear();
         self.clear_row_index();
         self.anchor = None;
+        self.clear_selection();
         self.requested_scroll = 0;
         self.viewport = Rect::default();
         self.rendered_top = 0;
@@ -248,11 +279,176 @@ impl Transcript {
         true
     }
 
-    pub fn remap_anchor(&mut self, key_for: impl FnOnce(&str) -> Option<String>) {
+    pub fn remap_anchor(&mut self, key_for: impl Fn(&str) -> Option<String>) {
         if let Some((key, _, _)) = &mut self.anchor
             && let Some(mapped) = key_for(key)
         {
             *key = mapped;
+        }
+        if let Some(anchor) = &mut self.selection.anchor
+            && let Some(mapped) = key_for(&anchor.key)
+        {
+            anchor.key = mapped;
+        }
+        if let Some(head) = &mut self.selection.head
+            && let Some(mapped) = key_for(&head.key)
+        {
+            head.key = mapped;
+        }
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.normalized_selection().is_some()
+    }
+
+    pub fn is_dragging_selection(&self) -> bool {
+        self.selection.dragging
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection = TranscriptSelection::default();
+    }
+
+    fn point_at_clamped(&self, column: u16, row: u16) -> Option<TranscriptPoint> {
+        if self.viewport.is_empty() {
+            return None;
+        }
+        let total = self.ends.last().copied().unwrap_or_default();
+        if total == 0 {
+            return None;
+        }
+        let clamped_x = column.clamp(self.viewport.x, self.viewport.right().saturating_sub(1));
+        let clamped_y = row.clamp(self.viewport.y, self.viewport.bottom().saturating_sub(1));
+        let inset = usize::from(clamped_y - self.viewport.y);
+        let visual_row = self.rendered_top.saturating_add(inset);
+        if visual_row >= total {
+            let (_, key, _, doc_line, visual) = self.row_details(total - 1)?;
+            return Some(TranscriptPoint {
+                key: key.to_owned(),
+                doc_line,
+                byte_start: visual.byte_end,
+                byte_end: visual.byte_end,
+            });
+        }
+        let (_, key, _, doc_line, visual) = self.row_details(visual_row)?;
+        let col_offset = usize::from(clamped_x - self.viewport.x);
+        let (byte_start, byte_end) = visual_row_point(visual, col_offset);
+        Some(TranscriptPoint {
+            key: key.to_owned(),
+            doc_line,
+            byte_start,
+            byte_end,
+        })
+    }
+
+    pub fn start_selection_at(&mut self, column: u16, row: u16) -> bool {
+        if !self
+            .viewport
+            .contains(ratatui::layout::Position::new(column, row))
+        {
+            let had = self.has_selection();
+            self.clear_selection();
+            return had;
+        }
+        let Some(point) = self.point_at_clamped(column, row) else {
+            let had = self.has_selection();
+            self.clear_selection();
+            return had;
+        };
+        self.selection = TranscriptSelection {
+            anchor: Some(point.clone()),
+            head: Some(point),
+            dragging: true,
+            dragged: false,
+        };
+        true
+    }
+
+    /// Update the active drag selection and return an auto-scroll delta (`+1` scroll up,
+    /// `-1` scroll down, `0` none) when the pointer moves past the viewport edge.
+    pub fn drag_selection_to(&mut self, column: u16, row: u16) -> i32 {
+        if !self.selection.dragging || self.viewport.is_empty() {
+            return 0;
+        }
+        if let Some(point) = self.point_at_clamped(column, row) {
+            if self.selection.anchor.as_ref() != Some(&point) {
+                self.selection.dragged = true;
+            }
+            self.selection.head = Some(point);
+        }
+        if row < self.viewport.y {
+            1
+        } else if row >= self.viewport.bottom() {
+            -1
+        } else {
+            0
+        }
+    }
+
+    pub fn finish_selection(&mut self) {
+        if !self.selection.dragging {
+            return;
+        }
+        self.selection.dragging = false;
+        if !self.selection.dragged {
+            self.selection.anchor = None;
+            self.selection.head = None;
+        }
+    }
+
+    fn normalized_selection(&self) -> Option<(usize, &TranscriptPoint, usize, &TranscriptPoint)> {
+        if !self.selection.has_selection() {
+            return None;
+        }
+        let anchor = self.selection.anchor.as_ref()?;
+        let head = self.selection.head.as_ref()?;
+        let anchor_idx = self.order.iter().position(|k| k == &anchor.key)?;
+        let head_idx = self.order.iter().position(|k| k == &head.key)?;
+        let anchor_ord = (anchor_idx, anchor.doc_line, anchor.byte_start);
+        let head_ord = (head_idx, head.doc_line, head.byte_start);
+        if anchor_ord <= head_ord {
+            Some((anchor_idx, anchor, head_idx, head))
+        } else {
+            Some((head_idx, head, anchor_idx, anchor))
+        }
+    }
+
+    pub fn extract_selection(&self) -> Option<String> {
+        let (start_idx, start, end_idx, end) = self.normalized_selection()?;
+        let mut lines = Vec::new();
+        for entry_index in start_idx..=end_idx {
+            let key = &self.order[entry_index];
+            let entry = &self.entries[key];
+            let logical = entry_logical_lines(entry);
+            for (doc_line, text) in logical {
+                let pos = (entry_index, doc_line);
+                let start_pos = (start_idx, start.doc_line);
+                let end_pos = (end_idx, end.doc_line);
+                if pos < start_pos || pos > end_pos {
+                    continue;
+                }
+                let lo = if pos == start_pos {
+                    clamp_char_boundary(&text, start.byte_start)
+                } else {
+                    0
+                };
+                let hi = if pos == end_pos {
+                    clamp_char_boundary(&text, end.byte_end)
+                } else {
+                    text.len()
+                };
+                if lo <= hi {
+                    lines.push(text[lo..hi].to_owned());
+                } else {
+                    lines.push(String::new());
+                }
+            }
+        }
+        let joined = lines.join("\n");
+        if joined.is_empty() {
+            None
+        } else {
+            Some(joined)
         }
     }
 
@@ -261,11 +457,16 @@ impl Transcript {
     }
 
     fn row(&self, row: usize) -> Option<(&str, Position, &Line<'static>)> {
+        let (_, key, position, _, visual) = self.row_details(row)?;
+        Some((key, position, &visual.line))
+    }
+
+    fn row_details(&self, row: usize) -> Option<(usize, &str, Position, DocumentLine, &VisualRow)> {
         let index = self.ends.partition_point(|end| *end <= row);
         let key = self.order.get(index)?;
         let start = index.checked_sub(1).map_or(0, |i| self.ends[i]);
-        let (position, line) = self.entries[key].document.row(row - start)?;
-        Some((key, position, line))
+        let (position, doc_line, visual) = self.entries[key].document.row_details(row - start)?;
+        Some((index, key, position, doc_line, visual))
     }
 
     fn top(&mut self, height: u16, scroll: usize) -> usize {
@@ -388,6 +589,9 @@ impl Transcript {
         }
         let top = self.top(area.height, scroll);
         self.rendered_top = top;
+        let active_selection = self
+            .normalized_selection()
+            .map(|(si, sp, ei, ep)| (si, sp.doc_line, sp.byte_start, ei, ep.doc_line, ep.byte_end));
         let mut offset = 0;
         while offset < area.height {
             let image = self
@@ -420,13 +624,74 @@ impl Transcript {
                     }
                 }
             }
-            if let Some((_, _, line)) = self.row(top + offset as usize) {
-                frame.render_widget(line, Rect::new(area.x, area.y + offset, area.width, 1));
+            if let Some((entry_index, _, _, doc_line, visual)) =
+                self.row_details(top + offset as usize)
+            {
+                let row_y = area.y + offset;
+                frame.render_widget(&visual.line, Rect::new(area.x, row_y, area.width, 1));
+                if let Some((si, s_line, s_byte, ei, e_line, e_byte)) = active_selection {
+                    let pos = (entry_index, doc_line);
+                    let start_pos = (si, s_line);
+                    let end_pos = (ei, e_line);
+                    if pos >= start_pos && pos <= end_pos {
+                        let lo = if pos == start_pos { s_byte } else { 0 };
+                        let hi = if pos == end_pos { e_byte } else { usize::MAX };
+                        if visual.byte >= visual.byte_end {
+                            if pos > start_pos
+                                && pos < end_pos
+                                && let Some(cell) = frame.buffer_mut().cell_mut((area.x, row_y))
+                            {
+                                cell.set_style(Style::default().add_modifier(Modifier::REVERSED));
+                            }
+                        } else if let Some(cols) =
+                            visual_row_highlight_cols(visual, lo..hi, area.width)
+                        {
+                            let buf = frame.buffer_mut();
+                            for col in cols {
+                                if let Some(cell) = buf.cell_mut((area.x + col, row_y)) {
+                                    cell.set_style(
+                                        Style::default().add_modifier(Modifier::REVERSED),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
             }
             offset += 1;
         }
         self.requested_scroll
     }
+}
+
+fn entry_logical_lines(entry: &Entry) -> Vec<(DocumentLine, String)> {
+    if entry.loaded || entry.source.is_none() {
+        return entry.document.logical_lines();
+    }
+    let Some((source, format)) = entry.source.as_ref() else {
+        return Vec::new();
+    };
+    let mut doc = Document::default();
+    match source.load() {
+        Ok(text) => match format {
+            Format::Markdown => doc.update(&text),
+            Format::Literal => doc.literal(&text, Style::default()),
+            Format::Json => doc.json(&text),
+        },
+        Err(error) => doc.literal(
+            &format!("[Display unavailable: {error}]"),
+            Style::default().fg(ratatui::style::Color::Yellow),
+        ),
+    }
+    doc.logical_lines()
+}
+
+fn clamp_char_boundary(text: &str, index: usize) -> usize {
+    let mut i = index.min(text.len());
+    while i > 0 && !text.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
 }
 
 #[cfg(test)]
@@ -879,5 +1144,78 @@ mod tests {
         // Clearing resets viewport and rendered top so stale coordinates cannot match.
         t.clear();
         assert_eq!(t.row_at(5, 4), None);
+    }
+
+    #[test]
+    fn logical_selection_unwraps_soft_wraps_survives_scroll_and_reloads_evicted_bodies() {
+        let mut t = Transcript::default();
+        let area = Rect::new(0, 0, 12, 3);
+        let mut terminal = Terminal::with_options(
+            TestBackend::new(12, 3),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(area),
+            },
+        )
+        .unwrap();
+
+        let (staged, _) = mf_chat::display::stage(vec![
+            mf_chat::ChatMessage::User {
+                content: "Hello world from miniflow".into(),
+                metadata: None,
+            },
+            mf_chat::ChatMessage::Assistant {
+                content: "a\nb\nc\nd\ne\nf".into(),
+                tool_calls: None,
+                metadata: None,
+            },
+        ]);
+
+        let draw = |t: &mut Transcript, terminal: &mut Terminal<_>, scroll| {
+            t.begin(area.width);
+            t.deferred("first".into(), staged[0].content(), Format::Literal);
+            t.deferred("second".into(), staged[1].content(), Format::Literal);
+            let mut next = 0;
+            terminal
+                .draw(|frame| {
+                    next = t.render_images(frame, area, scroll, false);
+                })
+                .unwrap();
+            next
+        };
+
+        // Scroll to the top so all three wrapped rows of "Hello world from miniflow" are visible.
+        let scroll = draw(&mut t, &mut terminal, 10);
+        // Row 0: "Hello world ", Row 1: "from ", Row 2: "miniflow"
+        assert!(t.start_selection_at(6, 0)); // 'w' in "world"
+        assert_eq!(t.drag_selection_to(4, 2), 0); // 'f' in "miniflow"
+        t.finish_selection();
+        assert!(t.has_selection());
+        assert_eq!(t.extract_selection().as_deref(), Some("world from minif"));
+
+        // Redrawing highlights selected cells with REVERSED.
+        let _ = draw(&mut t, &mut terminal, scroll);
+        let buf = terminal.backend().buffer();
+        assert!(!buf[(5, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(buf[(6, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(buf[(0, 1)].modifier.contains(Modifier::REVERSED));
+        assert!(buf[(4, 2)].modifier.contains(Modifier::REVERSED));
+        assert!(!buf[(5, 2)].modifier.contains(Modifier::REVERSED));
+
+        // Scrolling down to the tail evicts "first", yet logical extraction still succeeds.
+        assert_eq!(draw(&mut t, &mut terminal, 0), 0);
+        assert!(t.entries["first"].document.row(0).is_none());
+        assert!(t.has_selection());
+        assert_eq!(t.extract_selection().as_deref(), Some("world from minif"));
+
+        // Remapping keys preserves selection endpoints.
+        t.remap_anchor(|key| (key == "first").then(|| "canonical:first".into()));
+        assert_eq!(
+            t.selection.anchor.as_ref().map(|p| p.key.as_str()),
+            Some("canonical:first")
+        );
+        assert_eq!(
+            t.selection.head.as_ref().map(|p| p.key.as_str()),
+            Some("canonical:first")
+        );
     }
 }

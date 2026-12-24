@@ -12,6 +12,7 @@ test = false
 
 [target.wasm32-unknown-unknown.dependencies]
 mf-protocol.workspace = true
+pulldown-cmark.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ely-gpui-component.workspace = true

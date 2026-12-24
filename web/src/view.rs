@@ -1,18 +1,18 @@
 use crate::{
-    Browse, CancelTurn, Commands, Edit, LineBreak, NewChat, Sessions, Steer, Submit, WithdrawNext,
-    WithdrawSteering,
+    Browse, CancelTurn, ClearSelection, Commands, CopySelection, Edit, LineBreak, NewChat,
+    Sessions, Steer, Submit, WithdrawNext, WithdrawSteering,
     client::{Picker, PreviewBlock, UiAction, Workbench, WorkbenchState},
     history::{Entry, Row, Speaker, Transcript},
+    markdown::{selectable_code_block, selectable_markdown, selectable_tool_call_card},
+    selection::EntryCursor,
 };
 use ely_gpui_component::{
-    agent::ToolCallCard,
     buttons::{Button, ButtonVariant, CopyButton, IconButton},
     chat::{
-        CodeBlock, MessageAvatar, MessageBubble, MessageFooter, MessageHeader, PromptInput, Role,
-        StepState, StreamingCursor, SuggestionChips, WelcomeScreen,
+        MessageAvatar, MessageBubble, MessageFooter, MessageHeader, PromptInput, Role, StepState,
+        StreamingCursor, SuggestionChips, WelcomeScreen,
     },
     data_display::{Badge, Tone},
-    documents::MarkdownRenderer,
     feedback::Alert,
     layout::{Page, Panel},
     navigation::{Command, CommandPalette},
@@ -22,8 +22,8 @@ use ely_gpui_component::{
     typography::KbdCombo,
 };
 use gpui::{
-    AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, Styled, Window, div, px, relative,
+    AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Render, SharedString, Styled, Window, canvas, div, px, relative,
 };
 use mf_protocol::chat::{SessionPhase as Phase, TurnFooter};
 
@@ -117,12 +117,22 @@ fn action(view: &Entity<Workbench>, key: &'static str, label: &'static str, busy
 }
 
 /// CodeBlock folds after its first lines, hiding changes at the end of a running tool's output.
-fn tool_output_preview(id: String, name: Option<&str>, output: SharedString, cx: &App) -> Panel {
+fn tool_output_preview(
+    id: String,
+    name: Option<&str>,
+    output: SharedString,
+    cursor: &EntryCursor,
+    cx: &App,
+) -> Panel {
     let theme = cx.theme();
     Panel::new(format!("{} / Output (latest)", name.unwrap_or("Tool")))
         .w_full()
         .min_w_0()
-        .action(CopyButton::new(id, output.clone()))
+        .action(
+            div()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(CopyButton::new(id, output.clone())),
+        )
         .child(
             div()
                 .px_3()
@@ -131,14 +141,26 @@ fn tool_output_preview(id: String, name: Option<&str>, output: SharedString, cx:
                 .font_family(theme.mono_family.clone())
                 .text_size(theme.text_size(TextSize::Sm))
                 .line_height(relative(1.55))
-                .child(output),
+                .child(cursor.plain_text(output, "\n\n", cx)),
         )
 }
 
-fn live_lane(lane: &LiveLane, view: &Entity<Workbench>, columns: u16, cx: &mut App) -> AnyElement {
+fn live_lane(
+    lane: &LiveLane,
+    view: &Entity<Workbench>,
+    columns: u16,
+    cursor: &EntryCursor,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    cursor.selection().reset_entry_cache(i64::MAX);
     let mut column = div().w_full().flex().flex_col().gap_4();
     if let Some(text) = &lane.submission {
-        column = column.child(MessageBubble::new(Role::User).child(text.clone()));
+        column = column.child(MessageBubble::new(Role::User).child(cursor.plain_text(
+            text.clone(),
+            "\n\n",
+            cx,
+        )));
     }
     if lane.shows_reply() {
         let mut live = MessageBubble::new(Role::Assistant)
@@ -159,15 +181,20 @@ fn live_lane(lane: &LiveLane, view: &Entity<Workbench>, columns: u16, cx: &mut A
             let id = format!("preview-{index}");
             live = live.child(match block {
                 PreviewBlock::Text { text, .. } => {
-                    assistant_markdown(id, text.clone()).into_any_element()
+                    selectable_markdown(id, text, cursor, window, cx)
                 }
                 PreviewBlock::ToolCall {
                     name, arguments, ..
-                } => CodeBlock::new(id, arguments.clone())
-                    .language(format!("{} / Arguments", name.as_deref().unwrap_or("Tool")))
-                    .into_any_element(),
+                } => selectable_code_block(
+                    id.into(),
+                    Some(format!("{} / Arguments", name.as_deref().unwrap_or("Tool")).into()),
+                    arguments.clone().into(),
+                    cursor,
+                    window,
+                    cx,
+                ),
                 PreviewBlock::ToolOutput { name, output, .. } => {
-                    tool_output_preview(id, name.as_deref(), output.clone().into(), cx)
+                    tool_output_preview(id, name.as_deref(), output.clone().into(), cursor, cx)
                         .into_any_element()
                 }
             });
@@ -230,6 +257,7 @@ fn gap(block: i64, view: &Entity<Workbench>) -> AnyElement {
             .flex()
             .items_center()
             .justify_center()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 Button::new(format!("load-{block}"), "Load earlier messages")
                     .variant(ButtonVariant::Ghost)
@@ -272,32 +300,6 @@ fn welcome(view: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
         .into_any_element()
 }
 
-fn assistant_markdown(id: String, source: String) -> MarkdownRenderer {
-    // The live snapshot is already a growing prefix. Use the same renderer and link policy
-    // as history; Ely's StreamingMarkdown does not expose its link handler.
-    MarkdownRenderer::new(id, source)
-        .code(|id, language, text| {
-            let block = CodeBlock::new(id, text);
-            match language {
-                Some(language) => block.language(language),
-                None => block,
-            }
-            .into_any_element()
-        })
-        .on_link(|link, _, _| {
-            if let Ok(url) = web_sys::Url::new(link)
-                && matches!(url.protocol().as_str(), "http:" | "https:")
-                && let Some(window) = web_sys::window()
-            {
-                let _ = window.open_with_url_and_target_and_features(
-                    &url.href(),
-                    "_blank",
-                    "noopener,noreferrer",
-                );
-            }
-        })
-}
-
 impl Workbench {
     fn icon(
         &self,
@@ -330,7 +332,14 @@ impl Workbench {
         Badge::new(phase.label()).tone(tone).dot()
     }
 
-    fn message(transcript: &Transcript, row: &Row, columns: u16) -> AnyElement {
+    fn message(
+        transcript: &Transcript,
+        row: &Row,
+        columns: u16,
+        cursor: &EntryCursor,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
         let (role, label) = match &row.speaker {
             Speaker::User => (Role::User, "You"),
             Speaker::Queued => (Role::User, "You / Follow-up"),
@@ -344,18 +353,17 @@ impl Workbench {
                     // The call's own card already shows this body; keep no empty row behind it.
                     return div().into_any_element();
                 }
-                return thread({
-                    {
-                        ToolCallCard::new(
-                            format!("result-{}", row.id),
-                            "Tool output",
-                            StepState::Done,
-                        )
-                        .summary(id.clone())
-                        .result(row.text.clone())
-                        .into_any_element()
-                    }
-                });
+                return thread(selectable_tool_call_card(
+                    format!("result-{}", row.id).into(),
+                    "Tool output".into(),
+                    StepState::Done,
+                    Some(id.clone().into()),
+                    None,
+                    Some(row.text.clone().into()),
+                    cursor,
+                    window,
+                    cx,
+                ));
             }
         };
         let header = MessageHeader::new(format!("header-{}", row.id), label);
@@ -369,12 +377,15 @@ impl Workbench {
         }
         if !row.text.is_empty() {
             bubble = if role == Role::Assistant {
-                bubble.child(assistant_markdown(
+                bubble.child(selectable_markdown(
                     format!("body-{}", row.id),
-                    row.text.clone(),
+                    &row.text,
+                    cursor,
+                    window,
+                    cx,
                 ))
             } else {
-                bubble.child(row.text.clone())
+                bubble.child(cursor.plain_text(row.text.clone(), "\n\n", cx))
             };
         }
         for call in &row.calls {
@@ -383,20 +394,22 @@ impl Workbench {
                 (true, _) | (false, true) => StepState::Done,
                 (false, false) => StepState::Waiting,
             };
-            let mut card = ToolCallCard::new(
-                format!("tool-{}-{}", row.id, call.id),
-                call.name.clone(),
+            let (summary, result_text) = match (result, transcript.complete()) {
+                (Some(result), _) => ("Output recorded", Some(result.text.clone().into())),
+                (None, true) => ("No output recorded", None),
+                (None, false) => ("Result not loaded", None),
+            };
+            bubble = bubble.child(selectable_tool_call_card(
+                format!("tool-{}-{}", row.id, call.id).into(),
+                call.name.clone().into(),
                 status,
-            )
-            .arguments(call.arguments.clone());
-            match (result, transcript.complete()) {
-                (Some(result), _) => {
-                    card = card.summary("Output recorded").result(result.text.clone());
-                }
-                (None, true) => card = card.summary("No output recorded"),
-                (None, false) => card = card.summary("Result not loaded"),
-            }
-            bubble = bubble.child(card);
+                Some(summary.into()),
+                Some(call.arguments.clone().into()),
+                result_text,
+                cursor,
+                window,
+                cx,
+            ));
         }
         if let Some(footer) = &row.footer {
             bubble = bubble.footer(turn_footer(footer, columns));
@@ -419,26 +432,96 @@ impl Workbench {
         let lane = LiveLane::capture(state, self.busy);
         let columns = footer_columns(window, cx);
         let list = self.list.clone();
-        let transcript_view = div().flex_1().min_h_0().relative().child(
-            gpui::list(list, move |ix, _window, cx| {
-                match entries.get(ix).copied() {
+        let selection = self.selection.clone();
+        let paint_selection = selection.clone();
+        let transcript_view = div()
+            .id("transcript-viewport")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .relative()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
+                    let changed = view.selection.mouse_down(
+                        event.position,
+                        event.click_count,
+                        event.modifiers.shift,
+                    );
+                    if view.selection.has_selection() {
+                        window.focus(&view.root, cx);
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(|view, event: &gpui::MouseMoveEvent, _, cx| {
+                if view.selection.mouse_move(event.position, event.dragging()) {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|view, _, window, cx| {
+                    if view.selection.mouse_up() {
+                        window.focus(&view.root, cx);
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|view, _, window, cx| {
+                    if view.selection.mouse_up() {
+                        window.focus(&view.root, cx);
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|view, _, _, cx| {
+                    if view.copy_selection(cx) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .child(
+                canvas(
+                    move |_bounds, _window, _cx| {
+                        paint_selection.begin_paint();
+                    },
+                    |_, _, _, _| {},
+                )
+                .w_full()
+                .h(px(0.)),
+            )
+            .child(
+                gpui::list(list, move |ix, window, cx| match entries.get(ix).copied() {
                     Some(Entry::Row(sequence)) => transcript.row(sequence).map_or_else(
                         || thread(div().into_any_element()),
-                        |row| Workbench::message(&transcript, row, columns),
+                        |row| {
+                            let cursor = selection.cursor(sequence);
+                            Workbench::message(&transcript, row, columns, &cursor, window, cx)
+                        },
                     ),
                     Some(Entry::Gap(block)) => gap(block, &gap_view),
                     Some(Entry::Live) => {
                         if lane.is_empty() {
                             thread(div().into_any_element())
                         } else {
-                            live_lane(&lane, &list_view, columns, cx)
+                            let cursor = selection.cursor(i64::MAX);
+                            live_lane(&lane, &list_view, columns, &cursor, window, cx)
                         }
                     }
                     None => thread(div().into_any_element()),
-                }
-            })
-            .size_full(),
-        );
+                })
+                .flex_1()
+                .min_h_0()
+                .w_full(),
+            );
         let pill = self.away.then(|| {
             let label = match self.fresh {
                 0 => "Latest".to_owned(),
@@ -536,6 +619,15 @@ impl Workbench {
             .child(
                 div()
                     .key_context("MfEditor")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, _, _, cx| {
+                            if view.selection.has_selection() {
+                                view.selection.clear_selection();
+                                cx.notify();
+                            }
+                        }),
+                    )
                     .w_full()
                     .max_w(px(640.))
                     .flex()
@@ -718,11 +810,15 @@ impl Render for Workbench {
                     .icon(IconName::Workflow)
                     .label(flow.to_owned()),
             )
-            .right(StatusBarItem::new("mode").label(if browse {
-                "Browse / i to edit"
-            } else {
-                "Edit / Esc to browse"
-            }));
+            .right(
+                StatusBarItem::new("mode").label(if let Some(notice) = &self.copy_notice {
+                    notice.clone()
+                } else if browse {
+                    "Browse / i to edit".to_owned()
+                } else {
+                    "Edit / Esc to browse".to_owned()
+                }),
+            );
         let content = div()
             .track_focus(&self.root)
             .key_context(if browse {
@@ -736,6 +832,12 @@ impl Render for Workbench {
             .child(bar)
             .child(body)
             .child(status)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|view, _, _, cx| {
+                    view.copy_selection(cx);
+                }),
+            )
             .on_action(cx.listener(|v, _: &LineBreak, _, cx| {
                 v.field.update(cx, |f, cx| f.insert("\n", cx));
             }))
@@ -747,7 +849,13 @@ impl Render for Workbench {
             .on_action(cx.listener(|v, _: &WithdrawSteering, _, cx| {
                 v.apply(UiAction::Withdraw { steering: true }, cx)
             }))
-            .on_action(cx.listener(|v, _: &CancelTurn, _, cx| v.apply(UiAction::Cancel, cx)))
+            .on_action(cx.listener(|v, _: &CancelTurn, _, cx| {
+                if v.selection.has_selection() {
+                    v.copy_selection(cx);
+                    return;
+                }
+                v.apply(UiAction::Cancel, cx);
+            }))
             .on_action(cx.listener(|v, _: &Commands, _, cx| v.show_picker(Picker::Commands, cx)))
             .on_action(cx.listener(|v, _: &NewChat, _, cx| v.apply(UiAction::New, cx)))
             .on_action(cx.listener(|v, _: &Sessions, _, cx| v.show_picker(Picker::Sessions, cx)))
@@ -755,7 +863,19 @@ impl Render for Workbench {
                 w.focus(&v.root, cx);
                 cx.notify();
             }))
-            .on_action(cx.listener(|v, _: &Edit, w, cx| v.focus_editor(w, cx)));
+            .on_action(cx.listener(|v, _: &Edit, w, cx| {
+                v.selection.clear_selection();
+                v.focus_editor(w, cx);
+            }))
+            .on_action(cx.listener(|v, _: &CopySelection, _, cx| {
+                v.copy_selection(cx);
+            }))
+            .on_action(cx.listener(|v, _: &ClearSelection, _, cx| {
+                if v.selection.has_selection() {
+                    v.selection.clear_selection();
+                    cx.notify();
+                }
+            }));
         FocusScope::new(&self.scope)
             .root()
             .size_full()

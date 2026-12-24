@@ -2,6 +2,8 @@
 
 mod client;
 mod history;
+mod markdown;
+mod selection;
 mod view;
 
 use client::Workbench;
@@ -27,7 +29,9 @@ actions!(
         NewChat,
         Sessions,
         Browse,
-        Edit
+        Edit,
+        CopySelection,
+        ClearSelection
     ]
 );
 
@@ -52,6 +56,9 @@ pub fn start() {
                 KeyBinding::new("alt-up", WithdrawNext, Some("MfEditor > ElyInput")),
                 KeyBinding::new("alt-down", WithdrawSteering, Some("MfEditor > ElyInput")),
                 KeyBinding::new("escape", Browse, Some("MfEditor > ElyInput")),
+                KeyBinding::new("escape", ClearSelection, Some("MfBrowse")),
+                KeyBinding::new("cmd-c", CopySelection, Some("MfBrowse")),
+                KeyBinding::new("ctrl-c", CopySelection, Some("MfBrowse")),
                 KeyBinding::new("i", Edit, Some("MfBrowse")),
                 KeyBinding::new("ctrl-c", CancelTurn, Some("MfRunning")),
                 KeyBinding::new("ctrl-c", CancelTurn, Some("MfRunning > ElyInput")),

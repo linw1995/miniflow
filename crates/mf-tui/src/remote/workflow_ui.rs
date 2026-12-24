@@ -1,6 +1,7 @@
 //! Interactive TUI for local-server and remote Workflow Service observation & run triggering.
 
 use crate::{
+    clipboard::{Clipboard, SystemClipboard},
     receiver::ObservationReader,
     remote::{
         AttachMode, ConnectionState, HttpClient, RemoteConfig, RemoteError, RemoteEvent,
@@ -10,6 +11,7 @@ use crate::{
         LocalObservation, ObservationView, Presentation, RunError, SignalGuard, TerminalGuard,
         terminal_area,
     },
+    selection::{SelectionMouseOutcome, ViewportSelection},
 };
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use mf_protocol::{
@@ -179,6 +181,8 @@ struct RemoteWorkflowApp {
     notice: Option<String>,
     observe: bool,
     switch_flow: bool,
+    selection: ViewportSelection,
+    clipboard: Box<dyn Clipboard>,
 }
 
 impl RemoteWorkflowApp {
@@ -234,6 +238,8 @@ impl RemoteWorkflowApp {
             notice: None,
             observe,
             switch_flow: false,
+            selection: ViewportSelection::default(),
+            clipboard: Box::new(SystemClipboard),
         })
     }
 
@@ -578,6 +584,7 @@ impl RemoteWorkflowApp {
                     render_new_run_modal(frame, full, form);
                 }
             }
+            self.selection.capture_and_highlight(frame);
         })?;
         Ok(())
     }
@@ -1195,13 +1202,52 @@ fn handle_terminal_event<B: ratatui::backend::Backend>(
 ) -> Result<bool, B::Error> {
     match event {
         Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+            if app.mode == AttachMode::LocalEmbedded {
+                if app.view.handle_copy_key(&key) {
+                    return Ok(false);
+                }
+            } else if app.selection.has_selection() {
+                let copy_combo = key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('y') | KeyCode::Char('c'));
+                let plain_y = !matches!(app.modal, Modal::NewRun(_))
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && key.code == KeyCode::Char('y');
+                if copy_combo || plain_y {
+                    if let Some(notice) = app.selection.copy_to(app.clipboard.as_mut()) {
+                        app.notice = Some(notice);
+                    }
+                    return Ok(false);
+                }
+                if key.code == KeyCode::Esc {
+                    app.selection.clear();
+                    return Ok(false);
+                }
+            }
             if handle_key(app, key, runtime, http, ws) {
                 return Ok(true);
             }
         }
         Event::Mouse(mouse) => {
-            if matches!(app.modal, Modal::None) {
-                app.view.handle_mouse(mouse);
+            if app.mode == AttachMode::LocalEmbedded {
+                if matches!(app.modal, Modal::None) {
+                    app.view.handle_mouse(mouse);
+                }
+            } else {
+                match app.selection.handle_mouse(mouse) {
+                    SelectionMouseOutcome::CopyRequested => {
+                        if let Some(notice) = app.selection.copy_to(app.clipboard.as_mut()) {
+                            app.notice = Some(notice);
+                        }
+                    }
+                    SelectionMouseOutcome::Updated => {}
+                    SelectionMouseOutcome::Started | SelectionMouseOutcome::Pass => {
+                        if matches!(app.modal, Modal::None) {
+                            app.view.handle_mouse_without_selection(mouse);
+                        }
+                    }
+                }
             }
         }
         Event::Resize(w, h) => {
@@ -2857,6 +2903,66 @@ mod tests {
             &ws,
         ));
         assert!(app.notice.as_deref().unwrap().starts_with("Delete failed:"));
+
+        // Viewport selection + right-click copy works on RemoteWorkflowApp.
+        let copied = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        struct Clip(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+        impl Clipboard for Clip {
+            fn copy(&mut self, text: &str) -> Result<(), crate::clipboard::ClipboardError> {
+                self.0.lock().unwrap().push(text.to_owned());
+                Ok(())
+            }
+        }
+        app.clipboard = Box::new(Clip(std::sync::Arc::clone(&copied)));
+        app.modal = Modal::None;
+        let mut terminal = Terminal::with_options(
+            ratatui::backend::TestBackend::new(100, 24),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 100, 24)),
+            },
+        )
+        .unwrap();
+        app.draw(&mut terminal).unwrap();
+        let drag_events = [
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: 3,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+                column: 11,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(crossterm::event::MouseButton::Left),
+                column: 11,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(crossterm::event::MouseButton::Right),
+                column: 6,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+        ];
+        for ev in drag_events {
+            assert!(
+                !handle_terminal_event(&mut app, ev, &mut terminal, &runtime, &dead_http, &ws)
+                    .unwrap()
+            );
+        }
+        assert_eq!(copied.lock().unwrap().len(), 1);
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|n| n.starts_with("Copied selection (")),
+            "{:?}",
+            app.notice
+        );
 
         drop(ws);
         server_task.abort();

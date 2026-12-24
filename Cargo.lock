@@ -4869,6 +4869,7 @@ dependencies = [
  "gpui-pre-web",
  "js-sys",
  "mf-protocol",
+ "pulldown-cmark",
  "serde",
  "serde_json",
  "wasm-bindgen",

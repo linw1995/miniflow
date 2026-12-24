@@ -136,10 +136,23 @@ impl InputBatcher {
                 DrainAction::Continue
             }
             Event::Mouse(mouse) => match mouse.kind {
-                MouseEventKind::Down(MouseButton::Left) => {
+                MouseEventKind::Down(MouseButton::Left)
+                | MouseEventKind::Down(MouseButton::Right)
+                | MouseEventKind::Up(MouseButton::Left) => {
                     self.scroll = None;
                     out.push(Event::Mouse(mouse));
                     DrainAction::Stop
+                }
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    self.scroll = None;
+                    if let Some(Event::Mouse(prev)) = out.last_mut()
+                        && prev.kind == MouseEventKind::Drag(MouseButton::Left)
+                    {
+                        *prev = mouse;
+                    } else {
+                        out.push(Event::Mouse(mouse));
+                    }
+                    DrainAction::Continue
                 }
                 MouseEventKind::ScrollUp
                 | MouseEventKind::ScrollDown
@@ -158,7 +171,7 @@ impl InputBatcher {
                     out.push(Event::Mouse(mouse));
                     DrainAction::Continue
                 }
-                // Inert mouse motion, drags, releases, and non-left clicks never update TUI state
+                // Inert mouse motion and middle/non-left releases never update TUI state
                 // and must not reset active scroll throttling.
                 _ => DrainAction::Continue,
             },
@@ -198,8 +211,8 @@ mod tests {
             let mut q = queue.borrow_mut();
             q.push_back(mouse(MouseEventKind::Moved, i as u16, 1));
             q.push_back(mouse(MouseEventKind::ScrollDown, 10, 5));
-            q.push_back(mouse(MouseEventKind::Drag(MouseButton::Left), 10, 5));
-            q.push_back(mouse(MouseEventKind::Up(MouseButton::Left), 10, 5));
+            q.push_back(mouse(MouseEventKind::Drag(MouseButton::Right), 10, 5));
+            q.push_back(mouse(MouseEventKind::Up(MouseButton::Right), 10, 5));
         }
         queue
             .borrow_mut()
@@ -223,6 +236,52 @@ mod tests {
             vec![
                 mouse(MouseEventKind::ScrollDown, 10, 5),
                 key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ]
+        );
+    }
+
+    #[test]
+    fn coalesces_left_drags_and_forwards_left_release_and_right_click() {
+        let mut batcher = InputBatcher::default();
+        let base = Instant::now();
+        let mut out = Vec::new();
+
+        batcher.accept(
+            mouse(MouseEventKind::Drag(MouseButton::Left), 2, 1),
+            base,
+            &mut out,
+        );
+        batcher.accept(
+            mouse(MouseEventKind::Drag(MouseButton::Left), 5, 1),
+            base,
+            &mut out,
+        );
+        batcher.accept(
+            mouse(MouseEventKind::Drag(MouseButton::Left), 9, 2),
+            base,
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            vec![mouse(MouseEventKind::Drag(MouseButton::Left), 9, 2)]
+        );
+
+        batcher.accept(
+            mouse(MouseEventKind::Up(MouseButton::Left), 9, 2),
+            base,
+            &mut out,
+        );
+        batcher.accept(
+            mouse(MouseEventKind::Down(MouseButton::Right), 9, 2),
+            base,
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            vec![
+                mouse(MouseEventKind::Drag(MouseButton::Left), 9, 2),
+                mouse(MouseEventKind::Up(MouseButton::Left), 9, 2),
+                mouse(MouseEventKind::Down(MouseButton::Right), 9, 2),
             ]
         );
     }

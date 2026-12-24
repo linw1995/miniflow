@@ -1,11 +1,13 @@
 //! Interactive multi-flow dashboard for attaching to `mf serve` (`ServerMode::MultiFlow`).
 
 use crate::{
+    clipboard::{Clipboard, SystemClipboard},
     remote::{
         ConnectionState, HttpClient, RemoteConfig, RemoteError, RemoteEvent, WsClientHandle,
         schedules_ui,
     },
     run::{SignalGuard, TerminalGuard, terminal_area},
+    selection::{SelectionMouseOutcome, ViewportSelection},
 };
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use mf_protocol::{
@@ -24,6 +26,7 @@ use ratatui::{
 };
 use snafu::{ResultExt, Snafu, ensure};
 use std::{
+    cell::RefCell,
     io::{self, IsTerminal, Write},
     sync::atomic::Ordering,
     time::Duration,
@@ -92,6 +95,8 @@ struct MultiFlowDashboard {
     confirm_delete_schedule: Option<String>,
     notice: Option<String>,
     action: Option<MultiFlowAction>,
+    selection: RefCell<ViewportSelection>,
+    clipboard: Box<dyn Clipboard>,
 }
 
 impl MultiFlowDashboard {
@@ -113,6 +118,8 @@ impl MultiFlowDashboard {
             confirm_delete_schedule: None,
             notice: None,
             action: None,
+            selection: RefCell::default(),
+            clipboard: Box::new(SystemClipboard),
         }
     }
 
@@ -661,6 +668,7 @@ impl MultiFlowDashboard {
                 self.render_runs_pane(frame, runs_area);
                 self.render_schedules_pane(frame, schedules_area, now_ms);
             }
+            self.selection.borrow_mut().capture_and_highlight(frame);
         })?;
         Ok(())
     }
@@ -1097,8 +1105,34 @@ fn handle_terminal_event<B: ratatui::backend::Backend>(
 ) -> Result<bool, B::Error> {
     match event {
         Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+            if app.selection.borrow().has_selection() {
+                let copy_combo = key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('y') | KeyCode::Char('c'));
+                let plain_y = !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && key.code == KeyCode::Char('y');
+                if copy_combo || plain_y {
+                    if let Some(notice) = app.selection.borrow().copy_to(app.clipboard.as_mut()) {
+                        app.notice = Some(notice);
+                    }
+                    return Ok(false);
+                }
+                if key.code == KeyCode::Esc {
+                    app.selection.borrow_mut().clear();
+                    return Ok(false);
+                }
+            }
             if app.handle_key(key, runtime, http) {
                 return Ok(true);
+            }
+        }
+        Event::Mouse(mouse) => {
+            if app.selection.borrow_mut().handle_mouse(mouse)
+                == SelectionMouseOutcome::CopyRequested
+                && let Some(notice) = app.selection.borrow().copy_to(app.clipboard.as_mut())
+            {
+                app.notice = Some(notice);
             }
         }
         Event::Resize(w, h) => {
@@ -1991,6 +2025,62 @@ mod tests {
             },
         )
         .unwrap();
+        // Viewport drag selection and right-click copy in multi-flow dashboard.
+        let copied = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        struct Clip(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+        impl Clipboard for Clip {
+            fn copy(&mut self, text: &str) -> Result<(), crate::clipboard::ClipboardError> {
+                self.0.lock().unwrap().push(text.to_owned());
+                Ok(())
+            }
+        }
+        app.clipboard = Box::new(Clip(std::sync::Arc::clone(&copied)));
+        app.draw(&mut terminal).unwrap();
+        for kind in [
+            crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+            crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+            crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right),
+        ] {
+            let column = match kind {
+                crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left) => 3,
+                _ => 11,
+            };
+            assert!(
+                !handle_terminal_event(
+                    &mut app,
+                    Event::Mouse(crossterm::event::MouseEvent {
+                        kind,
+                        column,
+                        row: 0,
+                        modifiers: KeyModifiers::NONE,
+                    }),
+                    &mut terminal,
+                    &runtime,
+                    &dead_http,
+                )
+                .unwrap()
+            );
+        }
+        assert_eq!(copied.lock().unwrap().len(), 1);
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|n| n.starts_with("Copied selection (")),
+            "{:?}",
+            app.notice
+        );
+        assert!(
+            !handle_terminal_event(
+                &mut app,
+                Event::Key(key_press(KeyCode::Esc)),
+                &mut terminal,
+                &runtime,
+                &dead_http,
+            )
+            .unwrap()
+        );
+        assert!(!app.selection.borrow().has_selection());
         assert!(
             !handle_terminal_event(
                 &mut app,

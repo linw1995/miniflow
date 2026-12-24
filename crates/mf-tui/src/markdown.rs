@@ -44,8 +44,19 @@ pub struct Position {
     pub gap: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DocumentLine {
+    pub block_index: usize,
+    /// `false` for the blank gap row preceding `block_index` (when `block_index > 0`),
+    /// `true` for actual content lines in `block.lines[line_index]`.
+    pub is_content: bool,
+    pub line_index: usize,
+}
+
 pub struct VisualRow {
     pub byte: usize,
+    pub byte_end: usize,
+    pub indent: usize,
     pub line: Line<'static>,
 }
 
@@ -85,6 +96,8 @@ impl CachedLine {
                 (0..presentation.height)
                     .map(|row| VisualRow {
                         byte: row,
+                        byte_end: row,
+                        indent: 0,
                         line: if row == 0 {
                             caption.clone()
                         } else {
@@ -97,6 +110,7 @@ impl CachedLine {
             };
             for (index, row) in self.rows.iter_mut().enumerate() {
                 row.byte = index;
+                row.byte_end = index;
             }
             self.width = Some(width);
             self.image_revision = images.revision();
@@ -328,18 +342,33 @@ impl Document {
     }
 
     pub fn row(&self, row: usize) -> Option<(Position, &Line<'static>)> {
+        let (position, _, visual) = self.row_details(row)?;
+        Some((position, &visual.line))
+    }
+
+    pub fn row_details(&self, row: usize) -> Option<(Position, DocumentLine, &VisualRow)> {
         let block_index = self.ends.partition_point(|end| *end <= row);
         let block = self.blocks.get(block_index)?;
         let start = block_index.checked_sub(1).map_or(0, |i| self.ends[i]);
         let mut offset = row - start;
         if block_index > 0 {
             if offset == 0 {
-                static EMPTY: LazyLock<Line<'static>> = LazyLock::new(Line::default);
+                static EMPTY: LazyLock<VisualRow> = LazyLock::new(|| VisualRow {
+                    byte: 0,
+                    byte_end: 0,
+                    indent: 0,
+                    line: Line::default(),
+                });
                 return Some((
                     Position {
                         block_start: block.source.start,
                         gap: true,
                         ..Default::default()
+                    },
+                    DocumentLine {
+                        block_index,
+                        is_content: false,
+                        line_index: 0,
                     },
                     &EMPTY,
                 ));
@@ -357,8 +386,46 @@ impl Document {
                 byte: visual.byte,
                 gap: false,
             },
-            &visual.line,
+            DocumentLine {
+                block_index,
+                is_content: true,
+                line_index,
+            },
+            visual,
         ))
+    }
+
+    pub fn logical_lines(&self) -> Vec<(DocumentLine, String)> {
+        let mut out = Vec::new();
+        for (block_index, block) in self.blocks.iter().enumerate() {
+            if block_index > 0 {
+                out.push((
+                    DocumentLine {
+                        block_index,
+                        is_content: false,
+                        line_index: 0,
+                    },
+                    String::new(),
+                ));
+            }
+            for (line_index, line) in block.lines.iter().enumerate() {
+                let text: String = line
+                    .text
+                    .spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect();
+                out.push((
+                    DocumentLine {
+                        block_index,
+                        is_content: true,
+                        line_index,
+                    },
+                    text,
+                ));
+            }
+        }
+        out
     }
 
     pub fn locate(&self, position: Position) -> usize {
@@ -460,6 +527,8 @@ fn wrap(line: &Line<'static>, width: u16, continuation: usize) -> Vec<VisualRow>
         }
         result.push(VisualRow {
             byte: row_byte,
+            byte_end: byte,
+            indent,
             line: Line::from(spans),
         });
         start = end;
@@ -467,10 +536,89 @@ fn wrap(line: &Line<'static>, width: u16, continuation: usize) -> Vec<VisualRow>
     if result.is_empty() {
         result.push(VisualRow {
             byte: 0,
+            byte_end: 0,
+            indent: 0,
             line: Line::default(),
         });
     }
     result
+}
+
+/// Map a screen column offset within `visual` to `(byte_start, byte_end)` in the logical line.
+pub fn visual_row_point(visual: &VisualRow, col_offset: usize) -> (usize, usize) {
+    if visual.byte >= visual.byte_end {
+        return (visual.byte, visual.byte);
+    }
+    if col_offset < visual.indent {
+        return (visual.byte, visual.byte);
+    }
+    let mut graphemes = visual.line.styled_graphemes(Style::default()).peekable();
+    let mut cell = 0usize;
+    while cell < visual.indent {
+        let Some(g) = graphemes.next() else {
+            return (visual.byte, visual.byte);
+        };
+        cell += Span::raw(g.symbol).width();
+    }
+    let mut byte = visual.byte;
+    while let Some(g) = graphemes.next() {
+        let width = Span::raw(g.symbol).width();
+        let next_byte = if graphemes.peek().is_none() {
+            visual.byte_end
+        } else {
+            (byte + g.symbol.len()).min(visual.byte_end)
+        };
+        if col_offset < cell + width.max(1) {
+            return (byte, next_byte);
+        }
+        cell += width;
+        byte = next_byte;
+    }
+    (visual.byte_end, visual.byte_end)
+}
+
+/// Map a selected byte range on the logical line to screen columns within `visual`.
+pub fn visual_row_highlight_cols(
+    visual: &VisualRow,
+    selection: Range<usize>,
+    max_width: u16,
+) -> Option<Range<u16>> {
+    if selection.is_empty() || visual.byte >= visual.byte_end || max_width == 0 {
+        return None;
+    }
+    let hl_start = selection.start.max(visual.byte);
+    let hl_end = selection.end.min(visual.byte_end);
+    if hl_start >= hl_end {
+        return None;
+    }
+    let mut graphemes = visual.line.styled_graphemes(Style::default()).peekable();
+    let mut cell = 0usize;
+    while cell < visual.indent {
+        let g = graphemes.next()?;
+        cell += Span::raw(g.symbol).width();
+    }
+    let mut byte = visual.byte;
+    let mut min_col: Option<usize> = None;
+    let mut max_col = 0usize;
+    while let Some(g) = graphemes.next() {
+        let width = Span::raw(g.symbol).width();
+        let next_byte = if graphemes.peek().is_none() {
+            visual.byte_end
+        } else {
+            (byte + g.symbol.len()).min(visual.byte_end)
+        };
+        if byte < hl_end && next_byte > hl_start {
+            let start_col = cell;
+            let end_col = cell + width.max(1);
+            min_col = Some(min_col.map_or(start_col, |prev| prev.min(start_col)));
+            max_col = max_col.max(end_col);
+        }
+        cell += width;
+        byte = next_byte;
+    }
+    let start = min_col?.min(usize::from(max_width));
+    let end = max_col.min(usize::from(max_width));
+    (start < end).then_some(start as u16..end as u16)
 }
 
 #[derive(Default)]
