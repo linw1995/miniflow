@@ -188,14 +188,15 @@ PYTHON
     grcov_inputs+=("${coverage_dir}/per-test")
   fi
   local formats=html,cobertura,lcov,markdown destination="${coverage_dir}/result"
+  local grcov_flags=(--llvm --branch)
   if [[ "$report_format" == lcov ]]; then
     formats=lcov
     destination="${coverage_dir}/result/lcov"
+    grcov_flags=(--llvm)
   fi
   started=$SECONDS
   grcov "${grcov_inputs[@]}" \
-    --llvm \
-    --branch \
+    "${grcov_flags[@]}" \
     --source-dir "${workspace_root}" \
     --ignore-not-existing \
     --ignore '../*' \
