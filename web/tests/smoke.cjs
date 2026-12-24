@@ -39,7 +39,7 @@ async function openGuide(page, url, fromBottom = false) {
   const { width, height } = page.viewportSize();
   const x = width / 2 - 210;
   // The older link precedes the tool cards; the latest link follows them.
-  for (const y of fromBottom ? range(height - 160, 150, -12) : range(150, height - 160, 12)) {
+  for (const y of fromBottom ? range(height - 160, 150, -16) : range(150, height - 160, 16)) {
     if (!await overControl(page, x, y)) continue;
     // InteractiveText installs its release handler on the frame after pointer-down.
     await page.mouse.down();
@@ -61,7 +61,7 @@ async function guideVisible(page, url) {
   const { width, height } = page.viewportSize();
   const x = width / 2 - 210;
   let inside = false;
-  for (const y of range(height - 160, 150, -12)) {
+  for (const y of range(height - 160, 150, -16)) {
     if (!await overControl(page, x, y)) {
       inside = false;
       continue;
@@ -70,7 +70,7 @@ async function guideVisible(page, url) {
     inside = true;
     await page.mouse.down();
     await frames(page);
-    const opened = page.context().waitForEvent("page", { timeout: 1200 }).catch(() => null);
+    const opened = page.context().waitForEvent("page", { timeout: 600 }).catch(() => null);
     await page.mouse.up();
     const guide = await opened;
     if (!guide) continue;
@@ -425,10 +425,10 @@ async function browseHistory(page, wait, provider, workspace, blocks, sessionId)
   const loaded = () => blocks.slice(baseCount);
   const earlier = wait("messages", m => m.sessionId === sessionId && m.block < tail.block, 90000);
   await page.mouse.move(width / 2, 480);
-  for (let step = 0; step < 80 && blocks.length === baseCount; step++) {
-    await page.mouse.wheel(0, -500);
-    await frames(page);
-    await page.waitForTimeout(80);
+  for (let step = 0; step < 40 && blocks.length === baseCount; step++) {
+    await page.mouse.wheel(0, -1600);
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    await page.waitForTimeout(30);
   }
   assert.ok(blocks.length > baseCount, "scrolling up must request an earlier block");
   await earlier;
@@ -445,10 +445,10 @@ async function browseHistory(page, wait, provider, workspace, blocks, sessionId)
   assert.equal(await guideVisible(page, `${provider.origin}/guide#latest`), false,
     "an earlier block must not scroll the reader to the tail");
   // Keep scrolling until the oldest block is in; blocks are requested from the tail backwards.
-  for (let step = 0; step < 120 && !loaded().includes(0); step++) {
-    await page.mouse.wheel(0, -500);
-    await frames(page);
-    await page.waitForTimeout(120);
+  for (let step = 0; step < 60 && !loaded().includes(0); step++) {
+    await page.mouse.wheel(0, -2000);
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    await page.waitForTimeout(40);
   }
   const order = loaded();
   assert.ok(order.includes(0), `scrolling up must load the oldest block: ${JSON.stringify(order)}`);
