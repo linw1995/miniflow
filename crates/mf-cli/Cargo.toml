@@ -57,6 +57,7 @@ mf-runtime = { workspace = true, features = ["callback-host"] }
 # Chat persistence assertions and model fixtures.
 mfn-deepseek = { workspace = true, features = ["test-support"] }
 mfn-llm = { workspace = true, features = ["test-support"] }
+mfn-mcp = { workspace = true, features = ["test-support"] }
 mfn-server.workspace = true
 
 # Package fixtures and artifact verification.

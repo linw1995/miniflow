@@ -4576,6 +4576,7 @@ dependencies = [
  "mfn-core",
  "mfn-deepseek",
  "mfn-llm",
+ "mfn-mcp",
  "mfn-server",
  "nix 0.31.3",
  "opentelemetry-proto",

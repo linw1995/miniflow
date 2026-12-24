@@ -142,6 +142,7 @@ def prepare_cache(workspace, cargo, metadata, directory, persistent, prewarm=Tru
         ("mfn-code", "crates/builtin-nodes/code"),
         ("mfn-deepseek", "crates/builtin-nodes/deepseek"),
         ("mfn-llm", "crates/builtin-nodes/llm"),
+        ("mfn-mcp", "crates/builtin-nodes/mcp"),
     ]:
         features = ', features = ["otlp", "snapshot"]' if name == "mf-telemetry" else ""
         manifest += (
@@ -156,6 +157,7 @@ def prepare_cache(workspace, cargo, metadata, directory, persistent, prewarm=Tru
         ("mfn-code", "crates/builtin-nodes/code"),
         ("mfn-deepseek", "crates/builtin-nodes/deepseek"),
         ("mfn-llm", "crates/builtin-nodes/llm"),
+        ("mfn-mcp", "crates/builtin-nodes/mcp"),
     ]:
         features = ', features = ["codegen"]' if name == "mf-compiler" else ""
         manifest += (

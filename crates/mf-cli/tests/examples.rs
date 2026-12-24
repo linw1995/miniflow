@@ -5,6 +5,7 @@ mod example_support;
 use example_support::{CODING_AGENT, streamed_tool_calls};
 use mfn_deepseek::test_support as deepseek_support;
 use mfn_llm::test_support as llm_support;
+use mfn_mcp::test_support as mcp_support;
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
@@ -196,7 +197,38 @@ fn terminal_agent_structured_result() -> Value {
     })
 }
 
-fn examples() -> [(&'static str, Option<&'static str>, Value); 29] {
+fn mcp_calls() -> Value {
+    json!([{
+        "id": "call_mcp_echo",
+        "type": "function",
+        "function": {
+            "name": "mcp_echo",
+            "arguments": "{\"message\":\"hello from mcp\"}"
+        }
+    }])
+}
+
+fn mcp_messages() -> Value {
+    json!([
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_mcp_echo",
+                "name": "mcp_echo",
+                "arguments": {"message": "hello from mcp"}
+            }]
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_mcp_echo",
+            "content": json!({"content": "hello from mcp", "is_error": false}).to_string()
+        },
+        assistant("MCP replied: hello from mcp")
+    ])
+}
+
+fn examples() -> [(&'static str, Option<&'static str>, Value); 31] {
     [
         (
             "deepseek-fetch.json",
@@ -250,6 +282,11 @@ fn examples() -> [(&'static str, Option<&'static str>, Value); 29] {
                 deepseek_messages(),
                 json!([agent_usage(0), agent_usage(1), agent_usage(2)]),
             ),
+        ),
+        (
+            "chat-mcp-flow.json",
+            None,
+            append_result(mcp_messages(), json!([agent_usage(0), agent_usage(1)])),
         ),
         (
             "chat-subagent-flow.json",
@@ -324,6 +361,16 @@ fn examples() -> [(&'static str, Option<&'static str>, Value); 29] {
             json!({"outcome":"completed", "text":"reply", "message":{"role":"assistant","content":"reply"}, "tool_calls":[], "usages":[{
                 "started_at":0, "call_id":"generated", "node":{"id":"model","kind":"builtin.llm","path":[]}, "model":"example-model", "usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}
             }]}),
+        ),
+        (
+            "mcp-call.json",
+            None,
+            json!({
+                "status": "succeeded",
+                "is_error": false,
+                "content": "hello from mcp",
+                "blocks": [{"type": "text", "text": "hello from mcp"}]
+            }),
         ),
         ("stream-batch.json", Some("1\n"), json!({"batch": [1]})),
         (
@@ -499,6 +546,11 @@ fn verify_documented_example(name: &str, input: Option<&str>, expected: Value) {
                         "DeepSeek findings: https://example.com/release",
                     ),
                 ]
+            } else if name == "chat-mcp-flow.json" {
+                vec![
+                    streamed_tool_calls(mcp_calls()),
+                    llm_support::Reply::stream_text("MCP replied: hello from mcp"),
+                ]
             } else if name == "chat-subagent-flow.json" {
                 let json_call = |id: &str, tool: &str, args: &str| {
                     llm_support::Reply::json(json!({
@@ -574,6 +626,12 @@ fn verify_documented_example(name: &str, input: Option<&str>, expected: Value) {
                 };
                 deepseek_support::Server::start(replies)
             });
+        let mcp_server = matches!(name, "mcp-call.json" | "chat-mcp-flow.json").then(|| {
+            mcp_support::McpMockServer::start(mcp_support::McpMockConfig {
+                require_bearer: Some("synthetic-mcp-key".into()),
+                ..Default::default()
+            })
+        });
         if let Some(server) = &server
             && !name.starts_with("chat-")
             && name != "terminal-agent-structured.json"
@@ -630,6 +688,7 @@ fn verify_documented_example(name: &str, input: Option<&str>, expected: Value) {
             "chat-calculator-flow.json"
                 | "chat-context-flow.json"
                 | "chat-deepseek-flow.json"
+                | "chat-mcp-flow.json"
                 | "chat-subagent-flow.json"
                 | CODING_AGENT
         ) {
@@ -690,6 +749,8 @@ fn verify_documented_example(name: &str, input: Option<&str>, expected: Value) {
                 mf_tui::run::ObservationView::new(&description).unwrap();
             } else if name == "chat-deepseek-flow.json" {
                 assert_agent_layouts(&executable, &["search", "fetch"], false);
+            } else if name == "chat-mcp-flow.json" {
+                assert_agent_layouts(&executable, &["mcp"], false);
             } else if name == "chat-subagent-flow.json" {
                 assert_agent_layouts(&executable, &["researcher"], true);
             } else if name == CODING_AGENT {
@@ -740,6 +801,15 @@ fn verify_documented_example(name: &str, input: Option<&str>, expected: Value) {
                     "params.deepseek_base_url":deepseek_server.as_ref().unwrap().base_url,
                     "params.deepseek_api_key":"synthetic-deepseek-key"
                 })
+            } else if name == "chat-mcp-flow.json" {
+                json!({
+                    "params.messages":[{"role":"user","content":"Echo via MCP."}],
+                    "params.mcp_endpoint":mcp_server.as_ref().unwrap().endpoint,
+                    "params.mcp_token":"synthetic-mcp-key",
+                    "params.model":"example-model",
+                    "params.base_url":server.base_url,
+                    "params.api_key":"synthetic-llm-key"
+                })
             } else if name.starts_with("chat-") || name == "terminal-agent-structured.json" {
                 let mut inputs = json!({"params.messages":[{"role":"user","content":"Hello"}], "params.model":"example-model", "params.base_url":server.base_url});
                 if name == CODING_AGENT {
@@ -780,6 +850,20 @@ fn verify_documented_example(name: &str, input: Option<&str>, expected: Value) {
                 .env("NO_PROXY", "127.0.0.1,localhost")
                 .env("no_proxy", "127.0.0.1,localhost");
         }
+        if let Some(server) = &mcp_server
+            && name == "mcp-call.json"
+        {
+            let inputs = json!({
+                "params.endpoint": server.endpoint,
+                "params.token": "synthetic-mcp-key",
+                "params.name": "echo",
+                "params.arguments": {"message": "hello from mcp"}
+            });
+            command
+                .args(["--inputs", &inputs.to_string()])
+                .env("NO_PROXY", "127.0.0.1,localhost")
+                .env("no_proxy", "127.0.0.1,localhost");
+        }
         if let Some(data) = input {
             let path = runtime.join("lines.txt");
             fs::write(&path, data).unwrap();
@@ -801,6 +885,7 @@ fn verify_documented_example(name: &str, input: Option<&str>, expected: Value) {
                 | "chat-calculator-flow.json"
                 | "chat-context-flow.json"
                 | "chat-deepseek-flow.json"
+                | "chat-mcp-flow.json"
                 | "chat-subagent-flow.json"
                 | "terminal-agent-structured.json"
                 | CODING_AGENT
@@ -820,6 +905,8 @@ fn verify_documented_example(name: &str, input: Option<&str>, expected: Value) {
                     "replyreply"
                 } else if name == "chat-deepseek-flow.json" {
                     "DeepSeek findings: https://example.com/release"
+                } else if name == "chat-mcp-flow.json" {
+                    "MCP replied: hello from mcp"
                 } else if name == "chat-subagent-flow.json" {
                     "Verified 42"
                 } else if name == "terminal-agent-structured.json" {
@@ -836,10 +923,13 @@ fn verify_documented_example(name: &str, input: Option<&str>, expected: Value) {
                 "chat-calculator-flow.json"
                     | "chat-context-flow.json"
                     | "chat-deepseek-flow.json"
+                    | "chat-mcp-flow.json"
                     | "terminal-agent-structured.json"
             ) {
                 let expected = if name == "chat-deepseek-flow.json" {
                     3
+                } else if name == "chat-mcp-flow.json" {
+                    1
                 } else {
                     2
                 };
@@ -867,6 +957,15 @@ fn verify_documented_example(name: &str, input: Option<&str>, expected: Value) {
                 .find(|record| {
                     record.get("append").is_some() || record.get("replace_context").is_some()
                 })
+                .unwrap()
+        } else if name == "mcp-call.json" {
+            let records: Vec<Value> = serde_json::Deserializer::from_slice(&output.stdout)
+                .into_iter()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            records
+                .into_iter()
+                .find(|record| record.get("status").is_some())
                 .unwrap()
         } else {
             serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
