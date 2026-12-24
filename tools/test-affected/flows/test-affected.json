@@ -2117,6 +2117,7 @@
               "kind": "github.download",
               "config": {
                 "required": false,
+                "max_member_bytes": 268435456,
                 "members": [
                   "graph.metadata.json",
                   "graph.sqlite"

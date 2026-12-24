@@ -537,6 +537,7 @@ fn deferred_input(path: &str) -> bool {
     // Full main/nightly runs cover repository-wide configuration changes.
     path.starts_with("docs/")
         || path.starts_with("openspec/")
+        || path.starts_with(".agents/")
         || path.starts_with("web/")
         || path.starts_with(".github/")
         || matches!(
@@ -578,6 +579,8 @@ fn deferred_input(path: &str) -> bool {
                 | "scripts/test_coverage.py"
                 | "scripts/coverage_selection.py"
                 | "scripts/test_coverage_selection.py"
+                | "scripts/coverage_graph.py"
+                | "scripts/test_coverage_graph.py"
                 | "scripts/prune-test-cache.py"
                 | "scripts/test_prune_test_cache.py"
                 | "scripts/generate-third-party-notices.sh"

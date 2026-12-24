@@ -346,7 +346,7 @@ Input classification has one owner in the shared Flow planner:
 | Files inside a native workspace package, including manifests, fixture lockfiles, documentation, and deleted sources | Owner and transitive reverse dependencies |
 | Deleted sources whose base-side package is absent from the compared head | No additional packages; full main/nightly runs provide the backstop |
 | Root `Cargo.toml` / `Cargo.lock`, Flake/toolchain, Cargo and nextest configuration | No additional packages; full main/nightly runs provide the backstop |
-| `docs/`, `openspec/`, `.github/`, known root documentation, lint/release metadata, and CI-only scripts | No additional packages; run relevant non-Rust checks separately |
+| `docs/`, `openspec/`, `.agents/`, `.github/`, known root documentation, lint/release metadata, and CI-only scripts | No additional packages; run relevant non-Rust checks separately |
 | `examples/`, `scripts/nextest-build-cache.py`, `scripts/nextest-cargo.sh`, `scripts/cargo_cache.py` | `mf-cli`, `mf-compiler`, and reverse dependencies |
 | The browser-only `web/` workspace member and `scripts/build-chat-web.sh` | No additional native packages; the Chat Web workflow builds WASM, compiles `chat-coding-flow.json` through `mf compile`, and drives Chromium |
 | `scripts/check-release-support.sh`, `scripts/publish-crates.sh` | `mf-cli` and reverse dependencies |
