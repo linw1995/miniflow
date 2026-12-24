@@ -88,6 +88,55 @@ class SelectionTests(unittest.TestCase):
             selection.publish(root, directory, result | {"complete_packages": []}, metadata)
             self.assertEqual(list((directory / "crates").iterdir()), [])
 
+    def test_required_caches_tracks_selected_fixture_tests_and_packages(self):
+        self.assertEqual(selection.required_caches(None),
+                         {"fixture": True, "packaged": True, "optimized": True})
+        self.assertEqual(selection.required_caches({"packages": ["mf-runtime"]}),
+                         {"fixture": False, "packaged": False, "optimized": False})
+        self.assertEqual(selection.required_caches({"packages": ["mf-compiler"]}),
+                         {"fixture": True, "packaged": False, "optimized": False})
+        self.assertEqual(selection.required_caches({"packages": ["mf-cli"]}),
+                         {"fixture": True, "packaged": True, "optimized": True})
+        self.assertEqual(
+            selection.required_caches({
+                "baseline_packages": ["mf-cli"],
+                "packages": [],
+                "tests": [{"package": "mf-cli", "binary": "mf-cli", "name": "unit_check"}],
+            }),
+            {"fixture": False, "packaged": False, "optimized": False},
+        )
+        self.assertEqual(
+            selection.required_caches({
+                "baseline_packages": ["mf-cli"],
+                "packages": [],
+                "tests": [{
+                    "package": "mf-cli",
+                    "binary": "mf-cli::manifest",
+                    "name": "release_lto_and_strip_preserve_standalone_factory_free_manifest",
+                }],
+            }),
+            {"fixture": False, "packaged": False, "optimized": True},
+        )
+        self.assertEqual(
+            selection.required_caches({
+                "baseline_packages": ["mf-cli"],
+                "packages": [],
+                "tests": [{
+                    "package": "mf-cli",
+                    "binary": "mf-cli::packaged_cli",
+                    "name": "packaged_cli_acceptance",
+                }],
+            }),
+            {"fixture": True, "packaged": True, "optimized": False},
+        )
+        self.assertEqual(
+            selection.required_caches(
+                {"packages": ["mf-runtime"]},
+                {"profile": {"default": {"scripts": []}}},
+            ),
+            {"fixture": True, "packaged": True, "optimized": True},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

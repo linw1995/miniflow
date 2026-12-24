@@ -186,6 +186,7 @@ class BuildCacheTests(unittest.TestCase):
                 cache.main()
                 first_env = env_file.read_text()
                 self.assertIn("CARGO_PROFILE_RELEASE_OPT_LEVEL=0\n", first_env)
+                self.assertIn("CARGO_PROFILE_RELEASE_DEBUG=0\n", first_env)
                 env_file.write_text("")
                 os.environ["NEXTEST_RUN_ID"] = "second-package"
                 cache.main()
