@@ -14,12 +14,16 @@ runs:
       env:
         COVERAGE_PLAN: ${{ inputs.plan }}
       run: |
-        if [[ -n "$COVERAGE_PLAN" ]]; then
-          packages="$(nix develop --command python3 scripts/coverage_selection.py packages --plan "$COVERAGE_PLAN" | LC_ALL=C sort)"
-        else
-          packages=workspace
-        fi
-        printf 'key=%s\n' "$(printf '%s' "$packages" | sha256sum | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+        nix develop --command bash -euo pipefail <<'SCRIPT'
+          if [[ -n "$COVERAGE_PLAN" ]]; then
+            packages="$(python3 scripts/coverage_selection.py packages --plan "$COVERAGE_PLAN" | LC_ALL=C sort)"
+            python3 scripts/coverage_selection.py caches --plan "$COVERAGE_PLAN" >/dev/null
+          else
+            packages=workspace
+            python3 scripts/coverage_selection.py caches >/dev/null
+          fi
+          printf 'key=%s\n' "$(printf '%s' "$packages" | sha256sum | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+        SCRIPT
     - name: Cache instrumented dependencies
       uses: actions/cache@v6
       with:
@@ -33,6 +37,7 @@ runs:
           coverage-deps-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.lock', 'scripts/run-cov.sh', '.github/actions/cache-coverage/action.yaml') }}-
           coverage-deps-v3-${{ runner.os }}-${{ runner.arch }}-
     - name: Cache generated-project dependencies
+      if: steps.scope.outputs.fixture == 'true'
       uses: actions/cache@v6
       with:
         path: |
@@ -44,17 +49,20 @@ runs:
           coverage-fixture-deps-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.lock', 'scripts/run-cov.sh', 'scripts/nextest-build-cache.py', 'scripts/nextest-cargo.sh', 'scripts/cargo_cache.py', '.github/actions/cache-coverage/action.yaml') }}-
           coverage-fixture-deps-v4-${{ runner.os }}-${{ runner.arch }}-
     - name: Cache packaged-project builds
+      if: steps.scope.outputs.packaged == 'true'
       uses: actions/cache@v6
       with:
         path: |
           target/coverage-fixtures/packaged-target
-        # Packaged workspace crates are validated by source digest before reuse.
-        key: coverage-packaged-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.lock', 'scripts/run-cov.sh', 'scripts/nextest-build-cache.py', 'scripts/nextest-cargo.sh', 'scripts/cargo_cache.py', '.github/actions/cache-coverage/action.yaml') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}-${{ hashFiles('crates/**', 'examples/**', 'tools/test-affected/**') }}
+        # Packaged workspace crates are validated by source digest before reuse, so
+        # dependency seeds do not need per-commit source keys or uploads.
+        key: coverage-packaged-v5-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.lock', 'scripts/run-cov.sh', 'scripts/nextest-build-cache.py', 'scripts/nextest-cargo.sh', 'scripts/cargo_cache.py', '.github/actions/cache-coverage/action.yaml') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
         restore-keys: |
-          coverage-packaged-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.lock', 'scripts/run-cov.sh', 'scripts/nextest-build-cache.py', 'scripts/nextest-cargo.sh', 'scripts/cargo_cache.py', '.github/actions/cache-coverage/action.yaml') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}-
-          coverage-packaged-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.lock', 'scripts/run-cov.sh', 'scripts/nextest-build-cache.py', 'scripts/nextest-cargo.sh', 'scripts/cargo_cache.py', '.github/actions/cache-coverage/action.yaml') }}-
+          coverage-packaged-v5-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.lock', 'scripts/run-cov.sh', 'scripts/nextest-build-cache.py', 'scripts/nextest-cargo.sh', 'scripts/cargo_cache.py', '.github/actions/cache-coverage/action.yaml') }}-
+          coverage-packaged-v5-${{ runner.os }}-${{ runner.arch }}-
           coverage-packaged-v4-${{ runner.os }}-${{ runner.arch }}-
     - name: Cache optimized dependencies
+      if: steps.scope.outputs.optimized == 'true'
       uses: actions/cache@v6
       with:
         path: target/coverage-fixtures/optimized
