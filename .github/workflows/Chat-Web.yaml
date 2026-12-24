@@ -25,6 +25,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: chat-web-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   browser:
     runs-on: ubuntu-latest
@@ -34,13 +38,57 @@ jobs:
         with:
           cache-key-name: chat-web
           cache-source: "false"
+      - name: Cache Cargo builds
+        uses: actions/cache@v6
+        with:
+          path: |
+            target/web-build
+            target/debug
+            target/release
+            target/CACHEDIR.TAG
+          key: chat-web-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.nix', 'flake.lock', '.github/workflows/Chat-Web.yaml', 'scripts/build-chat-web.sh', 'scripts/nextest-cargo.sh', 'scripts/prune-test-cache.py', 'scripts/cargo_cache.py') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            chat-web-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.nix', 'flake.lock', '.github/workflows/Chat-Web.yaml', 'scripts/build-chat-web.sh', 'scripts/nextest-cargo.sh', 'scripts/prune-test-cache.py', 'scripts/cargo_cache.py') }}-
+            chat-web-cargo-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: Build the browser workbench
         run: |
-          nix develop .#web --command cargo fmt -p miniflow-chat-ui --check
-          nix develop .#web --command scripts/build-chat-web.sh
-          nix develop --command cargo run --locked -p mf-cli --features development-support -- \
-            compile examples/chat-coding-flow.json --output target/chat-coding --build-dir target/chat-coding-build
+          nix develop .#web --command bash -euo pipefail <<'SCRIPT'
+            cargo fmt -p miniflow-chat-ui --check
+            if [[ -d target/web-build ]]; then
+              printf '%s\n' 'Signature: 8a477f597d28d172789f06886806bc55' > target/web-build/CACHEDIR.TAG
+              CARGO_TARGET_DIR="$PWD/target/web-build" \
+                cargo clean --workspace --profile web-release --target wasm32-unknown-unknown
+            fi
+            CARGO_INCREMENTAL=0 scripts/build-chat-web.sh
+          SCRIPT
+          nix develop --command bash -euo pipefail <<'SCRIPT'
+            export CARGO_INCREMENTAL=0
+            export CARGO_PROFILE_DEV_DEBUG=0
+            export CARGO_PROFILE_RELEASE_OPT_LEVEL=0
+            export CARGO_PROFILE_RELEASE_DEBUG=0
+            mkdir -p target
+            printf '%s\n' 'Signature: 8a477f597d28d172789f06886806bc55' > target/CACHEDIR.TAG
+            cargo fetch --locked
+            python3 scripts/prune-test-cache.py "$PWD/target"
+            cargo build --locked -p mf-cli --features development-support
+            MF_TEST_REAL_CARGO="$(command -v cargo)" \
+              MF_TEST_TARGET_DIR="$PWD/target" \
+              CARGO="$PWD/scripts/nextest-cargo.sh" \
+              target/debug/mf compile examples/chat-coding-flow.json \
+                --output target/chat-coding --build-dir target/chat-coding-build
+          SCRIPT
       - name: Drive a real local chat in Chrome
         run: |
           npm ci --prefix web/tests --ignore-scripts
           CHROMIUM_PATH="$(command -v google-chrome)" npm test --prefix web/tests
+      - name: Prune Cargo build caches
+        run: |
+          nix develop .#web --command bash -euo pipefail <<'SCRIPT'
+            if [[ -d target/web-build ]]; then
+              printf '%s\n' 'Signature: 8a477f597d28d172789f06886806bc55' > target/web-build/CACHEDIR.TAG
+              CARGO_TARGET_DIR="$PWD/target/web-build" \
+                cargo clean --workspace --profile web-release --target wasm32-unknown-unknown
+              rm -f target/web-build/wasm32-unknown-unknown/web-release/*.wasm
+            fi
+          SCRIPT
+          nix develop --command python3 scripts/prune-test-cache.py "$PWD/target"
