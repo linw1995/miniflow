@@ -96,6 +96,10 @@
           doCheck = false;
           buildPhaseCargoCommand = "cargoWithProfile test ${workspaceArgs} --no-run";
         });
+        checkDeps = pkgs.linkFarm "miniflow-check-deps" [
+          { name = "package"; path = packageArtifacts; }
+          { name = "clippy"; path = clippyArtifacts; }
+        ];
         miniflow = craneLib.buildPackage (cargoArgs // {
           cargoExtraArgs = packageArgs;
           cargoArtifacts = packageArtifacts;
@@ -118,6 +122,10 @@
         packages = {
           inherit miniflow;
           default = miniflow;
+        };
+
+        legacyPackages = {
+          check-deps = checkDeps;
         };
 
         apps.default = {

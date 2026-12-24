@@ -48,10 +48,14 @@ jobs:
       - uses: ./.github/actions/setup-nix
         with:
           cache-key-name: check
+          cache-source: "deps"
       - name: Check developer-tool scripts
         run: nix develop --command python3 -m unittest discover -s tools/test-affected -p test_runner.py
       - name: Run Linux checks without duplicating coverage tests
         run: |
+          mkdir -p "$RUNNER_TEMP/nix-gc-roots"
+          nix build --out-link "$RUNNER_TEMP/nix-gc-roots/check-deps" -L \
+            '.#legacyPackages.x86_64-linux.check-deps'
           nix build --no-link -L \
             '.#checks.x86_64-linux.miniflow' \
             '.#checks.x86_64-linux.fmt' \
