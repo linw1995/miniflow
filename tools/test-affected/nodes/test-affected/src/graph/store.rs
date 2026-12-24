@@ -96,11 +96,12 @@ pub struct LineRange {
     pub start: u32,
     pub end: u32,
 }
-const CONNECTION_PRAGMAS: &str = "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;";
+const WRITER_PRAGMAS: &str = "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA synchronous = OFF; PRAGMA journal_mode = MEMORY; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536;";
 const READER_PRAGMAS: &str =
     "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA query_only = ON;";
-// Multi-row inserts stay below the conservative SQLite bind-parameter limit.
-const COVERAGE_INSERT_CHUNK: usize = 150;
+// Multi-row inserts stay well below SQLite's 32,766 bind-parameter limit
+// (5 columns * 4,000 rows = 20,000 parameters).
+const COVERAGE_INSERT_CHUNK: usize = 4_000;
 
 fn connect(path: &Path, pragmas: &str) -> Result<SqliteConnection, Error> {
     let location = path.to_str().context(PathSnafu { path })?;
@@ -152,8 +153,8 @@ struct NewFile<'a> {
 
 #[derive(Insertable)]
 #[diesel(table_name = coverage)]
-struct NewCoverage {
-    commit_sha: String,
+struct NewCoverage<'a> {
+    commit_sha: &'a str,
     file_id: i64,
     line_start: i64,
     line_end: i64,
@@ -187,7 +188,7 @@ impl GraphWriter {
                 path: parent,
             })?;
         }
-        let mut connection = connect(path, CONNECTION_PRAGMAS)?;
+        let mut connection = connect(path, WRITER_PRAGMAS)?;
         connection
             .run_pending_migrations(MIGRATIONS)
             .context(MigrationSnafu { path })?;
@@ -211,7 +212,6 @@ impl GraphWriter {
             }
         );
         let mut identities = BTreeSet::new();
-        let mut parsed = Vec::with_capacity(manifest.tests.len());
         for test in &manifest.tests {
             ensure!(
                 !(test.package.is_empty() || test.binary.is_empty() || test.name.is_empty()),
@@ -227,8 +227,46 @@ impl GraphWriter {
                     reason: "test identities must be unique"
                 }
             );
-            parsed.push((test, lcov::parse(&test.lcov, workspace_root)?));
         }
+        let workers = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1)
+            .min(manifest.tests.len().max(1));
+        let parsed = if workers <= 1 {
+            let mut parsed = Vec::with_capacity(manifest.tests.len());
+            for test in &manifest.tests {
+                parsed.push((test, lcov::parse(&test.lcov, workspace_root)?));
+            }
+            parsed
+        } else {
+            let chunk_size = manifest.tests.len().div_ceil(workers);
+            let mut parsed = Vec::with_capacity(manifest.tests.len());
+            let results: Vec<Result<Vec<_>, Error>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = manifest
+                    .tests
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        scope.spawn(move || {
+                            chunk
+                                .iter()
+                                .map(|test| {
+                                    lcov::parse(&test.lcov, workspace_root)
+                                        .map(|hit_files| (test, hit_files))
+                                })
+                                .collect::<Result<Vec<_>, Error>>()
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().expect("lcov parser thread panicked"))
+                    .collect()
+            });
+            for chunk in results {
+                parsed.extend(chunk?);
+            }
+            parsed
+        };
         let created_at = i64::try_from(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -322,7 +360,7 @@ impl GraphWriter {
                         }
                     };
                     rows.extend(ranges.iter().map(|range| NewCoverage {
-                        commit_sha: manifest.commit_sha.clone(),
+                        commit_sha: manifest.commit_sha.as_str(),
                         file_id,
                         line_start: i64::from(range.start),
                         line_end: i64::from(range.end),

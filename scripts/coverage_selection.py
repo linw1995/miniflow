@@ -71,21 +71,39 @@ def resolve(plan, inventory):
             "fallback": fallback, "completed": [], "available_count": len(available)}
 
 
+SF_LINE = re.compile(r"^SF:(.*)$", re.MULTILINE)
+
+
 def publish(root, directory, selection, metadata):
+    resolved_root = root.resolve()
     members = set(metadata["workspace_members"])
-    owners = sorted(((Path(p["manifest_path"]).resolve().parent, p["name"] if p["id"] in members else None)
-                     for p in metadata["packages"]),
-                    key=lambda item: len(item[0].parts), reverse=True)
+    owners = []
+    for package in metadata["packages"]:
+        manifest_dir = Path(package["manifest_path"]).resolve().parent
+        if manifest_dir == resolved_root or manifest_dir.is_relative_to(resolved_root):
+            owners.append((
+                len(manifest_dir.parts),
+                str(manifest_dir) + os.sep,
+                package["name"] if package["id"] in members else None,
+            ))
+    owners.sort(key=lambda item: item[0], reverse=True)
     complete = set(selection["complete_packages"]) & set(selection["completed"])
     reports = {package: [] for package in complete}
+    owner_cache = {}
+    root_prefix = str(resolved_root) + os.sep
     for block in (directory / "lcov.info").read_text().split("end_of_record"):
-        sources = [line[3:] for line in block.splitlines() if line.startswith("SF:")]
+        sources = SF_LINE.findall(block)
         if not sources:
             continue
         if len(sources) != 1:
             raise ValueError("Invalid LCOV source record")
-        source = (root / sources[0]).resolve()
-        owner = next((name for path, name in owners if source.is_relative_to(path)), None)
+        raw_source = sources[0]
+        owner = owner_cache.get(raw_source)
+        if owner is None and raw_source not in owner_cache:
+            resolved = str((resolved_root / raw_source).resolve())
+            if resolved.startswith(root_prefix):
+                owner = next((name for _, prefix, name in owners if resolved.startswith(prefix)), None)
+            owner_cache[raw_source] = owner
         if owner in reports:
             reports[owner].append(block.strip() + "\nend_of_record\n")
     destination = directory / "crates"
