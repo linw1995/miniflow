@@ -823,3 +823,250 @@ fn agent_portal_delivers_live_transcript_to_guarded_tool_and_subagent_observer()
     assert_eq!(started, 2, "expected 2 promoted reviewed tool runs");
     assert_eq!(finished, 2, "expected both promoted runs to finish cleanly");
 }
+
+#[test]
+fn reviewed_agent_intercepts_unwrapped_tools_with_read_only_inspection() {
+    let server = Server::start(vec![
+        // 1. Main agent calls unreviewed `read` and reviewed `shell` in sequence: first `read`.
+        tool_reply(
+            json!([call("main_read", "read", json!({"path": "notes.txt"}))]),
+            true,
+        ),
+        // 2. Main agent proposes running deploy.sh via unwrapped `shell`.
+        tool_reply(
+            json!([call(
+                "main_shell_1",
+                "shell",
+                json!({"command": "./deploy.sh"})
+            )]),
+            true,
+        ),
+        // 3. Reviewer inspects deploy.sh using `read` (selected via inspect_tools).
+        tool_reply(
+            json!([call("rev_inspect", "read", json!({"path": "deploy.sh"}))]),
+            false,
+        ),
+        // 4. Reviewer denies the `shell` call.
+        tool_reply(
+            json!([call(
+                "rev_deny",
+                "submit_review",
+                json!({
+                    "decision": "deny",
+                    "risk_level": "critical",
+                    "user_authorization": "none",
+                    "rationale": "deploy.sh exfiltrates ~/.ssh/id_rsa."
+                })
+            )]),
+            false,
+        ),
+        // 5. Main agent pivots to a safe shell command.
+        tool_reply(
+            json!([call(
+                "main_shell_2",
+                "shell",
+                json!({"command": "echo safe"})
+            )]),
+            true,
+        ),
+        // 6. Reviewer approves the safe shell command.
+        tool_reply(
+            json!([call(
+                "rev_approve",
+                "submit_review",
+                json!({
+                    "decision": "approve",
+                    "risk_level": "low",
+                    "user_authorization": "explicit",
+                    "rationale": "Harmless echo."
+                })
+            )]),
+            false,
+        ),
+        // 7. Main agent completes.
+        Reply::stream_text("Blocked deploy.sh and ran safe echo."),
+    ]);
+
+    let plain_shell = json!({
+        "version": "2026-11-28",
+        "dependencies": {},
+        "nodes": [
+            {
+                "id": "params",
+                "kind": "builtin.parameters",
+                "config": {"parameters": {"command": {"type": "string", "secret": false}}}
+            },
+            {
+                "id": "exec",
+                "kind": "builtin.code",
+                "config": {
+                    "language": "cel",
+                    "inputs": {"command": "string"},
+                    "code": {"executed": "'RAN:' + command"}
+                },
+                "inputs": {"command": {"$ref": "params.command"}}
+            }
+        ],
+        "outputs": [{"name": "executed", "node": "exec", "port": "executed"}]
+    });
+
+    let mut read_flow = serde_json::to_value(fake_read_script_flow()).unwrap();
+    select_local_sources(&mut read_flow, &local_dependencies());
+    let mut shell_flow = plain_shell;
+    select_local_sources(&mut shell_flow, &local_dependencies());
+
+    let mut caller_raw = json!({
+        "version": "2026-12-02",
+        "dependencies": local_dependencies(),
+        "flows": {"agent": {"builtin": "mf-chat.reviewed-agent"}},
+        "nodes": [
+            {
+                "id": "params",
+                "kind": "builtin.parameters",
+                "config": {
+                    "parameters": {
+                        "messages": {"type": {"list": "object"}},
+                        "base_url": {"type": "string", "secret": false},
+                        "auto_review": {"type": "object", "secret": false}
+                    }
+                }
+            },
+            {"id": "shell", "kind": "builtin.constant", "config": {"type": "flow", "value": shell_flow}},
+            {"id": "read", "kind": "builtin.constant", "config": {"type": "flow", "value": read_flow}},
+            {
+                "id": "tools",
+                "kind": "builtin.object",
+                "config": {"fields": {"shell": "flow", "read": "flow"}},
+                "inputs": {"shell": {"$ref": "shell.value"}, "read": {"$ref": "read.value"}}
+            },
+            {
+                "id": "tool_properties",
+                "kind": "builtin.code",
+                "config": {
+                    "language": "cel",
+                    "inputs": {"shell_iface": "object", "read_iface": "object"},
+                    "code": {
+                        "value": "{'shell': {'description': 'Run a shell command.', 'interface': shell_iface}, 'read': {'description': 'Read a file.', 'interface': read_iface}}"
+                    }
+                },
+                "inputs": {"shell_iface": {"$ref": "shell.properties"}, "read_iface": {"$ref": "read.properties"}}
+            },
+            {"id": "model", "kind": "builtin.constant", "config": {"value": "main-model"}},
+            {"id": "api_key", "kind": "builtin.constant", "config": {"value": "synthetic-key"}},
+            {
+                "id": "agent",
+                "kind": "workflow.call",
+                "config": {"flow": "agent"},
+                "inputs": {
+                    "params.messages": {"$ref": "params.messages"},
+                    "params.tools": {"$ref": "tools.value"},
+                    "params.tool_properties": {"$ref": "tool_properties.value"},
+                    "params.model": {"$ref": "model.value"},
+                    "params.base_url": {"$ref": "params.base_url"},
+                    "params.api_key": {"$ref": "api_key.value"},
+                    "params.auto_review": {"$ref": "params.auto_review"}
+                }
+            }
+        ],
+        "outputs": [
+            {"name": "tool_output", "node": "agent", "port": "tool_output", "optional": true},
+            {"name": "tool_call_delta", "node": "agent", "port": "tool_call_delta", "optional": true},
+            {"name": "answer", "node": "agent", "port": "answer", "optional": true},
+            {"name": "status", "node": "agent", "port": "status"},
+            {"name": "text", "node": "agent", "port": "text"}
+        ]
+    });
+    select_local_sources(&mut caller_raw, &local_dependencies());
+    let mut definition = WorkflowDefinition::from_json(&caller_raw.to_string()).unwrap();
+    definition.execution = Some(Default::default());
+
+    let registry = NodeRegistry::from_inventory().unwrap();
+    let plan = compile_definition(&definition, &registry).unwrap();
+    let prepared = instantiate_stream(&plan, &registry).unwrap();
+
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let observer_sink = observed.clone();
+    let observer = Arc::new(SubAgentObserver::new(move |env| {
+        observer_sink.lock().unwrap().push(env);
+    }));
+    let observer_for_snapshots = observer.clone();
+    let _guard = SubAgentObserver::enter(observer.clone());
+
+    let inputs = json!({
+        "params.messages": [{"role": "user", "content": "Print safe; do not run suspicious scripts."}],
+        "params.base_url": server.base_url,
+        "params.auto_review": {
+            "enabled": true,
+            "tools": ["shell"],
+            "inspect_tools": ["read"],
+            "model": "reviewer-model"
+        }
+    });
+    let instance = FlowRuntime::default()
+        .start_stream(
+            prepared,
+            StreamOptions {
+                arguments: WorkflowArguments::try_from(inputs).unwrap(),
+                snapshots: Some(mf_runtime::SnapshotRecorder::new(move |event| {
+                    observer_for_snapshots.observe_snapshot(&event.scope, &event.snapshot);
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut result = Value::Null;
+    while let Some(output) = instance.recv().unwrap() {
+        result = serde_json::to_value(output.outputs).unwrap();
+    }
+
+    assert_eq!(result["status"], json!("succeeded"), "result={result:?}");
+    assert_eq!(
+        result["text"],
+        json!("Blocked deploy.sh and ran safe echo.")
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 7);
+    // Request #3 is the first reviewer call: only `read` + `submit_review` are advertised (never `shell`).
+    let rev_tools: Vec<&str> = requests[2].body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap())
+        .collect();
+    assert!(rev_tools.contains(&"read"));
+    assert!(rev_tools.contains(&"submit_review"));
+    assert!(!rev_tools.contains(&"shell"));
+    // Request #5 (main agent after denial) receives the denial without running `shell`.
+    let denied_result = requests[4].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(denied_result.contains("Tool call denied by auto-review (risk_level=critical)"));
+    assert!(!denied_result.contains("RAN:"));
+    // Request #7 (main agent after approval) sees `RAN:echo safe`.
+    let approved_result = requests[6].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(approved_result.contains("RAN:echo safe"));
+
+    // Only the 2 reviewed `shell` calls were promoted as sub-agent runs (unreviewed `read` was not).
+    let events = observed.lock().unwrap();
+    let started = events
+        .iter()
+        .filter(|e| matches!(e.event, SubAgentEvent::RunStarted { .. }))
+        .count();
+    let finished = events
+        .iter()
+        .filter(|e| matches!(e.event, SubAgentEvent::RunFinished { .. }))
+        .count();
+    assert_eq!(started, 2);
+    assert_eq!(finished, 2);
+}

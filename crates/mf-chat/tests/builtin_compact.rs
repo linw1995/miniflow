@@ -1240,7 +1240,7 @@ fn all_mf_chat_builtin_flows_use_acyclic_collapsed_clusters_for_nontrivial_scope
         .iter()
         .filter(|(name, _)| name.starts_with("mf-chat."))
         .collect();
-    assert_eq!(mf_chat_flows.len(), 16);
+    assert_eq!(mf_chat_flows.len(), 18);
     for (flow_name, registration) in mf_chat_flows {
         let definition = (registration.definition)().unwrap();
         let resolved = mf_compiler::resolve_flows(&definition, None).unwrap();

@@ -452,8 +452,8 @@ provider charges, and latency limitations.
 The [coding Agent](../examples/chat-coding-flow.json) exposes `read`, `edit`, `write`, and `bash`.
 Use `bash` to discover files, create directories, and run checks. Each shell command starts in the
 caller-bound workspace, but is not confined to it. The runner uses one worker so batched file changes and tests run in call order.
-It also supports opt-in pre-execution tool-call auto-review via `mf-chat.tool-auto-review` (using the
-scoped `agent_messages` portal published by `mf-chat.agent` during tool dispatch).
+It also supports opt-in pre-execution tool-call auto-review via `mf-chat.reviewed-agent`,
+`mf-chat.reviewed-tool-uses`, and `mf-chat.tool-auto-review` without per-tool wrapper Flows.
 See the [runnable demo, trust boundary, and auto-review setup](coding-tools.md#run-the-coding-agent).
 
 The Agent accumulates assistant call batches, ordered parallel tool results, and the terminal

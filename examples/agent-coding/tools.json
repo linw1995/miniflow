@@ -18,51 +18,6 @@
         "parameters": {
           "workspace_root": {
             "type": "string"
-          },
-          "auto_review": {
-            "type": "bool",
-            "default": false,
-            "secret": false
-          },
-          "review_tools": {
-            "type": {
-              "list": "string"
-            },
-            "default": [
-              "bash",
-              "edit",
-              "write"
-            ],
-            "secret": false
-          },
-          "review_model": {
-            "type": "string",
-            "default": "your-model",
-            "secret": false
-          },
-          "review_base_url": {
-            "type": "string",
-            "default": "https://api.openai.com/v1",
-            "secret": false
-          },
-          "review_api_key": {
-            "type": "string",
-            "default": ""
-          },
-          "review_timeout_ms": {
-            "type": "uint",
-            "default": 60000,
-            "secret": false
-          },
-          "review_extra_policy": {
-            "type": "string",
-            "default": "",
-            "secret": false
-          },
-          "review_read_only_inspect": {
-            "type": "bool",
-            "default": true,
-            "secret": false
           }
         }
       }
@@ -73,35 +28,11 @@
       "config": {
         "type": "flow",
         "value": {
-          "path": "review-bash.json"
+          "path": "bash.json"
         },
         "inputs": {
           "workspace_root": {
             "$ref": "params.workspace_root"
-          },
-          "auto_review": {
-            "$ref": "params.auto_review"
-          },
-          "review_tools": {
-            "$ref": "params.review_tools"
-          },
-          "review_model": {
-            "$ref": "params.review_model"
-          },
-          "review_base_url": {
-            "$ref": "params.review_base_url"
-          },
-          "review_api_key": {
-            "$ref": "params.review_api_key"
-          },
-          "review_timeout_ms": {
-            "$ref": "params.review_timeout_ms"
-          },
-          "review_extra_policy": {
-            "$ref": "params.review_extra_policy"
-          },
-          "review_read_only_inspect": {
-            "$ref": "params.review_read_only_inspect"
           }
         }
       }
@@ -112,35 +43,11 @@
       "config": {
         "type": "flow",
         "value": {
-          "path": "review-edit.json"
+          "path": "edit.json"
         },
         "inputs": {
           "workspace_root": {
             "$ref": "params.workspace_root"
-          },
-          "auto_review": {
-            "$ref": "params.auto_review"
-          },
-          "review_tools": {
-            "$ref": "params.review_tools"
-          },
-          "review_model": {
-            "$ref": "params.review_model"
-          },
-          "review_base_url": {
-            "$ref": "params.review_base_url"
-          },
-          "review_api_key": {
-            "$ref": "params.review_api_key"
-          },
-          "review_timeout_ms": {
-            "$ref": "params.review_timeout_ms"
-          },
-          "review_extra_policy": {
-            "$ref": "params.review_extra_policy"
-          },
-          "review_read_only_inspect": {
-            "$ref": "params.review_read_only_inspect"
           }
         }
       }
@@ -166,35 +73,11 @@
       "config": {
         "type": "flow",
         "value": {
-          "path": "review-write.json"
+          "path": "write.json"
         },
         "inputs": {
           "workspace_root": {
             "$ref": "params.workspace_root"
-          },
-          "auto_review": {
-            "$ref": "params.auto_review"
-          },
-          "review_tools": {
-            "$ref": "params.review_tools"
-          },
-          "review_model": {
-            "$ref": "params.review_model"
-          },
-          "review_base_url": {
-            "$ref": "params.review_base_url"
-          },
-          "review_api_key": {
-            "$ref": "params.review_api_key"
-          },
-          "review_timeout_ms": {
-            "$ref": "params.review_timeout_ms"
-          },
-          "review_extra_policy": {
-            "$ref": "params.review_extra_policy"
-          },
-          "review_read_only_inspect": {
-            "$ref": "params.review_read_only_inspect"
           }
         }
       }
@@ -311,7 +194,7 @@
   "clusters": [
     {
       "label": "Bind workspace tools",
-      "annotation": "Bind the workspace root and optional auto-review settings before deriving the model-visible interfaces.",
+      "annotation": "Bind the workspace root before deriving the model-visible interfaces.",
       "collapsed": true,
       "nodes": [
         "bash",

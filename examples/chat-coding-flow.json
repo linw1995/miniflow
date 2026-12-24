@@ -34,7 +34,7 @@
       "path": "agent-coding/tools.json"
     },
     "agent": {
-      "builtin": "mf-chat.agent"
+      "builtin": "mf-chat.reviewed-agent"
     }
   },
   "nodes": [
@@ -170,55 +170,46 @@
       }
     },
     {
-      "id": "review_endpoint",
+      "id": "review_policy",
       "kind": "builtin.code",
       "config": {
         "language": "cel",
         "inputs": {
+          "enabled": "bool",
+          "tools": {
+            "list": "string"
+          },
+          "read_only_inspect": "bool",
           "model": "string",
           "base_url": "string",
-          "review_model": "string",
-          "review_base_url": "string"
+          "timeout_ms": "uint",
+          "extra_policy": "string"
         },
         "code": {
-          "model": "review_model.trim() != '' ? review_model.trim() : model",
-          "base_url": "review_base_url.trim() != '' ? review_base_url.trim() : base_url"
+          "value": "dyn({'enabled': enabled, 'tools': tools, 'inspect_tools': read_only_inspect ? ['read'] : [], 'model': model, 'base_url': base_url, 'timeout_ms': timeout_ms, 'extra_policy': extra_policy})"
         }
       },
       "inputs": {
+        "enabled": {
+          "$ref": "params.auto_review"
+        },
+        "tools": {
+          "$ref": "params.review_tools"
+        },
+        "read_only_inspect": {
+          "$ref": "params.review_read_only_inspect"
+        },
         "model": {
-          "$ref": "params.model"
-        },
-        "base_url": {
-          "$ref": "params.base_url"
-        },
-        "review_model": {
           "$ref": "params.review_model"
         },
-        "review_base_url": {
+        "base_url": {
           "$ref": "params.review_base_url"
-        }
-      }
-    },
-    {
-      "id": "review_auth",
-      "kind": "builtin.code",
-      "config": {
-        "language": "cel",
-        "inputs": {
-          "api_key": "string",
-          "review_api_key": "string"
         },
-        "code": {
-          "api_key": "review_api_key != '' ? review_api_key : api_key"
-        }
-      },
-      "inputs": {
-        "api_key": {
-          "$ref": "params.api_key"
+        "timeout_ms": {
+          "$ref": "params.review_timeout_ms"
         },
-        "review_api_key": {
-          "$ref": "params.review_api_key"
+        "extra_policy": {
+          "$ref": "params.review_extra_policy"
         }
       }
     },
@@ -231,30 +222,6 @@
       "inputs": {
         "params.workspace_root": {
           "$ref": "params.workspace_root"
-        },
-        "params.auto_review": {
-          "$ref": "params.auto_review"
-        },
-        "params.review_tools": {
-          "$ref": "params.review_tools"
-        },
-        "params.review_model": {
-          "$ref": "review_endpoint.model"
-        },
-        "params.review_base_url": {
-          "$ref": "review_endpoint.base_url"
-        },
-        "params.review_api_key": {
-          "$ref": "review_auth.api_key"
-        },
-        "params.review_timeout_ms": {
-          "$ref": "params.review_timeout_ms"
-        },
-        "params.review_extra_policy": {
-          "$ref": "params.review_extra_policy"
-        },
-        "params.review_read_only_inspect": {
-          "$ref": "params.review_read_only_inspect"
         }
       }
     },
@@ -285,6 +252,15 @@
         },
         "params.timeout_ms": {
           "$ref": "params.timeout_ms"
+        },
+        "params.auto_review": {
+          "$ref": "review_policy.value"
+        },
+        "params.review_api_key": {
+          "$ref": "params.review_api_key"
+        },
+        "params.review_workspace_root": {
+          "$ref": "params.workspace_root"
         }
       }
     },

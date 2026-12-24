@@ -210,9 +210,9 @@ intend to share. More specific subdirectory rules are not globally injected.
 
 ### Automated tool-call review (auto-review)
 
-The coding chat Flow supports optional pre-execution tool-call review backed by the reusable
-`mf-chat.tool-auto-review` built-in Flow (`crates/mf-chat/workflows/tool-auto-review.json`). It is
-disabled by default (`--params.auto_review false`) and requires no external CLI binary:
+The coding chat Flow uses `mf-chat.reviewed-agent` (backed by `mf-chat.reviewed-tool-uses` and
+`mf-chat.tool-auto-review`) to support optional pre-execution tool-call review without per-tool
+wrapper Flows or any external CLI binary. It is disabled by default (`--params.auto_review false`):
 
 ```sh
 nix develop --command cargo run -p mf-cli --features development-support -- \
@@ -223,17 +223,19 @@ nix develop --command cargo run -p mf-cli --features development-support -- \
   --params.review_model your-reviewer-model
 ```
 
-When enabled, [review-gate.json](../examples/agent-coding/review-gate.json) intercepts matching
-calls (`--params.review_tools`, default `["bash", "edit", "write"]`, skipping read-only `read`)
-before the underlying `mfn-coding` tool executes:
+When enabled, `mf-chat.reviewed-tool-uses` intercepts matching tool calls (`--params.review_tools`,
+default `["bash", "edit", "write"]`, skipping read-only `read`; `"*"` reviews all tools) before
+dispatching to the underlying tool Flow:
 
-- **Live transcript inheritance:** `mf-chat.agent` publishes the current turn's conversation
-  transcript through the scoped `agent_messages` portal during tool dispatch. `mf-chat.tool-auto-review`
-  separates trusted messages (`system`, `user`) from untrusted content (`assistant`, `tool`) and
-  applies message and character budgets before evaluating the pending call.
-- **Read-only workspace inspection:** With `--params.review_read_only_inspect true` (default), the
-  reviewer receives the workspace-confined `coding-read` Flow so it can inspect referenced local
-  scripts or files before issuing a verdict. Inspected file contents remain untrusted evidence.
+- **Zero per-tool wrappers:** Workspace tools (`read`, `edit`, `write`, `bash`) stay plain Flows in
+  [tools.json](../examples/agent-coding/tools.json). Adding new tools requires no review wrappers.
+- **Live transcript & trusted/untrusted separation:** `mf-chat.reviewed-agent` passes the live
+  conversation transcript to `mf-chat.tool-auto-review`, which separates trusted messages (`system`,
+  `user`) from untrusted content (`assistant`, `tool`) and applies message/character budgets.
+- **Read-only workspace inspection:** With `--params.review_read_only_inspect true` (default),
+  `mf-chat.reviewed-tool-uses` exposes only the `read` tool from the tool catalog to the reviewer so
+  it can inspect referenced local scripts or files before deciding. Inspected file contents remain
+  untrusted evidence.
 - **Structured fail-closed verdicts:** The reviewer uses `mf-chat.terminal-agent` with the
   schema-validated `submit_review` terminal tool (`decision`, `risk_level`, `user_authorization`,
   `rationale`). Any reviewer error, timeout, retry exhaustion, or risk level at or above the

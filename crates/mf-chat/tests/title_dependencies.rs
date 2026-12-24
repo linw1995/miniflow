@@ -169,6 +169,14 @@ fn registered_flow_dependencies_match_the_chat_cargo_manifest() {
             include_str!("../workflows/agent-turn.json"),
         ),
         (
+            "mf-chat.reviewed-agent",
+            include_str!("../workflows/reviewed-agent.json"),
+        ),
+        (
+            "mf-chat.reviewed-tool-uses",
+            include_str!("../workflows/reviewed-tool-uses.json"),
+        ),
+        (
             "mf-chat.terminal-agent",
             include_str!("../workflows/terminal-agent.json"),
         ),

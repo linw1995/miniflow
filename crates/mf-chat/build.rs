@@ -53,6 +53,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "agent.json",
         "agent-request.json",
         "agent-turn.json",
+        "reviewed-agent.json",
+        "reviewed-tool-uses.json",
         "terminal-agent.json",
         "terminal-tool-catalog.json",
         "terminal-tool-dispatch.json",

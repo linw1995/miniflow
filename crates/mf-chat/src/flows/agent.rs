@@ -64,6 +64,22 @@ pub fn tool_auto_review_definition() -> Result<WorkflowDefinition, DefinitionPar
     )))
 }
 
+/// Validate, optionally auto-review, and execute a tool-call batch against the native callable map.
+pub fn reviewed_tool_uses_definition() -> Result<WorkflowDefinition, DefinitionParseError> {
+    WorkflowDefinition::from_json(include_str!(concat!(
+        env!("OUT_DIR"),
+        "/reviewed-tool-uses.json"
+    )))
+}
+
+/// Agent loop with opt-in pre-execution tool-call auto-review via `mf-chat.reviewed-tool-uses`.
+pub fn reviewed_agent_definition() -> Result<WorkflowDefinition, DefinitionParseError> {
+    WorkflowDefinition::from_json(include_str!(concat!(
+        env!("OUT_DIR"),
+        "/reviewed-agent.json"
+    )))
+}
+
 mf_runtime::register_builtin_flow!("tool-catalog", tool_catalog_definition);
 mf_runtime::register_builtin_flow!("tool-uses", tool_uses_definition);
 mf_runtime::register_builtin_flow!("agent-request", agent_request_definition);
@@ -73,6 +89,8 @@ mf_runtime::register_builtin_flow!("terminal-tool-catalog", terminal_tool_catalo
 mf_runtime::register_builtin_flow!("terminal-tool-dispatch", terminal_tool_dispatch_definition);
 mf_runtime::register_builtin_flow!("terminal-agent", terminal_agent_definition);
 mf_runtime::register_builtin_flow!("tool-auto-review", tool_auto_review_definition);
+mf_runtime::register_builtin_flow!("reviewed-tool-uses", reviewed_tool_uses_definition);
+mf_runtime::register_builtin_flow!("reviewed-agent", reviewed_agent_definition);
 
 #[cfg(test)]
 mod tests {
@@ -295,5 +313,7 @@ mod tests {
                 .iter()
                 .any(|output| output.name == "error" && output.optional)
         );
+        assert!(reviewed_tool_uses_definition().is_ok());
+        assert!(reviewed_agent_definition().is_ok());
     }
 }
