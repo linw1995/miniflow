@@ -1214,6 +1214,7 @@ mf-compiler = { path = "../core" }
         ("openspec/specs/example/spec.md", vec![]),
         (".agents/skills/new-node/SKILL.md", vec![]),
         ("scripts/run-cov.sh", vec![]),
+        ("scripts/coverage-rustc.sh", vec![]),
         ("scripts/coverage_graph.py", vec![]),
         ("scripts/test_coverage_graph.py", vec![]),
         ("scripts/build-chat-web.sh", vec![]),

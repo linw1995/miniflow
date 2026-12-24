@@ -66,10 +66,12 @@ collection drops disposable source builds rather than dependency artifacts. Nigh
 Linux reuses the check store directly because its Rust tests run in the coverage job.
 
 Coverage dependencies and generated-project builds use persistent caches.
-Coverage preparation defaults dev/test debug information to zero while retaining
-LLVM coverage maps and honoring caller overrides. These internal defaults are
-applied after recording caller inputs, just like coverage instrumentation, so
-default CI and local graph signatures remain compatible.
+Coverage preparation defaults dev/test debug information to zero and uses
+`scripts/coverage-rustc.sh` as `RUSTC_WRAPPER` to instrument workspace crates and
+generated/test executables with LLVM coverage maps while leaving third-party
+registry, git, and vendored dependencies uninstrumented, honoring caller overrides.
+These internal defaults are applied after recording caller inputs, just like
+coverage instrumentation, so default CI and local graph signatures remain compatible.
 Instrumented dependency caches are keyed by toolchain, manifests, coverage settings,
 and compiled package scope; exact hits avoid uploading the same dependencies again.
 Generated-project dependency and vendor seeds under `target/coverage-fixtures` use
