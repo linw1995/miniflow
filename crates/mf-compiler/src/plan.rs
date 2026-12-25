@@ -1091,6 +1091,7 @@ fn success_guard_tokens(
     definition: &WorkflowDefinition,
     order: &[DefinitionId],
     scope: &str,
+    allowed_positions: Option<&std::collections::BTreeSet<usize>>,
 ) -> Vec<TokenStream> {
     let incoming = crate::compiler::incoming_dependencies(definition);
     let guards = crate::dependencies::success_conditions(order.iter().map(|id| {
@@ -1100,7 +1101,9 @@ fn success_guard_tokens(
         )
     }));
     guards.into_iter().enumerate().filter_map(|(position, conditions)| {
-        if conditions.is_empty() { return None; }
+        if conditions.is_empty() || allowed_positions.is_some_and(|allowed| !allowed.contains(&position)) {
+            return None;
+        }
         let name = format_ident!("success_guard_{scope}_{position}");
         let target = LitStr::new(order[position].as_str(), Span::call_site());
         let checks = conditions.into_iter().map(|condition| {
@@ -1151,7 +1154,7 @@ fn task_guard_tokens(
     order: &[DefinitionId],
     scope: &str,
 ) -> TokenStream {
-    let guards = success_guard_tokens(definition, order, scope);
+    let guards = success_guard_tokens(definition, order, scope, None);
     let bindings: Vec<_> = order.iter().enumerate().filter_map(|(position,id)| {
         if !definition.order_edges.iter().any(|edge| &edge.to_node == id) { return None; }
         let guard = format_ident!("success_guard_{scope}_{position}");
@@ -1260,7 +1263,7 @@ fn stream_guard_tokens(
     order: &[DefinitionId],
     stream: &mf_runtime::StreamPlan,
 ) -> TokenStream {
-    let guards = success_guard_tokens(definition, order, "stream");
+    let mut guard_positions = std::collections::BTreeSet::new();
     let mut bindings = Vec::new();
     let mut functions = Vec::new();
     for domain in stream.execution_domains().domains() {
@@ -1269,6 +1272,7 @@ fn stream_guard_tokens(
         }
         let statements = domain.positions.iter().map(|&position| {
             let causes = if definition.order_edges.iter().any(|edge| edge.to_node == order[position]) {
+                guard_positions.insert(position);
                 let guard = format_ident!("success_guard_stream_{position}");
                 quote! { #guard(ctx)? }
             } else { quote! { std::collections::BTreeSet::new() } };
@@ -1280,6 +1284,7 @@ fn stream_guard_tokens(
                 })?;
             }
         });
+        let statements: Vec<_> = statements.collect();
         let id = domain.id;
         let name = format_ident!("execute_stream_domain_{id}");
         functions.push(quote! {
@@ -1290,6 +1295,7 @@ fn stream_guard_tokens(
         });
         bindings.push(quote! { (#id, std::sync::Arc::new(#name) as std::sync::Arc<mf_runtime::GeneratedStreamDomainExecutor>) });
     }
+    let guards = success_guard_tokens(definition, order, "stream", Some(&guard_positions));
     quote! {
         #(#guards)*
         #(#functions)*
