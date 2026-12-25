@@ -1886,6 +1886,125 @@ fn load_prompt_entry(entry: &mut PromptHistoryEntry, notice: &mut String) -> Opt
     }
 }
 
+fn render_tool_confirmation_modal(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    req: &mf_protocol::chat::ToolConfirmationDto,
+    total_pending: usize,
+) {
+    if area.width < 24 || area.height < 8 {
+        return;
+    }
+    let is_high = matches!(req.decision.as_str(), "deny")
+        || matches!(req.risk_level.as_str(), "high" | "critical");
+    let border_color = if is_high { Color::Red } else { Color::Yellow };
+    let risk_color = match req.risk_level.as_str() {
+        "critical" | "high" => Color::Red,
+        "medium" => Color::Yellow,
+        _ => Color::Green,
+    };
+    let decision_color = match req.decision.as_str() {
+        "deny" => Color::Red,
+        "ask_user" => Color::Yellow,
+        _ => Color::Green,
+    };
+    let title = if total_pending > 1 {
+        format!(" Tool confirmation required (1/{total_pending}) ")
+    } else {
+        " Tool confirmation required ".to_owned()
+    };
+
+    let mut lines: Vec<Line<'static>> = vec![
+        Line::from(vec![
+            Span::styled("Tool: ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                safe(&req.tool_name).replace('\n', " "),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  ({})", safe(&req.tool_call_id).replace('\n', " ")),
+                Style::default().add_modifier(Modifier::DIM),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Reviewer: ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                safe(&req.decision).replace('\n', " "),
+                Style::default()
+                    .fg(decision_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  |  "),
+            Span::styled("Risk: ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                safe(&req.risk_level).replace('\n', " "),
+                Style::default().fg(risk_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  |  "),
+            Span::styled("Auth: ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(safe(&req.user_authorization).replace('\n', " ")),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("Rationale: ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(safe(&req.rationale).replace('\n', " ")),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Arguments:",
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+    ];
+
+    let args_pretty =
+        serde_json::to_string_pretty(&req.arguments).unwrap_or_else(|_| req.arguments.to_string());
+    let arg_lines: Vec<&str> = args_pretty.lines().collect();
+    let max_arg_lines = 8usize;
+    for raw_line in arg_lines.iter().take(max_arg_lines) {
+        lines.push(Line::from(Span::styled(
+            safe(raw_line),
+            Style::default().fg(Color::Gray),
+        )));
+    }
+    if arg_lines.len() > max_arg_lines {
+        lines.push(Line::from(Span::styled(
+            format!("... ({} more lines)", arg_lines.len() - max_arg_lines),
+            Style::default().add_modifier(Modifier::DIM),
+        )));
+    }
+
+    let width = area.width.saturating_sub(4).min(82);
+    let height = (lines.len() as u16)
+        .saturating_add(5)
+        .min(area.height.saturating_sub(2))
+        .max(10);
+    let popup = Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border_color))
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(border_color)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(" [y / Enter] Approve  |  [n / Esc] Deny  |  Ctrl+C Cancel ");
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        popup,
+    );
+}
+
 struct ChatView {
     session: Option<Session>,
     history: history::History,
@@ -1944,6 +2063,7 @@ struct ChatView {
     schedules: Vec<mf_protocol::schedules::ScheduleInfo>,
     schedules_notice: Option<String>,
     confirm_delete_schedule: Option<String>,
+    pending_confirmations: Vec<mf_protocol::chat::ToolConfirmationDto>,
 }
 fn format_token_count(tokens: u64) -> String {
     if tokens >= 10_000 {
@@ -2061,6 +2181,7 @@ impl ChatView {
             schedules: Vec::new(),
             schedules_notice: None,
             confirm_delete_schedule: None,
+            pending_confirmations: Vec::new(),
         })
     }
     fn apply_controller_state(&mut self, controller: &ChatController) {
@@ -2113,6 +2234,7 @@ impl ChatView {
         self.history.clear();
         self.subagent_cache.clear();
         self.subagent_stack.clear();
+        self.pending_confirmations.clear();
         self.subagent_expanded.clear();
         self.subagent_focused = None;
         self.subagent_focused_message = None;
@@ -2333,6 +2455,17 @@ impl ChatView {
                     self.compacting = active;
                 }
             }
+            ChatEvent::ToolConfirmations(confirmations) => {
+                if let Some(first) = confirmations.first() {
+                    self.notice = format!(
+                        "Confirmation required for `{}` ({}, risk={}): y/Enter approve, n/Esc deny",
+                        safe(&first.tool_name),
+                        safe(&first.decision),
+                        safe(&first.risk_level),
+                    );
+                }
+                self.pending_confirmations = confirmations;
+            }
             ChatEvent::NextTurnClaimed { invocation, .. }
             | ChatEvent::RemoteTurnClaimed { invocation } => {
                 self.pending = Some(Admission::Queued(invocation))
@@ -2383,6 +2516,7 @@ impl ChatView {
                 }
                 self.transcript.get_mut().clear_images();
                 self.preview.incomplete = true;
+                self.pending_confirmations.clear();
                 if self.running {
                     let canonical = format!("tool:{}:", invocation.turn_id);
                     let anonymous = format!("tool-preview:{}:", invocation.turn_id);
@@ -2500,6 +2634,7 @@ impl ChatView {
                 }
                 self.transcript.get_mut().clear_images();
                 self.preview.incomplete = true;
+                self.pending_confirmations.clear();
                 if self.running {
                     let canonical = format!("tool:{}:", invocation.turn_id);
                     let anonymous = format!("tool-preview:{}:", invocation.turn_id);
@@ -3956,6 +4091,9 @@ impl ChatView {
 
     fn mouse(&mut self, mouse: MouseEvent, controller: &ChatController) -> bool {
         let position = Position::new(mouse.column, mouse.row);
+        if !self.pending_confirmations.is_empty() && self.mode != Mode::Inspect {
+            return false;
+        }
         match self.mode {
             Mode::Inspect => {
                 self.inspector.handle_mouse(mouse);
@@ -4178,6 +4316,19 @@ impl ChatView {
                     return false;
                 }
                 _ => {}
+            }
+        }
+        if !self.pending_confirmations.is_empty() && self.mode != Mode::Inspect {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    self.respond_tool_confirmation(true, controller);
+                    return false;
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    self.respond_tool_confirmation(false, controller);
+                    return false;
+                }
+                _ => return false,
             }
         }
         match self.mode {
@@ -5086,10 +5237,43 @@ impl ChatView {
                 self.schedules_notice.as_deref(),
             );
         }
+        if let Some(req) = self.pending_confirmations.first() {
+            render_tool_confirmation_modal(frame, area, req, self.pending_confirmations.len());
+        }
         self.mouse_layout.set(MouseLayout {
             editor: input_area,
             popup,
         });
+    }
+
+    fn respond_tool_confirmation(&mut self, approved: bool, controller: &ChatController) {
+        let Some(req) = self.pending_confirmations.first().cloned() else {
+            return;
+        };
+        let session_id = self
+            .session
+            .as_ref()
+            .map(|s| s.id.as_str())
+            .unwrap_or(req.invocation.session_id.as_str());
+        let reason = if approved {
+            "Approved by user in TUI.".to_owned()
+        } else {
+            "Denied by user in TUI.".to_owned()
+        };
+        match controller.respond_tool_confirmation(session_id, &req.id, approved, reason) {
+            Ok(()) => {
+                self.pending_confirmations
+                    .retain(|pending| pending.id != req.id);
+                self.notice = if approved {
+                    format!("Approved tool `{}`", safe(&req.tool_name))
+                } else {
+                    format!("Denied tool `{}`", safe(&req.tool_name))
+                };
+            }
+            Err(error) => {
+                self.notice = error.to_string();
+            }
+        }
     }
 
     fn render_subagent_view(&self, frame: &mut ratatui::Frame) {
@@ -11804,6 +11988,7 @@ mod tests {
             chat: Some(mf_protocol::chat::ChatServerInfo {
                 profile: "default".into(),
                 supports_steering: true,
+                supports_tool_confirmation: false,
                 supports_model_selection: true,
                 active_model: Some("gpt-test".into()),
                 active_context_window: Some(64_000),
@@ -12623,6 +12808,63 @@ mod tests {
 
         view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
         assert_eq!(view.mode, Mode::Input);
+
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn tool_confirmation_modal_renders_reviewer_verdict_and_handles_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let launch = super::super::tests::launch(dir.path());
+        let mut view = ChatView::new(launch.runner.description()).unwrap();
+        let controller = ChatController::open(launch).unwrap();
+
+        let req = mf_protocol::chat::ToolConfirmationDto {
+            id: "confirm-1".into(),
+            invocation: mf_protocol::chat::InvocationInfo {
+                session_id: "s-1".into(),
+                turn_id: "t-1".into(),
+                call_id: "c-1".into(),
+            },
+            tool_call_id: "call_bash_1".into(),
+            tool_name: "bash".into(),
+            arguments: serde_json::json!({"command": "git reset --soft HEAD~1"}),
+            decision: "ask_user".into(),
+            risk_level: "medium".into(),
+            user_authorization: "implied".into(),
+            rationale: "Modifies local git HEAD; please confirm.".into(),
+        };
+        view.event(ChatEvent::ToolConfirmations(vec![req]), &controller);
+        assert_eq!(view.pending_confirmations.len(), 1);
+        assert!(view.notice.contains("Confirmation required for `bash`"));
+
+        let screen = render(&view, 100, 28);
+        assert!(screen.contains("Tool confirmation required"), "{screen}");
+        assert!(screen.contains("bash"), "{screen}");
+        assert!(screen.contains("ask_user"), "{screen}");
+        assert!(screen.contains("medium"), "{screen}");
+        assert!(screen.contains("Modifies local git HEAD"), "{screen}");
+        assert!(screen.contains("[y / Enter] Approve"), "{screen}");
+
+        // Pressing an unrelated key while confirmation modal is open does not dismiss it or leak to editor.
+        view.key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.pending_confirmations.len(), 1);
+        assert!(view.editor.text.is_empty());
+
+        // Pressing 'n' attempts to respond to the controller (reports error cleanly when no turn is active).
+        view.key(
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert!(view.notice.contains("no pending tool confirmation"));
+
+        // Clearing pending confirmations removes the modal cleanly.
+        view.event(ChatEvent::ToolConfirmations(Vec::new()), &controller);
+        let cleared = render(&view, 100, 28);
+        assert!(!cleared.contains("Tool confirmation required"), "{cleared}");
 
         controller.close().unwrap();
     }

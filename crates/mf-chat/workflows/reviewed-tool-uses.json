@@ -124,7 +124,7 @@
           }
         },
         "code": {
-          "valid": "cel.bind(allowed, ['enabled', 'tools', 'inspect_tools', 'workspace_root', 'policy', 'extra_policy', 'deny_risk_levels', 'max_transcript_messages', 'max_message_chars', 'model', 'base_url', 'timeout_ms', 'max_iterations', 'max_retries'], cel.bind(levels, ['low', 'medium', 'high', 'critical'], cel.bind(is_enabled, 'enabled' in auto_review && type(auto_review.enabled) == bool && bool(auto_review.enabled), auto_review.all(k, k in allowed) && (!('enabled' in auto_review) || type(auto_review.enabled) == bool) && (!('tools' in auto_review) || (type(auto_review.tools) == list && auto_review.tools.all(t, type(t) == string && string(t).trim() != ''))) && (!('inspect_tools' in auto_review) || (type(auto_review.inspect_tools) == list && auto_review.inspect_tools.all(t, type(t) == string && string(t).trim() != ''))) && (!('workspace_root' in auto_review) || type(auto_review.workspace_root) == string) && (!('policy' in auto_review) || type(auto_review.policy) == string) && (!('extra_policy' in auto_review) || type(auto_review.extra_policy) == string) && (!('deny_risk_levels' in auto_review) || (type(auto_review.deny_risk_levels) == list && size(auto_review.deny_risk_levels) > 0 && auto_review.deny_risk_levels.all(r, type(r) == string && string(r) in levels))) && (!('max_transcript_messages' in auto_review) || ((type(auto_review.max_transcript_messages) == int || type(auto_review.max_transcript_messages) == uint) && int(auto_review.max_transcript_messages) >= 0)) && (!('max_message_chars' in auto_review) || ((type(auto_review.max_message_chars) == int || type(auto_review.max_message_chars) == uint) && int(auto_review.max_message_chars) >= 0)) && (!('model' in auto_review) || type(auto_review.model) == string) && (!('base_url' in auto_review) || type(auto_review.base_url) == string) && (!('timeout_ms' in auto_review) || ((type(auto_review.timeout_ms) == int || type(auto_review.timeout_ms) == uint) && int(auto_review.timeout_ms) > 0)) && (!('max_iterations' in auto_review) || ((type(auto_review.max_iterations) == int || type(auto_review.max_iterations) == uint) && int(auto_review.max_iterations) > 0)) && (!('max_retries' in auto_review) || ((type(auto_review.max_retries) == int || type(auto_review.max_retries) == uint) && int(auto_review.max_retries) >= 0)) && (!is_enabled || ('tools' in auto_review && size(auto_review.tools) > 0 && auto_review.tools.all(t, string(t) == '*' || string(t) in tool_properties) && (!('inspect_tools' in auto_review) || auto_review.inspect_tools.all(t, string(t) in tool_properties)) && 'model' in auto_review && string(auto_review.model).trim() != '' && 'base_url' in auto_review && string(auto_review.base_url).trim() != '')))))"
+          "valid": "cel.bind(allowed, ['enabled', 'tools', 'inspect_tools', 'workspace_root', 'policy', 'extra_policy', 'deny_risk_levels', 'confirm_risk_levels', 'confirm_on_deny', 'max_transcript_messages', 'max_message_chars', 'model', 'base_url', 'timeout_ms', 'max_iterations', 'max_retries'], cel.bind(levels, ['low', 'medium', 'high', 'critical'], cel.bind(is_enabled, 'enabled' in auto_review && type(auto_review.enabled) == bool && bool(auto_review.enabled), auto_review.all(k, k in allowed) && (!('enabled' in auto_review) || type(auto_review.enabled) == bool) && (!('tools' in auto_review) || (type(auto_review.tools) == list && auto_review.tools.all(t, type(t) == string && string(t).trim() != ''))) && (!('inspect_tools' in auto_review) || (type(auto_review.inspect_tools) == list && auto_review.inspect_tools.all(t, type(t) == string && string(t).trim() != ''))) && (!('workspace_root' in auto_review) || type(auto_review.workspace_root) == string) && (!('policy' in auto_review) || type(auto_review.policy) == string) && (!('extra_policy' in auto_review) || type(auto_review.extra_policy) == string) && (!('deny_risk_levels' in auto_review) || (type(auto_review.deny_risk_levels) == list && size(auto_review.deny_risk_levels) > 0 && auto_review.deny_risk_levels.all(r, type(r) == string && string(r) in levels))) && (!('confirm_risk_levels' in auto_review) || (type(auto_review.confirm_risk_levels) == list && auto_review.confirm_risk_levels.all(r, type(r) == string && string(r) in levels))) && (!('confirm_on_deny' in auto_review) || type(auto_review.confirm_on_deny) == bool) && (!('max_transcript_messages' in auto_review) || ((type(auto_review.max_transcript_messages) == int || type(auto_review.max_transcript_messages) == uint) && int(auto_review.max_transcript_messages) >= 0)) && (!('max_message_chars' in auto_review) || ((type(auto_review.max_message_chars) == int || type(auto_review.max_message_chars) == uint) && int(auto_review.max_message_chars) >= 0)) && (!('model' in auto_review) || type(auto_review.model) == string) && (!('base_url' in auto_review) || type(auto_review.base_url) == string) && (!('timeout_ms' in auto_review) || ((type(auto_review.timeout_ms) == int || type(auto_review.timeout_ms) == uint) && int(auto_review.timeout_ms) > 0)) && (!('max_iterations' in auto_review) || ((type(auto_review.max_iterations) == int || type(auto_review.max_iterations) == uint) && int(auto_review.max_iterations) > 0)) && (!('max_retries' in auto_review) || ((type(auto_review.max_retries) == int || type(auto_review.max_retries) == uint) && int(auto_review.max_retries) >= 0)) && (!is_enabled || ('tools' in auto_review && size(auto_review.tools) > 0 && auto_review.tools.all(t, string(t) == '*' || string(t) in tool_properties) && (!('inspect_tools' in auto_review) || auto_review.inspect_tools.all(t, string(t) in tool_properties)) && 'model' in auto_review && string(auto_review.model).trim() != '' && 'base_url' in auto_review && string(auto_review.base_url).trim() != '')))))"
         }
       },
       "inputs": {
@@ -169,6 +169,8 @@
           "policy": "'policy' in auto_review ? string(auto_review.policy) : ''",
           "extra_policy": "'extra_policy' in auto_review ? string(auto_review.extra_policy) : ''",
           "deny_risk_levels": "'deny_risk_levels' in auto_review ? auto_review.deny_risk_levels.map(r, string(r)) : ['high', 'critical']",
+          "confirm_risk_levels": "'confirm_risk_levels' in auto_review ? auto_review.confirm_risk_levels.map(r, string(r)) : ['medium']",
+          "confirm_on_deny": "'confirm_on_deny' in auto_review ? bool(auto_review.confirm_on_deny) : false",
           "max_transcript_messages": "'max_transcript_messages' in auto_review ? uint(auto_review.max_transcript_messages) : 40u",
           "max_message_chars": "'max_message_chars' in auto_review ? uint(auto_review.max_message_chars) : 4000u",
           "model": "'model' in auto_review ? string(auto_review.model).trim() : ''",
@@ -245,6 +247,10 @@
           "deny_risk_levels": {
             "list": "string"
           },
+          "confirm_risk_levels": {
+            "list": "string"
+          },
+          "confirm_on_deny": "bool",
           "max_transcript_messages": "uint",
           "max_message_chars": "uint",
           "review_model": "string",
@@ -278,6 +284,7 @@
                 },
                 "code": {
                   "stream_context": "{'model_call_id': model_call_id, 'tool_call_id': call.id, 'name': call.name}",
+                  "call_id": "call.id",
                   "name": "call.name",
                   "ok": "call.name in tools && type(call.arguments) == map && size(call.arguments) == size(call.arguments.transformMap(k, v, k in tools[call.name].interface.allowed, v)) && tools[call.name].interface.required.all(r, r in call.arguments) && cel.bind(item, tools[call.name], cel.bind(docs, ('parameters' in item ? item.parameters : {}), json.validate(call.arguments, {'type': 'object', 'properties': item.interface.allowed.transformMap(k, v, true, k in docs ? v + docs[k] : v), 'required': item.interface.required, 'additionalProperties': false}) == ''))",
                   "needs_review": "review_enabled && ('*' in review_tools || call.name in review_tools)",
@@ -377,6 +384,9 @@
                 "params.deny_risk_levels": {
                   "$ref": "%iteration.deny_risk_levels"
                 },
+                "params.confirm_risk_levels": {
+                  "$ref": "%iteration.confirm_risk_levels"
+                },
                 "params.max_transcript_messages": {
                   "$ref": "%iteration.max_transcript_messages"
                 },
@@ -410,6 +420,209 @@
               }
             },
             {
+              "id": "review_decision",
+              "kind": "builtin.code",
+              "config": {
+                "language": "cel",
+                "inputs": {
+                  "approved": "bool",
+                  "decision": "string",
+                  "confirm_on_deny": "bool"
+                },
+                "code": {
+                  "action": "approved ? 'execute' : (decision == 'ask_user' || (confirm_on_deny && decision == 'deny') ? 'confirm' : 'deny')"
+                }
+              },
+              "inputs": {
+                "approved": {
+                  "$ref": "review_call.approved"
+                },
+                "decision": {
+                  "$ref": "review_call.decision"
+                },
+                "confirm_on_deny": {
+                  "$ref": "%iteration.confirm_on_deny"
+                }
+              }
+            },
+            {
+              "id": "post_review_gate",
+              "kind": "builtin.if_else",
+              "config": {
+                "branches": [
+                  {
+                    "id": "execute",
+                    "condition": {
+                      "source": {
+                        "output": "review_decision.action",
+                        "path": ""
+                      },
+                      "operator": "eq",
+                      "value": "execute"
+                    }
+                  },
+                  {
+                    "id": "confirm",
+                    "condition": {
+                      "source": {
+                        "output": "review_decision.action",
+                        "path": ""
+                      },
+                      "operator": "eq",
+                      "value": "confirm"
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "review_approved",
+              "kind": "builtin.constant",
+              "config": {
+                "value": true
+              }
+            },
+            {
+              "id": "confirm_call",
+              "kind": "workflow.call",
+              "config": {
+                "flow": "callback:tool_confirmation",
+                "body": {
+                  "version": "2026-11-28",
+                  "nodes": [
+                    {
+                      "id": "params",
+                      "kind": "builtin.parameters",
+                      "config": {
+                        "parameters": {
+                          "tool_call_id": {
+                            "type": "string",
+                            "secret": false
+                          },
+                          "tool_name": {
+                            "type": "string",
+                            "secret": false
+                          },
+                          "arguments": {
+                            "type": "object",
+                            "secret": false
+                          },
+                          "decision": {
+                            "type": "string",
+                            "secret": false
+                          },
+                          "risk_level": {
+                            "type": "string",
+                            "secret": false
+                          },
+                          "user_authorization": {
+                            "type": "string",
+                            "secret": false
+                          },
+                          "rationale": {
+                            "type": "string",
+                            "secret": false
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "id": "fallback",
+                      "kind": "builtin.code",
+                      "config": {
+                        "language": "cel",
+                        "inputs": {
+                          "tool_name": "string"
+                        },
+                        "code": {
+                          "approved": "false",
+                          "reason": "'Interactive user confirmation is unavailable for tool `' + tool_name + '` in this environment.'"
+                        }
+                      },
+                      "inputs": {
+                        "tool_name": {
+                          "$ref": "params.tool_name"
+                        }
+                      }
+                    }
+                  ],
+                  "outputs": [
+                    {
+                      "name": "approved",
+                      "node": "fallback",
+                      "port": "approved"
+                    },
+                    {
+                      "name": "reason",
+                      "node": "fallback",
+                      "port": "reason"
+                    }
+                  ]
+                }
+              },
+              "inputs": {
+                "params.tool_call_id": {
+                  "$ref": "classify.call_id"
+                },
+                "params.tool_name": {
+                  "$ref": "classify.name"
+                },
+                "params.arguments": {
+                  "$ref": "classify.arguments"
+                },
+                "params.decision": {
+                  "$ref": "review_call.decision"
+                },
+                "params.risk_level": {
+                  "$ref": "review_call.risk_level"
+                },
+                "params.user_authorization": {
+                  "$ref": "review_call.user_authorization"
+                },
+                "params.rationale": {
+                  "$ref": "review_call.rationale"
+                }
+              }
+            },
+            {
+              "id": "review_denied",
+              "kind": "builtin.constant",
+              "config": {
+                "value": false
+              }
+            },
+            {
+              "id": "hard_deny_note",
+              "kind": "builtin.constant",
+              "config": {
+                "value": ""
+              }
+            },
+            {
+              "id": "denial_note",
+              "kind": "builtin.parameters",
+              "config": {
+                "parameters": {
+                  "reason": {
+                    "type": "string",
+                    "secret": false
+                  }
+                }
+              },
+              "inputs": {
+                "reason": {
+                  "exclusive": [
+                    {
+                      "$ref": "confirm_call.reason"
+                    },
+                    {
+                      "$ref": "hard_deny_note.value"
+                    }
+                  ]
+                }
+              }
+            },
+            {
               "id": "format_denial",
               "kind": "builtin.code",
               "config": {
@@ -419,10 +632,11 @@
                   "decision": "string",
                   "risk_level": "string",
                   "user_authorization": "string",
-                  "rationale": "string"
+                  "rationale": "string",
+                  "user_reason": "string"
                 },
                 "code": {
-                  "value": "{'outputs': {'error': 'Tool call denied by auto-review (risk_level=' + risk_level + '): ' + rationale, 'auto_review': {'approved': approved, 'decision': decision, 'risk_level': risk_level, 'user_authorization': user_authorization, 'rationale': rationale}}}"
+                  "value": "{'outputs': {'error': user_reason.trim() != '' ? 'Tool call denied (' + decision + ', risk_level=' + risk_level + '): ' + user_reason.trim() + ' [Reviewer: ' + rationale + ']' : 'Tool call denied by auto-review (risk_level=' + risk_level + '): ' + rationale, 'auto_review': {'approved': approved, 'decision': decision, 'risk_level': risk_level, 'user_authorization': user_authorization, 'rationale': rationale, 'user_confirmation_reason': user_reason.trim()}}}"
                 }
               },
               "inputs": {
@@ -440,6 +654,9 @@
                 },
                 "rationale": {
                   "$ref": "review_call.rationale"
+                },
+                "user_reason": {
+                  "$ref": "denial_note.reason"
                 }
               }
             },
@@ -458,7 +675,13 @@
                 "approved": {
                   "exclusive": [
                     {
-                      "$ref": "review_call.approved"
+                      "$ref": "review_approved.value"
+                    },
+                    {
+                      "$ref": "confirm_call.approved"
+                    },
+                    {
+                      "$ref": "review_denied.value"
                     },
                     {
                       "$ref": "skip_review.value"
@@ -587,6 +810,30 @@
               "to_node": "skip_review"
             },
             {
+              "from_node": "review_decision",
+              "to_node": "post_review_gate"
+            },
+            {
+              "from_node": "post_review_gate",
+              "from_output": "execute",
+              "to_node": "review_approved"
+            },
+            {
+              "from_node": "post_review_gate",
+              "from_output": "confirm",
+              "to_node": "confirm_call"
+            },
+            {
+              "from_node": "post_review_gate",
+              "from_output": "else",
+              "to_node": "review_denied"
+            },
+            {
+              "from_node": "post_review_gate",
+              "from_output": "else",
+              "to_node": "hard_deny_note"
+            },
+            {
               "from_node": "review_outcome",
               "to_node": "approval_gate"
             },
@@ -598,13 +845,18 @@
             {
               "from_node": "approval_gate",
               "from_output": "else",
+              "to_node": "format_denial"
+            },
+            {
+              "from_node": "approval_gate",
+              "from_output": "else",
               "to_node": "denied"
             }
           ],
           "clusters": [
             {
               "label": "Check and review",
-              "annotation": "Validate tool arguments and optionally run mf-chat.tool-auto-review before execution.",
+              "annotation": "Validate tool arguments, optionally run mf-chat.tool-auto-review, and request interactive user confirmation when recommended.",
               "collapsed": true,
               "nodes": [
                 "classify",
@@ -612,7 +864,13 @@
                 "review_gate",
                 "skip_review",
                 "review_call",
-                "format_denial",
+                "review_decision",
+                "post_review_gate",
+                "review_approved",
+                "confirm_call",
+                "review_denied",
+                "hard_deny_note",
+                "denial_note",
                 "review_outcome",
                 "approval_gate"
               ]
@@ -622,6 +880,7 @@
               "annotation": "Keep the call ID with the tool content, auto-review denial, or validation error.",
               "collapsed": true,
               "nodes": [
+                "format_denial",
                 "denied",
                 "fail",
                 "encode"
@@ -673,6 +932,12 @@
         },
         "deny_risk_levels": {
           "$ref": "resolve_review.deny_risk_levels"
+        },
+        "confirm_risk_levels": {
+          "$ref": "resolve_review.confirm_risk_levels"
+        },
+        "confirm_on_deny": {
+          "$ref": "resolve_review.confirm_on_deny"
         },
         "max_transcript_messages": {
           "$ref": "resolve_review.max_transcript_messages"

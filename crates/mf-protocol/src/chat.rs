@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 pub struct ChatServerInfo {
     pub profile: String,
     pub supports_steering: bool,
+    #[serde(default)]
+    pub supports_tool_confirmation: bool,
     pub supports_model_selection: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_model: Option<String>,
@@ -172,6 +174,19 @@ pub struct ToolExecutionDto {
     pub name: String,
     pub phase: ToolExecutionPhaseDto,
     pub elapsed_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolConfirmationDto {
+    pub id: String,
+    pub invocation: InvocationInfo,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub arguments: serde_json::Value,
+    pub decision: String,
+    pub risk_level: String,
+    pub user_authorization: String,
+    pub rationale: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -404,6 +419,8 @@ pub struct SessionSnapshot {
     pub observation: Option<ObservationRunInfo>,
     #[serde(default)]
     pub tool_executions: BTreeMap<String, ToolExecutionDto>,
+    #[serde(default)]
+    pub pending_confirmations: Vec<ToolConfirmationDto>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -559,6 +576,23 @@ pub struct RecoveryRequest {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RespondToolConfirmationRequest {
+    pub approved: bool,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub expected_revision: Option<u64>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RespondToolConfirmationReply {
+    pub snapshot: Box<SessionSnapshot>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionEventEnvelope {
     pub session_id: String,
     pub seq: u64,
@@ -595,6 +629,9 @@ pub enum SessionEvent {
     ToolExecutionUpdated {
         invocation: InvocationInfo,
         execution: ToolExecutionDto,
+    },
+    ToolConfirmationsUpdated {
+        confirmations: Vec<ToolConfirmationDto>,
     },
     TurnFinished {
         invocation: InvocationInfo,

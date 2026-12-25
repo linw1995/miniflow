@@ -15,10 +15,10 @@ use mf_protocol::{
     WsTicketReply,
     chat::{
         AgentRunPageReply, CreateSessionRequest, DisplayPageReply, ModelsListReply,
-        QueueInputReply, QueueInputRequest, RecoveryRequest, RetryTurnRequest, SelectModelReply,
-        SelectModelRequest, SessionInfo, SessionListReply, SessionSnapshot, SteerInputReply,
-        SteerInputRequest, SubmitTurnReply, SubmitTurnRequest, UpdateSessionRequest, WithdrawReply,
-        WithdrawRequest,
+        QueueInputReply, QueueInputRequest, RecoveryRequest, RespondToolConfirmationReply,
+        RespondToolConfirmationRequest, RetryTurnRequest, SelectModelReply, SelectModelRequest,
+        SessionInfo, SessionListReply, SessionSnapshot, SteerInputReply, SteerInputRequest,
+        SubmitTurnReply, SubmitTurnRequest, UpdateSessionRequest, WithdrawReply, WithdrawRequest,
     },
     decode_observation_frame,
     flows::{FlowInfo, FlowKind, FlowReloadReply, FlowsListReply, UnregisterFlowReply},
@@ -712,6 +712,21 @@ impl HttpClient {
         .await
     }
 
+    pub async fn respond_tool_confirmation(
+        &self,
+        session_id: &str,
+        confirmation_id: &str,
+        request: &RespondToolConfirmationRequest,
+    ) -> Result<RespondToolConfirmationReply, RemoteError> {
+        let prefix = self.api_prefix();
+        self.request_json(
+            Method::POST,
+            &format!("{prefix}/sessions/{session_id}/confirmations/{confirmation_id}"),
+            Some(request),
+        )
+        .await
+    }
+
     pub async fn cancel_session(&self, session_id: &str) -> Result<SessionSnapshot, RemoteError> {
         let prefix = self.api_prefix();
         self.request_json::<(), _>(
@@ -1241,6 +1256,7 @@ mod tests {
             returned: vec![],
             observation: None,
             tool_executions: BTreeMap::new(),
+            pending_confirmations: vec![],
         }
     }
 

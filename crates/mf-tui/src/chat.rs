@@ -339,6 +339,7 @@ pub enum ChatEvent {
         invocation: Invocation,
         active: bool,
     },
+    ToolConfirmations(Vec<mf_protocol::chat::ToolConfirmationDto>),
     Finished {
         invocation: Invocation,
         resolution: Result<ReconciledCompletion, mf_chat::ChatError>,
@@ -364,6 +365,7 @@ pub enum ChatEvent {
 
 type ActiveCompaction = Arc<Mutex<Option<(Invocation, mf_chat::CompactionActivity)>>>;
 type ActiveSteering = Arc<Mutex<Option<mf_chat::SteeringInbox>>>;
+type ActiveConfirmation = Arc<Mutex<Option<mf_chat::ToolConfirmationInbox>>>;
 type ActiveNextTurns = Arc<Mutex<Option<NextTurnQueue<QueuedItem>>>>;
 
 pub struct ChatController {
@@ -378,6 +380,7 @@ enum ChatControllerInner {
 struct LocalChatController {
     next_turns: ActiveNextTurns,
     steering: ActiveSteering,
+    confirmation: ActiveConfirmation,
     supports_steering: Arc<AtomicBool>,
     _database: Arc<ChatDatabase>,
     commands: SyncSender<ChatCommand>,
@@ -658,6 +661,23 @@ impl ChatController {
         }
     }
 
+    pub fn respond_tool_confirmation(
+        &self,
+        session_id: &str,
+        confirmation_id: &str,
+        approved: bool,
+        reason: String,
+    ) -> Result<(), ChatRunError> {
+        match &self.inner {
+            ChatControllerInner::Local(local) => {
+                local.respond_tool_confirmation(confirmation_id, approved, reason)
+            }
+            ChatControllerInner::Remote(remote) => {
+                remote.respond_tool_confirmation(session_id, confirmation_id, approved, reason)
+            }
+        }
+    }
+
     pub fn supports_model_selection(&self) -> bool {
         match &self.inner {
             ChatControllerInner::Local(local) => local.supports_model_selection(),
@@ -736,11 +756,13 @@ impl LocalChatController {
         let preview = Arc::new(Mutex::new(Capture::default()));
         let compacting = ActiveCompaction::default();
         let steering = ActiveSteering::default();
+        let confirmation = ActiveConfirmation::default();
         let supports_steering = Arc::new(AtomicBool::new(launch.contract.supports_steering));
         let next_turns = ActiveNextTurns::default();
         let controller = Controller {
             next_turns: next_turns.clone(),
             steering: steering.clone(),
+            confirmation: confirmation.clone(),
             supports_steering: Arc::clone(&supports_steering),
             supports_model_selection: Arc::clone(&supports_model_selection),
             launch: Arc::new(launch),
@@ -765,6 +787,7 @@ impl LocalChatController {
             _database: database,
             next_turns,
             steering,
+            confirmation,
             supports_steering,
             commands,
             events,
@@ -914,7 +937,31 @@ impl LocalChatController {
         if let Some(inbox) = &*self.steering.lock().unwrap() {
             inbox.close();
         }
+        let confirmation = self.confirmation.lock().unwrap().clone();
+        if let Some(inbox) = confirmation {
+            inbox.close();
+        }
         self.model_selection_cancel.cancel_active();
+    }
+
+    fn respond_tool_confirmation(
+        &self,
+        confirmation_id: &str,
+        approved: bool,
+        reason: String,
+    ) -> Result<(), ChatRunError> {
+        let inbox = self.confirmation.lock().unwrap().clone();
+        let Some(inbox) = inbox else {
+            return Err(ChatRunError::Remote {
+                message: "no pending tool confirmation is active".into(),
+            });
+        };
+        if !inbox.resolve(confirmation_id, approved, reason) {
+            return Err(ChatRunError::Remote {
+                message: format!("tool confirmation `{confirmation_id}` is not pending"),
+            });
+        }
+        Ok(())
     }
     pub fn try_event(&self) -> Option<ChatEvent> {
         let event = self
@@ -1007,6 +1054,26 @@ impl Drop for LocalChatController {
     }
 }
 
+fn confirmation_dto(
+    req: mf_chat::ToolConfirmationRequest,
+) -> mf_protocol::chat::ToolConfirmationDto {
+    mf_protocol::chat::ToolConfirmationDto {
+        id: req.id,
+        invocation: mf_protocol::chat::InvocationInfo {
+            session_id: req.invocation.session_id,
+            turn_id: req.invocation.turn_id,
+            call_id: req.invocation.call_id,
+        },
+        tool_call_id: req.tool_call_id,
+        tool_name: req.tool_name,
+        arguments: req.arguments,
+        decision: req.decision,
+        risk_level: req.risk_level,
+        user_authorization: req.user_authorization,
+        rationale: req.rationale,
+    }
+}
+
 struct CapturedTurn {
     status: ExitStatus,
     reason: TurnExit,
@@ -1026,6 +1093,7 @@ struct Retained {
 struct Controller {
     next_turns: ActiveNextTurns,
     steering: ActiveSteering,
+    confirmation: ActiveConfirmation,
     supports_steering: Arc<AtomicBool>,
     supports_model_selection: Arc<AtomicBool>,
     launch: Arc<ChatLaunch>,
@@ -1538,6 +1606,26 @@ impl Controller {
             .supports_steering
             .then(|| mf_chat::SteeringInbox::new(invocation.clone()));
         *self.steering.lock().unwrap() = inbox.clone();
+        let confirm_inbox = self.launch.contract.supports_tool_confirmation.then(|| {
+            let output_confirm = self.output.clone();
+            let closed_confirm = self.closed.clone();
+            let active_confirm = self.confirmation.clone();
+            mf_chat::ToolConfirmationInbox::with_on_change(invocation.clone(), move || {
+                let confirmations = active_confirm
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map_or_else(Vec::new, |broker| {
+                        broker.pending().into_iter().map(confirmation_dto).collect()
+                    });
+                emit(
+                    &output_confirm,
+                    &closed_confirm,
+                    ChatEvent::ToolConfirmations(confirmations),
+                );
+            })
+        });
+        *self.confirmation.lock().unwrap() = confirm_inbox.clone();
         let submitted = ChatEvent::Submitted {
             session: session.clone(),
             invocation: invocation.clone(),
@@ -1560,12 +1648,18 @@ impl Controller {
                     emit(&output, &closed, submitted);
                 })),
                 steering: inbox,
+                confirmation: confirm_inbox,
                 preview: preview_consumer,
                 context_windows: self.model_selection.context_windows(),
                 tools: None,
                 compaction,
             },
         );
+        let ended_confirmation = self.confirmation.lock().unwrap().take();
+        if let Some(inbox) = ended_confirmation {
+            inbox.close();
+            self.emit(ChatEvent::ToolConfirmations(Vec::new()));
+        }
         let ended = self.steering.lock().unwrap().take();
         if let Some(inbox) = ended {
             inbox.close();
@@ -1937,6 +2031,7 @@ mod remote_dispatch_tests {
             chat: Some(ChatServerInfo {
                 profile: "default".into(),
                 supports_steering: true,
+                supports_tool_confirmation: false,
                 supports_model_selection: true,
                 active_model: Some("gpt-test".into()),
                 active_context_window: Some(32_000),
@@ -1981,6 +2076,7 @@ mod remote_dispatch_tests {
             returned: Vec::new(),
             observation: None,
             tool_executions: BTreeMap::new(),
+            pending_confirmations: Vec::new(),
         }
     }
 

@@ -31,10 +31,10 @@ use mf_protocol::{
     ServerMode, WsClientMessage, WsServerMessage, WsTicketReply,
     chat::{
         AgentRunPageReply, CreateSessionRequest, DisplayPageReply, ModelsListReply,
-        QueueInputReply, QueueInputRequest, RecoveryRequest, RetryTurnRequest, SelectModelReply,
-        SelectModelRequest, SessionInfo, SessionListReply, SessionSnapshot, SteerInputReply,
-        SteerInputRequest, SubmitTurnReply, SubmitTurnRequest, UpdateSessionRequest, WithdrawReply,
-        WithdrawRequest,
+        QueueInputReply, QueueInputRequest, RecoveryRequest, RespondToolConfirmationReply,
+        RespondToolConfirmationRequest, RetryTurnRequest, SelectModelReply, SelectModelRequest,
+        SessionInfo, SessionListReply, SessionSnapshot, SteerInputReply, SteerInputRequest,
+        SubmitTurnReply, SubmitTurnRequest, UpdateSessionRequest, WithdrawReply, WithdrawRequest,
     },
     encode_observation_frame,
     flows::{
@@ -290,6 +290,10 @@ pub fn build_router(state: Arc<AppState>, extra: Option<Router>) -> Router {
             post(steer_flow_input).delete(withdraw_flow_steer),
         )
         .route(
+            "/api/v1/flows/{flow}/sessions/{id}/confirmations/{confirmation_id}",
+            post(respond_flow_tool_confirmation),
+        )
+        .route(
             "/api/v1/flows/{flow}/sessions/{id}/cancel",
             post(cancel_flow_session),
         )
@@ -349,6 +353,10 @@ pub fn build_router(state: Arc<AppState>, extra: Option<Router>) -> Router {
         .route(
             "/api/v1/sessions/{id}/steer",
             post(steer_input).delete(withdraw_steer),
+        )
+        .route(
+            "/api/v1/sessions/{id}/confirmations/{confirmation_id}",
+            post(respond_tool_confirmation),
         )
         .route("/api/v1/sessions/{id}/cancel", post(cancel_session))
         .route("/api/v1/sessions/{id}/retry", post(retry_turn))
@@ -1356,6 +1364,23 @@ async fn withdraw_flow_steer(
     Ok(Json(reply))
 }
 
+async fn respond_flow_tool_confirmation(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((flow, id, confirmation_id)): Path<(String, String, String)>,
+    body: Result<Json<RespondToolConfirmationRequest>, JsonRejection>,
+) -> Result<Json<RespondToolConfirmationReply>, ApiError> {
+    require_auth(&state, &headers)?;
+    let req = parse_body(body)?;
+    let hub = require_flow_chat(&state, &flow)?;
+    let reply = run_blocking(
+        move || hub.respond_tool_confirmation(&id, &confirmation_id, req),
+        map_chat_error,
+    )
+    .await?;
+    Ok(Json(reply))
+}
+
 async fn cancel_flow_session(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1587,6 +1612,23 @@ async fn withdraw_steer(
     let req = parse_body(body)?;
     let hub = require_chat_for_session(&state, &id)?;
     let reply = run_blocking(move || hub.withdraw_steer(&id, req), map_chat_error).await?;
+    Ok(Json(reply))
+}
+
+async fn respond_tool_confirmation(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((id, confirmation_id)): Path<(String, String)>,
+    body: Result<Json<RespondToolConfirmationRequest>, JsonRejection>,
+) -> Result<Json<RespondToolConfirmationReply>, ApiError> {
+    require_auth(&state, &headers)?;
+    let req = parse_body(body)?;
+    let hub = require_chat_for_session(&state, &id)?;
+    let reply = run_blocking(
+        move || hub.respond_tool_confirmation(&id, &confirmation_id, req),
+        map_chat_error,
+    )
+    .await?;
     Ok(Json(reply))
 }
 

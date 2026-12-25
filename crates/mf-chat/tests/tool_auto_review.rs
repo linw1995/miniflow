@@ -749,7 +749,7 @@ fn agent_portal_delivers_live_transcript_to_guarded_tool_and_subagent_observer()
 
     let registry = NodeRegistry::from_inventory().unwrap();
     let plan = compile_definition(&definition, &registry).unwrap();
-    // Steering must remain active (single unique `callback:steering` site) on reviewed-agent.
+    // Steering must remain uniquely bound on mf-chat.agent.
     let sites = mf_runtime::callback::callback_sites(&plan.graph);
     assert_eq!(
         sites.keys().map(String::as_str).collect::<Vec<_>>(),
@@ -831,6 +831,357 @@ fn agent_portal_delivers_live_transcript_to_guarded_tool_and_subagent_observer()
         .count();
     assert_eq!(started, 2, "expected 2 promoted reviewed tool runs");
     assert_eq!(finished, 2, "expected both promoted runs to finish cleanly");
+}
+
+#[test]
+fn three_state_verdict_and_tool_confirmation_callback_approve_deny_and_fail_closed() {
+    // 1. Standalone tool-auto-review: explicit `ask_user` and risk-policy escalation (`medium` -> `ask_user`).
+    let standalone_server = Server::start(vec![
+        tool_reply(
+            json!([call(
+                "r_ask",
+                "submit_review",
+                json!({
+                    "decision": "ask_user",
+                    "risk_level": "medium",
+                    "user_authorization": "implied",
+                    "rationale": "Modifies local git state; confirm with user."
+                })
+            )]),
+            false,
+        ),
+        tool_reply(
+            json!([call(
+                "r_med",
+                "submit_review",
+                json!({
+                    "decision": "approve",
+                    "risk_level": "medium",
+                    "user_authorization": "implied",
+                    "rationale": "Updates build config."
+                })
+            )]),
+            false,
+        ),
+    ]);
+    let review_caller = build_auto_review_caller(BTreeMap::new());
+    let out_ask = execute_sync(
+        &review_caller,
+        json!({
+            "params.tool_name": "bash",
+            "params.arguments": {"command": "git checkout -b tmp"},
+            "params.base_url": standalone_server.base_url
+        }),
+    );
+    assert_eq!(out_ask["approved"], json!(false));
+    assert_eq!(out_ask["decision"], json!("ask_user"));
+    assert_eq!(out_ask["risk_level"], json!("medium"));
+
+    let out_med = execute_sync(
+        &review_caller,
+        json!({
+            "params.tool_name": "edit",
+            "params.arguments": {"path": "Cargo.toml"},
+            "params.base_url": standalone_server.base_url
+        }),
+    );
+    assert_eq!(out_med["approved"], json!(false));
+    assert_eq!(out_med["decision"], json!("ask_user"));
+    assert!(
+        out_med["rationale"]
+            .as_str()
+            .unwrap()
+            .contains("Confirmation required by risk policy (risk_level=medium)")
+    );
+
+    // 2. Interactive confirmation via `callback:tool_confirmation` on `mf-chat.reviewed-agent`:
+    //    - Call 1 (`ask_user`): user denies -> tool does NOT run.
+    //    - Call 2 (`ask_user`): user approves -> tool DOES run.
+    //    - Call 3 (`deny` with `confirm_on_deny: true`): user overrides & approves -> tool DOES run.
+    let interactive_server = Server::start(vec![
+        tool_reply(
+            json!([call("c_deny", "shell", json!({"command": "touch a"}))]),
+            false,
+        ),
+        tool_reply(
+            json!([call(
+                "rev_1",
+                "submit_review",
+                json!({
+                    "decision": "ask_user",
+                    "risk_level": "medium",
+                    "user_authorization": "implied",
+                    "rationale": "Creates file a."
+                })
+            )]),
+            false,
+        ),
+        tool_reply(
+            json!([call("c_allow", "shell", json!({"command": "touch b"}))]),
+            false,
+        ),
+        tool_reply(
+            json!([call(
+                "rev_2",
+                "submit_review",
+                json!({
+                    "decision": "ask_user",
+                    "risk_level": "medium",
+                    "user_authorization": "implied",
+                    "rationale": "Creates file b."
+                })
+            )]),
+            false,
+        ),
+        tool_reply(
+            json!([call("c_override", "shell", json!({"command": "touch c"}))]),
+            false,
+        ),
+        tool_reply(
+            json!([call(
+                "rev_3",
+                "submit_review",
+                json!({
+                    "decision": "deny",
+                    "risk_level": "high",
+                    "user_authorization": "none",
+                    "rationale": "High risk command."
+                })
+            )]),
+            false,
+        ),
+        Reply::text("Finished interactive confirmation checks."),
+    ]);
+
+    let mut shell_flow = json!({
+        "version": "2026-11-28",
+        "dependencies": {},
+        "nodes": [
+            {
+                "id": "params",
+                "kind": "builtin.parameters",
+                "config": {"parameters": {"command": {"type": "string", "secret": false}}}
+            },
+            {
+                "id": "exec",
+                "kind": "builtin.code",
+                "config": {
+                    "language": "cel",
+                    "inputs": {"command": "string"},
+                    "code": {"executed": "'RAN:' + command"}
+                },
+                "inputs": {"command": {"$ref": "params.command"}}
+            }
+        ],
+        "outputs": [{"name": "executed", "node": "exec", "port": "executed"}]
+    });
+    select_local_sources(&mut shell_flow, &local_dependencies());
+    let mut caller_raw = json!({
+        "version": "2026-12-02",
+        "dependencies": local_dependencies(),
+        "flows": {"agent": {"builtin": "mf-chat.reviewed-agent"}},
+        "nodes": [
+            {
+                "id": "params",
+                "kind": "builtin.parameters",
+                "config": {
+                    "parameters": {
+                        "messages": {"type": {"list": "object"}},
+                        "base_url": {"type": "string", "secret": false},
+                        "auto_review": {"type": "object", "secret": false},
+                        "review_api_key": {"type": "string", "default": ""}
+                    }
+                }
+            },
+            {"id": "shell", "kind": "builtin.constant", "config": {"type": "flow", "value": shell_flow}},
+            {
+                "id": "tools",
+                "kind": "builtin.object",
+                "config": {"fields": {"shell": "flow"}},
+                "inputs": {"shell": {"$ref": "shell.value"}}
+            },
+            {
+                "id": "tool_properties",
+                "kind": "builtin.code",
+                "config": {
+                    "language": "cel",
+                    "inputs": {"shell_iface": "object"},
+                    "code": {"value": "{'shell': {'description': 'Run a shell command.', 'interface': shell_iface}}"}
+                },
+                "inputs": {"shell_iface": {"$ref": "shell.properties"}}
+            },
+            {"id": "model", "kind": "builtin.constant", "config": {"value": "main-model"}},
+            {"id": "api_key", "kind": "builtin.constant", "config": {"value": "synthetic-key"}},
+            {
+                "id": "agent",
+                "kind": "workflow.call",
+                "config": {"flow": "agent"},
+                "inputs": {
+                    "params.messages": {"$ref": "params.messages"},
+                    "params.tools": {"$ref": "tools.value"},
+                    "params.tool_properties": {"$ref": "tool_properties.value"},
+                    "params.model": {"$ref": "model.value"},
+                    "params.base_url": {"$ref": "params.base_url"},
+                    "params.api_key": {"$ref": "api_key.value"},
+                    "params.auto_review": {"$ref": "params.auto_review"},
+                    "params.review_api_key": {"$ref": "params.review_api_key"}
+                }
+            }
+        ],
+        "outputs": [
+            {"name": "status", "node": "agent", "port": "status"},
+            {"name": "text", "node": "agent", "port": "text"}
+        ]
+    });
+    select_local_sources(&mut caller_raw, &local_dependencies());
+    let mut definition = WorkflowDefinition::from_json(&caller_raw.to_string()).unwrap();
+    definition.execution = Some(Default::default());
+
+    let mut registry = NodeRegistry::from_inventory().unwrap();
+    let plan = compile_definition(&definition, &registry).unwrap();
+    let inbox = mf_chat::ToolConfirmationInbox::new(mf_chat::Invocation::new("s-confirm"));
+    let callbacks: mf_runtime::callback::HostCallbacks =
+        [("tool_confirmation".into(), inbox.callback())].into();
+    registry
+        .bind_callbacks(
+            &mf_runtime::callback::callback_sites(&plan.graph),
+            &[],
+            &callbacks,
+        )
+        .unwrap();
+    let prepared = instantiate_stream(&plan, &registry).unwrap();
+
+    let inbox_driver = inbox.clone();
+    let driver = std::thread::spawn(move || {
+        let decisions = [
+            (false, "Not right now.".to_owned(), "ask_user", "medium"),
+            (true, "Approved by user.".to_owned(), "ask_user", "medium"),
+            (true, "User override.".to_owned(), "deny", "high"),
+        ];
+        for (approved, reason, expected_decision, expected_risk) in decisions {
+            let req = loop {
+                if let Some(first) = inbox_driver.pending().into_iter().next() {
+                    break first;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            assert_eq!(req.decision, expected_decision);
+            assert_eq!(req.risk_level, expected_risk);
+            assert!(inbox_driver.resolve(&req.id, approved, reason));
+        }
+    });
+
+    let inputs = json!({
+        "params.messages": [{"role": "user", "content": "Run commands."}],
+        "params.base_url": interactive_server.base_url,
+        "params.review_api_key": "synthetic-reviewer-key",
+        "params.auto_review": {
+            "enabled": true,
+            "tools": ["shell"],
+            "model": "reviewer-model",
+            "base_url": interactive_server.base_url,
+            "confirm_on_deny": true
+        }
+    });
+    let instance = FlowRuntime::default()
+        .start_stream(
+            prepared,
+            StreamOptions {
+                arguments: WorkflowArguments::try_from(inputs).unwrap(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut final_out = Value::Null;
+    while let Some(step) = instance.recv().unwrap() {
+        final_out = serde_json::to_value(step.outputs).unwrap();
+    }
+    driver.join().unwrap();
+
+    assert_eq!(final_out["status"], json!("succeeded"));
+    let reqs = interactive_server.requests();
+    assert_eq!(reqs.len(), 7);
+    let after_deny = reqs[2].body["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        after_deny.contains("Not right now."),
+        "after_deny={after_deny}"
+    );
+    assert!(!after_deny.contains("RAN:"));
+    let after_allow = reqs[4].body["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        after_allow.contains("RAN:touch b"),
+        "after_allow={after_allow}"
+    );
+    let after_override = reqs[6].body["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        after_override.contains("RAN:touch c"),
+        "after_override={after_override}"
+    );
+
+    // 3. Headless fallback (no `callback:tool_confirmation` bound) must fail closed on `ask_user`.
+    let headless_server = Server::start(vec![
+        tool_reply(
+            json!([call("c_headless", "shell", json!({"command": "touch x"}))]),
+            false,
+        ),
+        tool_reply(
+            json!([call(
+                "rev_headless",
+                "submit_review",
+                json!({
+                    "decision": "ask_user",
+                    "risk_level": "medium",
+                    "user_authorization": "implied",
+                    "rationale": "Needs confirmation."
+                })
+            )]),
+            false,
+        ),
+        Reply::text("Could not run without confirmation."),
+    ]);
+    let plain_registry = NodeRegistry::from_inventory().unwrap();
+    let prepared_headless = instantiate_stream(&plan, &plain_registry).unwrap();
+    let inputs_headless = json!({
+        "params.messages": [{"role": "user", "content": "Run touch x."}],
+        "params.base_url": headless_server.base_url,
+        "params.review_api_key": "synthetic-reviewer-key",
+        "params.auto_review": {
+            "enabled": true,
+            "tools": ["shell"],
+            "model": "reviewer-model",
+            "base_url": headless_server.base_url
+        }
+    });
+    let instance = FlowRuntime::default()
+        .start_stream(
+            prepared_headless,
+            StreamOptions {
+                arguments: WorkflowArguments::try_from(inputs_headless).unwrap(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    while instance.recv().unwrap().is_some() {}
+    let headless_reqs = headless_server.requests();
+    assert_eq!(headless_reqs.len(), 3);
+    let headless_tool_res = headless_reqs[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        headless_tool_res.contains("Interactive user confirmation is unavailable"),
+        "headless_tool_res={headless_tool_res}"
+    );
+    assert!(!headless_tool_res.contains("RAN:"));
 }
 
 #[test]
@@ -1203,11 +1554,11 @@ fn reviewed_agent_intercepts_unwrapped_tools_with_read_only_inspection() {
 
     let registry = NodeRegistry::from_inventory().unwrap();
     let plan = compile_definition(&definition, &registry).unwrap();
-    // Steering must remain active (single unique `callback:steering` site) on reviewed-agent.
+    // Steering and interactive tool confirmation must both remain uniquely bound on reviewed-agent.
     let sites = mf_runtime::callback::callback_sites(&plan.graph);
     assert_eq!(
         sites.keys().map(String::as_str).collect::<Vec<_>>(),
-        vec!["steering"]
+        vec!["steering", "tool_confirmation"]
     );
     let prepared = instantiate_stream(&plan, &registry).unwrap();
 

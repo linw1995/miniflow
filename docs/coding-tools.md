@@ -244,11 +244,22 @@ reviews all tools) before dispatching to the underlying tool Flow:
   `mf-chat.reviewed-tool-uses` exposes only the `read` tool from the tool catalog to the reviewer so
   it can inspect referenced local scripts or files before deciding. Inspected file contents remain
   untrusted evidence.
-- **Structured fail-closed verdicts:** The reviewer uses a bounded structured-output loop with the
-  schema-validated `submit_review` terminal tool (`decision`, `risk_level`, `user_authorization`,
-  `rationale`). Any reviewer error, timeout, retry exhaustion, or risk level at or above the
-  configured deny threshold (`high`, `critical`) fails closed, skips tool execution, and returns a
-  structured denial object to the primary model.
-- **Additional reviewer knobs:** Set `--params.review_timeout_ms` (default `60000`) and
-  `--params.review_extra_policy` to customize timeouts and policy rules independently of the primary
-  coding model.
+- **Structured three-state verdicts & fail-closed discipline:** The reviewer uses a bounded
+  structured-output loop with the schema-validated `submit_review` terminal tool (`decision`:
+  `approve` | `ask_user` | `deny`, `risk_level`, `user_authorization`, `rationale`).
+  - `approve` (when below `--params.review_confirm_risk_levels`, default `["medium"]`, and below
+    `deny_risk_levels`, default `["high", "critical"]`) executes automatically.
+  - `ask_user` (or risk levels in `--params.review_confirm_risk_levels`, or `deny` when
+    `--params.review_confirm_on_deny true`) invokes the host `callback:tool_confirmation` callback.
+    In interactive `--chat` TUI sessions, a confirmation modal displays the tool name, arguments,
+    and reviewer recommendation (`decision`, `risk_level`, `user_authorization`, `rationale`),
+    letting the user press `y`/`Enter` to approve or `n`/`Esc` to deny (`Ctrl+C` cancels the turn).
+    In non-interactive/headless runs where no host binds `callback:tool_confirmation`, it fails
+    closed automatically.
+  - `deny`, risk levels in `deny_risk_levels` (when `--params.review_confirm_on_deny false`), or
+    any reviewer error/timeout/retry exhaustion fails closed immediately, skips tool execution, and
+    returns a structured denial object to the primary model.
+- **Additional reviewer knobs:** Set `--params.review_timeout_ms` (default `60000`),
+  `--params.review_extra_policy`, `--params.review_confirm_risk_levels`, and
+  `--params.review_confirm_on_deny` to customize timeouts, policy rules, and confirmation escalation
+  independently of the primary coding model.

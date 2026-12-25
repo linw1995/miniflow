@@ -839,3 +839,189 @@ fn coding_agent_auto_review_blocks_unsafe_bash_with_read_inspection_and_allows_s
         assert!(!request.body.to_string().contains("synthetic-reviewer-key"));
     }
 }
+
+#[test]
+fn coding_agent_auto_review_interactive_confirmation_denies_and_approves_via_controller() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+
+    let reviewer_tool_reply = |calls: Value| {
+        Reply::json(json!({
+            "id": "reviewer-confirm",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "reviewer-model",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": null, "tool_calls": calls},
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        }))
+    };
+
+    let server = Server::start(vec![
+        // 1. Main model proposes a medium-risk bash command.
+        streamed_tool_calls(json!([{
+            "id": "call_confirm_deny",
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "arguments": "{\"command\":\"printf blocked > blocked.txt\"}"
+            }
+        }])),
+        // 2. Reviewer asks user for confirmation.
+        reviewer_tool_reply(json!([{
+            "id": "rev_ask_1",
+            "type": "function",
+            "function": {
+                "name": "submit_review",
+                "arguments": json!({
+                    "decision": "ask_user",
+                    "risk_level": "medium",
+                    "user_authorization": "implied",
+                    "rationale": "Creates blocked.txt; confirm with user."
+                }).to_string()
+            }
+        }])),
+        // 3. After user denies, main model proposes an alternative command.
+        streamed_tool_calls(json!([{
+            "id": "call_confirm_allow",
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "arguments": "{\"command\":\"printf confirmed-ok > confirmed.txt\"}"
+            }
+        }])),
+        // 4. Reviewer asks user for confirmation again.
+        reviewer_tool_reply(json!([{
+            "id": "rev_ask_2",
+            "type": "function",
+            "function": {
+                "name": "submit_review",
+                "arguments": json!({
+                    "decision": "ask_user",
+                    "risk_level": "medium",
+                    "user_authorization": "implied",
+                    "rationale": "Creates confirmed.txt; confirm with user."
+                }).to_string()
+            }
+        }])),
+        // 5. Main model finishes.
+        Reply::stream_text("Created confirmed.txt after user approval."),
+    ]);
+
+    let binary = compiled(root.path(), &server, CODING_AGENT);
+    let manifest = mf_tui::manifest::read_manifest(&binary).unwrap();
+    assert!(manifest.descriptor.callbacks.contains_key("steering"));
+    assert!(
+        manifest
+            .descriptor
+            .callbacks
+            .contains_key("tool_confirmation")
+    );
+
+    let db_path = root.path().join("chat.sqlite");
+    let session_id = ChatDatabase::open(&db_path)
+        .unwrap()
+        .create_session("coding", None, Some("Confirm check".into()))
+        .unwrap()
+        .id;
+
+    let inputs = json!({
+        "params.workspace_root": workspace,
+        "params.model": "example-model",
+        "params.api_key": "synthetic-key",
+        "params.auto_review": true,
+        "params.review_tools": ["bash"],
+        "params.review_model": "reviewer-model",
+        "params.review_base_url": server.base_url,
+        "params.review_api_key": "synthetic-reviewer-key"
+    });
+    let launch = ChatLaunch::prepare(
+        &binary,
+        ChatOptions {
+            database_path: db_path,
+            profile: "coding".into(),
+            run: RunOptions {
+                inputs: Some(inputs.to_string()),
+                ..Default::default()
+            },
+        },
+    )
+    .unwrap();
+    let controller = ChatController::open(launch).unwrap();
+    controller
+        .send(ChatCommand::Submit {
+            session_id: Some(session_id.clone()),
+            prompt: "Create confirmed.txt after checking with me.".into(),
+        })
+        .unwrap();
+
+    let mut responses = vec![
+        (
+            false,
+            "Do not create blocked.txt.".to_owned(),
+            "call_confirm_deny",
+        ),
+        (
+            true,
+            "Go ahead with confirmed.txt.".to_owned(),
+            "call_confirm_allow",
+        ),
+    ]
+    .into_iter();
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let completion = loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for interactive confirmation completion"
+        );
+        match controller.try_event() {
+            Some(mf_tui::chat::ChatEvent::ToolConfirmations(confirmations)) => {
+                for req in confirmations {
+                    if seen_ids.insert(req.id.clone()) {
+                        let (approved, reason, expected_call_id) =
+                            responses.next().expect("unexpected confirmation request");
+                        assert_eq!(req.tool_call_id, expected_call_id);
+                        assert_eq!(req.decision, "ask_user");
+                        assert_eq!(req.risk_level, "medium");
+                        controller
+                            .respond_tool_confirmation(&session_id, &req.id, approved, reason)
+                            .unwrap();
+                    }
+                }
+            }
+            Some(mf_tui::chat::ChatEvent::Finished { resolution, .. }) => {
+                let CompletionState::Committed(completion) = resolution.unwrap().state else {
+                    panic!("expected committed turn");
+                };
+                break completion.result;
+            }
+            Some(_) => {}
+            None => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    };
+    controller.close().unwrap();
+
+    assert_eq!(completion.status, "succeeded", "{completion:?}");
+    assert!(!workspace.join("blocked.txt").exists());
+    assert_eq!(
+        fs::read_to_string(workspace.join("confirmed.txt")).unwrap(),
+        "confirmed-ok"
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 5);
+    let denied = tool_result(&requests[2], "call_confirm_deny");
+    assert!(
+        denied["error"]
+            .as_str()
+            .unwrap()
+            .contains("Do not create blocked.txt."),
+        "denied={denied:?}"
+    );
+    let approved = tool_result(&requests[4], "call_confirm_allow");
+    assert_eq!(approved["exit_code"], json!(0));
+}

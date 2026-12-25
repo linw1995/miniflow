@@ -126,6 +126,20 @@
             "type": "bool",
             "default": true,
             "secret": false
+          },
+          "review_confirm_risk_levels": {
+            "type": {
+              "list": "string"
+            },
+            "default": [
+              "medium"
+            ],
+            "secret": false
+          },
+          "review_confirm_on_deny": {
+            "type": "bool",
+            "default": false,
+            "secret": false
           }
         }
       }
@@ -183,10 +197,14 @@
           "model": "string",
           "base_url": "string",
           "timeout_ms": "uint",
-          "extra_policy": "string"
+          "extra_policy": "string",
+          "confirm_risk_levels": {
+            "list": "string"
+          },
+          "confirm_on_deny": "bool"
         },
         "code": {
-          "value": "dyn({'enabled': enabled, 'tools': tools, 'inspect_tools': read_only_inspect ? ['read'] : [], 'model': model, 'base_url': base_url, 'timeout_ms': timeout_ms, 'extra_policy': extra_policy})"
+          "value": "dyn({'enabled': enabled, 'tools': tools, 'inspect_tools': read_only_inspect ? ['read'] : [], 'model': model, 'base_url': base_url, 'timeout_ms': timeout_ms, 'extra_policy': extra_policy, 'confirm_risk_levels': confirm_risk_levels, 'confirm_on_deny': confirm_on_deny})"
         }
       },
       "inputs": {
@@ -210,6 +228,12 @@
         },
         "extra_policy": {
           "$ref": "params.review_extra_policy"
+        },
+        "confirm_risk_levels": {
+          "$ref": "params.review_confirm_risk_levels"
+        },
+        "confirm_on_deny": {
+          "$ref": "params.review_confirm_on_deny"
         }
       }
     },
