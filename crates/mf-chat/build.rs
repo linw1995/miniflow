@@ -52,6 +52,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for workflow in [
         "agent.json",
         "agent-request.json",
+        "agent-review-config.json",
+        "agent-review.json",
         "agent-turn.json",
         "terminal-agent.json",
         "terminal-tool-catalog.json",

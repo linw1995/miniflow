@@ -14,6 +14,11 @@
       "package": "mf-chat"
     }
   },
+  "flows": {
+    "terminal-tool-catalog": {
+      "builtin": "mf-chat.terminal-tool-catalog"
+    }
+  },
   "nodes": [
     {
       "id": "params",
@@ -336,44 +341,63 @@
       }
     },
     {
-      "id": "review",
+      "id": "catalog",
       "kind": "workflow.call",
       "config": {
-        "flow": "terminal-agent-core"
+        "flow": "terminal-tool-catalog"
       },
       "inputs": {
-        "params.messages": {
-          "$ref": "prepare_request.messages"
-        },
         "params.terminal_tools": {
           "$ref": "terminal_tools.value"
         },
-        "params.tools": {
-          "$ref": "params.tools"
-        },
         "params.tool_properties": {
           "$ref": "params.tool_properties"
+        }
+      }
+    },
+    {
+      "id": "review",
+      "kind": "loop.run",
+      "config": {},
+      "inputs": {
+        "working_messages": {
+          "$ref": "prepare_request.messages"
         },
-        "params.model": {
+        "tool_definitions": {
+          "$ref": "catalog.tools"
+        },
+        "tools": {
+          "$ref": "params.tools"
+        },
+        "model": {
           "$ref": "params.model"
         },
-        "params.base_url": {
+        "base_url": {
           "$ref": "params.base_url"
         },
-        "params.api_key": {
+        "api_key": {
           "$ref": "params.api_key"
         },
-        "params.timeout_ms": {
+        "timeout_ms": {
           "$ref": "params.timeout_ms"
         },
-        "params.max_iterations": {
+        "max_iterations": {
           "$ref": "params.max_iterations"
         },
-        "params.max_retries": {
+        "max_retries": {
           "$ref": "params.max_retries"
         },
-        "params.reminder_prompt": {
+        "reminder_prompt": {
           "$ref": "prepare_request.reminder_prompt"
+        },
+        "default_reminder": {
+          "$ref": "catalog.default_reminder"
+        },
+        "tool_properties": {
+          "$ref": "params.tool_properties"
+        },
+        "terminal_specs": {
+          "$ref": "catalog.terminal_specs"
         }
       }
     },
@@ -386,11 +410,11 @@
             "id": "succeeded",
             "condition": {
               "source": {
-                "output": "review.status",
+                "output": "review.outcome",
                 "path": ""
               },
               "operator": "eq",
-              "value": "succeeded"
+              "value": "completed"
             }
           }
         ]
@@ -442,21 +466,25 @@
       "config": {
         "language": "cel",
         "inputs": {
-          "error": "string"
+          "error": "string",
+          "outcome": "string"
         },
         "code": {
           "approved": "false",
           "decision": "'deny'",
           "risk_level": "'high'",
           "user_authorization": "'none'",
-          "rationale": "'Auto-review failed closed: ' + (error.trim() != '' ? error.trim() : 'reviewer did not produce a valid structured verdict.')",
+          "rationale": "'Auto-review failed closed: ' + (error.trim() != '' ? error.trim() : (outcome.trim() != '' ? 'reviewer stopped with outcome `' + outcome.trim() + '`.' : 'reviewer did not produce a valid structured verdict.'))",
           "status": "'failed'",
-          "error": "error.trim() != '' ? error.trim() : 'reviewer did not produce a valid structured verdict.'"
+          "error": "error.trim() != '' ? error.trim() : (outcome.trim() != '' ? 'reviewer stopped with outcome `' + outcome.trim() + '`.' : 'reviewer did not produce a valid structured verdict.')"
         }
       },
       "inputs": {
         "error": {
           "$ref": "review.error"
+        },
+        "outcome": {
+          "$ref": "review.outcome"
         }
       }
     },
@@ -580,6 +608,7 @@
     },
     {
       "from_node": "review",
+      "from_output": "outcome",
       "to_node": "verdict_gate"
     },
     {
@@ -605,7 +634,8 @@
         "agent_messages_portal",
         "check_inputs",
         "require_inputs",
-        "prepare_request"
+        "prepare_request",
+        "catalog"
       ]
     },
     {

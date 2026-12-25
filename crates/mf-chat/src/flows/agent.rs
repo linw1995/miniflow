@@ -21,6 +21,19 @@ fn agent_request_definition() -> Result<WorkflowDefinition, DefinitionParseError
     )))
 }
 
+/// Validate and resolve optional `auto_review` configuration and custom `review_flow` portal state.
+fn agent_review_config_definition() -> Result<WorkflowDefinition, DefinitionParseError> {
+    WorkflowDefinition::from_json(include_str!(concat!(
+        env!("OUT_DIR"),
+        "/agent-review-config.json"
+    )))
+}
+
+/// Review a tool-call batch with either a custom `review_flow` portal or `mf-chat.tool-auto-review`.
+fn agent_review_definition() -> Result<WorkflowDefinition, DefinitionParseError> {
+    WorkflowDefinition::from_json(include_str!(concat!(env!("OUT_DIR"), "/agent-review.json")))
+}
+
 /// Make one provider request with the shared chat/streaming contract.
 pub fn agent_turn_definition() -> Result<WorkflowDefinition, DefinitionParseError> {
     WorkflowDefinition::from_json(include_str!(concat!(env!("OUT_DIR"), "/agent-turn.json")))
@@ -58,53 +71,34 @@ pub fn terminal_agent_definition() -> Result<WorkflowDefinition, DefinitionParse
 
 /// Evaluate a pending tool call against trusted user intent and security policy (fail-closed).
 ///
-/// Reuses the structured terminal-agent loop from `terminal-agent.json` with `callback:steering`
-/// removed and explicit model/endpoint/api_key inputs required so calling `mf-chat.tool-auto-review`
-/// inside an interactive Agent never disables the outer Agent's steering callback.
+/// Reuses the structured `loop.run` configuration from `terminal-agent.json` directly (without an
+/// extra wrapper scope) with `callback:steering` removed so calling `mf-chat.tool-auto-review`
+/// inside an interactive Agent never disables the outer Agent's steering callback and stays well
+/// within `MAX_SCOPE_DEPTH` even for deeply nested sub-agents.
 pub fn tool_auto_review_definition() -> Result<WorkflowDefinition, DefinitionParseError> {
     let mut review: serde_json::Value = serde_json::from_str(include_str!(concat!(
         env!("OUT_DIR"),
         "/tool-auto-review.json"
     )))
     .expect("embedded tool-auto-review.json is valid JSON");
-    let mut core: serde_json::Value = serde_json::from_str(include_str!(concat!(
+    let mut terminal_agent: serde_json::Value = serde_json::from_str(include_str!(concat!(
         env!("OUT_DIR"),
         "/terminal-agent.json"
     )))
     .expect("embedded terminal-agent.json is valid JSON");
 
-    // Strip defaults/env fallbacks on reviewer credentials and disable host steering inside the
-    // embedded terminal-agent loop so outer agent steering stays uniquely bound.
-    let core_nodes = core["nodes"]
+    let repeat = terminal_agent["nodes"]
         .as_array_mut()
-        .expect("terminal-agent nodes array");
-    let core_params = core_nodes
-        .iter_mut()
-        .find(|node| node["id"].as_str() == Some("params"))
-        .expect("terminal-agent params node");
-    let parameters = core_params["config"]["parameters"]
-        .as_object_mut()
-        .expect("terminal-agent params.config.parameters");
-    for name in ["model", "base_url"] {
-        if let Some(param) = parameters
-            .get_mut(name)
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            param.remove("default");
-        }
-    }
-    if let Some(api_key) = parameters
-        .get_mut("api_key")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        api_key.remove("env");
-        api_key.remove("default");
-    }
-    let repeat = core_nodes
+        .expect("terminal-agent nodes array")
         .iter_mut()
         .find(|node| node["id"].as_str() == Some("repeat"))
         .expect("terminal-agent repeat node");
-    let repeat_body_nodes = repeat["config"]["body"]["nodes"]
+    let mut repeat_config = repeat["config"].take();
+    repeat_config
+        .as_object_mut()
+        .expect("terminal-agent repeat config")
+        .remove("stream_outputs");
+    let repeat_body_nodes = repeat_config["body"]["nodes"]
         .as_array_mut()
         .expect("terminal-agent repeat body nodes");
     let steering = repeat_body_nodes
@@ -122,20 +116,14 @@ pub fn tool_auto_review_definition() -> Result<WorkflowDefinition, DefinitionPar
             }
         }
     });
-    core.as_object_mut()
-        .expect("terminal-agent root object")
-        .remove("dependencies");
 
-    let review_call = review["nodes"]
+    let review_loop = review["nodes"]
         .as_array_mut()
         .expect("tool-auto-review nodes array")
         .iter_mut()
         .find(|node| node["id"].as_str() == Some("review"))
         .expect("tool-auto-review review node");
-    review_call["config"]
-        .as_object_mut()
-        .expect("review node config")
-        .insert("body".into(), core);
+    review_loop["config"] = repeat_config;
 
     WorkflowDefinition::from_json(&review.to_string())
 }
@@ -143,6 +131,8 @@ pub fn tool_auto_review_definition() -> Result<WorkflowDefinition, DefinitionPar
 mf_runtime::register_builtin_flow!("tool-catalog", tool_catalog_definition);
 mf_runtime::register_builtin_flow!("tool-uses", tool_uses_definition);
 mf_runtime::register_builtin_flow!("agent-request", agent_request_definition);
+mf_runtime::register_builtin_flow!("agent-review-config", agent_review_config_definition);
+mf_runtime::register_builtin_flow!("agent-review", agent_review_definition);
 mf_runtime::register_builtin_flow!("agent-turn", agent_turn_definition);
 mf_runtime::register_builtin_flow!("agent", agent_definition);
 mf_runtime::register_builtin_flow!("terminal-tool-catalog", terminal_tool_catalog_definition);

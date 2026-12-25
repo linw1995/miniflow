@@ -18,6 +18,8 @@ fn lists_linked_builtin_flows_in_sorted_order() {
     for flow in [
         "agent",
         "agent-request",
+        "agent-review",
+        "agent-review-config",
         "agent-turn",
         "terminal-agent",
         "terminal-tool-catalog",
