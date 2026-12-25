@@ -1386,10 +1386,20 @@ fn apply_session_snapshot(shared: &Arc<RemoteShared>, snap: SessionSnapshot) {
         .store(running || snap.retained.is_some(), Ordering::Release);
     *shared.followups.lock().unwrap() = snap.followups;
     *shared.steering.lock().unwrap() = snap.steering;
-    *shared.pending_confirmations.lock().unwrap() = snap.pending_confirmations.clone();
-    let _ = shared
-        .events_tx
-        .send(ChatEvent::ToolConfirmations(snap.pending_confirmations));
+    let confirmations_changed = {
+        let mut pending = shared.pending_confirmations.lock().unwrap();
+        if *pending != snap.pending_confirmations {
+            *pending = snap.pending_confirmations.clone();
+            true
+        } else {
+            false
+        }
+    };
+    if confirmations_changed {
+        let _ = shared
+            .events_tx
+            .send(ChatEvent::ToolConfirmations(snap.pending_confirmations));
+    }
 
     if let Some(inv_dto) = &snap.active_invocation {
         let inv = from_invocation_dto(inv_dto);
@@ -2617,6 +2627,15 @@ mod tests {
                     .unwrap(),
                 );
             }
+            if method == "POST" && uri == "/api/v1/sessions/s1/confirmations/confirm-1" {
+                return (
+                    StatusCode::OK,
+                    serde_json::to_string(&mf_protocol::chat::RespondToolConfirmationReply {
+                        snapshot: Box::new(sample_snapshot("s1", SessionPhase::Running)),
+                    })
+                    .unwrap(),
+                );
+            }
             if method == "POST" && uri.starts_with("/api/v1/reload") {
                 let disposition = if reload_flag.load(Ordering::Acquire) {
                     WireReloadDisposition::Queued { id: Some(7) }
@@ -2696,6 +2715,11 @@ mod tests {
             Some("steer msg")
         );
 
+        // Tool confirmation response RPC (success path).
+        controller
+            .respond_tool_confirmation("s1", "confirm-1", true, "approved".into())
+            .unwrap();
+
         // Reload completed & queued.
         assert_eq!(controller.reload().unwrap(), ReloadDisposition::Started);
         queue_reload.store(true, Ordering::Release);
@@ -2733,6 +2757,10 @@ mod tests {
         ));
         assert!(matches!(
             controller.steer(&inv, "fail".into()),
+            Err(ChatRunError::Remote { .. })
+        ));
+        assert!(matches!(
+            controller.respond_tool_confirmation("s1", "confirm-1", false, "deny".into()),
             Err(ChatRunError::Remote { .. })
         ));
         assert!(matches!(
@@ -3408,6 +3436,33 @@ mod tests {
 
         // Now activate s1 and exercise SessionEvent variants.
         *shared.active_session.lock().unwrap() = Some("s1".into());
+        handle_ws_message(
+            shared,
+            WsServerMessage::SessionEvent {
+                envelope: Box::new(SessionEventEnvelope {
+                    session_id: "s1".into(),
+                    seq: 20,
+                    revision: 20,
+                    event: SessionEvent::ToolConfirmationsUpdated {
+                        confirmations: vec![ToolConfirmationDto {
+                            id: "confirm-ws".into(),
+                            invocation: inv_dto.clone(),
+                            tool_call_id: "call_1".into(),
+                            tool_name: "bash".into(),
+                            arguments: serde_json::json!({"command": "echo hi"}),
+                            decision: "ask_user".into(),
+                            risk_level: "medium".into(),
+                            user_authorization: "implied".into(),
+                            rationale: "Check command.".into(),
+                        }],
+                    },
+                }),
+            },
+        );
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::ToolConfirmations(ref items) if items.len() == 1 && items[0].id == "confirm-ws"
+        ));
         handle_ws_message(
             shared,
             WsServerMessage::SessionEvent {

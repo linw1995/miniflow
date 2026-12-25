@@ -4341,29 +4341,99 @@ fn main() {{
             Err(ChatHubError::Stale)
         ));
 
-        // Simulate an active running turn with queue & steering on s1.
+        // Simulate an active running turn with queue, steering & tool confirmation on s1.
         let slot1 = hub.slot_for(&s1.id);
         let inv = Invocation::new(&s1.id);
         {
-            let mut state = slot1.state.lock().unwrap();
-            state.running = true;
-            state.phase = SessionPhase::Running;
-            state.next_turns = Some(NextTurnQueue::new(inv.clone()));
-            state.steering = Some(mf_chat::SteeringInbox::new(inv));
-            state.returned.push_back(ReturnedInput {
-                id: 10,
-                text: "keep".into(),
-                kind: ReturnedInputKind::NextTurn,
-                invocation: None,
-                target_client_id: None,
+            let confirm_inbox = mf_chat::ToolConfirmationInbox::new(inv.clone());
+            let cb = confirm_inbox.callback();
+            let args = mf_runtime::WorkflowArguments::try_from(serde_json::json!({
+                "params.tool_call_id": "tc-hub-1",
+                "params.tool_name": "bash",
+                "params.arguments": {"command": "echo hi"},
+                "params.decision": "ask_user",
+                "params.risk_level": "medium",
+                "params.user_authorization": "implied",
+                "params.rationale": "Confirm echo."
+            }))
+            .unwrap();
+            let confirm_handle = std::thread::spawn(move || {
+                cb.call(&args, &mf_runtime::StreamCancellation::default())
+                    .unwrap()
+                    .delivered()
             });
-            state.returned.push_back(ReturnedInput {
-                id: 11,
-                text: "drop".into(),
-                kind: ReturnedInputKind::Steering,
-                invocation: None,
-                target_client_id: None,
-            });
+            while confirm_inbox.pending().is_empty() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let pending_id = confirm_inbox.pending()[0].id.clone();
+
+            {
+                let mut state = slot1.state.lock().unwrap();
+                state.running = true;
+                state.phase = SessionPhase::Running;
+                state.next_turns = Some(NextTurnQueue::new(inv.clone()));
+                state.steering = Some(mf_chat::SteeringInbox::new(inv));
+                state.confirmation = Some(confirm_inbox);
+                state.returned.push_back(ReturnedInput {
+                    id: 10,
+                    text: "keep".into(),
+                    kind: ReturnedInputKind::NextTurn,
+                    invocation: None,
+                    target_client_id: None,
+                });
+                state.returned.push_back(ReturnedInput {
+                    id: 11,
+                    text: "drop".into(),
+                    kind: ReturnedInputKind::Steering,
+                    invocation: None,
+                    target_client_id: None,
+                });
+            }
+
+            assert!(matches!(
+                hub.respond_tool_confirmation(
+                    &s1.id,
+                    &pending_id,
+                    RespondToolConfirmationRequest {
+                        approved: true,
+                        reason: "ok".into(),
+                        expected_revision: Some(999_999),
+                        client_id: None,
+                    },
+                ),
+                Err(ChatHubError::Stale)
+            ));
+            assert!(matches!(
+                hub.respond_tool_confirmation(
+                    &s1.id,
+                    "missing-id",
+                    RespondToolConfirmationRequest {
+                        approved: true,
+                        reason: "ok".into(),
+                        expected_revision: None,
+                        client_id: None,
+                    },
+                ),
+                Err(ChatHubError::Invalid { .. })
+            ));
+            let snap_before = hub.session_state(&s1.id).unwrap();
+            assert_eq!(snap_before.pending_confirmations.len(), 1);
+            let reply = hub
+                .respond_tool_confirmation(
+                    &s1.id,
+                    &pending_id,
+                    RespondToolConfirmationRequest {
+                        approved: true,
+                        reason: "Approved via hub".into(),
+                        expected_revision: None,
+                        client_id: None,
+                    },
+                )
+                .unwrap();
+            assert!(reply.snapshot.pending_confirmations.is_empty());
+            let outputs = confirm_handle.join().unwrap();
+            assert_eq!(outputs["approved"], serde_json::json!(true));
+            assert_eq!(outputs["reason"], serde_json::json!("Approved via hub"));
         }
 
         // Capacity limit enforced for s2 while s1 is running.

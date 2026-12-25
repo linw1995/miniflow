@@ -3470,6 +3470,40 @@ mod tests {
         );
         assert_eq!(
             client
+                .post(format!(
+                    "{base}/api/v1/flows/chat/sessions/{sid}/confirmations/confirm-1"
+                ))
+                .json(&RespondToolConfirmationRequest {
+                    approved: true,
+                    reason: "ok".into(),
+                    expected_revision: None,
+                    client_id: None,
+                })
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            client
+                .post(format!(
+                    "{base}/api/v1/sessions/{sid}/confirmations/confirm-1"
+                ))
+                .json(&RespondToolConfirmationRequest {
+                    approved: false,
+                    reason: "no".into(),
+                    expected_revision: None,
+                    client_id: None,
+                })
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            client
                 .post(format!("{base}/api/v1/flows/chat/sessions/{sid}/retry"))
                 .json(&RetryTurnRequest {
                     turn_id: None,
