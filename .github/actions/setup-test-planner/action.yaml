@@ -8,9 +8,10 @@ runs:
       uses: actions/cache@v6
       with:
         path: target/test-affected-ci/bin
-        key: planning-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', 'flake.nix', 'flake.lock', 'crates/**', 'tools/test-affected/**', '.github/actions/setup-test-planner/action.yaml') }}
+        # Scope executable cache invalidation to crates consumed by the planning Flow and CLI.
+        key: planning-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', 'flake.lock', 'crates/mf-runtime/Cargo.toml', 'crates/mf-runtime/src/**', 'crates/mf-runtime-derive/Cargo.toml', 'crates/mf-runtime-derive/src/**', 'crates/mf-telemetry/Cargo.toml', 'crates/mf-telemetry/src/**', 'crates/mf-compiler/Cargo.toml', 'crates/mf-compiler/src/**', 'crates/builtin-nodes/core/Cargo.toml', 'crates/builtin-nodes/core/src/**', 'crates/builtin-nodes/code/Cargo.toml', 'crates/builtin-nodes/code/src/**', 'crates/mf-cli/Cargo.toml', 'crates/mf-cli/src/**', 'crates/mf-cli/migrations/**', 'tools/test-affected/**', '.github/actions/setup-test-planner/action.yaml') }}
     - name: Cache planning dependencies
-      if: steps.planner-cache.outputs.cache-hit != 'true'
+      if: steps.planner-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
       uses: actions/cache@v6
       with:
         path: |
@@ -18,9 +19,22 @@ runs:
           target/test-affected-ci/project/target
           target/test-affected-ci/project/.mf-owner.json
         # The owner binds the CLI version and generated-project layout.
-        key: planning-build-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'crates/mf-compiler/src/cache.rs', 'rust-toolchain.toml', 'flake.nix', 'flake.lock', '.github/actions/setup-test-planner/action.yaml', 'scripts/prune-test-cache.py', 'scripts/cargo_cache.py') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+        key: planning-build-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'crates/mf-compiler/src/cache.rs', 'rust-toolchain.toml', 'flake.lock', '.github/actions/setup-test-planner/action.yaml', 'scripts/prune-test-cache.py', 'scripts/cargo_cache.py') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
         restore-keys: |
-          planning-build-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'crates/mf-compiler/src/cache.rs', 'rust-toolchain.toml', 'flake.nix', 'flake.lock', '.github/actions/setup-test-planner/action.yaml', 'scripts/prune-test-cache.py', 'scripts/cargo_cache.py') }}-
+          planning-build-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'crates/mf-compiler/src/cache.rs', 'rust-toolchain.toml', 'flake.lock', '.github/actions/setup-test-planner/action.yaml', 'scripts/prune-test-cache.py', 'scripts/cargo_cache.py') }}-
+          planning-build-v3-${{ runner.os }}-${{ runner.arch }}-
+    - name: Restore planning dependencies
+      if: steps.planner-cache.outputs.cache-hit != 'true' && (github.ref != 'refs/heads/main' || github.event_name == 'pull_request')
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          target/test-affected-ci/cargo
+          target/test-affected-ci/project/target
+          target/test-affected-ci/project/.mf-owner.json
+        key: planning-build-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'crates/mf-compiler/src/cache.rs', 'rust-toolchain.toml', 'flake.lock', '.github/actions/setup-test-planner/action.yaml', 'scripts/prune-test-cache.py', 'scripts/cargo_cache.py') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+        restore-keys: |
+          planning-build-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'crates/mf-compiler/src/cache.rs', 'rust-toolchain.toml', 'flake.lock', '.github/actions/setup-test-planner/action.yaml', 'scripts/prune-test-cache.py', 'scripts/cargo_cache.py') }}-
+          planning-build-v3-${{ runner.os }}-${{ runner.arch }}-
     - name: Build planning Flow
       shell: bash
       env:
@@ -35,6 +49,7 @@ runs:
           export CARGO_INCREMENTAL=0
           export CARGO_PROFILE_DEV_DEBUG=0
           export CARGO_PROFILE_RELEASE_OPT_LEVEL=0
+          export CARGO_PROFILE_RELEASE_DEBUG=0
           export MF_DEV_SUPPORT_ROOT="$PWD/crates"
           mkdir -p target/test-affected-ci/bin
           cargo fetch --locked

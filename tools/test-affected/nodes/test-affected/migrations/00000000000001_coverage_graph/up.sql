@@ -1,5 +1,6 @@
 CREATE TABLE records (
-    commit_sha TEXT NOT NULL PRIMARY KEY,
+    id INTEGER NOT NULL PRIMARY KEY,
+    commit_sha TEXT NOT NULL UNIQUE,
     run_id TEXT NOT NULL,
     attempt BIGINT NOT NULL,
     schema_version BIGINT NOT NULL,
@@ -21,11 +22,11 @@ CREATE TABLE files (
 );
 
 CREATE TABLE coverage (
-    commit_sha TEXT NOT NULL REFERENCES records(commit_sha),
+    record_id INTEGER NOT NULL REFERENCES records(id),
     file_id INTEGER NOT NULL REFERENCES files(id),
     line_start BIGINT NOT NULL,
     line_end BIGINT NOT NULL,
     test_id INTEGER NOT NULL REFERENCES tests(id)
 );
 
-CREATE INDEX coverage_range ON coverage(commit_sha, file_id, line_start, line_end);
+CREATE INDEX coverage_range ON coverage(record_id, file_id, line_start, line_end);

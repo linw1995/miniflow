@@ -65,6 +65,7 @@
               ./scripts/cargo_cache.py
               ./scripts/nextest-cargo.sh
               ./scripts/profraw-wrapper.sh
+              ./scripts/coverage-rustc.sh
               ./scripts/pr_validation.py
               ./scripts/coverage_selection.py
               ./LICENSE
@@ -96,6 +97,10 @@
           doCheck = false;
           buildPhaseCargoCommand = "cargoWithProfile test ${workspaceArgs} --no-run";
         });
+        checkDeps = pkgs.linkFarm "miniflow-check-deps" [
+          { name = "package"; path = packageArtifacts; }
+          { name = "clippy"; path = clippyArtifacts; }
+        ];
         miniflow = craneLib.buildPackage (cargoArgs // {
           cargoExtraArgs = packageArgs;
           cargoArtifacts = packageArtifacts;
@@ -118,6 +123,10 @@
         packages = {
           inherit miniflow;
           default = miniflow;
+        };
+
+        legacyPackages = {
+          check-deps = checkDeps;
         };
 
         apps.default = {

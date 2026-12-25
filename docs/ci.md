@@ -58,21 +58,30 @@ workflows, and test execution on macOS.
 Nix prepares separate dependency artifacts for the release CLI build, workspace
 Clippy checks, and full nextest suite. Each preparation runs only the Cargo phase
 its consumer needs, with matching package, target, feature, and profile settings.
-Lint and coverage share a Nix development-environment cache keyed by the toolchain,
-flake, and setup action, independent of repository sources. Build checks retain
-source-keyed stores. Nightly Linux reuses the check store directly because its
-Rust tests run in the coverage job.
+Lint, coverage, and Chat Web share a Nix development-environment cache keyed by the
+toolchain, flake, and setup action, independent of repository sources. Build checks key
+their Nix store cache by toolchain, flake, and Cargo manifests/lockfile, and pin the
+precompiled dependency artifacts with an explicit GC root so store garbage collection drops
+disposable source builds rather than dependency artifacts. Nightly Linux reuses the check
+store directly because its Rust tests run in the coverage job. Pull request runs restore
+shared Nix and dependency caches from `main` without uploading branch-scoped copies,
+keeping repository cache usage within budget while `main` and nightly maintain the shared
+seeds.
 
 Coverage dependencies and generated-project builds use persistent caches.
-Coverage preparation defaults dev/test debug information to zero while retaining
-LLVM coverage maps and honoring caller overrides. These internal defaults are
-applied after recording caller inputs, just like coverage instrumentation, so
-default CI and local graph signatures remain compatible.
+Coverage preparation defaults dev/test debug information to zero and uses
+`scripts/coverage-rustc.sh` as `RUSTC_WRAPPER` to instrument workspace crates and
+generated/test executables with LLVM coverage maps while leaving third-party
+registry, git, and vendored dependencies uninstrumented, honoring caller overrides.
+These internal defaults are applied after recording caller inputs, just like
+coverage instrumentation, so default CI and local graph signatures remain compatible.
 Instrumented dependency caches are keyed by toolchain, manifests, coverage settings,
 and compiled package scope; exact hits avoid uploading the same dependencies again.
 Generated-project dependency and vendor seeds under `target/coverage-fixtures` use
-stable toolchain, manifest, and cache-layout keys. Packaged-project builds use a
-separate source-keyed cache, so source changes do not re-upload the dependency seed.
+stable toolchain, manifest, and cache-layout keys. Packaged-project builds also use
+manifest- and layout-scoped keys (content digests invalidate changed workspace
+crates without re-uploading the dependency seed on every source edit), and PR plans
+restore only the fixture caches needed by the selected tests.
 Both remain outside the instrumented target's identity cleanup.
 Older caches within the same layout version and runner platform remain dependency
 seeds. Compiler/flag identities, Cargo fingerprints, workspace cleanup, and packaged
@@ -346,7 +355,7 @@ Input classification has one owner in the shared Flow planner:
 | Files inside a native workspace package, including manifests, fixture lockfiles, documentation, and deleted sources | Owner and transitive reverse dependencies |
 | Deleted sources whose base-side package is absent from the compared head | No additional packages; full main/nightly runs provide the backstop |
 | Root `Cargo.toml` / `Cargo.lock`, Flake/toolchain, Cargo and nextest configuration | No additional packages; full main/nightly runs provide the backstop |
-| `docs/`, `openspec/`, `.github/`, known root documentation, lint/release metadata, and CI-only scripts | No additional packages; run relevant non-Rust checks separately |
+| `docs/`, `openspec/`, `.agents/`, `.github/`, known root documentation, lint/release metadata, and CI-only scripts | No additional packages; run relevant non-Rust checks separately |
 | `examples/`, `scripts/nextest-build-cache.py`, `scripts/nextest-cargo.sh`, `scripts/cargo_cache.py` | `mf-cli`, `mf-compiler`, and reverse dependencies |
 | The browser-only `web/` workspace member and `scripts/build-chat-web.sh` | No additional native packages; the Chat Web workflow builds WASM, compiles `chat-coding-flow.json` through `mf compile`, and drives Chromium |
 | `scripts/check-release-support.sh`, `scripts/publish-crates.sh` | `mf-cli` and reverse dependencies |
@@ -414,7 +423,9 @@ existing root dependency/configuration deferrals. Local selectors never fetch;
 only CI orchestration may retrieve a recorded merge object.
 
 CI invokes the compiled Flow through `mf`. Its native planning executables are cached by
-source, manifest, definition, and pinned-toolchain identity; cache misses rebuild them and
+planner-relevant source (`tools/test-affected/`, runtime, compiler, `mfn-core`, `mfn-code`,
+and `mf-cli` sources), manifest, definition, and pinned-toolchain identity, avoiding rebuilds
+on unrelated crate or test edits; cache misses rebuild them and
 cannot alter selected scope. A separate cache retains Cargo dependencies for both the CLI
 and generated planning runner across source revisions. It prefers matching manifests and
 lockfiles, then falls back within the same pinned toolchain and build configuration.

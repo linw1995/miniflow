@@ -17,7 +17,10 @@ export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
 export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
 export CARGO_INCREMENTAL=0
 export CARGO_TARGET_DIR="${coverage_dir}/build"
-export RUSTFLAGS="-Cinstrument-coverage -Ccodegen-units=1 -Copt-level=0"
+if [[ -n "${RUSTC_WRAPPER:-}" && "${RUSTC_WRAPPER}" != "${workspace_root}/scripts/coverage-rustc.sh" ]]; then
+  export MF_COVERAGE_INNER_RUSTC_WRAPPER="${RUSTC_WRAPPER}"
+fi
+export RUSTC_WRAPPER="${workspace_root}/scripts/coverage-rustc.sh"
 export LLVM_PROFILE_FILE="${coverage_dir}/data/mf-%p-%m.profraw"
 export MF_COVERAGE_BINARIES_DIR="${coverage_dir}/extra-binaries"
 report_format="${MF_COVERAGE_REPORT_FORMAT:-full}"
@@ -81,7 +84,10 @@ prepare_coverage() {
   cargo fetch --locked
   cargo metadata --offline --locked --no-deps --format-version 1 > "${coverage_dir}/workspace.json"
   rustc -vV > "${coverage_dir}/identity.current"
-  printf '%s\n' "$RUSTFLAGS" >> "${coverage_dir}/identity.current"
+  printf '%s\n' "${RUSTFLAGS:-}" >> "${coverage_dir}/identity.current"
+  printf '%s\n' "${CARGO_ENCODED_RUSTFLAGS:-}" >> "${coverage_dir}/identity.current"
+  python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' \
+    "${workspace_root}/scripts/coverage-rustc.sh" >> "${coverage_dir}/identity.current"
   jq -r '.workspace_members[]' "${coverage_dir}/workspace.json" >> "${coverage_dir}/identity.current"
   if ! cmp -s "${coverage_dir}/identity.current" "${CARGO_TARGET_DIR}/.mf-coverage-identity"; then
     rm -rf "${CARGO_TARGET_DIR}"
@@ -188,14 +194,15 @@ PYTHON
     grcov_inputs+=("${coverage_dir}/per-test")
   fi
   local formats=html,cobertura,lcov,markdown destination="${coverage_dir}/result"
+  local grcov_flags=(--llvm --branch)
   if [[ "$report_format" == lcov ]]; then
     formats=lcov
     destination="${coverage_dir}/result/lcov"
+    grcov_flags=(--llvm)
   fi
   started=$SECONDS
   grcov "${grcov_inputs[@]}" \
-    --llvm \
-    --branch \
+    "${grcov_flags[@]}" \
     --source-dir "${workspace_root}" \
     --ignore-not-existing \
     --ignore '../*' \

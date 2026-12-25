@@ -48,10 +48,14 @@ jobs:
       - uses: ./.github/actions/setup-nix
         with:
           cache-key-name: check
+          cache-source: "deps"
       - name: Check developer-tool scripts
         run: nix develop --command python3 -m unittest discover -s tools/test-affected -p test_runner.py
       - name: Run Linux checks without duplicating coverage tests
         run: |
+          mkdir -p "$RUNNER_TEMP/nix-gc-roots"
+          nix build --out-link "$RUNNER_TEMP/nix-gc-roots/check-deps" -L \
+            '.#legacyPackages.x86_64-linux.check-deps'
           nix build --no-link -L \
             '.#checks.x86_64-linux.miniflow' \
             '.#checks.x86_64-linux.fmt' \
@@ -69,14 +73,17 @@ jobs:
     steps:
       - name: Free runner disk space
         run: |
-          sudo rm -rf \
+          for path in \
             /usr/share/dotnet \
             /usr/local/lib/android \
             /opt/ghc \
             /usr/local/.ghcup \
             /usr/share/swift \
             /opt/hostedtoolcache/CodeQL \
-            /usr/local/share/boost
+            /usr/local/share/boost; do
+            sudo rm -rf "$path" &
+          done
+          wait
           df -h /
       - uses: actions/checkout@v7
         with:

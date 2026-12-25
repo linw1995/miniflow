@@ -15,6 +15,7 @@ def main(optimized=False):
     # Behavior fixtures need release semantics, but not optimizer throughput.
     # Keep caller overrides and coverage instrumentation intact.
     os.environ.setdefault("CARGO_PROFILE_RELEASE_OPT_LEVEL", "0")
+    os.environ.setdefault("CARGO_PROFILE_RELEASE_DEBUG", "0")
     if optimized:
         os.environ["CARGO_PROFILE_RELEASE_OPT_LEVEL"] = "3"
         os.environ["CARGO_PROFILE_RELEASE_LTO"] = "true"
@@ -80,6 +81,7 @@ def main(optimized=False):
             # Selected fixtures use local packages and already-fetched registry dependencies.
             "CARGO_NET_OFFLINE": "true",
             "CARGO_PROFILE_RELEASE_OPT_LEVEL": os.environ["CARGO_PROFILE_RELEASE_OPT_LEVEL"],
+            "CARGO_PROFILE_RELEASE_DEBUG": os.environ["CARGO_PROFILE_RELEASE_DEBUG"],
             "MF_TEST_REAL_CARGO": cargo,
             "MF_TEST_TARGET_DIR": target,
             "MF_TEST_PACKAGE_TARGET_DIR": directory / "packaged-target",

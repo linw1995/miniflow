@@ -85,7 +85,7 @@ pub enum Error {
 
 /// Schema version recorded in every commit record. Readers compare it
 /// against their own expectation before consuming a graph.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Inclusive line interval within one workspace source file.
 #[derive(
@@ -96,11 +96,12 @@ pub struct LineRange {
     pub start: u32,
     pub end: u32,
 }
-const CONNECTION_PRAGMAS: &str = "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;";
+const WRITER_PRAGMAS: &str = "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA synchronous = OFF; PRAGMA journal_mode = MEMORY; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536;";
 const READER_PRAGMAS: &str =
     "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA query_only = ON;";
-// Multi-row inserts stay below the conservative SQLite bind-parameter limit.
-const COVERAGE_INSERT_CHUNK: usize = 150;
+// Multi-row inserts stay well below SQLite's 32,766 bind-parameter limit
+// (5 columns * 4,000 rows = 20,000 parameters).
+const COVERAGE_INSERT_CHUNK: usize = 4_000;
 
 fn connect(path: &Path, pragmas: &str) -> Result<SqliteConnection, Error> {
     let location = path.to_str().context(PathSnafu { path })?;
@@ -153,7 +154,7 @@ struct NewFile<'a> {
 #[derive(Insertable)]
 #[diesel(table_name = coverage)]
 struct NewCoverage {
-    commit_sha: String,
+    record_id: i64,
     file_id: i64,
     line_start: i64,
     line_end: i64,
@@ -187,7 +188,7 @@ impl GraphWriter {
                 path: parent,
             })?;
         }
-        let mut connection = connect(path, CONNECTION_PRAGMAS)?;
+        let mut connection = connect(path, WRITER_PRAGMAS)?;
         connection
             .run_pending_migrations(MIGRATIONS)
             .context(MigrationSnafu { path })?;
@@ -211,7 +212,6 @@ impl GraphWriter {
             }
         );
         let mut identities = BTreeSet::new();
-        let mut parsed = Vec::with_capacity(manifest.tests.len());
         for test in &manifest.tests {
             ensure!(
                 !(test.package.is_empty() || test.binary.is_empty() || test.name.is_empty()),
@@ -227,8 +227,46 @@ impl GraphWriter {
                     reason: "test identities must be unique"
                 }
             );
-            parsed.push((test, lcov::parse(&test.lcov, workspace_root)?));
         }
+        let workers = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1)
+            .min(manifest.tests.len().max(1));
+        let parsed = if workers <= 1 {
+            let mut parsed = Vec::with_capacity(manifest.tests.len());
+            for test in &manifest.tests {
+                parsed.push((test, lcov::parse(&test.lcov, workspace_root)?));
+            }
+            parsed
+        } else {
+            let chunk_size = manifest.tests.len().div_ceil(workers);
+            let mut parsed = Vec::with_capacity(manifest.tests.len());
+            let results: Vec<Result<Vec<_>, Error>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = manifest
+                    .tests
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        scope.spawn(move || {
+                            chunk
+                                .iter()
+                                .map(|test| {
+                                    lcov::parse(&test.lcov, workspace_root)
+                                        .map(|hit_files| (test, hit_files))
+                                })
+                                .collect::<Result<Vec<_>, Error>>()
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().expect("lcov parser thread panicked"))
+                    .collect()
+            });
+            for chunk in results {
+                parsed.extend(chunk?);
+            }
+            parsed
+        };
         let created_at = i64::try_from(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -262,6 +300,13 @@ impl GraphWriter {
                 .execute(connection)
                 .context(DatabaseSnafu {
                     operation: "record coverage graph commit",
+                })?;
+            let record_id = records::table
+                .filter(records::commit_sha.eq(&manifest.commit_sha))
+                .select(records::id)
+                .first::<i64>(connection)
+                .context(DatabaseSnafu {
+                    operation: "read coverage graph commit id",
                 })?;
             let mut test_ids: BTreeMap<(&str, &str, &str), i64> = BTreeMap::new();
             let mut file_ids: BTreeMap<&str, i64> = BTreeMap::new();
@@ -322,7 +367,7 @@ impl GraphWriter {
                         }
                     };
                     rows.extend(ranges.iter().map(|range| NewCoverage {
-                        commit_sha: manifest.commit_sha.clone(),
+                        record_id,
                         file_id,
                         line_start: i64::from(range.start),
                         line_end: i64::from(range.end),
@@ -365,7 +410,7 @@ impl GraphReader {
     /// Returns the indexed record for `commit_sha`, if present.
     pub fn record(&mut self, commit_sha: &str) -> Result<Option<Record>, Error> {
         records::table
-            .find(commit_sha)
+            .filter(records::commit_sha.eq(commit_sha))
             .select(Record::as_select())
             .first(&mut self.connection)
             .optional()
@@ -374,12 +419,26 @@ impl GraphReader {
             })
     }
 
+    fn record_id(&mut self, commit_sha: &str) -> Result<Option<i64>, Error> {
+        records::table
+            .filter(records::commit_sha.eq(commit_sha))
+            .select(records::id)
+            .first(&mut self.connection)
+            .optional()
+            .context(DatabaseSnafu {
+                operation: "read coverage graph record id",
+            })
+    }
+
     /// Returns whether the graph holds any coverage rows for `path` at
     /// `commit_sha`. Distinguishes "the graph does not know this file" from
     /// "the changed ranges have no covering test".
     pub fn has_file(&mut self, commit_sha: &str, path: &str) -> Result<bool, Error> {
+        let Some(record_id) = self.record_id(commit_sha)? else {
+            return Ok(false);
+        };
         let rows = coverage::table
-            .filter(coverage::commit_sha.eq(commit_sha))
+            .filter(coverage::record_id.eq(record_id))
             .filter(
                 coverage::file_id
                     .eq_any(files::table.filter(files::path.eq(path)).select(files::id)),
@@ -413,6 +472,9 @@ impl GraphReader {
         if ranges.is_empty() {
             return Ok(Vec::new());
         }
+        let Some(record_id) = self.record_id(commit_sha)? else {
+            return Ok(Vec::new());
+        };
         // OR the overlap alternatives first so the commit and file filters
         // still apply to every alternative once ANDed in below.
         let mut covering = coverage::table.into_boxed();
@@ -420,7 +482,7 @@ impl GraphReader {
             covering = covering.or_filter(overlaps(range));
         }
         let covering = covering
-            .filter(coverage::commit_sha.eq(commit_sha))
+            .filter(coverage::record_id.eq(record_id))
             .filter(
                 coverage::file_id
                     .eq_any(files::table.filter(files::path.eq(path)).select(files::id)),
@@ -471,7 +533,9 @@ mod tests {
         assert!(
             reader
                 .connection
-                .batch_execute("INSERT INTO records VALUES ('c', 'r', 1, 1, 's', 0)")
+                .batch_execute(
+                    "INSERT INTO records (commit_sha, run_id, attempt, schema_version, signature, created_at) VALUES ('c', 'r', 1, 2, 's', 0)",
+                )
                 .is_err()
         );
         assert!(reader.record("c").unwrap().is_none());

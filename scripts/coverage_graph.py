@@ -126,7 +126,7 @@ def export_test(tools, work_dir, export, workspace_root):
         result = subprocess.run(
             [str(cov), "export", "--format=lcov", "-object", str(export["binary_path"]),
              f"--instr-profile={merged}", "--skip-functions", "--skip-branches",
-             "--num-threads=1",
+             "--skip-expansions", "--num-threads=1",
              f"--include-filename-regex=^{re.escape(str(workspace_root) + os.sep)}"],
             stdout=output, stderr=subprocess.PIPE, text=True)
     if result.returncode:
@@ -213,16 +213,21 @@ def build(coverage_dir, output):
     exports = plan_exports(inventory, group_profiles(coverage_dir / PER_TEST_DIR))
     if not exports:
         raise ValueError("Per-test coverage collection produced no profiles")
+    def timed_build():
+        build_started = time.monotonic()
+        return build_indexer(root), time.monotonic() - build_started
+
     tools = llvm_tools()
-    started = time.monotonic()
-    with ThreadPoolExecutor(max_workers=min(10, os.cpu_count() or 1)) as pool:
-        list(pool.map(lambda export: export_test(tools, work_dir, export, root), exports))
-    export_seconds = time.monotonic() - started
-    manifest = write_manifest(work_dir, source, exports)
     output.parent.mkdir(parents=True, exist_ok=True)
-    started = time.monotonic()
-    indexer = build_indexer(root)
-    build_seconds = time.monotonic() - started
+    # Build the coverage-graph indexer concurrently with per-test exports.
+    with ThreadPoolExecutor(max_workers=1) as build_pool:
+        indexer_future = build_pool.submit(timed_build)
+        started = time.monotonic()
+        with ThreadPoolExecutor(max_workers=min(10, os.cpu_count() or 1)) as pool:
+            list(pool.map(lambda export: export_test(tools, work_dir, export, root), exports))
+        export_seconds = time.monotonic() - started
+        indexer, build_seconds = indexer_future.result()
+    manifest = write_manifest(work_dir, source, exports)
     started = time.monotonic()
     summary = index(root, indexer, manifest, output, work_dir)
     index_seconds = time.monotonic() - started

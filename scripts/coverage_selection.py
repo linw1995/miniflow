@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import tomllib
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -70,21 +71,39 @@ def resolve(plan, inventory):
             "fallback": fallback, "completed": [], "available_count": len(available)}
 
 
+SF_LINE = re.compile(r"^SF:(.*)$", re.MULTILINE)
+
+
 def publish(root, directory, selection, metadata):
+    resolved_root = root.resolve()
     members = set(metadata["workspace_members"])
-    owners = sorted(((Path(p["manifest_path"]).resolve().parent, p["name"] if p["id"] in members else None)
-                     for p in metadata["packages"]),
-                    key=lambda item: len(item[0].parts), reverse=True)
+    owners = []
+    for package in metadata["packages"]:
+        manifest_dir = Path(package["manifest_path"]).resolve().parent
+        if manifest_dir == resolved_root or manifest_dir.is_relative_to(resolved_root):
+            owners.append((
+                len(manifest_dir.parts),
+                str(manifest_dir) + os.sep,
+                package["name"] if package["id"] in members else None,
+            ))
+    owners.sort(key=lambda item: item[0], reverse=True)
     complete = set(selection["complete_packages"]) & set(selection["completed"])
     reports = {package: [] for package in complete}
+    owner_cache = {}
+    root_prefix = str(resolved_root) + os.sep
     for block in (directory / "lcov.info").read_text().split("end_of_record"):
-        sources = [line[3:] for line in block.splitlines() if line.startswith("SF:")]
+        sources = SF_LINE.findall(block)
         if not sources:
             continue
         if len(sources) != 1:
             raise ValueError("Invalid LCOV source record")
-        source = (root / sources[0]).resolve()
-        owner = next((name for path, name in owners if source.is_relative_to(path)), None)
+        raw_source = sources[0]
+        owner = owner_cache.get(raw_source)
+        if owner is None and raw_source not in owner_cache:
+            resolved = str((resolved_root / raw_source).resolve())
+            if resolved.startswith(root_prefix):
+                owner = next((name for _, prefix, name in owners if resolved.startswith(prefix)), None)
+            owner_cache[raw_source] = owner
         if owner in reports:
             reports[owner].append(block.strip() + "\nend_of_record\n")
     destination = directory / "crates"
@@ -101,15 +120,57 @@ def publish(root, directory, selection, metadata):
     outputs("complete_packages", uploaded)
 
 
+def _filter_matches_plan(filter_expr, packages, tests):
+    clauses = re.findall(r"binary_id\(=([^)]+)\)(.*?)(?=binary_id\(|\Z)", filter_expr, re.DOTALL)
+    if not clauses:
+        return True
+    selected_packages = set(packages)
+    for binary, clause in clauses:
+        package = binary.partition("::")[0]
+        if package in selected_packages:
+            return True
+        exact_names = set(re.findall(r"test\(=([^)]+)\)", clause))
+        substrings = re.findall(r"test\(([^=)][^)]*)\)", clause)
+        has_test_filter = bool(exact_names or substrings or "test(" in clause)
+        for test in tests:
+            if test["binary"] != binary:
+                continue
+            if not has_test_filter:
+                return True
+            if test["name"] in exact_names or any(sub in test["name"] for sub in substrings):
+                return True
+    return False
+
+
+def required_caches(plan, nextest_config=None):
+    if plan is None:
+        return {"fixture": True, "packaged": True, "optimized": True}
+    packages, tests, _ = validate_selection(plan)
+    if nextest_config is None:
+        nextest_config = tomllib.loads((ROOT / ".config/nextest.toml").read_text())
+    scripts = nextest_config.get("profile", {}).get("default", {}).get("scripts", [])
+    filters = {
+        rule.get("setup"): rule.get("filter", "")
+        for rule in scripts
+        if rule.get("setup") in {"build-cache", "package-dependencies", "optimized-build-cache"}
+    }
+    return {
+        "fixture": _filter_matches_plan(filters.get("build-cache", ""), packages, tests),
+        "packaged": _filter_matches_plan(filters.get("package-dependencies", ""), packages, tests),
+        "optimized": _filter_matches_plan(filters.get("optimized-build-cache", ""), packages, tests),
+    }
+
+
 def outputs(name, value):
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-            output.write(f"{name}={json.dumps(value)}\n")
+            rendered = value if isinstance(value, str) else json.dumps(value)
+            output.write(f"{name}={rendered}\n")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("packages", "resolve", "filter", "complete", "report"))
+    parser.add_argument("phase", choices=("packages", "caches", "resolve", "filter", "complete", "report"))
     parser.add_argument("--plan", type=Path)
     parser.add_argument("--directory", type=Path, default=Path("target/coverage"))
     parser.add_argument("--package")
@@ -120,6 +181,13 @@ def main():
         plan = json.loads(args.plan.read_text())
         packages, tests, baseline = validate_selection(plan)
         print("\n".join(baseline if tests else packages))
+        return
+    if args.phase == "caches":
+        plan = json.loads(args.plan.read_text()) if args.plan else None
+        flags = required_caches(plan)
+        for name, enabled in flags.items():
+            outputs(name, "true" if enabled else "false")
+        print(json.dumps(flags, sort_keys=True))
         return
     selection_file = directory / "selection.json"
     if args.phase == "resolve":

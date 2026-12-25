@@ -26,6 +26,12 @@ class CoverageTests(unittest.TestCase):
         self.assertNotIn("runs-on: macos", nightly)
         self.assertNotIn("if: matrix.runner == 'macos-14'", nightly)
         self.assertIn("nix build --no-link -L", nightly)
+        # Pin Crane dependency artifacts with a GC root so cache-nix-action GC
+        # reclaims source-specific outputs instead of mf-cli-deps.
+        for workflow in (ci, nightly):
+            self.assertIn("cache-source: \"deps\"", workflow)
+            self.assertIn("--out-link \"$RUNNER_TEMP/nix-gc-roots/check-deps\"", workflow)
+            self.assertIn(".#legacyPackages.x86_64-linux.check-deps", workflow)
 
     def test_codecov_reporting_cannot_block_validation(self):
         root = Path(__file__).resolve().parent.parent
@@ -105,8 +111,10 @@ with tempfile.TemporaryDirectory() as directory:
     subprocess.run([str(binary)], check=True)
     binary.with_suffix(".paths.json").write_text(json.dumps({str(source): "fixture.rs"}))
 ''')
-            for script in ["run-cov.sh", "prune-test-cache.py", "cargo_cache.py", "coverage_selection.py"]:
-                shutil.copyfile(Path(__file__).resolve().parent / script, root / "scripts" / script)
+            for script in ["run-cov.sh", "coverage-rustc.sh", "prune-test-cache.py", "cargo_cache.py", "coverage_selection.py"]:
+                destination = root / "scripts" / script
+                shutil.copyfile(Path(__file__).resolve().parent / script, destination)
+                shutil.copymode(Path(__file__).resolve().parent / script, destination)
             (root / "tools/test-affected").mkdir(parents=True)
             shutil.copyfile(Path(__file__).resolve().parent.parent / "tools/test-affected/run-tests.py",
                             root / "tools/test-affected/run-tests.py")
@@ -383,6 +391,38 @@ mod tests {{
                 result = execute("bash", "scripts/run-cov.sh", "--affected-plan", str(plan))
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertFalse(report.exists())
+
+    def test_coverage_rustc_wrapper_instruments_workspace_and_skips_third_party(self):
+        wrapper = Path(__file__).resolve().parent / "coverage-rustc.sh"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            fake_rustc = root / "fake-rustc"
+            fake_rustc.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n")
+            fake_rustc.chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if k != "MF_COVERAGE_INNER_RUSTC_WRAPPER"}
+
+            def invoke(*args):
+                result = subprocess.run(
+                    [str(wrapper), str(fake_rustc), *args],
+                    cwd=root, env=env, capture_output=True, text=True, check=True,
+                )
+                return result.stdout.splitlines()
+
+            self.assertEqual(invoke("-vV"), ["-vV"])
+            self.assertIn("-Cinstrument-coverage", invoke("--crate-name", "mf_runtime", "crates/mf-runtime/src/lib.rs"))
+            self.assertIn("-Cinstrument-coverage", invoke("--crate-name", "runner", "/tmp/gen/src/main.rs"))
+            self.assertEqual(
+                invoke("--crate-name", "mf_runtime", "-Cinstrument-coverage", "crates/mf-runtime/src/lib.rs").count("-Cinstrument-coverage"),
+                1,
+            )
+            for third_party in [
+                "/home/runner/.cargo/registry/src/index/serde-1.0/src/lib.rs",
+                "/home/runner/.cargo/git/checkouts/gpui/src/lib.rs",
+                str(root / "target/coverage-fixtures/vendor/tokio-1.0/src/lib.rs"),
+                "/nix/store/abc-source/src/lib.rs",
+            ]:
+                with self.subTest(third_party=third_party):
+                    self.assertNotIn("-Cinstrument-coverage", invoke("--crate-name", "dep", third_party))
 
 
 if __name__ == "__main__":

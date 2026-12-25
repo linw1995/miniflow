@@ -1674,7 +1674,7 @@
       "kind": "builtin.constant",
       "config": {
         "value": {
-          "schema_version": 1,
+          "schema_version": 2,
           "workflow": "CI.yaml",
           "branch": "main"
         }
@@ -2117,6 +2117,7 @@
               "kind": "github.download",
               "config": {
                 "required": false,
+                "max_member_bytes": 268435456,
                 "members": [
                   "graph.metadata.json",
                   "graph.sqlite"

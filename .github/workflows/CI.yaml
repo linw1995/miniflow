@@ -67,6 +67,9 @@ jobs:
         with:
           ref: ${{ inputs.merge_sha || github.sha }}
       - uses: ./.github/actions/setup-nix
+        with:
+          cache-key-name: check
+          cache-source: "deps"
       - name: Check formatting and workflows
         run: |
           nix build --no-link -L \
@@ -74,6 +77,9 @@ jobs:
             '.#checks.x86_64-linux.workflows'
       - name: Build package and run Clippy
         run: |
+          mkdir -p "$RUNNER_TEMP/nix-gc-roots"
+          nix build --out-link "$RUNNER_TEMP/nix-gc-roots/check-deps" -L \
+            '.#legacyPackages.x86_64-linux.check-deps'
           nix build --no-link -L \
             '.#checks.x86_64-linux.miniflow' \
             '.#checks.x86_64-linux.clippy'
@@ -87,14 +93,17 @@ jobs:
     steps:
       - name: Free runner disk space
         run: |
-          sudo rm -rf \
+          for path in \
             /usr/share/dotnet \
             /usr/local/lib/android \
             /opt/ghc \
             /usr/local/.ghcup \
             /usr/share/swift \
             /opt/hostedtoolcache/CodeQL \
-            /usr/local/share/boost
+            /usr/local/share/boost; do
+            sudo rm -rf "$path" &
+          done
+          wait
           df -h /
       - uses: actions/checkout@v7
         with:
@@ -168,7 +177,7 @@ jobs:
           path: ${{ runner.temp }}/pr-validation/
           if-no-files-found: error
       - name: Prune coverage build cache
-        if: steps.selection.outputs.scoped != 'true' || steps.selection.outputs.run == 'true'
+        if: (steps.selection.outputs.scoped != 'true' || steps.selection.outputs.run == 'true') && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         run: nix develop --command bash scripts/run-cov.sh --prune-cache
       - name: Upload coverage artifact
         if: always() && steps.report.outcome == 'success'

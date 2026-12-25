@@ -450,8 +450,7 @@ fn assert_agent_layouts(executable: &Path, routes: &[&str], nested_subagents: bo
 }
 
 #[cfg(unix)]
-#[test]
-fn documented_examples_compile_and_produce_expected_outputs() {
+fn verify_documented_example(name: &str, input: Option<&str>, expected: Value) {
     use std::process::Command;
 
     let temporary = tempfile::Builder::new()
@@ -461,7 +460,7 @@ fn documented_examples_compile_and_produce_expected_outputs() {
     let runtime = temporary.path().join("runtime");
     fs::create_dir(&runtime).unwrap();
 
-    for (name, input, expected) in examples() {
+    {
         let sources = tempfile::tempdir_in(temporary.path()).unwrap();
         let definition = example_support::stage_example(sources.path(), name);
         let server = (name.starts_with("llm-")
@@ -1082,4 +1081,71 @@ fn documented_examples_compile_and_produce_expected_outputs() {
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn run_documented_example(target: &str) {
+    let (name, input, expected) = examples()
+        .into_iter()
+        .find(|(name, _, _)| *name == target)
+        .unwrap_or_else(|| panic!("missing example definition for {target}"));
+    verify_documented_example(name, input, expected);
+}
+
+macro_rules! documented_example_tests {
+    ($($test_name:ident => $file:expr),* $(,)?) => {
+        const TESTED_EXAMPLE_FILES: &[&str] = &[$($file),*];
+
+        $(
+            #[cfg(unix)]
+            #[test]
+            fn $test_name() {
+                run_documented_example($file);
+            }
+        )*
+    };
+}
+
+documented_example_tests! {
+    example_deepseek_fetch => "deepseek-fetch.json",
+    example_deepseek_search => "deepseek-search.json",
+    example_cel_list => "cel-list.json",
+    example_cel_scalar => "cel-scalar.json",
+    example_clustered_workflow => "clustered-workflow.json",
+    example_coding_read => "coding-read.json",
+    example_chat_calculator_flow => "chat-calculator-flow.json",
+    example_chat_coding_flow => CODING_AGENT,
+    example_chat_context_flow => "chat-context-flow.json",
+    example_chat_deepseek_flow => "chat-deepseek-flow.json",
+    example_chat_subagent_flow => "chat-subagent-flow.json",
+    example_chat_flow => "chat-flow.json",
+    example_chat_loop_flow => "chat-loop-flow.json",
+    example_chat_title_flow => "chat-title-flow.json",
+    example_chat_nested_title_flow => "chat-nested-title-flow.json",
+    example_else_if => "else-if.json",
+    example_exclusive_inputs => "exclusive-inputs.json",
+    example_hello_workflow => "hello-workflow.json",
+    example_if_else => "if-else.json",
+    example_iteration => "iteration.json",
+    example_loop => "loop.json",
+    example_loop_outputs => "loop-outputs.json",
+    example_variables => "variables.json",
+    example_llm_terminal => "llm-terminal.json",
+    example_llm_parameters => "llm-parameters.json",
+    example_llm_loop => "llm-loop.json",
+    example_llm_tools => "llm-tools.json",
+    example_stream_batch => "stream-batch.json",
+    example_terminal_agent_structured => "terminal-agent-structured.json",
+}
+
+#[test]
+fn every_example_has_a_dedicated_test() {
+    let mut tested: Vec<_> = TESTED_EXAMPLE_FILES.to_vec();
+    let mut expected: Vec<_> = examples().into_iter().map(|(name, _, _)| name).collect();
+    tested.sort();
+    expected.sort();
+    assert_eq!(
+        tested, expected,
+        "keep documented_example_tests! in sync with examples()"
+    );
 }
