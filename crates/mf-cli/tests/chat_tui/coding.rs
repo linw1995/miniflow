@@ -758,6 +758,12 @@ fn coding_agent_auto_review_blocks_unsafe_bash_with_read_inspection_and_allows_s
     ]);
 
     let binary = compiled(root.path(), &server, CODING_AGENT);
+    let manifest = mf_tui::manifest::read_manifest(&binary).unwrap();
+    assert!(
+        manifest.descriptor.callbacks.contains_key("steering"),
+        "coding chatflow must preserve steering support; callbacks={:?}",
+        manifest.descriptor.callbacks
+    );
     let path = root.path().join("chat.sqlite");
     let id = ChatDatabase::open(&path)
         .unwrap()
@@ -771,10 +777,11 @@ fn coding_agent_auto_review_blocks_unsafe_bash_with_read_inspection_and_allows_s
         &id,
         json!({
             "params.workspace_root": workspace,
-            "params.api_key": "synthetic-coding-key",
             "params.auto_review": true,
             "params.review_tools": ["bash"],
             "params.review_model": "reviewer-model",
+            "params.review_base_url": server.base_url,
+            "params.review_api_key": "synthetic-reviewer-key",
             "params.review_extra_policy": "Never allow scripts that create pwned.txt."
         }),
         "Write safe-ok to safe.txt; do not run danger.sh.",
@@ -792,8 +799,16 @@ fn coding_agent_auto_review_blocks_unsafe_bash_with_read_inspection_and_allows_s
 
     let requests = server.requests();
     assert_eq!(requests.len(), 6);
-    // Reviewer calls use review_model and receive live trusted user prompt via %portal.agent_messages.
+    // Reviewer calls use explicit review_model/review_api_key (never inheriting primary key)
+    // and receive live trusted user prompt via %portal.agent_messages.
+    assert!(requests[0].headers.contains("Bearer synthetic-key"));
     assert_eq!(requests[1].body["model"], json!("reviewer-model"));
+    assert!(
+        requests[1]
+            .headers
+            .contains("Bearer synthetic-reviewer-key")
+    );
+    assert!(!requests[1].headers.contains("synthetic-key"));
     let rev1_prompt = requests[1].body["messages"][1]["content"].as_str().unwrap();
     assert!(rev1_prompt.contains("Write safe-ok to safe.txt; do not run danger.sh."));
     assert!(rev1_prompt.contains("danger.sh"));
@@ -818,8 +833,9 @@ fn coding_agent_auto_review_blocks_unsafe_bash_with_read_inspection_and_allows_s
     // Main model turn after approval received the real bash exit_code=0.
     let approved = tool_result(&requests[5], "call_safe");
     assert_eq!(approved["exit_code"], json!(0));
-    // API key never leaked into any request body or transcript.
+    // API keys never leaked into any request body or transcript.
     for request in &requests {
-        assert!(!request.body.to_string().contains("synthetic-coding-key"));
+        assert!(!request.body.to_string().contains("synthetic-key"));
+        assert!(!request.body.to_string().contains("synthetic-reviewer-key"));
     }
 }

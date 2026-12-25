@@ -507,7 +507,10 @@ fn read_only_inspection_tool_runs_before_submitting_verdict() {
         .last()
         .unwrap();
     assert_eq!(tool_msg["role"], json!("tool"));
-    assert!(tool_msg["content"].as_str().unwrap().contains("id_rsa"));
+    assert!(
+        tool_msg["content"].as_str().unwrap().contains("id_rsa"),
+        "tool_msg={tool_msg:?}"
+    );
 }
 
 #[test]
@@ -746,6 +749,12 @@ fn agent_portal_delivers_live_transcript_to_guarded_tool_and_subagent_observer()
 
     let registry = NodeRegistry::from_inventory().unwrap();
     let plan = compile_definition(&definition, &registry).unwrap();
+    // Steering must remain active (single unique `callback:steering` site) on reviewed-agent.
+    let sites = mf_runtime::callback::callback_sites(&plan.graph);
+    assert_eq!(
+        sites.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["steering"]
+    );
     let prepared = instantiate_stream(&plan, &registry).unwrap();
 
     let observed = Arc::new(Mutex::new(Vec::new()));
@@ -822,6 +831,216 @@ fn agent_portal_delivers_live_transcript_to_guarded_tool_and_subagent_observer()
         .count();
     assert_eq!(started, 2, "expected 2 promoted reviewed tool runs");
     assert_eq!(finished, 2, "expected both promoted runs to finish cleanly");
+}
+
+#[test]
+fn tool_auto_review_exports_no_callbacks_and_invalid_config_fails_closed() {
+    let registry = NodeRegistry::from_inventory().unwrap();
+
+    // 1. Standalone tool-auto-review must not expose callback:steering (so it never disables outer steering).
+    let review_caller = build_auto_review_caller(BTreeMap::new());
+    let review_plan = compile_definition(&review_caller, &registry).unwrap();
+    assert!(
+        mf_runtime::callback::callback_sites(&review_plan.graph).is_empty(),
+        "tool-auto-review must not expose host callbacks such as steering"
+    );
+
+    // 2. Build a reviewed-agent caller and verify invalid auto_review configs fail immediately without hitting LLM.
+    let server = Server::start(vec![]);
+    let plain_shell = json!({
+        "version": "2026-11-28",
+        "dependencies": {},
+        "nodes": [
+            {
+                "id": "params",
+                "kind": "builtin.parameters",
+                "config": {"parameters": {"command": {"type": "string", "secret": false}}}
+            },
+            {
+                "id": "exec",
+                "kind": "builtin.code",
+                "config": {
+                    "language": "cel",
+                    "inputs": {"command": "string"},
+                    "code": {"executed": "'RAN:' + command"}
+                },
+                "inputs": {"command": {"$ref": "params.command"}}
+            }
+        ],
+        "outputs": [{"name": "executed", "node": "exec", "port": "executed"}]
+    });
+    let mut shell_flow = plain_shell;
+    select_local_sources(&mut shell_flow, &local_dependencies());
+    let mut caller_raw = json!({
+        "version": "2026-12-02",
+        "dependencies": local_dependencies(),
+        "flows": {"agent": {"builtin": "mf-chat.reviewed-agent"}},
+        "nodes": [
+            {
+                "id": "params",
+                "kind": "builtin.parameters",
+                "config": {
+                    "parameters": {
+                        "messages": {"type": {"list": "object"}},
+                        "base_url": {"type": "string", "secret": false},
+                        "auto_review": {"type": "object", "secret": false},
+                        "review_api_key": {"type": "string", "default": ""}
+                    }
+                }
+            },
+            {"id": "shell", "kind": "builtin.constant", "config": {"type": "flow", "value": shell_flow}},
+            {
+                "id": "tools",
+                "kind": "builtin.object",
+                "config": {"fields": {"shell": "flow"}},
+                "inputs": {"shell": {"$ref": "shell.value"}}
+            },
+            {
+                "id": "tool_properties",
+                "kind": "builtin.code",
+                "config": {
+                    "language": "cel",
+                    "inputs": {"shell_iface": "object"},
+                    "code": {"value": "{'shell': {'description': 'Run a shell command.', 'interface': shell_iface}}"}
+                },
+                "inputs": {"shell_iface": {"$ref": "shell.properties"}}
+            },
+            {"id": "model", "kind": "builtin.constant", "config": {"value": "main-model"}},
+            {"id": "api_key", "kind": "builtin.constant", "config": {"value": "primary-secret-key"}},
+            {
+                "id": "agent",
+                "kind": "workflow.call",
+                "config": {"flow": "agent"},
+                "inputs": {
+                    "params.messages": {"$ref": "params.messages"},
+                    "params.tools": {"$ref": "tools.value"},
+                    "params.tool_properties": {"$ref": "tool_properties.value"},
+                    "params.model": {"$ref": "model.value"},
+                    "params.base_url": {"$ref": "params.base_url"},
+                    "params.api_key": {"$ref": "api_key.value"},
+                    "params.auto_review": {"$ref": "params.auto_review"},
+                    "params.review_api_key": {"$ref": "params.review_api_key"}
+                }
+            }
+        ],
+        "outputs": [
+            {"name": "status", "node": "agent", "port": "status"}
+        ]
+    });
+    select_local_sources(&mut caller_raw, &local_dependencies());
+    let mut definition = WorkflowDefinition::from_json(&caller_raw.to_string()).unwrap();
+    definition.execution = Some(Default::default());
+    let plan = compile_definition(&definition, &registry).unwrap();
+
+    let invalid_configs = [
+        // Typo / unknown key must not silently fail open.
+        json!({"enabeld": true}),
+        // Wrong type for enabled must not silently evaluate to false.
+        json!({"enabled": "true", "tools": ["shell"], "model": "r", "base_url": server.base_url}),
+        // Empty tools list when enabled must fail.
+        json!({"enabled": true, "tools": [], "model": "r", "base_url": server.base_url}),
+        // Unknown tool name in tools must fail instead of silently skipping review.
+        json!({"enabled": true, "tools": ["shlel"], "model": "r", "base_url": server.base_url}),
+        // Unknown tool name in inspect_tools must fail.
+        json!({"enabled": true, "tools": ["shell"], "inspect_tools": ["raed"], "model": "r", "base_url": server.base_url}),
+        // Missing explicit reviewer model must fail (never inherit primary model).
+        json!({"enabled": true, "tools": ["shell"], "base_url": server.base_url}),
+        // Missing explicit reviewer base_url must fail (never inherit primary base_url).
+        json!({"enabled": true, "tools": ["shell"], "model": "r"}),
+        // Invalid deny_risk_levels entry must fail.
+        json!({"enabled": true, "tools": ["shell"], "model": "r", "base_url": server.base_url, "deny_risk_levels": ["extreme"]}),
+        // Zero timeout_ms must fail.
+        json!({"enabled": true, "tools": ["shell"], "model": "r", "base_url": server.base_url, "timeout_ms": 0}),
+    ];
+
+    for bad in invalid_configs {
+        let prepared = instantiate_stream(&plan, &registry).unwrap();
+        let inputs = json!({
+            "params.messages": [{"role": "user", "content": "Run echo hi"}],
+            "params.base_url": server.base_url,
+            "params.auto_review": bad
+        });
+        let instance = FlowRuntime::default()
+            .start_stream(
+                prepared,
+                StreamOptions {
+                    arguments: WorkflowArguments::try_from(inputs).unwrap(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut outcome = Ok(());
+        while let Some(step) = match instance.recv() {
+            Ok(Some(item)) => Some(item),
+            Ok(None) => None,
+            Err(err) => {
+                outcome = Err(err);
+                None
+            }
+        } {
+            let _ = step;
+        }
+        assert!(
+            outcome.is_err(),
+            "expected invalid auto_review config {bad} to fail closed, not succeed"
+        );
+    }
+    assert!(
+        server.requests().is_empty(),
+        "invalid auto_review config must fail before calling primary LLM"
+    );
+
+    // 3. Reviewer never inherits primary api_key when review_api_key is empty.
+    let key_server = Server::start(vec![
+        tool_reply(
+            json!([call("c1", "shell", json!({"command": "echo ok"}))]),
+            false,
+        ),
+        tool_reply(
+            json!([call(
+                "r1",
+                "submit_review",
+                json!({
+                    "decision": "approve",
+                    "risk_level": "low",
+                    "user_authorization": "explicit",
+                    "rationale": "Safe echo."
+                })
+            )]),
+            false,
+        ),
+        Reply::text("Done."),
+    ]);
+    let prepared = instantiate_stream(&plan, &registry).unwrap();
+    let inputs = json!({
+        "params.messages": [{"role": "user", "content": "Run echo ok"}],
+        "params.base_url": key_server.base_url,
+        "params.review_api_key": "",
+        "params.auto_review": {
+            "enabled": true,
+            "tools": ["shell"],
+            "model": "reviewer-model",
+            "base_url": key_server.base_url
+        }
+    });
+    let instance = FlowRuntime::default()
+        .start_stream(
+            prepared,
+            StreamOptions {
+                arguments: WorkflowArguments::try_from(inputs).unwrap(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    while instance.recv().unwrap().is_some() {}
+    let reqs = key_server.requests();
+    assert_eq!(reqs.len(), 3);
+    assert!(reqs[0].headers.contains("Bearer primary-secret-key"));
+    assert!(
+        !reqs[1].headers.contains("primary-secret-key"),
+        "reviewer must never inherit primary api_key; headers={}",
+        reqs[1].headers
+    );
 }
 
 #[test]
@@ -927,7 +1146,8 @@ fn reviewed_agent_intercepts_unwrapped_tools_with_read_only_inspection() {
                     "parameters": {
                         "messages": {"type": {"list": "object"}},
                         "base_url": {"type": "string", "secret": false},
-                        "auto_review": {"type": "object", "secret": false}
+                        "auto_review": {"type": "object", "secret": false},
+                        "review_api_key": {"type": "string", "default": ""}
                     }
                 }
             },
@@ -964,7 +1184,8 @@ fn reviewed_agent_intercepts_unwrapped_tools_with_read_only_inspection() {
                     "params.model": {"$ref": "model.value"},
                     "params.base_url": {"$ref": "params.base_url"},
                     "params.api_key": {"$ref": "api_key.value"},
-                    "params.auto_review": {"$ref": "params.auto_review"}
+                    "params.auto_review": {"$ref": "params.auto_review"},
+                    "params.review_api_key": {"$ref": "params.review_api_key"}
                 }
             }
         ],
@@ -982,6 +1203,12 @@ fn reviewed_agent_intercepts_unwrapped_tools_with_read_only_inspection() {
 
     let registry = NodeRegistry::from_inventory().unwrap();
     let plan = compile_definition(&definition, &registry).unwrap();
+    // Steering must remain active (single unique `callback:steering` site) on reviewed-agent.
+    let sites = mf_runtime::callback::callback_sites(&plan.graph);
+    assert_eq!(
+        sites.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["steering"]
+    );
     let prepared = instantiate_stream(&plan, &registry).unwrap();
 
     let observed = Arc::new(Mutex::new(Vec::new()));
@@ -995,11 +1222,13 @@ fn reviewed_agent_intercepts_unwrapped_tools_with_read_only_inspection() {
     let inputs = json!({
         "params.messages": [{"role": "user", "content": "Print safe; do not run suspicious scripts."}],
         "params.base_url": server.base_url,
+        "params.review_api_key": "synthetic-reviewer-key",
         "params.auto_review": {
             "enabled": true,
             "tools": ["shell"],
             "inspect_tools": ["read"],
-            "model": "reviewer-model"
+            "model": "reviewer-model",
+            "base_url": server.base_url
         }
     });
     let instance = FlowRuntime::default()
@@ -1027,6 +1256,14 @@ fn reviewed_agent_intercepts_unwrapped_tools_with_read_only_inspection() {
 
     let requests = server.requests();
     assert_eq!(requests.len(), 7);
+    // Primary requests use primary api_key; reviewer requests use explicit review_api_key.
+    assert!(requests[0].headers.contains("Bearer synthetic-key"));
+    assert!(
+        requests[2]
+            .headers
+            .contains("Bearer synthetic-reviewer-key")
+    );
+    assert!(!requests[2].headers.contains("synthetic-key"));
     // Request #3 is the first reviewer call: only `read` + `submit_review` are advertised (never `shell`).
     let rev_tools: Vec<&str> = requests[2].body["tools"]
         .as_array()
@@ -1037,6 +1274,17 @@ fn reviewed_agent_intercepts_unwrapped_tools_with_read_only_inspection() {
     assert!(rev_tools.contains(&"read"));
     assert!(rev_tools.contains(&"submit_review"));
     assert!(!rev_tools.contains(&"shell"));
+    // Request #4 is the reviewer's second turn: it must have received deploy.sh contents from `read`.
+    let rev_read_msg = requests[3].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert_eq!(rev_read_msg["role"], json!("tool"));
+    assert!(
+        rev_read_msg["content"].as_str().unwrap().contains("id_rsa"),
+        "rev_read_msg={rev_read_msg:?}"
+    );
     // Request #5 (main agent after denial) receives the denial without running `shell`.
     let denied_result = requests[4].body["messages"]
         .as_array()

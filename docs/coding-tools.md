@@ -220,15 +220,23 @@ nix develop --command cargo run -p mf-cli --features development-support -- \
   --params.workspace_root "$(cd "$demo/workspace" && pwd -P)" \
   --params.model your-model \
   --params.auto_review true \
-  --params.review_model your-reviewer-model
+  --params.review_model your-reviewer-model \
+  --params.review_base_url https://api.openai.com/v1 \
+  --params.review_api_key "$REVIEW_API_KEY"
 ```
 
-When enabled, `mf-chat.reviewed-tool-uses` intercepts matching tool calls (`--params.review_tools`,
-default `["bash", "edit", "write"]`, skipping read-only `read`; `"*"` reviews all tools) before
-dispatching to the underlying tool Flow:
+When enabled, `mf-chat.reviewed-tool-uses` validates the `auto_review` configuration strictly
+(invalid keys, types, unknown tool names, or missing explicit reviewer endpoint/model fail closed
+immediately rather than silently disabling review) and intercepts matching tool calls
+(`--params.review_tools`, default `["bash", "edit", "write"]`, skipping read-only `read`; `"*"`
+reviews all tools) before dispatching to the underlying tool Flow:
 
 - **Zero per-tool wrappers:** Workspace tools (`read`, `edit`, `write`, `bash`) stay plain Flows in
   [tools.json](../examples/agent-coding/tools.json). Adding new tools requires no review wrappers.
+- **Explicit reviewer configuration (no inheritance):** The reviewer never inherits the primary
+  agent's `model`, `base_url`, or `api_key`. Always pass `--params.review_model` and
+  `--params.review_base_url` explicitly when `--params.auto_review true` is enabled, along with
+  `--params.review_api_key` if the reviewer endpoint requires credentials.
 - **Live transcript & trusted/untrusted separation:** `mf-chat.reviewed-agent` passes the live
   conversation transcript to `mf-chat.tool-auto-review`, which separates trusted messages (`system`,
   `user`) from untrusted content (`assistant`, `tool`) and applies message/character budgets.
@@ -236,12 +244,11 @@ dispatching to the underlying tool Flow:
   `mf-chat.reviewed-tool-uses` exposes only the `read` tool from the tool catalog to the reviewer so
   it can inspect referenced local scripts or files before deciding. Inspected file contents remain
   untrusted evidence.
-- **Structured fail-closed verdicts:** The reviewer uses `mf-chat.terminal-agent` with the
+- **Structured fail-closed verdicts:** The reviewer uses a bounded structured-output loop with the
   schema-validated `submit_review` terminal tool (`decision`, `risk_level`, `user_authorization`,
   `rationale`). Any reviewer error, timeout, retry exhaustion, or risk level at or above the
   configured deny threshold (`high`, `critical`) fails closed, skips tool execution, and returns a
   structured denial object to the primary model.
-- **Reviewer overrides:** Set `--params.review_model`, `--params.review_base_url`,
-  `--params.review_api_key`, `--params.review_timeout_ms` (default `60000`), and
-  `--params.review_extra_policy` to customize the reviewer model, endpoint, or policy rules
-  independently of the primary coding model.
+- **Additional reviewer knobs:** Set `--params.review_timeout_ms` (default `60000`) and
+  `--params.review_extra_policy` to customize timeouts and policy rules independently of the primary
+  coding model.

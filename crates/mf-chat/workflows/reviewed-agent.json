@@ -92,24 +92,50 @@
       }
     },
     {
-      "id": "review_auth",
+      "id": "validate_review",
       "kind": "builtin.code",
       "config": {
         "language": "cel",
         "inputs": {
-          "api_key": "string",
-          "review_api_key": "string"
+          "auto_review": "object",
+          "tool_properties": {
+            "map": "object"
+          }
         },
         "code": {
-          "api_key": "review_api_key != '' ? review_api_key : api_key"
+          "valid": "cel.bind(allowed, ['enabled', 'tools', 'inspect_tools', 'workspace_root', 'policy', 'extra_policy', 'deny_risk_levels', 'max_transcript_messages', 'max_message_chars', 'model', 'base_url', 'timeout_ms', 'max_iterations', 'max_retries'], cel.bind(levels, ['low', 'medium', 'high', 'critical'], cel.bind(is_enabled, 'enabled' in auto_review && type(auto_review.enabled) == bool && bool(auto_review.enabled), auto_review.all(k, k in allowed) && (!('enabled' in auto_review) || type(auto_review.enabled) == bool) && (!('tools' in auto_review) || (type(auto_review.tools) == list && auto_review.tools.all(t, type(t) == string && string(t).trim() != ''))) && (!('inspect_tools' in auto_review) || (type(auto_review.inspect_tools) == list && auto_review.inspect_tools.all(t, type(t) == string && string(t).trim() != ''))) && (!('workspace_root' in auto_review) || type(auto_review.workspace_root) == string) && (!('policy' in auto_review) || type(auto_review.policy) == string) && (!('extra_policy' in auto_review) || type(auto_review.extra_policy) == string) && (!('deny_risk_levels' in auto_review) || (type(auto_review.deny_risk_levels) == list && size(auto_review.deny_risk_levels) > 0 && auto_review.deny_risk_levels.all(r, type(r) == string && string(r) in levels))) && (!('max_transcript_messages' in auto_review) || ((type(auto_review.max_transcript_messages) == int || type(auto_review.max_transcript_messages) == uint) && int(auto_review.max_transcript_messages) >= 0)) && (!('max_message_chars' in auto_review) || ((type(auto_review.max_message_chars) == int || type(auto_review.max_message_chars) == uint) && int(auto_review.max_message_chars) >= 0)) && (!('model' in auto_review) || type(auto_review.model) == string) && (!('base_url' in auto_review) || type(auto_review.base_url) == string) && (!('timeout_ms' in auto_review) || ((type(auto_review.timeout_ms) == int || type(auto_review.timeout_ms) == uint) && int(auto_review.timeout_ms) > 0)) && (!('max_iterations' in auto_review) || ((type(auto_review.max_iterations) == int || type(auto_review.max_iterations) == uint) && int(auto_review.max_iterations) > 0)) && (!('max_retries' in auto_review) || ((type(auto_review.max_retries) == int || type(auto_review.max_retries) == uint) && int(auto_review.max_retries) >= 0)) && (!is_enabled || ('tools' in auto_review && size(auto_review.tools) > 0 && auto_review.tools.all(t, string(t) == '*' || string(t) in tool_properties) && (!('inspect_tools' in auto_review) || auto_review.inspect_tools.all(t, string(t) in tool_properties)) && 'model' in auto_review && string(auto_review.model).trim() != '' && 'base_url' in auto_review && string(auto_review.base_url).trim() != '')))))"
         }
       },
       "inputs": {
-        "api_key": {
-          "$ref": "params.api_key"
+        "auto_review": {
+          "$ref": "params.auto_review"
         },
-        "review_api_key": {
-          "$ref": "params.review_api_key"
+        "tool_properties": {
+          "$ref": "params.tool_properties"
+        }
+      }
+    },
+    {
+      "id": "require_review_config",
+      "kind": "builtin.assert",
+      "config": {
+        "message": "Invalid auto_review configuration: check field names/types and provide non-empty known tools, model, and base_url when enabled",
+        "condition": {
+          "source": {
+            "output": "validate_review.valid",
+            "path": ""
+          },
+          "operator": "eq",
+          "value": true
+        }
+      }
+    },
+    {
+      "id": "validated_auto_review",
+      "kind": "builtin.identity",
+      "inputs": {
+        "input": {
+          "$ref": "params.auto_review"
         }
       }
     },
@@ -314,13 +340,7 @@
                 "params.auto_review": {
                   "$ref": "%loop.auto_review"
                 },
-                "params.model": {
-                  "$ref": "%loop.model"
-                },
-                "params.base_url": {
-                  "$ref": "%loop.base_url"
-                },
-                "params.api_key": {
+                "params.review_api_key": {
                   "$ref": "%loop.review_api_key"
                 },
                 "params.workspace_root": {
@@ -1045,10 +1065,10 @@
           "$ref": "params.tool_properties"
         },
         "auto_review": {
-          "$ref": "params.auto_review"
+          "$ref": "validated_auto_review.value"
         },
         "review_api_key": {
-          "$ref": "review_auth.api_key"
+          "$ref": "params.review_api_key"
         },
         "review_workspace_root": {
           "$ref": "params.review_workspace_root"
@@ -1179,6 +1199,14 @@
   ],
   "edges": [
     {
+      "from_node": "validate_review",
+      "to_node": "require_review_config"
+    },
+    {
+      "from_node": "require_review_config",
+      "to_node": "validated_auto_review"
+    },
+    {
       "from_node": "result",
       "to_node": "result_route"
     },
@@ -1196,12 +1224,14 @@
   "clusters": [
     {
       "label": "Prepare agent",
-      "annotation": "Read the request and build the tool catalog once.",
+      "annotation": "Read the request, validate optional auto-review configuration, and build the tool catalog once.",
       "collapsed": true,
       "nodes": [
         "params",
         "catalog",
-        "review_auth"
+        "validate_review",
+        "require_review_config",
+        "validated_auto_review"
       ]
     },
     {
