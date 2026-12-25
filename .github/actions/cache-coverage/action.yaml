@@ -94,21 +94,3 @@ runs:
         restore-keys: |
           coverage-packaged-v6-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.lock', 'scripts/run-cov.sh', 'scripts/coverage-rustc.sh', 'scripts/nextest-build-cache.py', 'scripts/nextest-cargo.sh', 'scripts/cargo_cache.py', '.github/actions/cache-coverage/action.yaml') }}-
           coverage-packaged-v6-${{ runner.os }}-${{ runner.arch }}-
-    - name: Cache optimized dependencies
-      if: steps.scope.outputs.optimized == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-      uses: actions/cache@v6
-      with:
-        path: target/coverage-fixtures/optimized
-        key: coverage-optimized-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.lock', 'scripts/run-cov.sh', 'scripts/coverage-rustc.sh', 'scripts/nextest-build-cache.py', 'scripts/cargo_cache.py', '.github/actions/cache-coverage/action.yaml') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '!target/**') }}
-        restore-keys: |
-          coverage-optimized-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.lock', 'scripts/run-cov.sh', 'scripts/coverage-rustc.sh', 'scripts/nextest-build-cache.py', 'scripts/cargo_cache.py', '.github/actions/cache-coverage/action.yaml') }}-
-          coverage-optimized-v4-${{ runner.os }}-${{ runner.arch }}-
-    - name: Restore optimized dependencies
-      if: steps.scope.outputs.optimized == 'true' && (github.ref != 'refs/heads/main' || github.event_name == 'pull_request')
-      uses: actions/cache/restore@v6
-      with:
-        path: target/coverage-fixtures/optimized
-        key: coverage-optimized-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.lock', 'scripts/run-cov.sh', 'scripts/coverage-rustc.sh', 'scripts/nextest-build-cache.py', 'scripts/cargo_cache.py', '.github/actions/cache-coverage/action.yaml') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '!target/**') }}
-        restore-keys: |
-          coverage-optimized-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.lock', 'scripts/run-cov.sh', 'scripts/coverage-rustc.sh', 'scripts/nextest-build-cache.py', 'scripts/cargo_cache.py', '.github/actions/cache-coverage/action.yaml') }}-
-          coverage-optimized-v4-${{ runner.os }}-${{ runner.arch }}-

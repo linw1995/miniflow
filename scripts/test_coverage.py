@@ -26,12 +26,11 @@ class CoverageTests(unittest.TestCase):
         self.assertNotIn("runs-on: macos", nightly)
         self.assertNotIn("if: matrix.runner == 'macos-14'", nightly)
         self.assertIn("nix build --no-link -L", nightly)
-        # Pin Crane dependency artifacts with a GC root so cache-nix-action GC
-        # reclaims source-specific outputs instead of mf-cli-deps.
+        # All jobs share the single environment Nix store cache to stay well
+        # within the repository Actions cache budget.
         for workflow in (ci, nightly):
-            self.assertIn("cache-source: \"deps\"", workflow)
-            self.assertIn("--out-link \"$RUNNER_TEMP/nix-gc-roots/check-deps\"", workflow)
-            self.assertIn(".#legacyPackages.x86_64-linux.check-deps", workflow)
+            self.assertIn("cache-key-name: environment", workflow)
+            self.assertNotIn("cache-key-name: check", workflow)
 
     def test_codecov_reporting_cannot_block_validation(self):
         root = Path(__file__).resolve().parent.parent
