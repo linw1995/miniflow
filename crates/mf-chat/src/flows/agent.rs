@@ -116,6 +116,57 @@ pub fn tool_auto_review_definition() -> Result<WorkflowDefinition, DefinitionPar
             }
         }
     });
+    // Retry transient reviewer provider failures (5xx, 429, timeout, transport/stream errors) up
+    // to `max_retries` while failing fast on auth/client errors (400/401/403/404).
+    let without_tools = repeat_body_nodes
+        .iter_mut()
+        .find(|node| node["id"].as_str() == Some("without_tools"))
+        .expect("terminal-agent without_tools node");
+    without_tools["config"]["inputs"]
+        .as_object_mut()
+        .expect("without_tools config inputs")
+        .insert("turn_usages".into(), serde_json::json!({"list": "object"}));
+    without_tools["inputs"]
+        .as_object_mut()
+        .expect("without_tools inputs")
+        .insert(
+            "turn_usages".into(),
+            serde_json::json!({"$ref": "turn.usages"}),
+        );
+    let transient_expr = "cel.bind(err, size(turn_usages) > 0 && 'error' in turn_usages[0] && type(turn_usages[0].error) == string ? string(turn_usages[0].error) : '', turn_outcome == 'failed' && retries < max_retries && (max_iterations == 0u || iterations < max_iterations) && (err.contains('HTTP 500') || err.contains('HTTP 502') || err.contains('HTTP 503') || err.contains('HTTP 504') || err.contains('HTTP 429') || err.contains('(timeout)') || err.contains('(transport)') || err.contains('(stream)')))";
+    let wt_code = without_tools["config"]["code"]
+        .as_object_mut()
+        .expect("without_tools code");
+    wt_code.insert(
+        "next_retries".into(),
+        serde_json::json!(format!(
+            "cel.bind(retry_transient, {transient_expr}, turn_outcome == 'completed' || retry_transient ? retries + 1u : retries)"
+        )),
+    );
+    wt_code.insert(
+        "outcome".into(),
+        serde_json::json!(format!(
+            "cel.bind(retry_transient, {transient_expr}, retry_transient ? 'continue' : (turn_outcome != 'completed' ? turn_outcome : (retries + 1u) > max_retries ? 'max_retries' : max_iterations > 0u && iterations >= max_iterations ? 'max_iterations' : 'continue'))"
+        )),
+    );
+    wt_code.insert(
+        "messages".into(),
+        serde_json::json!(format!(
+            "cel.bind(retry_transient, {transient_expr}, retry_transient ? [] : (turn_outcome == 'completed' && (retries + 1u) <= max_retries && (max_iterations == 0u || iterations < max_iterations) ? turn_messages + [dyn({{'role': 'user', 'content': reminder_text}})] : turn_messages))"
+        )),
+    );
+    wt_code.insert(
+        "exchange".into(),
+        serde_json::json!(format!(
+            "cel.bind(retry_transient, {transient_expr}, retry_transient ? [] : turn_messages)"
+        )),
+    );
+    wt_code.insert(
+        "error".into(),
+        serde_json::json!(format!(
+            "cel.bind(retry_transient, {transient_expr}, retry_transient ? '' : (turn_outcome != 'completed' ? '' : (retries + 1u) > max_retries ? 'Terminal tool retries exhausted (' + string(max_retries) + '): model replied with plain text without calling a terminal tool.' : max_iterations > 0u && iterations >= max_iterations ? 'Reached maximum iterations (' + string(max_iterations) + ') without calling a terminal tool.' : ''))"
+        )),
+    );
 
     let review_loop = review["nodes"]
         .as_array_mut()

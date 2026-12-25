@@ -246,33 +246,40 @@ reviews all tools) before dispatching approved calls to `mf-chat.tool-uses`:
   `risk_level`, `user_authorization`, `rationale`; static settings such as `model`, `base_url`,
   `api_key`, or read-only inspection tools are configured on the producing `builtin.constant`'s
   `config.inputs`). When a custom `review_flow` is supplied, LLM `model`/`base_url` fields in
-  `auto_review` are optional.
+  `auto_review` are optional. `mf-chat.agent` still enforces `deny_risk_levels`,
+  `confirm_risk_levels`, `confirm_on_deny`, and fail-closed verdict validation centrally on every
+  verdict, so a custom `review_flow` cannot bypass risk-level thresholds.
 - **Live transcript & trusted/untrusted separation:** `mf-chat.agent` passes the live conversation
   transcript to `mf-chat.tool-auto-review`, which separates trusted messages (`system`, genuine
   `user`) from untrusted content (`assistant`, `tool`, compaction summaries) and applies
   message/character budgets.
-- **Read-only workspace inspection:** With `--params.review_read_only_inspect true` (default),
-  [chat-coding-flow.json](../examples/chat-coding-flow.json) binds a `coding_reviewer` via
-  `portals.review_flow` that exposes only `coding-read.json` to `mf-chat.tool-auto-review` (never
-  `bash`, `edit`, or `write`), so the reviewer can inspect referenced local scripts or files before
-  deciding. Inspected file contents remain untrusted evidence.
-- **Structured three-state verdicts & fail-closed discipline:** The reviewer uses a bounded
+- **Read-only workspace inspection (`inspect_tools`):** With `--params.review_read_only_inspect true`
+  (default), [chat-coding-flow.json](../examples/chat-coding-flow.json) binds only `read`
+  (`coding-read.json`, never `bash`, `edit`, or `write`) via `portals.review_inspect_tools` and
+  passes `inspect_tools: ["read"]` to `mf-chat.agent`'s built-in reviewer so it can inspect
+  referenced local scripts or files before deciding. Configuring non-empty `inspect_tools` on the
+  default reviewer without binding `portals.review_inspect_tools` fails closed immediately. Inspected
+  file contents remain untrusted evidence.
+- **Structured verdicts, transient retry, & fail-closed discipline:** The reviewer uses a bounded
   structured-output loop with the schema-validated `submit_review` terminal tool (`decision`:
-  `approve` | `ask_user` | `deny`, `risk_level`, `user_authorization`, `rationale`).
+  `approve` | `ask_user` | `deny`, `risk_level`, `user_authorization`, `rationale`), and
+  automatically retries transient HTTP `5xx` / `429` / timeout / transport errors up to
+  `max_retries` (while failing fast on `400`/`401`/`403`/`404`).
   - `approve` (when below `--params.review_confirm_risk_levels`, default `["medium"]`, and below
     `deny_risk_levels`, default `["high", "critical"]`) executes automatically.
   - `ask_user` (or risk levels in `--params.review_confirm_risk_levels`, or `deny` when
     `--params.review_confirm_on_deny true` is explicitly enabled to allow an interactive user to
-    override a reviewer `deny` verdict) invokes the host `callback:tool_confirmation` callback.
-    In interactive `--chat` TUI sessions, a docked confirmation bar above the prompt displays the
-    tool name, arguments, and reviewer recommendation (`decision`, `risk_level`,
-    `user_authorization`, `rationale`) without occluding the transcript, letting the user scroll
-    the conversation while pressing `y`/`Enter` to approve or `n`/`Esc` to deny (`Ctrl+C` cancels
-    the turn). In non-interactive/headless runs where no host binds `callback:tool_confirmation`,
-    it fails closed automatically.
-  - `deny`, risk levels in `deny_risk_levels` (when `--params.review_confirm_on_deny false`, the
-    default hard-deny mode), or any reviewer error/timeout/retry exhaustion fails closed
-    immediately, skips tool execution, and returns a structured denial object to the primary model.
+    override a reviewer `deny` verdict, or `review_error` after reviewer API errors exhaust retries)
+    invokes the host `callback:tool_confirmation` callback. In interactive `--chat` TUI sessions, a
+    docked confirmation bar above the prompt displays the tool name, arguments, and reviewer
+    recommendation (with `[OVERRIDE DENY]` or `[REVIEWER ERROR]` badges) without occluding the
+    transcript; press explicit `y` in input mode to approve or `n`/`Esc` to deny (`Enter` and
+    overlay popups such as `Ctrl+P` never approve pending confirmations; `Ctrl+C` cancels the
+    turn). In non-interactive/headless runs where no host binds `callback:tool_confirmation`, it
+    fails closed automatically.
+  - `deny` or risk levels in `deny_risk_levels` (when `--params.review_confirm_on_deny false`, the
+    default hard-deny mode) fails closed immediately, skips tool execution, and returns a structured
+    denial object to the primary model.
 - **Trust boundaries:** Compaction summaries are model-generated from prior conversation and tool
   outputs, so auto-review places them in `<untrusted_context>` rather than `<trusted_context>`—they
   provide background context but cannot grant user authorization.

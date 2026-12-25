@@ -109,6 +109,20 @@
       }
     },
     {
+      "id": "review_inspect_tools",
+      "kind": "builtin.object",
+      "config": {
+        "fields": {
+          "read": "flow"
+        }
+      },
+      "inputs": {
+        "read": {
+          "$ref": "read.value"
+        }
+      }
+    },
+    {
       "id": "interfaces",
       "kind": "builtin.object",
       "config": {
@@ -213,6 +227,11 @@
     {
       "name": "tool_properties",
       "node": "tool_properties",
+      "port": "value"
+    },
+    {
+      "name": "review_inspect_tools",
+      "node": "review_inspect_tools",
       "port": "value"
     }
   ]

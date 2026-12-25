@@ -117,13 +117,20 @@ impl Condition {
             _ => {}
         }
         let value = value.context(MissingSourceSnafu)?;
-        if value.is_array() || value.is_object() {
-            return NonScalarSnafu.fail();
-        }
         let literal = self
             .value
             .as_ref()
             .expect("comparison literals are validated during construction");
+        if matches!(self.operator, Operator::Eq | Operator::Ne) && literal.is_null() {
+            return Ok(if matches!(self.operator, Operator::Eq) {
+                value.is_null()
+            } else {
+                !value.is_null()
+            });
+        }
+        if value.is_array() || value.is_object() {
+            return NonScalarSnafu.fail();
+        }
         match self.operator {
             Operator::Eq | Operator::Ne => {
                 let equal = match (value.as_number(), literal.as_number()) {
@@ -215,6 +222,11 @@ mod tests {
             ("ne", json!("1"), json!(1), true),
             ("eq", json!("VIP"), json!("vip"), false),
             ("eq", json!(null), json!(null), true),
+            ("ne", json!(null), json!(null), false),
+            ("eq", json!({}), json!(null), false),
+            ("ne", json!({}), json!(null), true),
+            ("eq", json!([]), json!(null), false),
+            ("ne", json!([]), json!(null), true),
             ("gt", json!(2), json!(1), true),
             ("gte", json!(1), json!(1), true),
             ("lt", json!(1), json!(2), true),

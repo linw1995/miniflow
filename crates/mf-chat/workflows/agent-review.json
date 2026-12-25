@@ -7,6 +7,15 @@
         "nullable": "flow"
       },
       "default": null
+    },
+    {
+      "name": "review_inspect_tools",
+      "type": {
+        "nullable": {
+          "map": "flow"
+        }
+      },
+      "default": null
     }
   ],
   "dependencies": {
@@ -71,11 +80,16 @@
       "config": {
         "language": "cel",
         "inputs": {
-          "cfg": "object"
+          "cfg": "object",
+          "tool_properties": {
+            "map": "object"
+          }
         },
         "code": {
           "has_custom_review": "bool(cfg.has_custom_review)",
+          "has_review_inspect_tools": "'has_review_inspect_tools' in cfg && bool(cfg.has_review_inspect_tools)",
           "review_tools": "cfg.review_tools.map(t, string(t))",
+          "inspect_tool_properties": "cel.bind(names, 'inspect_tools' in cfg ? cfg.inspect_tools.map(t, string(t)) : [], tool_properties.transformMap(k, v, k in names, v))",
           "policy": "string(cfg.policy)",
           "extra_policy": "string(cfg.extra_policy)",
           "deny_risk_levels": "cfg.deny_risk_levels.map(r, string(r))",
@@ -93,6 +107,70 @@
       "inputs": {
         "cfg": {
           "$ref": "params.review_config"
+        },
+        "tool_properties": {
+          "$ref": "params.tool_properties"
+        }
+      }
+    },
+    {
+      "id": "inspect_tools_gate",
+      "kind": "builtin.if_else",
+      "config": {
+        "branches": [
+          {
+            "id": "present",
+            "condition": {
+              "source": {
+                "output": "unpack.has_review_inspect_tools",
+                "path": ""
+              },
+              "operator": "eq",
+              "value": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "portal_inspect_tools",
+      "kind": "builtin.identity",
+      "inputs": {
+        "input": {
+          "$ref": "%portal.review_inspect_tools"
+        }
+      }
+    },
+    {
+      "id": "empty_inspect_tools",
+      "kind": "builtin.object",
+      "config": {
+        "fields": {}
+      }
+    },
+    {
+      "id": "resolved_inspect_tools",
+      "kind": "builtin.parameters",
+      "config": {
+        "parameters": {
+          "tools": {
+            "type": {
+              "map": "flow"
+            },
+            "secret": false
+          }
+        }
+      },
+      "inputs": {
+        "tools": {
+          "exclusive": [
+            {
+              "$ref": "portal_inspect_tools.value"
+            },
+            {
+              "$ref": "empty_inspect_tools.value"
+            }
+          ]
         }
       }
     },
@@ -113,6 +191,12 @@
           "has_custom_review": "bool",
           "review_flow": {
             "nullable": "flow"
+          },
+          "inspect_tools": {
+            "map": "flow"
+          },
+          "inspect_tool_properties": {
+            "map": "object"
           },
           "review_tools": {
             "list": "string"
@@ -308,13 +392,6 @@
               }
             },
             {
-              "id": "empty_inspect_tools",
-              "kind": "builtin.object",
-              "config": {
-                "fields": {}
-              }
-            },
-            {
               "id": "review_call",
               "kind": "workflow.call",
               "config": {
@@ -352,10 +429,10 @@
                   "$ref": "%iteration.max_message_chars"
                 },
                 "params.tools": {
-                  "$ref": "empty_inspect_tools.value"
+                  "$ref": "%iteration.inspect_tools"
                 },
                 "params.tool_properties": {
-                  "$ref": "empty_inspect_tools.value"
+                  "$ref": "%iteration.inspect_tool_properties"
                 },
                 "params.model": {
                   "$ref": "%iteration.review_model"
@@ -458,17 +535,31 @@
               }
             },
             {
-              "id": "review_decision",
+              "id": "enforce_review_policy",
               "kind": "builtin.code",
               "config": {
                 "language": "cel",
                 "inputs": {
                   "approved": "bool",
                   "decision": "string",
+                  "risk_level": "string",
+                  "user_authorization": "string",
+                  "rationale": "string",
+                  "deny_risk_levels": {
+                    "list": "string"
+                  },
+                  "confirm_risk_levels": {
+                    "list": "string"
+                  },
                   "confirm_on_deny": "bool"
                 },
                 "code": {
-                  "action": "approved ? 'execute' : (decision == 'ask_user' || (confirm_on_deny && decision == 'deny') ? 'confirm' : 'deny')"
+                  "approved": "cel.bind(valid_risk, risk_level in ['low', 'medium', 'high', 'critical'], cel.bind(eff_risk, valid_risk ? risk_level : 'high', valid_risk && decision == 'approve' && approved && !(eff_risk in deny_risk_levels) && !(eff_risk in confirm_risk_levels)))",
+                  "decision": "cel.bind(valid_risk, risk_level in ['low', 'medium', 'high', 'critical'], cel.bind(eff_risk, valid_risk ? risk_level : 'high', decision == 'review_error' ? 'review_error' : (!valid_risk || !(decision in ['approve', 'ask_user', 'deny']) || decision == 'deny' || (eff_risk in deny_risk_levels) ? 'deny' : (decision == 'ask_user' || !approved || (eff_risk in confirm_risk_levels) ? 'ask_user' : 'approve'))))",
+                  "risk_level": "risk_level in ['low', 'medium', 'high', 'critical'] ? risk_level : 'high'",
+                  "user_authorization": "user_authorization.trim() != '' ? user_authorization.trim() : 'none'",
+                  "rationale": "cel.bind(valid_risk, risk_level in ['low', 'medium', 'high', 'critical'], cel.bind(eff_risk, valid_risk ? risk_level : 'high', cel.bind(reason, rationale.trim() != '' ? rationale.trim() : 'No rationale provided.', decision == 'review_error' ? reason : (!valid_risk || !(decision in ['approve', 'ask_user', 'deny']) ? 'Auto-review failed closed: invalid verdict (decision=' + decision + ', risk_level=' + risk_level + '): ' + reason : (decision != 'deny' && (eff_risk in deny_risk_levels) ? (reason.startsWith('Denied by risk policy') ? reason : 'Denied by risk policy (risk_level=' + eff_risk + '): ' + reason) : (decision == 'approve' && (eff_risk in confirm_risk_levels) ? (reason.startsWith('Confirmation required by risk policy') ? reason : 'Confirmation required by risk policy (risk_level=' + eff_risk + '): ' + reason) : reason))))))",
+                  "action": "cel.bind(valid_risk, risk_level in ['low', 'medium', 'high', 'critical'], cel.bind(eff_risk, valid_risk ? risk_level : 'high', decision == 'review_error' ? 'confirm' : (!valid_risk || !(decision in ['approve', 'ask_user', 'deny']) || decision == 'deny' || (eff_risk in deny_risk_levels) ? (confirm_on_deny ? 'confirm' : 'deny') : (decision == 'ask_user' || !approved || (eff_risk in confirm_risk_levels) ? 'confirm' : 'execute'))))"
                 }
               },
               "inputs": {
@@ -477,6 +568,21 @@
                 },
                 "decision": {
                   "$ref": "review_verdict.decision"
+                },
+                "risk_level": {
+                  "$ref": "review_verdict.risk_level"
+                },
+                "user_authorization": {
+                  "$ref": "review_verdict.user_authorization"
+                },
+                "rationale": {
+                  "$ref": "review_verdict.rationale"
+                },
+                "deny_risk_levels": {
+                  "$ref": "%iteration.deny_risk_levels"
+                },
+                "confirm_risk_levels": {
+                  "$ref": "%iteration.confirm_risk_levels"
                 },
                 "confirm_on_deny": {
                   "$ref": "%iteration.confirm_on_deny"
@@ -492,7 +598,7 @@
                     "id": "execute",
                     "condition": {
                       "source": {
-                        "output": "review_decision.action",
+                        "output": "enforce_review_policy.action",
                         "path": ""
                       },
                       "operator": "eq",
@@ -503,7 +609,7 @@
                     "id": "confirm",
                     "condition": {
                       "source": {
-                        "output": "review_decision.action",
+                        "output": "enforce_review_policy.action",
                         "path": ""
                       },
                       "operator": "eq",
@@ -609,16 +715,16 @@
                   "$ref": "classify.arguments"
                 },
                 "params.decision": {
-                  "$ref": "review_verdict.decision"
+                  "$ref": "enforce_review_policy.decision"
                 },
                 "params.risk_level": {
-                  "$ref": "review_verdict.risk_level"
+                  "$ref": "enforce_review_policy.risk_level"
                 },
                 "params.user_authorization": {
-                  "$ref": "review_verdict.user_authorization"
+                  "$ref": "enforce_review_policy.user_authorization"
                 },
                 "params.rationale": {
-                  "$ref": "review_verdict.rationale"
+                  "$ref": "enforce_review_policy.rationale"
                 }
               }
             },
@@ -725,19 +831,19 @@
               },
               "inputs": {
                 "approved": {
-                  "$ref": "review_verdict.approved"
+                  "$ref": "enforce_review_policy.approved"
                 },
                 "decision": {
-                  "$ref": "review_verdict.decision"
+                  "$ref": "enforce_review_policy.decision"
                 },
                 "risk_level": {
-                  "$ref": "review_verdict.risk_level"
+                  "$ref": "enforce_review_policy.risk_level"
                 },
                 "user_authorization": {
-                  "$ref": "review_verdict.user_authorization"
+                  "$ref": "enforce_review_policy.user_authorization"
                 },
                 "rationale": {
-                  "$ref": "review_verdict.rationale"
+                  "$ref": "enforce_review_policy.rationale"
                 },
                 "user_reason": {
                   "$ref": "denial_note.reason"
@@ -871,7 +977,7 @@
               "to_node": "review_call"
             },
             {
-              "from_node": "review_decision",
+              "from_node": "enforce_review_policy",
               "to_node": "post_review_gate"
             },
             {
@@ -912,7 +1018,7 @@
           "clusters": [
             {
               "label": "Review tool call",
-              "annotation": "Classify the call, run the default or custom review Flow, and request optional user confirmation.",
+              "annotation": "Classify the call, run the default or custom review Flow, enforce risk-level thresholds centrally, and request optional user confirmation.",
               "collapsed": true,
               "nodes": [
                 "classify",
@@ -920,10 +1026,9 @@
                 "review_gate",
                 "review_source_gate",
                 "custom_review_call",
-                "empty_inspect_tools",
                 "review_call",
                 "review_verdict",
-                "review_decision",
+                "enforce_review_policy",
                 "post_review_gate",
                 "review_approved",
                 "confirm_call",
@@ -968,6 +1073,12 @@
         },
         "review_flow": {
           "$ref": "%portal.review_flow"
+        },
+        "inspect_tools": {
+          "$ref": "resolved_inspect_tools.tools"
+        },
+        "inspect_tool_properties": {
+          "$ref": "unpack.inspect_tool_properties"
         },
         "review_tools": {
           "$ref": "unpack.review_tools"
@@ -1038,14 +1149,34 @@
       }
     }
   ],
+  "edges": [
+    {
+      "from_node": "unpack",
+      "to_node": "inspect_tools_gate"
+    },
+    {
+      "from_node": "inspect_tools_gate",
+      "from_output": "present",
+      "to_node": "portal_inspect_tools"
+    },
+    {
+      "from_node": "inspect_tools_gate",
+      "from_output": "else",
+      "to_node": "empty_inspect_tools"
+    }
+  ],
   "clusters": [
     {
       "label": "Review tool batch",
-      "annotation": "Unpack resolved review settings, evaluate each call in parallel, and split approved calls from denied results.",
+      "annotation": "Unpack resolved review settings, resolve optional read-only inspect tools, evaluate each call in parallel, and split approved calls from denied results.",
       "collapsed": true,
       "nodes": [
         "params",
         "unpack",
+        "inspect_tools_gate",
+        "portal_inspect_tools",
+        "empty_inspect_tools",
+        "resolved_inspect_tools",
         "review_batch",
         "partition_calls"
       ]

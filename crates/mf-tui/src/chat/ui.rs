@@ -1890,7 +1890,7 @@ fn tool_confirmation_bar_content(
     req: &mf_protocol::chat::ToolConfirmationDto,
     total_pending: usize,
 ) -> (String, Color, Vec<Line<'static>>) {
-    let is_high = matches!(req.decision.as_str(), "deny")
+    let is_high = matches!(req.decision.as_str(), "deny" | "review_error")
         || matches!(req.risk_level.as_str(), "high" | "critical");
     let border_color = if is_high { Color::Red } else { Color::Yellow };
     let risk_color = match req.risk_level.as_str() {
@@ -1899,14 +1899,14 @@ fn tool_confirmation_bar_content(
         _ => Color::Green,
     };
     let decision_color = match req.decision.as_str() {
-        "deny" => Color::Red,
+        "deny" | "review_error" => Color::Red,
         "ask_user" => Color::Yellow,
         _ => Color::Green,
     };
-    let override_tag = if req.decision == "deny" {
-        " [OVERRIDE DENY]"
-    } else {
-        ""
+    let override_tag = match req.decision.as_str() {
+        "deny" => " [OVERRIDE DENY]",
+        "review_error" => " [REVIEWER ERROR]",
+        _ => "",
     };
     let title = if total_pending > 1 {
         format!(" Tool confirmation (1/{total_pending}){override_tag} ")
@@ -4101,7 +4101,7 @@ impl ChatView {
 
     fn mouse(&mut self, mouse: MouseEvent, controller: &ChatController) -> bool {
         let position = Position::new(mouse.column, mouse.row);
-        if !self.pending_confirmations.is_empty() && self.mode != Mode::Inspect {
+        if !self.pending_confirmations.is_empty() && self.mode == Mode::Input {
             let transcript_viewport = self.transcript.get_mut().viewport;
             if transcript_viewport.contains(position) {
                 match mouse.kind {
@@ -4336,9 +4336,9 @@ impl ChatView {
                 _ => {}
             }
         }
-        if !self.pending_confirmations.is_empty() && self.mode != Mode::Inspect {
+        if !self.pending_confirmations.is_empty() && self.mode == Mode::Input {
             match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
                     self.respond_tool_confirmation(true, controller);
                     return false;
                 }
@@ -5148,8 +5148,8 @@ impl ChatView {
                 self.pending_confirmations.len(),
             );
         }
-        let hint = if !self.pending_confirmations.is_empty() && self.mode != Mode::Inspect {
-            " [y / Enter] Approve | [n / Esc] Deny | PgUp/PgDn scroll | Ctrl+C cancel "
+        let hint = if !self.pending_confirmations.is_empty() && self.mode == Mode::Input {
+            " [y] Approve | [n / Esc] Deny | PgUp/PgDn scroll | Ctrl+C cancel "
         } else {
             match self.mode {
                 Mode::Input if self.running && self.supports_steering => {
@@ -12894,11 +12894,15 @@ mod tests {
         };
         let req3 = mf_protocol::chat::ToolConfirmationDto {
             id: "t1:c1:confirm-3".into(),
-            decision: "approve".into(),
-            risk_level: "low".into(),
+            decision: "review_error".into(),
+            risk_level: "high".into(),
             arguments: serde_json::json!({"command": "echo ok"}),
+            rationale: "Auto-review service error (fail-closed): HTTP 500".into(),
             ..req.clone()
         };
+        let (err_title, err_color, _) = tool_confirmation_bar_content(&req3, 1);
+        assert!(err_title.contains("[REVIEWER ERROR]"), "{err_title}");
+        assert_eq!(err_color, Color::Red);
         view.event(
             ChatEvent::ToolConfirmations(vec![req, req2, req3]),
             &controller,
@@ -12919,9 +12923,32 @@ mod tests {
         assert!(screen.contains("Modifies local git HEAD"), "{screen}");
         assert!(screen.contains("chars)"), "{screen}");
         assert!(
-            screen.contains("[y / Enter] Approve | [n / Esc] Deny | PgUp/PgDn scroll"),
+            screen.contains("[y] Approve | [n / Esc] Deny | PgUp/PgDn scroll"),
             "{screen}"
         );
+
+        // Plain Enter in Input mode must NOT approve a risky tool confirmation.
+        view.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.pending_confirmations.len(), 3);
+
+        // Ctrl+P opens Commands palette; Esc closes it without approving/denying pending confirmations.
+        view.key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            &controller,
+        );
+        assert_eq!(view.mode, Mode::Commands);
+        let cmd_screen = render(&view, 100, 28);
+        assert!(cmd_screen.contains("Commands"), "{cmd_screen}");
+        assert!(
+            !cmd_screen.contains("[y] Approve | [n / Esc] Deny"),
+            "{cmd_screen}"
+        );
+        view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
+        assert_eq!(view.mode, Mode::Input);
+        assert_eq!(view.pending_confirmations.len(), 3);
 
         // Mouse scrolling on transcript and PageUp/PageDown work while confirmation bar is open; clicks do not leak.
         assert!(!view.mouse(
@@ -13037,9 +13064,36 @@ mod tests {
             .collect();
         view.event(ChatEvent::ToolConfirmations(live_dtos), &controller);
 
-        // First item shows [OVERRIDE DENY] banner and is approved via 'y'.
+        // Ctrl+P then Enter executes the command palette action and NEVER approves the live inbox.
+        view.key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            &controller,
+        );
+        assert_eq!(view.mode, Mode::Commands);
+        let switch_idx = view
+            .actions()
+            .iter()
+            .position(|(action, _)| *action == Action::Switch)
+            .expect("Switch action in palette");
+        view.selected = switch_idx;
+        view.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.mode, Mode::Sessions);
+        assert_eq!(inbox.pending().len(), 2);
+        assert_eq!(view.pending_confirmations.len(), 2);
+        view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
+        assert_eq!(view.mode, Mode::Input);
+
+        // First item shows [OVERRIDE DENY] banner and is approved via explicit 'y' (not Enter).
         let deny_screen = render(&view, 100, 28);
         assert!(deny_screen.contains("[OVERRIDE DENY]"), "{deny_screen}");
+        view.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(inbox.pending().len(), 2);
         view.key(
             KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
             &controller,

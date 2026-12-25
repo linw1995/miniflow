@@ -471,10 +471,10 @@
         },
         "code": {
           "approved": "false",
-          "decision": "'deny'",
+          "decision": "'review_error'",
           "risk_level": "'high'",
           "user_authorization": "'none'",
-          "rationale": "'Auto-review failed closed: ' + (error.trim() != '' ? error.trim() : (outcome.trim() != '' ? 'reviewer stopped with outcome `' + outcome.trim() + '`.' : 'reviewer did not produce a valid structured verdict.'))",
+          "rationale": "'Auto-review service error (fail-closed): ' + (error.trim() != '' ? error.trim() : (outcome.trim() != '' ? 'reviewer stopped with outcome `' + outcome.trim() + '`.' : 'reviewer did not produce a valid structured verdict.'))",
           "status": "'failed'",
           "error": "error.trim() != '' ? error.trim() : (outcome.trim() != '' ? 'reviewer stopped with outcome `' + outcome.trim() + '`.' : 'reviewer did not produce a valid structured verdict.')"
         }

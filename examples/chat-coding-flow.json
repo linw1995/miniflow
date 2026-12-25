@@ -204,7 +204,6 @@
           "confirm_on_deny": "bool"
         },
         "code": {
-          "valid": "!enabled || (model.trim() != '' && base_url.trim() != '')",
           "value": "dyn({'enabled': enabled, 'tools': tools, 'inspect_tools': read_only_inspect ? ['read'] : [], 'model': model, 'base_url': base_url, 'timeout_ms': timeout_ms, 'extra_policy': extra_policy, 'confirm_risk_levels': confirm_risk_levels, 'confirm_on_deny': confirm_on_deny})"
         }
       },
@@ -239,266 +238,6 @@
       }
     },
     {
-      "id": "require_review_settings",
-      "kind": "builtin.assert",
-      "config": {
-        "message": "Invalid auto_review configuration: provide non-empty review_model and review_base_url when auto_review is enabled",
-        "condition": {
-          "source": {
-            "output": "review_policy.valid",
-            "path": ""
-          },
-          "operator": "eq",
-          "value": true
-        }
-      }
-    },
-    {
-      "id": "validated_review_policy",
-      "kind": "builtin.identity",
-      "inputs": {
-        "input": {
-          "$ref": "review_policy.value"
-        }
-      }
-    },
-    {
-      "id": "coding_reviewer",
-      "kind": "builtin.constant",
-      "config": {
-        "type": "flow",
-        "inputs": {
-          "params.auto_review": {
-            "$ref": "validated_review_policy.value"
-          },
-          "params.review_api_key": {
-            "$ref": "params.review_api_key"
-          },
-          "params.workspace_root": {
-            "$ref": "params.workspace_root"
-          }
-        },
-        "value": {
-          "version": "2026-12-02",
-          "dependencies": {
-            "core": {
-              "package": "mfn-core",
-              "path": "../crates/builtin-nodes/core"
-            },
-            "code": {
-              "package": "mfn-code",
-              "path": "../crates/builtin-nodes/code"
-            },
-            "llm": {
-              "package": "mfn-llm",
-              "path": "../crates/builtin-nodes/llm"
-            },
-            "chat": {
-              "package": "mf-chat",
-              "path": "../crates/mf-chat"
-            }
-          },
-          "flows": {
-            "tool-auto-review": {
-              "builtin": "mf-chat.tool-auto-review"
-            }
-          },
-          "nodes": [
-            {
-              "id": "params",
-              "kind": "builtin.parameters",
-              "config": {
-                "parameters": {
-                  "tool_name": {
-                    "type": "string",
-                    "secret": false
-                  },
-                  "arguments": {
-                    "type": "object",
-                    "secret": false
-                  },
-                  "messages": {
-                    "type": {
-                      "list": "object"
-                    },
-                    "secret": false
-                  },
-                  "workspace_root": {
-                    "type": "string"
-                  },
-                  "auto_review": {
-                    "type": "object",
-                    "secret": false
-                  },
-                  "review_api_key": {
-                    "type": "string"
-                  }
-                }
-              }
-            },
-            {
-              "id": "read",
-              "kind": "builtin.constant",
-              "config": {
-                "type": "flow",
-                "value": {
-                  "path": "coding-read.json"
-                },
-                "inputs": {
-                  "workspace_root": {
-                    "$ref": "params.workspace_root"
-                  }
-                }
-              }
-            },
-            {
-              "id": "inspect_tools",
-              "kind": "builtin.object",
-              "config": {
-                "fields": {
-                  "read": "flow"
-                }
-              },
-              "inputs": {
-                "read": {
-                  "$ref": "read.value"
-                }
-              }
-            },
-            {
-              "id": "resolve",
-              "kind": "builtin.code",
-              "config": {
-                "language": "cel",
-                "inputs": {
-                  "auto_review": "object",
-                  "read_iface": "object"
-                },
-                "code": {
-                  "inspect_tool_properties": "cel.bind(names, 'inspect_tools' in auto_review ? auto_review.inspect_tools.map(t, string(t)) : [], 'read' in names ? {'read': {'description': 'Read UTF-8 text from a file in the workspace for security review inspection.', 'interface': read_iface}} : {})",
-                  "policy": "'policy' in auto_review ? string(auto_review.policy) : ''",
-                  "extra_policy": "'extra_policy' in auto_review ? string(auto_review.extra_policy) : ''",
-                  "deny_risk_levels": "'deny_risk_levels' in auto_review ? auto_review.deny_risk_levels.map(r, string(r)) : ['high', 'critical']",
-                  "confirm_risk_levels": "'confirm_risk_levels' in auto_review ? auto_review.confirm_risk_levels.map(r, string(r)) : ['medium']",
-                  "max_transcript_messages": "'max_transcript_messages' in auto_review ? uint(auto_review.max_transcript_messages) : 40u",
-                  "max_message_chars": "'max_message_chars' in auto_review ? uint(auto_review.max_message_chars) : 4000u",
-                  "model": "'model' in auto_review ? string(auto_review.model).trim() : ''",
-                  "base_url": "'base_url' in auto_review ? string(auto_review.base_url).trim() : ''",
-                  "timeout_ms": "'timeout_ms' in auto_review ? uint(auto_review.timeout_ms) : 60000u",
-                  "max_iterations": "'max_iterations' in auto_review ? uint(auto_review.max_iterations) : 4u",
-                  "max_retries": "'max_retries' in auto_review ? uint(auto_review.max_retries) : 2u"
-                }
-              },
-              "inputs": {
-                "auto_review": {
-                  "$ref": "params.auto_review"
-                },
-                "read_iface": {
-                  "$ref": "read.properties"
-                }
-              }
-            },
-            {
-              "id": "review",
-              "kind": "workflow.call",
-              "config": {
-                "flow": "tool-auto-review"
-              },
-              "inputs": {
-                "params.tool_name": {
-                  "$ref": "params.tool_name"
-                },
-                "params.arguments": {
-                  "$ref": "params.arguments"
-                },
-                "params.messages": {
-                  "$ref": "params.messages"
-                },
-                "params.workspace_root": {
-                  "$ref": "params.workspace_root"
-                },
-                "params.policy": {
-                  "$ref": "resolve.policy"
-                },
-                "params.extra_policy": {
-                  "$ref": "resolve.extra_policy"
-                },
-                "params.deny_risk_levels": {
-                  "$ref": "resolve.deny_risk_levels"
-                },
-                "params.confirm_risk_levels": {
-                  "$ref": "resolve.confirm_risk_levels"
-                },
-                "params.max_transcript_messages": {
-                  "$ref": "resolve.max_transcript_messages"
-                },
-                "params.max_message_chars": {
-                  "$ref": "resolve.max_message_chars"
-                },
-                "params.tools": {
-                  "$ref": "inspect_tools.value"
-                },
-                "params.tool_properties": {
-                  "$ref": "resolve.inspect_tool_properties"
-                },
-                "params.model": {
-                  "$ref": "resolve.model"
-                },
-                "params.base_url": {
-                  "$ref": "resolve.base_url"
-                },
-                "params.api_key": {
-                  "$ref": "params.review_api_key"
-                },
-                "params.timeout_ms": {
-                  "$ref": "resolve.timeout_ms"
-                },
-                "params.max_iterations": {
-                  "$ref": "resolve.max_iterations"
-                },
-                "params.max_retries": {
-                  "$ref": "resolve.max_retries"
-                }
-              }
-            }
-          ],
-          "edges": [
-            {
-              "from_node": "params",
-              "to_node": "read"
-            }
-          ],
-          "outputs": [
-            {
-              "name": "approved",
-              "node": "review",
-              "port": "approved"
-            },
-            {
-              "name": "decision",
-              "node": "review",
-              "port": "decision"
-            },
-            {
-              "name": "risk_level",
-              "node": "review",
-              "port": "risk_level"
-            },
-            {
-              "name": "user_authorization",
-              "node": "review",
-              "port": "user_authorization"
-            },
-            {
-              "name": "rationale",
-              "node": "review",
-              "port": "rationale"
-            }
-          ]
-        }
-      }
-    },
-    {
       "id": "workspace_tools",
       "kind": "workflow.call",
       "config": {
@@ -516,8 +255,8 @@
       "config": {
         "flow": "agent",
         "portals": {
-          "review_flow": {
-            "$ref": "coding_reviewer.value"
+          "review_inspect_tools": {
+            "$ref": "workspace_tools.review_inspect_tools"
           }
         }
       },
@@ -544,7 +283,7 @@
           "$ref": "params.timeout_ms"
         },
         "params.auto_review": {
-          "$ref": "validated_review_policy.value"
+          "$ref": "review_policy.value"
         },
         "params.review_api_key": {
           "$ref": "params.review_api_key"
@@ -611,23 +350,7 @@
   ],
   "edges": [
     {
-      "from_node": "review_policy",
-      "to_node": "require_review_settings"
-    },
-    {
-      "from_node": "require_review_settings",
-      "to_node": "validated_review_policy"
-    },
-    {
-      "from_node": "params",
-      "to_node": "coding_reviewer"
-    },
-    {
-      "from_node": "validated_review_policy",
-      "to_node": "coding_reviewer"
-    },
-    {
-      "from_node": "coding_reviewer",
+      "from_node": "workspace_tools",
       "to_node": "agent"
     }
   ],
