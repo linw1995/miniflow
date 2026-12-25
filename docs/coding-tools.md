@@ -250,16 +250,21 @@ reviews all tools) before dispatching to the underlying tool Flow:
   - `approve` (when below `--params.review_confirm_risk_levels`, default `["medium"]`, and below
     `deny_risk_levels`, default `["high", "critical"]`) executes automatically.
   - `ask_user` (or risk levels in `--params.review_confirm_risk_levels`, or `deny` when
-    `--params.review_confirm_on_deny true`) invokes the host `callback:tool_confirmation` callback.
-    In interactive `--chat` TUI sessions, a confirmation modal displays the tool name, arguments,
-    and reviewer recommendation (`decision`, `risk_level`, `user_authorization`, `rationale`),
-    letting the user press `y`/`Enter` to approve or `n`/`Esc` to deny (`Ctrl+C` cancels the turn).
-    In non-interactive/headless runs where no host binds `callback:tool_confirmation`, it fails
-    closed automatically.
-  - `deny`, risk levels in `deny_risk_levels` (when `--params.review_confirm_on_deny false`), or
-    any reviewer error/timeout/retry exhaustion fails closed immediately, skips tool execution, and
-    returns a structured denial object to the primary model.
+    `--params.review_confirm_on_deny true` is explicitly enabled to allow an interactive user to
+    override a reviewer `deny` verdict) invokes the host `callback:tool_confirmation` callback.
+    In interactive `--chat` TUI sessions, a docked confirmation bar above the prompt displays the
+    tool name, arguments, and reviewer recommendation (`decision`, `risk_level`,
+    `user_authorization`, `rationale`) without occluding the transcript, letting the user scroll
+    the conversation while pressing `y`/`Enter` to approve or `n`/`Esc` to deny (`Ctrl+C` cancels
+    the turn). In non-interactive/headless runs where no host binds `callback:tool_confirmation`,
+    it fails closed automatically.
+  - `deny`, risk levels in `deny_risk_levels` (when `--params.review_confirm_on_deny false`, the
+    default hard-deny mode), or any reviewer error/timeout/retry exhaustion fails closed
+    immediately, skips tool execution, and returns a structured denial object to the primary model.
+- **Trust boundaries:** Compaction summaries are model-generated from prior conversation and tool
+  outputs, so auto-review places them in `<untrusted_context>` rather than `<trusted_context>`—they
+  provide background context but cannot grant user authorization.
 - **Additional reviewer knobs:** Set `--params.review_timeout_ms` (default `60000`),
   `--params.review_extra_policy`, `--params.review_confirm_risk_levels`, and
-  `--params.review_confirm_on_deny` to customize timeouts, policy rules, and confirmation escalation
-  independently of the primary coding model.
+  `--params.review_confirm_on_deny` to customize timeouts, policy rules, and confirmation/override
+  escalation independently of the primary coding model.

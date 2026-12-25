@@ -5452,6 +5452,7 @@ fn main() {{
             .invoke(&Invocation::new(&s.id), req.clone(), &mut ctx, None, None)
             .unwrap();
         assert_eq!(direct.final_text(), Some("direct invoke"));
+        assert!(!backend.supports_tool_confirmation());
 
         let pre_cancelled = StreamCancellation::default();
         pre_cancelled.cancel(
@@ -5474,6 +5475,147 @@ fn main() {{
             }
         ));
 
+        hub.shutdown();
+    }
+
+    #[test]
+    fn tool_confirmation_on_change_broadcasts_session_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = dir.path().join("confirm.gate");
+        let exe = dir.path().join("confirm-runner");
+        let child_graph = CompiledGraph {
+            definition: serde_json::from_value(json!({
+                "version": "2026-10-03",
+                "dependencies": {},
+                "nodes": [],
+                "outputs": []
+            }))
+            .unwrap(),
+            execution_order: Vec::new(),
+            relations: mf_runtime::GraphRelations {
+                host: Some("callback:tool_confirmation".into()),
+                ..Default::default()
+            },
+            children: Default::default(),
+        };
+        let mut manifest = WorkflowManifest::from_graph(
+            &CompiledGraph {
+                definition: serde_json::from_value(json!({
+                    "version": "2026-10-03",
+                    "dependencies": {},
+                    "nodes": [
+                        {"id": "params", "kind": "builtin.identity", "config": {}},
+                        {"id": "start", "kind": "builtin.llm", "config": {"model": "fixture-model"}}
+                    ],
+                    "outputs": [{"name": "append", "node": "start", "port": "append"}]
+                }))
+                .unwrap(),
+                execution_order: vec!["params".into(), "start".into()],
+                relations: Default::default(),
+                children: BTreeMap::from([(
+                    "start".into(),
+                    BTreeMap::from([("confirm".into(), child_graph)]),
+                )]),
+            },
+            serde_json::from_value(json!({
+                "inputs": {
+                    "start": {
+                        "messages": {
+                            "type": ValueType::List(Box::new(ValueType::Object)),
+                            "required": true
+                        }
+                    },
+                    "params": {}
+                },
+                "stdin": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        manifest.descriptor.description.execution =
+            Some(mf_telemetry::description::ExecutionDescription {
+                mode: mf_telemetry::description::ExecutionMode::Stream,
+            });
+        write_runner(
+            &exe,
+            &manifest,
+            &format!(
+                "{HOSTED_RUNNER}\n\
+                 while not Path({gate:?}).exists(): time.sleep(0.01)\n\
+                 emit({{'append': {{'status': 'succeeded', 'messages': [{{'role': 'assistant', 'content': 'done'}}], 'usages': []}}}})\n\
+                 finish()\n"
+            ),
+        );
+        let hub = ChatHub::open(ChatHubConfig::new(
+            exe,
+            ChatOptions {
+                database_path: dir.path().join("chat.sqlite"),
+                profile: "default".into(),
+                run: RunOptions::default(),
+            },
+        ))
+        .unwrap();
+        assert!(hub.server_info().chat.unwrap().supports_tool_confirmation);
+        let session = hub.create_session(CreateSessionRequest::default()).unwrap();
+        let (_snap, mut rx) = hub.subscribe_session(&session.id, None).unwrap();
+        hub.submit_turn(
+            &session.id,
+            SubmitTurnRequest {
+                prompt: "confirm me".into(),
+                expected_revision: None,
+                queue_if_busy: false,
+                client_id: None,
+            },
+        )
+        .unwrap();
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::Submitted { .. }));
+
+        let inbox = loop {
+            let slot = hub.slot_for(&session.id);
+            let maybe = slot.state.lock().unwrap().confirmation.clone();
+            if let Some(inbox) = maybe {
+                break inbox;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let cb = inbox.callback();
+        let args = WorkflowArguments::try_from(json!({
+            "params.tool_call_id": "call-live",
+            "params.tool_name": "bash",
+            "params.arguments": {"command": "ls"},
+            "params.decision": "ask_user",
+            "params.risk_level": "medium",
+            "params.user_authorization": "implied",
+            "params.rationale": "Needs confirmation."
+        }))
+        .unwrap();
+        let handle = std::thread::spawn(move || {
+            cb.call(&args, &StreamCancellation::default())
+                .unwrap()
+                .delivered()
+        });
+        wait_for_event(&mut rx, |e| {
+            matches!(
+                e,
+                SessionEvent::ToolConfirmationsUpdated { confirmations } if confirmations.len() == 1
+            )
+        });
+        let pending_id = inbox.pending()[0].id.clone();
+        hub.respond_tool_confirmation(
+            &session.id,
+            &pending_id,
+            RespondToolConfirmationRequest {
+                approved: true,
+                reason: "ok".into(),
+                expected_revision: None,
+                client_id: None,
+            },
+        )
+        .unwrap();
+        let outputs = handle.join().unwrap();
+        assert_eq!(outputs["approved"], json!(true));
+        fs::write(&gate, "go").unwrap();
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::TurnFinished { .. }));
         hub.shutdown();
     }
 }

@@ -155,9 +155,6 @@ impl ToolConfirmationInbox {
             let request = decode_request(&inbox.inner.invocation, args)
                 .boxed()
                 .context(mf_runtime::callback::HandlerSnafu)?;
-            if let Some(err) = cancellation.failure() {
-                return Err(err.into());
-            }
 
             let id = {
                 let mut state = inbox.inner.state.lock().unwrap();
@@ -168,7 +165,10 @@ impl ToolConfirmationInbox {
                     }));
                 }
                 state.next_id += 1;
-                let id = format!("confirm-{}", state.next_id);
+                let id = format!(
+                    "{}:{}:confirm-{}",
+                    inbox.inner.invocation.turn_id, inbox.inner.invocation.call_id, state.next_id
+                );
                 let mut req = request;
                 req.id = id.clone();
                 state.pending.push(PendingSlot {
@@ -196,17 +196,6 @@ impl ToolConfirmationInbox {
                     drop(guard);
                     inbox.notify_changed();
                     return Err(err.into());
-                }
-                if guard.closed {
-                    if let Some(pos) = guard.pending.iter().position(|slot| slot.request.id == id) {
-                        guard.pending.remove(pos);
-                    }
-                    drop(guard);
-                    inbox.notify_changed();
-                    return Ok(reply_decision(ToolConfirmationDecision {
-                        approved: false,
-                        reason: "Turn ended before user confirmed tool execution.".to_owned(),
-                    }));
                 }
                 let (next_guard, _) = inbox.inner.changed.wait_timeout(guard, WAIT_SLICE).unwrap();
                 guard = next_guard;
@@ -295,7 +284,9 @@ mod tests {
 
     #[test]
     fn resolves_approved_and_denied_requests_and_respects_cancellation() {
-        let inbox = ToolConfirmationInbox::new(Invocation::new("s1"));
+        let invocation = Invocation::new("s1");
+        let inbox = ToolConfirmationInbox::new(invocation.clone());
+        assert_eq!(inbox.invocation(), &invocation);
         let cb = inbox.callback();
         let inbox_thread = inbox.clone();
 
@@ -323,6 +314,24 @@ mod tests {
         assert_eq!(outputs["reason"], json!("User approved"));
         assert!(inbox.pending().is_empty());
 
+        // Cancelling while waiting removes the pending request and returns an error.
+        let cb_cancel = inbox.callback();
+        let cancel = StreamCancellation::default();
+        let cancel_worker = cancel.clone();
+        let handle_cancel =
+            std::thread::spawn(move || cb_cancel.call(&sample_args(), &cancel_worker));
+        while inbox.pending().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cancel.cancel(
+            mf_runtime::StreamExecutionSnafu {
+                message: "cancelled while awaiting confirmation",
+            }
+            .build(),
+        );
+        assert!(handle_cancel.join().unwrap().is_err());
+        assert!(inbox.pending().is_empty());
+
         // Closing while waiting fails closed.
         let cb2 = inbox.callback();
         let inbox_close = inbox.clone();
@@ -337,5 +346,33 @@ mod tests {
         inbox_close.close();
         let outputs2 = handle2.join().unwrap();
         assert_eq!(outputs2["approved"], json!(false));
+
+        // Invoking after close fails closed immediately.
+        let after_close = inbox
+            .callback()
+            .call(&sample_args(), &StreamCancellation::default())
+            .unwrap()
+            .delivered();
+        assert_eq!(after_close["approved"], json!(false));
+
+        // Different turns/invocations never reuse confirmation IDs.
+        let other_inbox = ToolConfirmationInbox::new(Invocation::new("s1"));
+        let other_cb = other_inbox.callback();
+        let other_handle = std::thread::spawn(move || {
+            other_cb
+                .call(&sample_args(), &StreamCancellation::default())
+                .unwrap()
+                .delivered()
+        });
+        let other_req = loop {
+            if let Some(first) = other_inbox.pending().into_iter().next() {
+                break first;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_ne!(other_req.id, req.id);
+        assert!(!other_inbox.resolve(&req.id, true, "stale turn id".into()));
+        assert!(other_inbox.resolve(&other_req.id, false, "denied".into()));
+        assert_eq!(other_handle.join().unwrap()["approved"], json!(false));
     }
 }

@@ -1946,6 +1946,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let profile =
             WorkflowProfile::with_backend("custom", Arc::new(Backend(Arc::clone(&calls)))).unwrap();
+        assert!(!profile.backend().supports_tool_confirmation());
         let host = crate::ChatHost::open(
             directory.path().join("chat.sqlite"),
             crate::HostConfig::new(profile),

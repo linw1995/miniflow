@@ -3418,6 +3418,30 @@ mod tests {
             ChatEvent::UnsentNextTurns { ref prompts, .. } if prompts.as_slice() == ["returned-next"]
         ));
 
+        // SessionSnapshot with changed pending_confirmations emits ChatEvent::ToolConfirmations.
+        let mut confirm_snap = sample_snapshot("s1", SessionPhase::Running);
+        confirm_snap.pending_confirmations = vec![ToolConfirmationDto {
+            id: "confirm-snap".into(),
+            invocation: inv_dto.clone(),
+            tool_call_id: "call_snap".into(),
+            tool_name: "bash".into(),
+            arguments: serde_json::json!({"command": "git status"}),
+            decision: "ask_user".into(),
+            risk_level: "medium".into(),
+            user_authorization: "implied".into(),
+            rationale: "Snapshot confirmation".into(),
+        }];
+        handle_ws_message(
+            shared,
+            WsServerMessage::SessionSnapshot {
+                snapshot: Box::new(confirm_snap),
+            },
+        );
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::ToolConfirmations(ref items) if items.len() == 1 && items[0].id == "confirm-snap"
+        ));
+
         // SessionEvent ignored when active_session doesn't match.
         handle_ws_message(
             shared,

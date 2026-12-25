@@ -2012,7 +2012,8 @@ mod remote_dispatch_tests {
         ServerMode,
         chat::{
             AgentRunPageReply, AgentRunSummaryDto, ChatServerInfo, DisplayPageReply,
-            LivePreviewSnapshot, SessionInfo, SessionPhase, SessionSnapshot, WithdrawReply,
+            LivePreviewSnapshot, RespondToolConfirmationReply, SessionInfo, SessionPhase,
+            SessionSnapshot, WithdrawReply,
         },
     };
     use std::{collections::BTreeMap, time::Instant};
@@ -2119,6 +2120,18 @@ mod remote_dispatch_tests {
                                                     server: None,
                                                     warning: None,
                                                 })
+                                                .unwrap(),
+                                            )
+                                        } else if method == "POST"
+                                            && path == "/api/v1/sessions/s1/confirmations/confirm-1"
+                                        {
+                                            (
+                                                StatusCode::OK,
+                                                serde_json::to_string(
+                                                    &RespondToolConfirmationReply {
+                                                        snapshot: Box::new(sample_snapshot("s1")),
+                                                    },
+                                                )
                                                 .unwrap(),
                                             )
                                         } else if method == "DELETE"
@@ -2261,6 +2274,9 @@ mod remote_dispatch_tests {
             remote.withdraw_next("s1", placeholder_id).as_deref(),
             Some("queued-item")
         );
+        remote
+            .respond_tool_confirmation("s1", "confirm-1", true, "approved".into())
+            .unwrap();
 
         let mut history = history::History::default();
         remote.request_history(&mut history, "s1", 0..1).unwrap();
@@ -2293,13 +2309,20 @@ mod remote_dispatch_tests {
         let inbox = mf_chat::SteeringInbox::new(local_inv.clone());
         inbox.submit("steer-one".into()).unwrap();
         inbox.submit("steer-two".into()).unwrap();
+        let confirm_inbox = mf_chat::ToolConfirmationInbox::new(local_inv.clone());
         {
             let ChatControllerInner::Local(ref local) = local_controller.inner else {
                 panic!("expected local controller");
             };
             *local.steering.lock().unwrap() = Some(inbox);
+            *local.confirmation.lock().unwrap() = Some(confirm_inbox);
         }
 
+        assert!(
+            local_controller
+                .respond_tool_confirmation("s-local", "missing-confirm", true, "ok".into())
+                .is_err()
+        );
         assert!(local_controller.steering(&local_inv).is_some());
         assert!(
             local_controller
@@ -2317,6 +2340,7 @@ mod remote_dispatch_tests {
                 .as_deref(),
             Some("steer-two")
         );
+        local_controller.cancel();
         local_controller.close().unwrap();
     }
 }

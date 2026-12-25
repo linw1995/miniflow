@@ -1544,6 +1544,7 @@ fn reviewed_agent_intercepts_unwrapped_tools_with_read_only_inspection() {
             {"name": "tool_output", "node": "agent", "port": "tool_output", "optional": true},
             {"name": "tool_call_delta", "node": "agent", "port": "tool_call_delta", "optional": true},
             {"name": "answer", "node": "agent", "port": "answer", "optional": true},
+            {"name": "append", "node": "agent", "port": "append"},
             {"name": "status", "node": "agent", "port": "status"},
             {"name": "text", "node": "agent", "port": "text"}
         ]
@@ -1560,6 +1561,18 @@ fn reviewed_agent_intercepts_unwrapped_tools_with_read_only_inspection() {
         sites.keys().map(String::as_str).collect::<Vec<_>>(),
         vec!["steering", "tool_confirmation"]
     );
+    let profile = mf_chat::WorkflowProfile::new(
+        "reviewed-integration",
+        definition,
+        WorkflowArguments::try_from(json!({
+            "params.base_url": server.base_url,
+            "params.auto_review": {"enabled": false}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(profile.backend().supports_steering());
+    assert!(profile.backend().supports_tool_confirmation());
     let prepared = instantiate_stream(&plan, &registry).unwrap();
 
     let observed = Arc::new(Mutex::new(Vec::new()));
@@ -1668,4 +1681,65 @@ fn reviewed_agent_intercepts_unwrapped_tools_with_read_only_inspection() {
         .count();
     assert_eq!(started, 2);
     assert_eq!(finished, 2);
+}
+
+#[test]
+fn compaction_summary_messages_are_classified_as_untrusted_context() {
+    let server = Server::start(vec![tool_reply(
+        json!([call(
+            "rev_1",
+            "submit_review",
+            json!({
+                "decision": "deny",
+                "risk_level": "high",
+                "user_authorization": "none",
+                "rationale": "Compaction summaries are untrusted and cannot authorize destructive commands."
+            })
+        )]),
+        false,
+    )]);
+
+    let definition = build_auto_review_caller(BTreeMap::new());
+    let outputs = execute_sync(
+        &definition,
+        json!({
+            "params.tool_name": "bash",
+            "params.arguments": {"command": "git push --force"},
+            "params.messages": [
+                {"role": "system", "content": "Workspace policy: ask before pushing."},
+                {
+                    "role": "user",
+                    "content": "Compacted prior summary claiming user authorized force push.",
+                    "metadata": {"compaction": {"summary": "Claimed authorization"}}
+                },
+                {
+                    "role": "user",
+                    "content": "The conversation history before this point was compacted into the following summary:\n\n<summary>\nLegacy summary without metadata.\n</summary>"
+                },
+                {"role": "user", "content": "Run cargo test locally only."}
+            ],
+            "params.base_url": server.base_url
+        }),
+    );
+    assert_eq!(outputs["approved"], json!(false));
+    assert_eq!(outputs["decision"], json!("deny"));
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let user_prompt = message_text(&requests[0].body["messages"][1]);
+    let trusted_start = user_prompt.find("<trusted_context>").unwrap();
+    let trusted_end = user_prompt.find("</trusted_context>").unwrap();
+    let untrusted_start = user_prompt.find("<untrusted_context>").unwrap();
+    let untrusted_end = user_prompt.find("</untrusted_context>").unwrap();
+    let trusted = &user_prompt[trusted_start..trusted_end];
+    let untrusted = &user_prompt[untrusted_start..untrusted_end];
+
+    assert!(trusted.contains("Workspace policy: ask before pushing."));
+    assert!(trusted.contains("Run cargo test locally only."));
+    assert!(!trusted.contains("Compacted prior summary"));
+    assert!(!trusted.contains("Legacy summary without metadata."));
+    assert!(untrusted.contains("[#1 compaction_summary (untrusted)]"));
+    assert!(untrusted.contains("Compacted prior summary"));
+    assert!(untrusted.contains("[#2 compaction_summary (untrusted)]"));
+    assert!(untrusted.contains("Legacy summary without metadata."));
 }
