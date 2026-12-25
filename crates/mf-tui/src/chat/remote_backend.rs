@@ -3045,6 +3045,17 @@ mod tests {
                     .unwrap(),
                 );
             }
+            if method == "DELETE" && uri == "/api/v1/sessions/s2" {
+                return (
+                    StatusCode::OK,
+                    serde_json::to_string(&mf_protocol::chat::DeleteSessionReply {
+                        id: "s2".into(),
+                        removed: true,
+                        title: None,
+                    })
+                    .unwrap(),
+                );
+            }
             err_json("unmatched")
         });
 
@@ -3069,7 +3080,7 @@ mod tests {
             next_non_connection_event(&controller),
             ChatEvent::Sessions(page) if page.sessions.len() == 1
         ));
-        // DeleteSession success & error.
+        // DeleteSession success (active with title, non-active without title) & error.
         *controller.shared.active_session.lock().unwrap() = Some("s1".into());
         run_cmd(ChatCommand::DeleteSession {
             session_id: "s1".into(),
@@ -3080,6 +3091,14 @@ mod tests {
                 if id == "s1" && msg.contains("First session")
         ));
         assert!(controller.shared.active_session.lock().unwrap().is_none());
+        run_cmd(ChatCommand::DeleteSession {
+            session_id: "s2".into(),
+        });
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::SessionDeleted { id, notice: Some(msg) }
+                if id == "s2" && msg == "Deleted chat"
+        ));
         state.lock().unwrap().fail_all = true;
         run_cmd(ChatCommand::DeleteSession {
             session_id: "s1".into(),

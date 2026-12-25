@@ -4497,58 +4497,48 @@ impl ChatView {
             }
             Mode::Sessions => {
                 let count = self.session_rows().len();
-                if let Some(pending_id) = self.confirm_delete_session.clone() {
-                    match key.code {
-                        KeyCode::Char('d')
-                        | KeyCode::Delete
-                        | KeyCode::Char('y')
-                        | KeyCode::Char('Y') => {
-                            self.confirm_delete_session = None;
-                            if self.selected_session().is_some_and(|s| s.id == pending_id) {
+                let pending_delete = self.confirm_delete_session.take();
+                match key.code {
+                    KeyCode::Esc => {
+                        if pending_delete.is_none() {
+                            self.mode = Mode::Input;
+                        }
+                    }
+                    KeyCode::Char('n' | 'N') if pending_delete.is_some() => {}
+                    KeyCode::Char('y' | 'Y') if pending_delete.is_some() => {
+                        if let Some(pending_id) = pending_delete
+                            && self.selected_session().is_some_and(|s| s.id == pending_id)
+                        {
+                            self.send(
+                                controller,
+                                ChatCommand::DeleteSession {
+                                    session_id: pending_id,
+                                },
+                            );
+                        }
+                    }
+                    KeyCode::Char('d') | KeyCode::Delete => {
+                        if let Some(session) = self.selected_session() {
+                            if pending_delete.as_deref() == Some(session.id.as_str()) {
                                 self.send(
                                     controller,
                                     ChatCommand::DeleteSession {
-                                        session_id: pending_id,
+                                        session_id: session.id.clone(),
                                     },
                                 );
-                            }
-                        }
-                        KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
-                            self.confirm_delete_session = None;
-                        }
-                        KeyCode::Up | KeyCode::Char('k') => {
-                            self.confirm_delete_session = None;
-                            self.selected = self.selected.saturating_sub(1);
-                        }
-                        KeyCode::Down | KeyCode::Char('j') => {
-                            self.confirm_delete_session = None;
-                            self.selected = (self.selected + 1).min(count.saturating_sub(1));
-                        }
-                        KeyCode::Enter => {
-                            self.confirm_delete_session = None;
-                            self.choose_session(controller);
-                        }
-                        _ => {
-                            self.confirm_delete_session = None;
-                        }
-                    }
-                } else {
-                    match key.code {
-                        KeyCode::Esc => self.mode = Mode::Input,
-                        KeyCode::Up | KeyCode::Char('k') => {
-                            self.selected = self.selected.saturating_sub(1);
-                        }
-                        KeyCode::Down | KeyCode::Char('j') => {
-                            self.selected = (self.selected + 1).min(count.saturating_sub(1));
-                        }
-                        KeyCode::Char('d') | KeyCode::Delete => {
-                            if let Some(session) = self.selected_session() {
+                            } else {
                                 self.confirm_delete_session = Some(session.id.clone());
                             }
                         }
-                        KeyCode::Enter => self.choose_session(controller),
-                        _ => {}
                     }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.selected = self.selected.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        self.selected = (self.selected + 1).min(count.saturating_sub(1));
+                    }
+                    KeyCode::Enter => self.choose_session(controller),
+                    _ => {}
                 }
             }
             Mode::Models => {
@@ -13474,6 +13464,12 @@ mod tests {
             &controller,
         );
         assert!(view.confirm_delete_session.is_none());
+        view.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &controller);
+        view.key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.mode, Mode::Sessions);
 
         // Delete `third` using Delete -> 'y'.
         view.selected = view
@@ -13595,6 +13591,9 @@ mod tests {
         // Remote deletion event for active session while in Mode::Browse resets to Mode::Input.
         view.switch(Some(second.clone()));
         view.mode = Mode::Browse;
+        view.confirm_delete_session = Some(second.id.clone());
+        view.pending_initial_session = Some(second.id.clone());
+        view.sessions_after = Some(second.id.clone());
         view.event(
             ChatEvent::SessionDeleted {
                 id: second.id.clone(),
@@ -13603,8 +13602,36 @@ mod tests {
             &controller,
         );
         assert!(view.session.is_none());
+        assert!(view.confirm_delete_session.is_none());
+        assert!(view.pending_initial_session.is_none());
+        assert!(view.sessions_after.is_none());
         assert_eq!(view.mode, Mode::Input);
         assert_eq!(view.notice, "Current chat was deleted");
+
+        // Deleting the sole item on a page whose `next_after` matches it triggers a refresh,
+        // and a fallback notice is preserved when the deleted ID is not in the current page.
+        view.mode = Mode::Sessions;
+        view.sessions = Some(SessionPage {
+            sessions: vec![second.clone()],
+            next_after: Some(second.id.clone()),
+        });
+        view.event(
+            ChatEvent::SessionDeleted {
+                id: second.id.clone(),
+                notice: Some("Deleted chat".into()),
+            },
+            &controller,
+        );
+        assert!(view.sessions.is_none());
+        pump(&mut view, &controller, |v| v.sessions.is_some());
+        view.event(
+            ChatEvent::SessionDeleted {
+                id: "already-gone".into(),
+                notice: Some("Deleted chat \"Gone\"".into()),
+            },
+            &controller,
+        );
+        assert_eq!(view.notice, "Deleted chat \"Gone\"");
 
         controller.close().unwrap();
     }
