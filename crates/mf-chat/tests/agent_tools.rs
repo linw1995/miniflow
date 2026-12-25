@@ -334,7 +334,7 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
     );
     let repeat = node("repeat");
     let shared_inputs = repeat["config"]["inputs"].as_object().unwrap();
-    assert_eq!(shared_inputs.len(), 27);
+    assert_eq!(shared_inputs.len(), 11);
     assert_eq!(shared_inputs["timeout_ms"], json!("uint"));
     assert!(!shared_inputs.contains_key("context"));
     assert_eq!(
