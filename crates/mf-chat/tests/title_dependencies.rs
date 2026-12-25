@@ -169,10 +169,6 @@ fn registered_flow_dependencies_match_the_chat_cargo_manifest() {
             include_str!("../workflows/agent-turn.json"),
         ),
         (
-            "mf-chat.reviewed-agent",
-            include_str!("../workflows/reviewed-agent.json"),
-        ),
-        (
             "mf-chat.reviewed-tool-uses",
             include_str!("../workflows/reviewed-tool-uses.json"),
         ),
@@ -230,4 +226,20 @@ fn registered_flow_dependencies_match_the_chat_cargo_manifest() {
             "{flow_name}"
         );
     }
+    // `mf-chat.reviewed-agent` is derived from `agent.json` and inherits its bound dependencies.
+    let registered_reviewed = (registry
+        .get("mf-chat.reviewed-agent")
+        .expect("missing builtin flow mf-chat.reviewed-agent")
+        .definition)()
+    .unwrap();
+    let registered_agent = (registry
+        .get("mf-chat.agent")
+        .expect("missing builtin flow mf-chat.agent")
+        .definition)()
+    .unwrap();
+    assert_eq!(
+        registered_reviewed.dependencies,
+        registered_agent.dependencies
+    );
+    assert_eq!(registered_reviewed.outputs, registered_agent.outputs);
 }
