@@ -169,10 +169,6 @@ fn registered_flow_dependencies_match_the_chat_cargo_manifest() {
             include_str!("../workflows/agent-turn.json"),
         ),
         (
-            "mf-chat.reviewed-tool-uses",
-            include_str!("../workflows/reviewed-tool-uses.json"),
-        ),
-        (
             "mf-chat.terminal-agent",
             include_str!("../workflows/terminal-agent.json"),
         ),
@@ -183,10 +179,6 @@ fn registered_flow_dependencies_match_the_chat_cargo_manifest() {
         (
             "mf-chat.terminal-tool-dispatch",
             include_str!("../workflows/terminal-tool-dispatch.json"),
-        ),
-        (
-            "mf-chat.tool-auto-review",
-            include_str!("../workflows/tool-auto-review.json"),
         ),
         (
             "mf-chat.tool-catalog",
@@ -226,20 +218,18 @@ fn registered_flow_dependencies_match_the_chat_cargo_manifest() {
             "{flow_name}"
         );
     }
-    // `mf-chat.reviewed-agent` is derived from `agent.json` and inherits its bound dependencies.
-    let registered_reviewed = (registry
-        .get("mf-chat.reviewed-agent")
-        .expect("missing builtin flow mf-chat.reviewed-agent")
+    // `mf-chat.tool-auto-review` derives its non-steering loop body from `terminal-agent.json`
+    // and inherits bound dependencies from `tool-auto-review.json`.
+    let registered_review = (registry
+        .get("mf-chat.tool-auto-review")
+        .expect("missing builtin flow mf-chat.tool-auto-review")
         .definition)()
     .unwrap();
-    let registered_agent = (registry
-        .get("mf-chat.agent")
-        .expect("missing builtin flow mf-chat.agent")
-        .definition)()
-    .unwrap();
-    assert_eq!(
-        registered_reviewed.dependencies,
-        registered_agent.dependencies
-    );
-    assert_eq!(registered_reviewed.outputs, registered_agent.outputs);
+    let mut expected_review_source: Value =
+        serde_json::from_str(include_str!("../workflows/tool-auto-review.json")).unwrap();
+    title::bind_dependencies(&mut expected_review_source, &package).unwrap();
+    let expected_review =
+        mf_runtime::WorkflowDefinition::from_json(&expected_review_source.to_string()).unwrap();
+    assert_eq!(registered_review.dependencies, expected_review.dependencies);
+    assert_eq!(registered_review.outputs, expected_review.outputs);
 }

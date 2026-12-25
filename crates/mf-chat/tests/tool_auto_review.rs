@@ -749,11 +749,11 @@ fn agent_portal_delivers_live_transcript_to_guarded_tool_and_subagent_observer()
 
     let registry = NodeRegistry::from_inventory().unwrap();
     let plan = compile_definition(&definition, &registry).unwrap();
-    // Steering must remain uniquely bound on mf-chat.agent.
+    // Steering and interactive tool confirmation must both remain uniquely bound on mf-chat.agent.
     let sites = mf_runtime::callback::callback_sites(&plan.graph);
     assert_eq!(
         sites.keys().map(String::as_str).collect::<Vec<_>>(),
-        vec!["steering"]
+        vec!["steering", "tool_confirmation"]
     );
     let prepared = instantiate_stream(&plan, &registry).unwrap();
 
@@ -979,7 +979,7 @@ fn three_state_verdict_and_tool_confirmation_callback_approve_deny_and_fail_clos
     let mut caller_raw = json!({
         "version": "2026-12-02",
         "dependencies": local_dependencies(),
-        "flows": {"agent": {"builtin": "mf-chat.reviewed-agent"}},
+        "flows": {"agent": {"builtin": "mf-chat.agent"}},
         "nodes": [
             {
                 "id": "params",
@@ -1030,7 +1030,8 @@ fn three_state_verdict_and_tool_confirmation_callback_approve_deny_and_fail_clos
         ],
         "outputs": [
             {"name": "status", "node": "agent", "port": "status"},
-            {"name": "text", "node": "agent", "port": "text"}
+            {"name": "text", "node": "agent", "port": "text"},
+            {"name": "error", "node": "agent", "port": "error", "optional": true}
         ]
     });
     select_local_sources(&mut caller_raw, &local_dependencies());
@@ -1225,7 +1226,7 @@ fn tool_auto_review_exports_no_callbacks_and_invalid_config_fails_closed() {
     let mut caller_raw = json!({
         "version": "2026-12-02",
         "dependencies": local_dependencies(),
-        "flows": {"agent": {"builtin": "mf-chat.reviewed-agent"}},
+        "flows": {"agent": {"builtin": "mf-chat.agent"}},
         "nodes": [
             {
                 "id": "params",
@@ -1485,10 +1486,78 @@ fn reviewed_agent_intercepts_unwrapped_tools_with_read_only_inspection() {
     let mut shell_flow = plain_shell;
     select_local_sources(&mut shell_flow, &local_dependencies());
 
+    let mut inspect_reviewer = json!({
+        "version": "2026-12-02",
+        "dependencies": local_dependencies(),
+        "flows": {"tool-auto-review": {"builtin": "mf-chat.tool-auto-review"}},
+        "nodes": [
+            {
+                "id": "params",
+                "kind": "builtin.parameters",
+                "config": {
+                    "parameters": {
+                        "tool_name": {"type": "string", "secret": false},
+                        "arguments": {"type": "object", "secret": false},
+                        "messages": {"type": {"list": "object"}, "secret": false},
+                        "auto_review": {"type": "object", "secret": false},
+                        "review_api_key": {"type": "string"}
+                    }
+                }
+            },
+            {"id": "read", "kind": "builtin.constant", "config": {"type": "flow", "value": read_flow.clone()}},
+            {
+                "id": "inspect_tools",
+                "kind": "builtin.object",
+                "config": {"fields": {"read": "flow"}},
+                "inputs": {"read": {"$ref": "read.value"}}
+            },
+            {
+                "id": "resolve",
+                "kind": "builtin.code",
+                "config": {
+                    "language": "cel",
+                    "inputs": {"auto_review": "object", "read_iface": "object"},
+                    "code": {
+                        "inspect_tool_properties": "cel.bind(names, 'inspect_tools' in auto_review ? auto_review.inspect_tools.map(t, string(t)) : [], 'read' in names ? {'read': {'description': 'Read a file.', 'interface': read_iface}} : {})",
+                        "model": "string(auto_review.model)",
+                        "base_url": "string(auto_review.base_url)"
+                    }
+                },
+                "inputs": {
+                    "auto_review": {"$ref": "params.auto_review"},
+                    "read_iface": {"$ref": "read.properties"}
+                }
+            },
+            {
+                "id": "review",
+                "kind": "workflow.call",
+                "config": {"flow": "tool-auto-review"},
+                "inputs": {
+                    "params.tool_name": {"$ref": "params.tool_name"},
+                    "params.arguments": {"$ref": "params.arguments"},
+                    "params.messages": {"$ref": "params.messages"},
+                    "params.tools": {"$ref": "inspect_tools.value"},
+                    "params.tool_properties": {"$ref": "resolve.inspect_tool_properties"},
+                    "params.model": {"$ref": "resolve.model"},
+                    "params.base_url": {"$ref": "resolve.base_url"},
+                    "params.api_key": {"$ref": "params.review_api_key"}
+                }
+            }
+        ],
+        "outputs": [
+            {"name": "approved", "node": "review", "port": "approved"},
+            {"name": "decision", "node": "review", "port": "decision"},
+            {"name": "risk_level", "node": "review", "port": "risk_level"},
+            {"name": "user_authorization", "node": "review", "port": "user_authorization"},
+            {"name": "rationale", "node": "review", "port": "rationale"}
+        ]
+    });
+    select_local_sources(&mut inspect_reviewer, &local_dependencies());
+
     let mut caller_raw = json!({
         "version": "2026-12-02",
         "dependencies": local_dependencies(),
-        "flows": {"agent": {"builtin": "mf-chat.reviewed-agent"}},
+        "flows": {"agent": {"builtin": "mf-chat.agent"}},
         "nodes": [
             {
                 "id": "params",
@@ -1504,6 +1573,18 @@ fn reviewed_agent_intercepts_unwrapped_tools_with_read_only_inspection() {
             },
             {"id": "shell", "kind": "builtin.constant", "config": {"type": "flow", "value": shell_flow}},
             {"id": "read", "kind": "builtin.constant", "config": {"type": "flow", "value": read_flow}},
+            {
+                "id": "inspect_reviewer",
+                "kind": "builtin.constant",
+                "config": {
+                    "type": "flow",
+                    "value": inspect_reviewer,
+                    "inputs": {
+                        "params.auto_review": {"$ref": "params.auto_review"},
+                        "params.review_api_key": {"$ref": "params.review_api_key"}
+                    }
+                }
+            },
             {
                 "id": "tools",
                 "kind": "builtin.object",
@@ -1527,7 +1608,12 @@ fn reviewed_agent_intercepts_unwrapped_tools_with_read_only_inspection() {
             {
                 "id": "agent",
                 "kind": "workflow.call",
-                "config": {"flow": "agent"},
+                "config": {
+                    "flow": "agent",
+                    "portals": {
+                        "review_flow": {"$ref": "inspect_reviewer.value"}
+                    }
+                },
                 "inputs": {
                     "params.messages": {"$ref": "params.messages"},
                     "params.tools": {"$ref": "tools.value"},
@@ -1539,6 +1625,10 @@ fn reviewed_agent_intercepts_unwrapped_tools_with_read_only_inspection() {
                     "params.review_api_key": {"$ref": "params.review_api_key"}
                 }
             }
+        ],
+        "edges": [
+            {"from_node": "params", "to_node": "inspect_reviewer"},
+            {"from_node": "inspect_reviewer", "to_node": "agent"}
         ],
         "outputs": [
             {"name": "tool_output", "node": "agent", "port": "tool_output", "optional": true},
@@ -1742,4 +1832,219 @@ fn compaction_summary_messages_are_classified_as_untrusted_context() {
     assert!(untrusted.contains("Compacted prior summary"));
     assert!(untrusted.contains("[#2 compaction_summary (untrusted)]"));
     assert!(untrusted.contains("Legacy summary without metadata."));
+}
+
+#[test]
+fn agent_accepts_explicit_custom_review_flow_without_llm_reviewer_settings() {
+    let server = Server::start(vec![
+        // Turn 1: primary agent requests a forbidden bash command and an allowed bash command.
+        tool_reply(
+            json!([
+                call("call_block", "bash", json!({"command": "rm -rf /tmp/foo"})),
+                call("call_allow", "bash", json!({"command": "echo safe"}))
+            ]),
+            true,
+        ),
+        // Turn 2: primary agent summarizes results after custom review flow blocks the first call.
+        Reply::stream_text("Blocked destructive call and ran safe echo."),
+    ]);
+
+    let bash_flow = json!({
+        "version": "2026-11-28",
+        "dependencies": local_dependencies(),
+        "nodes": [
+            {
+                "id": "params",
+                "kind": "builtin.parameters",
+                "config": {
+                    "parameters": {
+                        "command": {"type": "string", "secret": false}
+                    }
+                }
+            },
+            {
+                "id": "run",
+                "kind": "builtin.code",
+                "config": {
+                    "language": "cel",
+                    "inputs": {"command": "string"},
+                    "code": {"out": "'RAN:' + command"}
+                },
+                "inputs": {"command": {"$ref": "params.command"}}
+            }
+        ],
+        "outputs": [{"name": "out", "node": "run", "port": "out"}]
+    });
+
+    // Custom rule-based reviewer Flow (no LLM needed!) implementing the review_flow contract.
+    let custom_review_flow = json!({
+        "version": "2026-11-28",
+        "dependencies": local_dependencies(),
+        "nodes": [
+            {
+                "id": "params",
+                "kind": "builtin.parameters",
+                "config": {
+                    "parameters": {
+                        "tool_name": {"type": "string", "secret": false},
+                        "arguments": {"type": "object", "secret": false},
+                        "messages": {"type": {"list": "object"}, "secret": false}
+                    }
+                }
+            },
+            {
+                "id": "policy",
+                "kind": "builtin.code",
+                "config": {
+                    "language": "cel",
+                    "inputs": {"tool_name": "string", "arguments": "object"},
+                    "code": {
+                        "approved": "!(tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('rm -rf'))",
+                        "decision": "tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('rm -rf') ? 'deny' : 'approve'",
+                        "risk_level": "tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('rm -rf') ? 'critical' : 'low'",
+                        "user_authorization": "tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('rm -rf') ? 'none' : 'explicit'",
+                        "rationale": "tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('rm -rf') ? 'Blocked by custom rule-based review_flow.' : 'Allowed by custom rule-based review_flow.'"
+                    }
+                },
+                "inputs": {
+                    "tool_name": {"$ref": "params.tool_name"},
+                    "arguments": {"$ref": "params.arguments"}
+                }
+            }
+        ],
+        "outputs": [
+            {"name": "approved", "node": "policy", "port": "approved"},
+            {"name": "decision", "node": "policy", "port": "decision"},
+            {"name": "risk_level", "node": "policy", "port": "risk_level"},
+            {"name": "user_authorization", "node": "policy", "port": "user_authorization"},
+            {"name": "rationale", "node": "policy", "port": "rationale"}
+        ]
+    });
+
+    let mut caller_raw = json!({
+        "version": "2026-12-02",
+        "dependencies": local_dependencies(),
+        "flows": {"agent": {"builtin": "mf-chat.agent"}},
+        "nodes": [
+            {
+                "id": "params",
+                "kind": "builtin.parameters",
+                "config": {
+                    "parameters": {
+                        "messages": {"type": {"list": "object"}},
+                        "base_url": {"type": "string", "secret": false},
+                        "auto_review": {"type": "object", "secret": false}
+                    }
+                }
+            },
+            {"id": "bash", "kind": "builtin.constant", "config": {"type": "flow", "value": bash_flow}},
+            {"id": "custom_reviewer", "kind": "builtin.constant", "config": {"type": "flow", "value": custom_review_flow}},
+            {
+                "id": "tools",
+                "kind": "builtin.object",
+                "config": {"fields": {"bash": "flow"}},
+                "inputs": {"bash": {"$ref": "bash.value"}}
+            },
+            {
+                "id": "tool_properties",
+                "kind": "builtin.code",
+                "config": {
+                    "language": "cel",
+                    "inputs": {"bash_iface": "object"},
+                    "code": {"value": "{'bash': {'description': 'Run a shell command.', 'interface': bash_iface}}"}
+                },
+                "inputs": {"bash_iface": {"$ref": "bash.properties"}}
+            },
+            {"id": "model", "kind": "builtin.constant", "config": {"value": "main-model"}},
+            {"id": "api_key", "kind": "builtin.constant", "config": {"value": "synthetic-key"}},
+            {
+                "id": "agent",
+                "kind": "workflow.call",
+                "config": {
+                    "flow": "agent",
+                    "portals": {
+                        "review_flow": {"$ref": "custom_reviewer.value"}
+                    }
+                },
+                "inputs": {
+                    "params.messages": {"$ref": "params.messages"},
+                    "params.tools": {"$ref": "tools.value"},
+                    "params.tool_properties": {"$ref": "tool_properties.value"},
+                    "params.model": {"$ref": "model.value"},
+                    "params.base_url": {"$ref": "params.base_url"},
+                    "params.api_key": {"$ref": "api_key.value"},
+                    "params.auto_review": {"$ref": "params.auto_review"}
+                }
+            }
+        ],
+        "edges": [
+            {"from_node": "custom_reviewer", "to_node": "agent"}
+        ],
+        "outputs": [
+            {"name": "answer", "node": "agent", "port": "answer", "optional": true},
+            {"name": "status", "node": "agent", "port": "status"},
+            {"name": "text", "node": "agent", "port": "text"},
+            {"name": "error", "node": "agent", "port": "error", "optional": true}
+        ]
+    });
+    select_local_sources(&mut caller_raw, &local_dependencies());
+    let mut definition = WorkflowDefinition::from_json(&caller_raw.to_string()).unwrap();
+    definition.execution = Some(Default::default());
+
+    let registry = NodeRegistry::from_inventory().unwrap();
+    let plan = compile_definition(&definition, &registry).unwrap();
+    let sites = mf_runtime::callback::callback_sites(&plan.graph);
+    assert_eq!(
+        sites.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["steering", "tool_confirmation"]
+    );
+    let prepared = instantiate_stream(&plan, &registry).unwrap();
+
+    // Notice: no `model` or `base_url` in `auto_review` because custom `review_flow` is supplied.
+    let instance = FlowRuntime::default()
+        .start_stream(
+            prepared,
+            StreamOptions {
+                arguments: WorkflowArguments::try_from(json!({
+                    "params.messages": [{"role": "user", "content": "Test custom review_flow"}],
+                    "params.base_url": server.base_url,
+                    "params.auto_review": {
+                        "enabled": true,
+                        "tools": ["bash"]
+                    }
+                }))
+                .unwrap(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut outputs = Value::Null;
+    while let Some(output) = instance.recv().unwrap() {
+        let value = serde_json::to_value(output.outputs).unwrap();
+        if value.get("status").is_some() {
+            outputs = value;
+        }
+    }
+    assert_eq!(outputs["status"], json!("succeeded"), "outputs={outputs:?}");
+
+    let requests = server.requests();
+    // Only the 2 primary LLM turns ran; custom_review_flow made zero LLM requests.
+    assert_eq!(requests.len(), 2);
+    let msgs = requests[1].body["messages"].as_array().unwrap();
+    let tool_msgs: Vec<&Value> = msgs.iter().filter(|m| m["role"] == "tool").collect();
+    assert_eq!(tool_msgs.len(), 2);
+    assert_eq!(tool_msgs[0]["tool_call_id"], json!("call_block"));
+    assert!(
+        tool_msgs[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Blocked by custom rule-based review_flow.")
+    );
+    assert_eq!(tool_msgs[1]["tool_call_id"], json!("call_allow"));
+    assert!(
+        tool_msgs[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("RAN:echo safe")
+    );
 }

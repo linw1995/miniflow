@@ -14,11 +14,6 @@
       "package": "mf-chat"
     }
   },
-  "flows": {
-    "terminal-tool-catalog": {
-      "builtin": "mf-chat.terminal-tool-catalog"
-    }
-  },
   "nodes": [
     {
       "id": "params",
@@ -278,21 +273,6 @@
       }
     },
     {
-      "id": "catalog",
-      "kind": "workflow.call",
-      "config": {
-        "flow": "terminal-tool-catalog"
-      },
-      "inputs": {
-        "params.terminal_tools": {
-          "$ref": "terminal_tools.value"
-        },
-        "params.tool_properties": {
-          "$ref": "params.tool_properties"
-        }
-      }
-    },
-    {
       "id": "prepare_request",
       "kind": "builtin.code",
       "config": {
@@ -357,639 +337,73 @@
     },
     {
       "id": "review",
-      "kind": "loop.run",
+      "kind": "workflow.call",
       "config": {
-        "inputs": {
-          "api_key": "string",
-          "base_url": "string",
-          "model": "string",
-          "timeout_ms": "uint",
-          "max_iterations": "uint",
-          "max_retries": "uint",
-          "reminder_prompt": "string",
-          "tool_definitions": {
-            "list": "object"
-          },
-          "tools": {
-            "map": "flow"
-          },
-          "tool_properties": {
-            "map": "object"
-          },
-          "terminal_specs": {
-            "map": "object"
-          }
-        },
-        "variables": [
-          {
-            "name": "working_messages",
-            "type": {
-              "list": "object"
-            }
-          },
-          {
-            "name": "usages",
-            "type": {
-              "list": "object"
-            },
-            "initial": []
-          },
-          {
-            "name": "outcome",
-            "type": "string",
-            "initial": ""
-          },
-          {
-            "name": "error",
-            "type": "string",
-            "initial": ""
-          },
-          {
-            "name": "iterations",
-            "type": "uint",
-            "initial": 0
-          },
-          {
-            "name": "retries",
-            "type": "uint",
-            "initial": 0
-          },
-          {
-            "name": "terminal_tool",
-            "type": "string",
-            "initial": ""
-          },
-          {
-            "name": "payload",
-            "type": "object",
-            "initial": {}
-          }
-        ],
-        "until": {
-          "variable": "outcome",
-          "operator": "ne",
-          "value": "continue"
-        },
-        "body": {
-          "version": "2026-11-28",
-          "dependencies": {},
-          "flows": {
-            "agent-turn": {
-              "builtin": "mf-chat.agent-turn"
-            },
-            "terminal-tool-dispatch": {
-              "builtin": "mf-chat.terminal-tool-dispatch"
-            }
-          },
-          "nodes": [
-            {
-              "id": "turn",
-              "kind": "workflow.call",
-              "config": {
-                "flow": "agent-turn"
-              },
-              "inputs": {
-                "params.messages": {
-                  "$ref": "%loop.working_messages"
-                },
-                "params.tools": {
-                  "$ref": "%loop.tool_definitions"
-                },
-                "params.model": {
-                  "$ref": "%loop.model"
-                },
-                "params.base_url": {
-                  "$ref": "%loop.base_url"
-                },
-                "params.api_key": {
-                  "$ref": "%loop.api_key"
-                },
-                "params.timeout_ms": {
-                  "$ref": "%loop.timeout_ms"
-                }
-              }
-            },
-            {
-              "id": "reply",
-              "kind": "builtin.code",
-              "config": {
-                "language": "cel",
-                "inputs": {
-                  "usages": {
-                    "list": "object"
-                  },
-                  "iterations": "uint"
-                },
-                "code": {
-                  "model_call_id": "size(usages) > 0 ? string(usages[0].call_id) : ''",
-                  "next_iterations": "iterations + 1u"
-                }
-              },
-              "inputs": {
-                "usages": {
-                  "$ref": "turn.usages"
-                },
-                "iterations": {
-                  "$ref": "%loop.iterations"
-                }
-              }
-            },
-            {
-              "id": "route",
-              "kind": "builtin.if_else",
-              "config": {
-                "branches": [
-                  {
-                    "id": "tool_calls",
-                    "condition": {
-                      "source": {
-                        "output": "turn.outcome",
-                        "path": ""
-                      },
-                      "operator": "eq",
-                      "value": "tool_calls"
-                    }
-                  },
-                  {
-                    "id": "completed",
-                    "condition": {
-                      "source": {
-                        "output": "turn.outcome",
-                        "path": ""
-                      },
-                      "operator": "eq",
-                      "value": "completed"
-                    }
-                  }
-                ]
-              }
-            },
-            {
-              "id": "dispatch",
-              "kind": "workflow.call",
-              "config": {
-                "flow": "terminal-tool-dispatch"
-              },
-              "inputs": {
-                "params.model_call_id": {
-                  "$ref": "reply.model_call_id"
-                },
-                "params.calls": {
-                  "$ref": "turn.tool_calls"
-                },
-                "params.tools": {
-                  "$ref": "%loop.tools"
-                },
-                "params.tool_properties": {
-                  "$ref": "%loop.tool_properties"
-                },
-                "params.terminal_specs": {
-                  "$ref": "%loop.terminal_specs"
-                }
-              }
-            },
-            {
-              "id": "after_tools",
-              "kind": "builtin.code",
-              "config": {
-                "language": "cel",
-                "inputs": {
-                  "working_messages": {
-                    "list": "object"
-                  },
-                  "assistant": {
-                    "list": "object"
-                  },
-                  "results": {
-                    "list": "object"
-                  },
-                  "accepted": "bool",
-                  "rejected": "bool",
-                  "terminal_tool": "string",
-                  "payload": "object",
-                  "next_iterations": "uint",
-                  "max_iterations": "uint",
-                  "retries": "uint",
-                  "max_retries": "uint"
-                },
-                "code": {
-                  "working_messages": "working_messages + assistant + results.map(result, dyn({'role':'tool','tool_call_id':result.tool_call_id,'content':result.content}))",
-                  "retries": "rejected ? retries + 1u : retries",
-                  "outcome": "accepted ? 'succeeded' : (rejected && retries >= max_retries ? 'max_retries' : (next_iterations >= max_iterations ? 'max_iterations' : 'continue'))",
-                  "error": "accepted ? '' : (rejected && retries >= max_retries ? 'Reviewer exhausted retries without submitting a valid verdict.' : (next_iterations >= max_iterations ? 'Reviewer reached max_iterations without submitting a verdict.' : ''))",
-                  "terminal_tool": "accepted ? terminal_tool : ''",
-                  "payload": "accepted ? payload : dyn({})"
-                }
-              },
-              "inputs": {
-                "working_messages": {
-                  "$ref": "%loop.working_messages"
-                },
-                "assistant": {
-                  "$ref": "turn.messages"
-                },
-                "results": {
-                  "$ref": "dispatch.results"
-                },
-                "accepted": {
-                  "$ref": "dispatch.accepted"
-                },
-                "rejected": {
-                  "$ref": "dispatch.is_retry"
-                },
-                "terminal_tool": {
-                  "$ref": "dispatch.terminal_tool"
-                },
-                "payload": {
-                  "$ref": "dispatch.payload"
-                },
-                "next_iterations": {
-                  "$ref": "reply.next_iterations"
-                },
-                "max_iterations": {
-                  "$ref": "%loop.max_iterations"
-                },
-                "retries": {
-                  "$ref": "%loop.retries"
-                },
-                "max_retries": {
-                  "$ref": "%loop.max_retries"
-                }
-              }
-            },
-            {
-              "id": "after_completed",
-              "kind": "builtin.code",
-              "config": {
-                "language": "cel",
-                "inputs": {
-                  "working_messages": {
-                    "list": "object"
-                  },
-                  "assistant": {
-                    "list": "object"
-                  },
-                  "reminder_prompt": "string",
-                  "next_iterations": "uint",
-                  "max_iterations": "uint",
-                  "retries": "uint",
-                  "max_retries": "uint"
-                },
-                "code": {
-                  "working_messages": "retries < max_retries && next_iterations < max_iterations ? working_messages + assistant + [dyn({'role': 'user', 'content': reminder_prompt})] : working_messages + assistant",
-                  "retries": "retries + 1u",
-                  "outcome": "retries >= max_retries ? 'max_retries' : (next_iterations >= max_iterations ? 'max_iterations' : 'continue')",
-                  "error": "retries >= max_retries ? 'Reviewer exhausted retries without calling `submit_review`.' : (next_iterations >= max_iterations ? 'Reviewer reached max_iterations without calling `submit_review`.' : '')",
-                  "terminal_tool": "''",
-                  "payload": "dyn({})"
-                }
-              },
-              "inputs": {
-                "working_messages": {
-                  "$ref": "%loop.working_messages"
-                },
-                "assistant": {
-                  "$ref": "turn.messages"
-                },
-                "reminder_prompt": {
-                  "$ref": "%loop.reminder_prompt"
-                },
-                "next_iterations": {
-                  "$ref": "reply.next_iterations"
-                },
-                "max_iterations": {
-                  "$ref": "%loop.max_iterations"
-                },
-                "retries": {
-                  "$ref": "%loop.retries"
-                },
-                "max_retries": {
-                  "$ref": "%loop.max_retries"
-                }
-              }
-            },
-            {
-              "id": "after_error",
-              "kind": "builtin.code",
-              "config": {
-                "language": "cel",
-                "inputs": {
-                  "working_messages": {
-                    "list": "object"
-                  },
-                  "assistant": {
-                    "list": "object"
-                  },
-                  "turn_outcome": "string",
-                  "turn_error": "string",
-                  "retries": "uint"
-                },
-                "code": {
-                  "working_messages": "working_messages + assistant",
-                  "retries": "retries",
-                  "outcome": "turn_outcome",
-                  "error": "turn_error.trim() != '' ? turn_error.trim() : 'Reviewer stopped with outcome `' + turn_outcome + '`.'",
-                  "terminal_tool": "''",
-                  "payload": "dyn({})"
-                }
-              },
-              "inputs": {
-                "working_messages": {
-                  "$ref": "%loop.working_messages"
-                },
-                "assistant": {
-                  "$ref": "turn.messages"
-                },
-                "turn_outcome": {
-                  "$ref": "turn.outcome"
-                },
-                "turn_error": {
-                  "$ref": "turn.error"
-                },
-                "retries": {
-                  "$ref": "%loop.retries"
-                }
-              }
-            },
-            {
-              "id": "next_state",
-              "kind": "builtin.parameters",
-              "config": {
-                "parameters": {
-                  "working_messages": {
-                    "type": {
-                      "list": "object"
-                    },
-                    "secret": false
-                  },
-                  "retries": {
-                    "type": "uint",
-                    "secret": false
-                  },
-                  "outcome": {
-                    "type": "string",
-                    "secret": false
-                  },
-                  "error": {
-                    "type": "string",
-                    "secret": false
-                  },
-                  "terminal_tool": {
-                    "type": "string",
-                    "secret": false
-                  },
-                  "payload": {
-                    "type": "object",
-                    "secret": false
-                  }
-                }
-              },
-              "inputs": {
-                "working_messages": {
-                  "exclusive": [
-                    {
-                      "$ref": "after_tools.working_messages"
-                    },
-                    {
-                      "$ref": "after_completed.working_messages"
-                    },
-                    {
-                      "$ref": "after_error.working_messages"
-                    }
-                  ]
-                },
-                "retries": {
-                  "exclusive": [
-                    {
-                      "$ref": "after_tools.retries"
-                    },
-                    {
-                      "$ref": "after_completed.retries"
-                    },
-                    {
-                      "$ref": "after_error.retries"
-                    }
-                  ]
-                },
-                "outcome": {
-                  "exclusive": [
-                    {
-                      "$ref": "after_tools.outcome"
-                    },
-                    {
-                      "$ref": "after_completed.outcome"
-                    },
-                    {
-                      "$ref": "after_error.outcome"
-                    }
-                  ]
-                },
-                "error": {
-                  "exclusive": [
-                    {
-                      "$ref": "after_tools.error"
-                    },
-                    {
-                      "$ref": "after_completed.error"
-                    },
-                    {
-                      "$ref": "after_error.error"
-                    }
-                  ]
-                },
-                "terminal_tool": {
-                  "exclusive": [
-                    {
-                      "$ref": "after_tools.terminal_tool"
-                    },
-                    {
-                      "$ref": "after_completed.terminal_tool"
-                    },
-                    {
-                      "$ref": "after_error.terminal_tool"
-                    }
-                  ]
-                },
-                "payload": {
-                  "exclusive": [
-                    {
-                      "$ref": "after_tools.payload"
-                    },
-                    {
-                      "$ref": "after_completed.payload"
-                    },
-                    {
-                      "$ref": "after_error.payload"
-                    }
-                  ]
-                }
-              }
-            },
-            {
-              "id": "collect_usages",
-              "kind": "builtin.code",
-              "config": {
-                "language": "cel",
-                "inputs": {
-                  "previous": {
-                    "list": "object"
-                  },
-                  "model": {
-                    "list": "object"
-                  }
-                },
-                "code": {
-                  "value": "previous + model"
-                }
-              },
-              "inputs": {
-                "previous": {
-                  "$ref": "%loop.usages"
-                },
-                "model": {
-                  "$ref": "turn.usages"
-                }
-              }
-            }
-          ],
-          "edges": [
-            {
-              "from_node": "turn",
-              "from_output": "outcome",
-              "to_node": "route"
-            },
-            {
-              "from_node": "route",
-              "from_output": "tool_calls",
-              "to_node": "dispatch"
-            },
-            {
-              "from_node": "route",
-              "from_output": "completed",
-              "to_node": "after_completed"
-            },
-            {
-              "from_node": "route",
-              "from_output": "else",
-              "to_node": "after_error"
-            }
-          ],
-          "clusters": [
-            {
-              "label": "Route reply",
-              "annotation": "Route tool-call replies to inspection or verdict validation, or prompt a retry on plain text.",
-              "collapsed": true,
-              "nodes": [
-                "reply",
-                "route",
-                "after_completed",
-                "after_error"
-              ]
-            },
-            {
-              "label": "Update review loop",
-              "annotation": "Merge tool and retry branches and accumulate reviewer token usage.",
-              "collapsed": true,
-              "nodes": [
-                "after_tools",
-                "next_state",
-                "collect_usages"
-              ]
-            }
-          ],
-          "outputs": [
-            {
-              "name": "working_messages",
-              "node": "next_state",
-              "port": "working_messages"
-            },
-            {
-              "name": "usages",
-              "node": "collect_usages",
-              "port": "value"
-            },
-            {
-              "name": "outcome",
-              "node": "next_state",
-              "port": "outcome"
-            },
-            {
-              "name": "error",
-              "node": "next_state",
-              "port": "error"
-            },
-            {
-              "name": "iterations",
-              "node": "reply",
-              "port": "next_iterations"
-            },
-            {
-              "name": "retries",
-              "node": "next_state",
-              "port": "retries"
-            },
-            {
-              "name": "terminal_tool",
-              "node": "next_state",
-              "port": "terminal_tool"
-            },
-            {
-              "name": "payload",
-              "node": "next_state",
-              "port": "payload"
-            }
-          ]
-        }
+        "flow": "terminal-agent-core"
       },
       "inputs": {
-        "working_messages": {
+        "params.messages": {
           "$ref": "prepare_request.messages"
         },
-        "api_key": {
-          "$ref": "params.api_key"
+        "params.terminal_tools": {
+          "$ref": "terminal_tools.value"
         },
-        "base_url": {
-          "$ref": "params.base_url"
-        },
-        "model": {
-          "$ref": "params.model"
-        },
-        "timeout_ms": {
-          "$ref": "params.timeout_ms"
-        },
-        "max_iterations": {
-          "$ref": "params.max_iterations"
-        },
-        "max_retries": {
-          "$ref": "params.max_retries"
-        },
-        "reminder_prompt": {
-          "$ref": "prepare_request.reminder_prompt"
-        },
-        "tool_definitions": {
-          "$ref": "catalog.tools"
-        },
-        "tools": {
+        "params.tools": {
           "$ref": "params.tools"
         },
-        "tool_properties": {
+        "params.tool_properties": {
           "$ref": "params.tool_properties"
         },
-        "terminal_specs": {
-          "$ref": "catalog.terminal_specs"
+        "params.model": {
+          "$ref": "params.model"
+        },
+        "params.base_url": {
+          "$ref": "params.base_url"
+        },
+        "params.api_key": {
+          "$ref": "params.api_key"
+        },
+        "params.timeout_ms": {
+          "$ref": "params.timeout_ms"
+        },
+        "params.max_iterations": {
+          "$ref": "params.max_iterations"
+        },
+        "params.max_retries": {
+          "$ref": "params.max_retries"
+        },
+        "params.reminder_prompt": {
+          "$ref": "prepare_request.reminder_prompt"
         }
       }
     },
     {
-      "id": "normalize_verdict",
+      "id": "verdict_gate",
+      "kind": "builtin.if_else",
+      "config": {
+        "branches": [
+          {
+            "id": "succeeded",
+            "condition": {
+              "source": {
+                "output": "review.status",
+                "path": ""
+              },
+              "operator": "eq",
+              "value": "succeeded"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "normalize_succeeded",
       "kind": "builtin.code",
       "config": {
         "language": "cel",
         "inputs": {
-          "outcome": "string",
           "terminal_tool": "string",
           "payload": "object",
-          "error": "string",
           "deny_risk_levels": {
             "list": "string"
           },
@@ -998,33 +412,159 @@
           }
         },
         "code": {
-          "approved": "cel.bind(ok, outcome == 'succeeded' && terminal_tool == 'submit_review', cel.bind(raw_decision, ok && 'decision' in payload && type(payload.decision) == string ? string(payload.decision) : 'deny', cel.bind(risk, ok && 'risk_level' in payload && type(payload.risk_level) == string ? string(payload.risk_level) : 'high', ok && raw_decision == 'approve' && !(risk in deny_risk_levels) && !(risk in confirm_risk_levels))))",
-          "decision": "cel.bind(ok, outcome == 'succeeded' && terminal_tool == 'submit_review', cel.bind(raw_decision, ok && 'decision' in payload && type(payload.decision) == string ? string(payload.decision) : 'deny', cel.bind(risk, ok && 'risk_level' in payload && type(payload.risk_level) == string ? string(payload.risk_level) : 'high', !ok || raw_decision == 'deny' || (risk in deny_risk_levels) ? 'deny' : (raw_decision == 'ask_user' || (risk in confirm_risk_levels) ? 'ask_user' : (raw_decision == 'approve' ? 'approve' : 'deny')))))",
-          "risk_level": "outcome == 'succeeded' && terminal_tool == 'submit_review' && 'risk_level' in payload && type(payload.risk_level) == string ? string(payload.risk_level) : 'high'",
-          "user_authorization": "outcome == 'succeeded' && terminal_tool == 'submit_review' && 'user_authorization' in payload && type(payload.user_authorization) == string ? string(payload.user_authorization) : 'none'",
-          "rationale": "cel.bind(raw_err, error.trim() != '' ? error.trim() : 'reviewer did not produce a valid structured verdict.', outcome != 'succeeded' ? 'Auto-review failed closed: ' + raw_err : (terminal_tool != 'submit_review' ? 'Auto-review failed closed: unexpected terminal tool `' + terminal_tool + '`.' : cel.bind(raw_decision, 'decision' in payload && type(payload.decision) == string ? string(payload.decision) : 'deny', cel.bind(risk, 'risk_level' in payload && type(payload.risk_level) == string ? string(payload.risk_level) : 'high', cel.bind(reason, 'rationale' in payload && type(payload.rationale) == string && string(payload.rationale).trim() != '' ? string(payload.rationale).trim() : 'No rationale provided.', raw_decision != 'deny' && (risk in deny_risk_levels) ? 'Denied by risk policy (risk_level=' + risk + '): ' + reason : (raw_decision == 'approve' && (risk in confirm_risk_levels) ? 'Confirmation required by risk policy (risk_level=' + risk + '): ' + reason : reason))))))",
-          "status": "outcome == 'succeeded' && terminal_tool == 'submit_review' ? 'succeeded' : 'failed'",
-          "error": "outcome != 'succeeded' ? (error.trim() != '' ? error.trim() : 'reviewer did not produce a valid structured verdict.') : (terminal_tool != 'submit_review' ? 'Auto-review received unexpected terminal tool `' + terminal_tool + '`.' : '')"
+          "approved": "cel.bind(ok, terminal_tool == 'submit_review', cel.bind(raw_decision, ok && 'decision' in payload && type(payload.decision) == string ? string(payload.decision) : 'deny', cel.bind(risk, ok && 'risk_level' in payload && type(payload.risk_level) == string ? string(payload.risk_level) : 'high', ok && raw_decision == 'approve' && !(risk in deny_risk_levels) && !(risk in confirm_risk_levels))))",
+          "decision": "cel.bind(ok, terminal_tool == 'submit_review', cel.bind(raw_decision, ok && 'decision' in payload && type(payload.decision) == string ? string(payload.decision) : 'deny', cel.bind(risk, ok && 'risk_level' in payload && type(payload.risk_level) == string ? string(payload.risk_level) : 'high', !ok || raw_decision == 'deny' || (risk in deny_risk_levels) ? 'deny' : (raw_decision == 'ask_user' || (risk in confirm_risk_levels) ? 'ask_user' : (raw_decision == 'approve' ? 'approve' : 'deny')))))",
+          "risk_level": "terminal_tool == 'submit_review' && 'risk_level' in payload && type(payload.risk_level) == string ? string(payload.risk_level) : 'high'",
+          "user_authorization": "terminal_tool == 'submit_review' && 'user_authorization' in payload && type(payload.user_authorization) == string ? string(payload.user_authorization) : 'none'",
+          "rationale": "terminal_tool != 'submit_review' ? 'Auto-review failed closed: unexpected terminal tool `' + terminal_tool + '`.' : cel.bind(raw_decision, 'decision' in payload && type(payload.decision) == string ? string(payload.decision) : 'deny', cel.bind(risk, 'risk_level' in payload && type(payload.risk_level) == string ? string(payload.risk_level) : 'high', cel.bind(reason, 'rationale' in payload && type(payload.rationale) == string && string(payload.rationale).trim() != '' ? string(payload.rationale).trim() : 'No rationale provided.', raw_decision != 'deny' && (risk in deny_risk_levels) ? 'Denied by risk policy (risk_level=' + risk + '): ' + reason : (raw_decision == 'approve' && (risk in confirm_risk_levels) ? 'Confirmation required by risk policy (risk_level=' + risk + '): ' + reason : reason))))",
+          "status": "terminal_tool == 'submit_review' ? 'succeeded' : 'failed'",
+          "error": "terminal_tool == 'submit_review' ? '' : 'Auto-review received unexpected terminal tool `' + terminal_tool + '`.'"
         }
       },
       "inputs": {
-        "outcome": {
-          "$ref": "review.outcome"
-        },
         "terminal_tool": {
           "$ref": "review.terminal_tool"
         },
         "payload": {
           "$ref": "review.payload"
         },
-        "error": {
-          "$ref": "review.error"
-        },
         "deny_risk_levels": {
           "$ref": "params.deny_risk_levels"
         },
         "confirm_risk_levels": {
           "$ref": "params.confirm_risk_levels"
+        }
+      }
+    },
+    {
+      "id": "normalize_failed",
+      "kind": "builtin.code",
+      "config": {
+        "language": "cel",
+        "inputs": {
+          "error": "string"
+        },
+        "code": {
+          "approved": "false",
+          "decision": "'deny'",
+          "risk_level": "'high'",
+          "user_authorization": "'none'",
+          "rationale": "'Auto-review failed closed: ' + (error.trim() != '' ? error.trim() : 'reviewer did not produce a valid structured verdict.')",
+          "status": "'failed'",
+          "error": "error.trim() != '' ? error.trim() : 'reviewer did not produce a valid structured verdict.'"
+        }
+      },
+      "inputs": {
+        "error": {
+          "$ref": "review.error"
+        }
+      }
+    },
+    {
+      "id": "normalize_verdict",
+      "kind": "builtin.parameters",
+      "config": {
+        "parameters": {
+          "approved": {
+            "type": "bool",
+            "secret": false
+          },
+          "decision": {
+            "type": "string",
+            "secret": false
+          },
+          "risk_level": {
+            "type": "string",
+            "secret": false
+          },
+          "user_authorization": {
+            "type": "string",
+            "secret": false
+          },
+          "rationale": {
+            "type": "string",
+            "secret": false
+          },
+          "status": {
+            "type": "string",
+            "secret": false
+          },
+          "error": {
+            "type": "string",
+            "secret": false
+          }
+        }
+      },
+      "inputs": {
+        "approved": {
+          "exclusive": [
+            {
+              "$ref": "normalize_succeeded.approved"
+            },
+            {
+              "$ref": "normalize_failed.approved"
+            }
+          ]
+        },
+        "decision": {
+          "exclusive": [
+            {
+              "$ref": "normalize_succeeded.decision"
+            },
+            {
+              "$ref": "normalize_failed.decision"
+            }
+          ]
+        },
+        "risk_level": {
+          "exclusive": [
+            {
+              "$ref": "normalize_succeeded.risk_level"
+            },
+            {
+              "$ref": "normalize_failed.risk_level"
+            }
+          ]
+        },
+        "user_authorization": {
+          "exclusive": [
+            {
+              "$ref": "normalize_succeeded.user_authorization"
+            },
+            {
+              "$ref": "normalize_failed.user_authorization"
+            }
+          ]
+        },
+        "rationale": {
+          "exclusive": [
+            {
+              "$ref": "normalize_succeeded.rationale"
+            },
+            {
+              "$ref": "normalize_failed.rationale"
+            }
+          ]
+        },
+        "status": {
+          "exclusive": [
+            {
+              "$ref": "normalize_succeeded.status"
+            },
+            {
+              "$ref": "normalize_failed.status"
+            }
+          ]
+        },
+        "error": {
+          "exclusive": [
+            {
+              "$ref": "normalize_succeeded.error"
+            },
+            {
+              "$ref": "normalize_failed.error"
+            }
+          ]
         }
       }
     }
@@ -1037,12 +577,26 @@
     {
       "from_node": "require_inputs",
       "to_node": "prepare_request"
+    },
+    {
+      "from_node": "review",
+      "to_node": "verdict_gate"
+    },
+    {
+      "from_node": "verdict_gate",
+      "from_output": "succeeded",
+      "to_node": "normalize_succeeded"
+    },
+    {
+      "from_node": "verdict_gate",
+      "from_output": "else",
+      "to_node": "normalize_failed"
     }
   ],
   "clusters": [
     {
       "label": "Prepare review request",
-      "annotation": "Validate reviewer parameters, build the review tool catalog, and isolate trusted instructions from untrusted history.",
+      "annotation": "Validate reviewer parameters and isolate trusted instructions from untrusted history.",
       "collapsed": true,
       "nodes": [
         "params",
@@ -1051,7 +605,6 @@
         "agent_messages_portal",
         "check_inputs",
         "require_inputs",
-        "catalog",
         "prepare_request"
       ]
     },
@@ -1060,6 +613,9 @@
       "annotation": "Apply risk-level thresholds and fail-closed defaults to the reviewer outcome.",
       "collapsed": true,
       "nodes": [
+        "verdict_gate",
+        "normalize_succeeded",
+        "normalize_failed",
         "normalize_verdict"
       ]
     }

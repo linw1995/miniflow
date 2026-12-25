@@ -60,7 +60,201 @@
               "map": "object"
             },
             "secret": false
+          },
+          "auto_review": {
+            "type": "object",
+            "default": {
+              "enabled": false
+            },
+            "secret": false
+          },
+          "review_api_key": {
+            "type": "string",
+            "default": ""
+          },
+          "review_workspace_root": {
+            "type": "string",
+            "default": ""
           }
+        }
+      }
+    },
+    {
+      "id": "review_flow_portal",
+      "kind": "workflow.call",
+      "config": {
+        "flow": "review-flow-portal",
+        "body": {
+          "version": "2026-12-02",
+          "portals": [
+            {
+              "name": "review_flow",
+              "type": {
+                "nullable": "flow"
+              },
+              "default": null
+            }
+          ],
+          "nodes": [],
+          "outputs": [
+            {
+              "name": "flow",
+              "node": "%portal",
+              "port": "review_flow"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "review_flow_present",
+      "kind": "builtin.if_else",
+      "config": {
+        "branches": [
+          {
+            "id": "custom",
+            "condition": {
+              "source": {
+                "output": "review_flow_portal.flow",
+                "path": ""
+              },
+              "operator": "ne",
+              "value": null
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "has_custom_review_true",
+      "kind": "builtin.constant",
+      "config": {
+        "value": true
+      }
+    },
+    {
+      "id": "has_custom_review_false",
+      "kind": "builtin.constant",
+      "config": {
+        "value": false
+      }
+    },
+    {
+      "id": "has_custom_review",
+      "kind": "builtin.identity",
+      "inputs": {
+        "input": {
+          "exclusive": [
+            {
+              "$ref": "has_custom_review_true.value"
+            },
+            {
+              "$ref": "has_custom_review_false.value"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "validate_review",
+      "kind": "builtin.code",
+      "config": {
+        "language": "cel",
+        "inputs": {
+          "auto_review": "object",
+          "tool_properties": {
+            "map": "object"
+          },
+          "has_custom_review": "bool"
+        },
+        "code": {
+          "valid": "cel.bind(allowed, ['enabled', 'tools', 'inspect_tools', 'workspace_root', 'policy', 'extra_policy', 'deny_risk_levels', 'confirm_risk_levels', 'confirm_on_deny', 'max_transcript_messages', 'max_message_chars', 'model', 'base_url', 'timeout_ms', 'max_iterations', 'max_retries'], cel.bind(levels, ['low', 'medium', 'high', 'critical'], cel.bind(is_enabled, 'enabled' in auto_review && type(auto_review.enabled) == bool && bool(auto_review.enabled), auto_review.all(k, k in allowed) && (!('enabled' in auto_review) || type(auto_review.enabled) == bool) && (!('tools' in auto_review) || (type(auto_review.tools) == list && auto_review.tools.all(t, type(t) == string && string(t).trim() != ''))) && (!('inspect_tools' in auto_review) || (type(auto_review.inspect_tools) == list && auto_review.inspect_tools.all(t, type(t) == string && string(t).trim() != ''))) && (!('workspace_root' in auto_review) || type(auto_review.workspace_root) == string) && (!('policy' in auto_review) || type(auto_review.policy) == string) && (!('extra_policy' in auto_review) || type(auto_review.extra_policy) == string) && (!('deny_risk_levels' in auto_review) || (type(auto_review.deny_risk_levels) == list && size(auto_review.deny_risk_levels) > 0 && auto_review.deny_risk_levels.all(r, type(r) == string && string(r) in levels))) && (!('confirm_risk_levels' in auto_review) || (type(auto_review.confirm_risk_levels) == list && auto_review.confirm_risk_levels.all(r, type(r) == string && string(r) in levels))) && (!('confirm_on_deny' in auto_review) || type(auto_review.confirm_on_deny) == bool) && (!('max_transcript_messages' in auto_review) || ((type(auto_review.max_transcript_messages) == int || type(auto_review.max_transcript_messages) == uint) && int(auto_review.max_transcript_messages) >= 0)) && (!('max_message_chars' in auto_review) || ((type(auto_review.max_message_chars) == int || type(auto_review.max_message_chars) == uint) && int(auto_review.max_message_chars) >= 0)) && (!('model' in auto_review) || type(auto_review.model) == string) && (!('base_url' in auto_review) || type(auto_review.base_url) == string) && (!('timeout_ms' in auto_review) || ((type(auto_review.timeout_ms) == int || type(auto_review.timeout_ms) == uint) && int(auto_review.timeout_ms) > 0)) && (!('max_iterations' in auto_review) || ((type(auto_review.max_iterations) == int || type(auto_review.max_iterations) == uint) && int(auto_review.max_iterations) > 0)) && (!('max_retries' in auto_review) || ((type(auto_review.max_retries) == int || type(auto_review.max_retries) == uint) && int(auto_review.max_retries) >= 0)) && (!is_enabled || ('tools' in auto_review && size(auto_review.tools) > 0 && auto_review.tools.all(t, string(t) == '*' || string(t) in tool_properties) && (!('inspect_tools' in auto_review) || auto_review.inspect_tools.all(t, string(t) in tool_properties)) && (has_custom_review || ('model' in auto_review && string(auto_review.model).trim() != '' && 'base_url' in auto_review && string(auto_review.base_url).trim() != '')))))))"
+        }
+      },
+      "inputs": {
+        "auto_review": {
+          "$ref": "params.auto_review"
+        },
+        "tool_properties": {
+          "$ref": "params.tool_properties"
+        },
+        "has_custom_review": {
+          "$ref": "has_custom_review.value"
+        }
+      }
+    },
+    {
+      "id": "require_review_config",
+      "kind": "builtin.assert",
+      "config": {
+        "message": "Invalid auto_review configuration: check field names/types and provide non-empty known tools, model, and base_url when enabled",
+        "condition": {
+          "source": {
+            "output": "validate_review.valid",
+            "path": ""
+          },
+          "operator": "eq",
+          "value": true
+        }
+      }
+    },
+    {
+      "id": "resolve_review",
+      "kind": "builtin.code",
+      "config": {
+        "language": "cel",
+        "inputs": {
+          "auto_review": "object",
+          "tool_properties": {
+            "map": "object"
+          }
+        },
+        "code": {
+          "enabled": "'enabled' in auto_review && bool(auto_review.enabled)",
+          "review_tools": "'tools' in auto_review ? auto_review.tools.map(t, string(t)) : []",
+          "inspect_tool_properties": "cel.bind(names, 'inspect_tools' in auto_review ? auto_review.inspect_tools.map(t, string(t)) : [], tool_properties.transformMap(k, v, k in names, v))",
+          "policy": "'policy' in auto_review ? string(auto_review.policy) : ''",
+          "extra_policy": "'extra_policy' in auto_review ? string(auto_review.extra_policy) : ''",
+          "deny_risk_levels": "'deny_risk_levels' in auto_review ? auto_review.deny_risk_levels.map(r, string(r)) : ['high', 'critical']",
+          "confirm_risk_levels": "'confirm_risk_levels' in auto_review ? auto_review.confirm_risk_levels.map(r, string(r)) : ['medium']",
+          "confirm_on_deny": "'confirm_on_deny' in auto_review ? bool(auto_review.confirm_on_deny) : false",
+          "max_transcript_messages": "'max_transcript_messages' in auto_review ? uint(auto_review.max_transcript_messages) : 40u",
+          "max_message_chars": "'max_message_chars' in auto_review ? uint(auto_review.max_message_chars) : 4000u",
+          "model": "'model' in auto_review ? string(auto_review.model).trim() : ''",
+          "base_url": "'base_url' in auto_review ? string(auto_review.base_url).trim() : ''",
+          "timeout_ms": "'timeout_ms' in auto_review ? uint(auto_review.timeout_ms) : 60000u",
+          "max_iterations": "'max_iterations' in auto_review ? uint(auto_review.max_iterations) : 4u",
+          "max_retries": "'max_retries' in auto_review ? uint(auto_review.max_retries) : 2u"
+        }
+      },
+      "inputs": {
+        "auto_review": {
+          "$ref": "params.auto_review"
+        },
+        "tool_properties": {
+          "$ref": "params.tool_properties"
+        }
+      }
+    },
+    {
+      "id": "resolve_review_workspace",
+      "kind": "builtin.code",
+      "config": {
+        "language": "cel",
+        "inputs": {
+          "workspace_root": "string",
+          "auto_review": "object"
+        },
+        "code": {
+          "value": "workspace_root != '' ? workspace_root : ('workspace_root' in auto_review && type(auto_review.workspace_root) == string ? string(auto_review.workspace_root) : '')"
+        }
+      },
+      "inputs": {
+        "workspace_root": {
+          "$ref": "params.review_workspace_root"
+        },
+        "auto_review": {
+          "$ref": "params.auto_review"
         }
       }
     },
@@ -93,7 +287,37 @@
           },
           "tool_properties": {
             "map": "object"
-          }
+          },
+          "auto_review": "object",
+          "has_custom_review": "bool",
+          "review_flow": {
+            "nullable": "flow"
+          },
+          "review_enabled": "bool",
+          "review_tools": {
+            "list": "string"
+          },
+          "review_inspect_tool_properties": {
+            "map": "object"
+          },
+          "review_policy": "string",
+          "review_extra_policy": "string",
+          "review_deny_risk_levels": {
+            "list": "string"
+          },
+          "review_confirm_risk_levels": {
+            "list": "string"
+          },
+          "review_confirm_on_deny": "bool",
+          "review_max_transcript_messages": "uint",
+          "review_max_message_chars": "uint",
+          "review_model": "string",
+          "review_base_url": "string",
+          "review_api_key": "string",
+          "review_workspace_root": "string",
+          "review_timeout_ms": "uint",
+          "review_max_iterations": "uint",
+          "review_max_retries": "uint"
         },
         "variables": [
           {
@@ -245,6 +469,1039 @@
               }
             },
             {
+              "id": "auto_review_gate",
+              "kind": "builtin.if_else",
+              "config": {
+                "branches": [
+                  {
+                    "id": "enabled",
+                    "condition": {
+                      "source": {
+                        "output": "%loop.review_enabled",
+                        "path": ""
+                      },
+                      "operator": "eq",
+                      "value": true
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "review_batch",
+              "kind": "builtin.iteration",
+              "config": {
+                "mode": "parallel",
+                "on_error": "terminate",
+                "inputs": {
+                  "model_call_id": "string",
+                  "tools": {
+                    "map": "object"
+                  },
+                  "messages": {
+                    "list": "object"
+                  },
+                  "auto_review": "object",
+                  "has_custom_review": "bool",
+                  "review_flow": {
+                    "nullable": "flow"
+                  },
+                  "review_tools": {
+                    "list": "string"
+                  },
+                  "inspect_tool_properties": {
+                    "map": "object"
+                  },
+                  "workspace_root": "string",
+                  "policy": "string",
+                  "extra_policy": "string",
+                  "deny_risk_levels": {
+                    "list": "string"
+                  },
+                  "confirm_risk_levels": {
+                    "list": "string"
+                  },
+                  "confirm_on_deny": "bool",
+                  "max_transcript_messages": "uint",
+                  "max_message_chars": "uint",
+                  "review_model": "string",
+                  "review_base_url": "string",
+                  "review_api_key": "string",
+                  "review_timeout_ms": "uint",
+                  "review_max_iterations": "uint",
+                  "review_max_retries": "uint"
+                },
+                "body": {
+                  "version": "2026-12-02",
+                  "flows": {
+                    "tool-auto-review": {
+                      "builtin": "mf-chat.tool-auto-review"
+                    }
+                  },
+                  "nodes": [
+                    {
+                      "id": "classify",
+                      "kind": "builtin.code",
+                      "config": {
+                        "language": "cel",
+                        "inputs": {
+                          "model_call_id": "string",
+                          "call": "object",
+                          "tools": "object",
+                          "review_tools": {
+                            "list": "string"
+                          }
+                        },
+                        "code": {
+                          "call_id": "call.id",
+                          "name": "call.name",
+                          "ok": "call.name in tools && type(call.arguments) == map && size(call.arguments) == size(call.arguments.transformMap(k, v, k in tools[call.name].interface.allowed, v)) && tools[call.name].interface.required.all(r, r in call.arguments) && cel.bind(item, tools[call.name], cel.bind(docs, ('parameters' in item ? item.parameters : {}), json.validate(call.arguments, {'type': 'object', 'properties': item.interface.allowed.transformMap(k, v, true, k in docs ? v + docs[k] : v), 'required': item.interface.required, 'additionalProperties': false}) == ''))",
+                          "needs_review": "('*' in review_tools || call.name in review_tools)",
+                          "arguments": "call.name in tools && type(call.arguments) == map ? call.arguments.transformMap(k, v, k in tools[call.name].interface.allowed, v) : {}",
+                          "plain": "call.name in tools && tools[call.name].interface.plain"
+                        }
+                      },
+                      "inputs": {
+                        "model_call_id": {
+                          "$ref": "%iteration.model_call_id"
+                        },
+                        "call": {
+                          "$ref": "%iteration.item"
+                        },
+                        "tools": {
+                          "$ref": "%iteration.tools"
+                        },
+                        "review_tools": {
+                          "$ref": "%iteration.review_tools"
+                        }
+                      }
+                    },
+                    {
+                      "id": "needs_review_check",
+                      "kind": "builtin.code",
+                      "config": {
+                        "language": "cel",
+                        "inputs": {
+                          "ok": "bool",
+                          "needs_review": "bool"
+                        },
+                        "code": {
+                          "run": "ok && needs_review"
+                        }
+                      },
+                      "inputs": {
+                        "ok": {
+                          "$ref": "classify.ok"
+                        },
+                        "needs_review": {
+                          "$ref": "classify.needs_review"
+                        }
+                      }
+                    },
+                    {
+                      "id": "review_gate",
+                      "kind": "builtin.if_else",
+                      "config": {
+                        "branches": [
+                          {
+                            "id": "review",
+                            "condition": {
+                              "source": {
+                                "output": "needs_review_check.run",
+                                "path": ""
+                              },
+                              "operator": "eq",
+                              "value": true
+                            }
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "id": "review_source_gate",
+                      "kind": "builtin.if_else",
+                      "config": {
+                        "branches": [
+                          {
+                            "id": "custom",
+                            "condition": {
+                              "source": {
+                                "output": "%iteration.has_custom_review",
+                                "path": ""
+                              },
+                              "operator": "eq",
+                              "value": true
+                            }
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "id": "custom_review_call",
+                      "kind": "workflow.call",
+                      "config": {
+                        "inputs": [
+                          {
+                            "name": "params.arguments",
+                            "value_type": "object",
+                            "required": true
+                          },
+                          {
+                            "name": "params.messages",
+                            "value_type": {
+                              "list": "object"
+                            },
+                            "required": true
+                          },
+                          {
+                            "name": "params.tool_name",
+                            "value_type": "string",
+                            "required": true
+                          }
+                        ],
+                        "outputs": [
+                          {
+                            "name": "approved",
+                            "value_type": "bool",
+                            "required": true
+                          },
+                          {
+                            "name": "decision",
+                            "value_type": "string",
+                            "required": true
+                          },
+                          {
+                            "name": "rationale",
+                            "value_type": "string",
+                            "required": true
+                          },
+                          {
+                            "name": "risk_level",
+                            "value_type": "string",
+                            "required": true
+                          },
+                          {
+                            "name": "user_authorization",
+                            "value_type": "string",
+                            "required": true
+                          }
+                        ]
+                      },
+                      "inputs": {
+                        "flow": {
+                          "$ref": "%iteration.review_flow"
+                        },
+                        "params.arguments": {
+                          "$ref": "classify.arguments"
+                        },
+                        "params.messages": {
+                          "$ref": "%iteration.messages"
+                        },
+                        "params.tool_name": {
+                          "$ref": "classify.name"
+                        }
+                      }
+                    },
+                    {
+                      "id": "empty_inspect_tools",
+                      "kind": "builtin.object",
+                      "config": {
+                        "fields": {}
+                      }
+                    },
+                    {
+                      "id": "review_call",
+                      "kind": "workflow.call",
+                      "config": {
+                        "flow": "tool-auto-review"
+                      },
+                      "inputs": {
+                        "params.tool_name": {
+                          "$ref": "classify.name"
+                        },
+                        "params.arguments": {
+                          "$ref": "classify.arguments"
+                        },
+                        "params.messages": {
+                          "$ref": "%iteration.messages"
+                        },
+                        "params.workspace_root": {
+                          "$ref": "%iteration.workspace_root"
+                        },
+                        "params.policy": {
+                          "$ref": "%iteration.policy"
+                        },
+                        "params.extra_policy": {
+                          "$ref": "%iteration.extra_policy"
+                        },
+                        "params.deny_risk_levels": {
+                          "$ref": "%iteration.deny_risk_levels"
+                        },
+                        "params.confirm_risk_levels": {
+                          "$ref": "%iteration.confirm_risk_levels"
+                        },
+                        "params.max_transcript_messages": {
+                          "$ref": "%iteration.max_transcript_messages"
+                        },
+                        "params.max_message_chars": {
+                          "$ref": "%iteration.max_message_chars"
+                        },
+                        "params.tools": {
+                          "$ref": "empty_inspect_tools.value"
+                        },
+                        "params.tool_properties": {
+                          "$ref": "empty_inspect_tools.value"
+                        },
+                        "params.model": {
+                          "$ref": "%iteration.review_model"
+                        },
+                        "params.base_url": {
+                          "$ref": "%iteration.review_base_url"
+                        },
+                        "params.api_key": {
+                          "$ref": "%iteration.review_api_key"
+                        },
+                        "params.timeout_ms": {
+                          "$ref": "%iteration.review_timeout_ms"
+                        },
+                        "params.max_iterations": {
+                          "$ref": "%iteration.review_max_iterations"
+                        },
+                        "params.max_retries": {
+                          "$ref": "%iteration.review_max_retries"
+                        }
+                      }
+                    },
+                    {
+                      "id": "review_verdict",
+                      "kind": "builtin.parameters",
+                      "config": {
+                        "parameters": {
+                          "approved": {
+                            "type": "bool",
+                            "secret": false
+                          },
+                          "decision": {
+                            "type": "string",
+                            "secret": false
+                          },
+                          "risk_level": {
+                            "type": "string",
+                            "secret": false
+                          },
+                          "user_authorization": {
+                            "type": "string",
+                            "secret": false
+                          },
+                          "rationale": {
+                            "type": "string",
+                            "secret": false
+                          }
+                        }
+                      },
+                      "inputs": {
+                        "approved": {
+                          "exclusive": [
+                            {
+                              "$ref": "custom_review_call.approved"
+                            },
+                            {
+                              "$ref": "review_call.approved"
+                            }
+                          ]
+                        },
+                        "decision": {
+                          "exclusive": [
+                            {
+                              "$ref": "custom_review_call.decision"
+                            },
+                            {
+                              "$ref": "review_call.decision"
+                            }
+                          ]
+                        },
+                        "risk_level": {
+                          "exclusive": [
+                            {
+                              "$ref": "custom_review_call.risk_level"
+                            },
+                            {
+                              "$ref": "review_call.risk_level"
+                            }
+                          ]
+                        },
+                        "user_authorization": {
+                          "exclusive": [
+                            {
+                              "$ref": "custom_review_call.user_authorization"
+                            },
+                            {
+                              "$ref": "review_call.user_authorization"
+                            }
+                          ]
+                        },
+                        "rationale": {
+                          "exclusive": [
+                            {
+                              "$ref": "custom_review_call.rationale"
+                            },
+                            {
+                              "$ref": "review_call.rationale"
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "id": "review_decision",
+                      "kind": "builtin.code",
+                      "config": {
+                        "language": "cel",
+                        "inputs": {
+                          "approved": "bool",
+                          "decision": "string",
+                          "confirm_on_deny": "bool"
+                        },
+                        "code": {
+                          "action": "approved ? 'execute' : (decision == 'ask_user' || (confirm_on_deny && decision == 'deny') ? 'confirm' : 'deny')"
+                        }
+                      },
+                      "inputs": {
+                        "approved": {
+                          "$ref": "review_verdict.approved"
+                        },
+                        "decision": {
+                          "$ref": "review_verdict.decision"
+                        },
+                        "confirm_on_deny": {
+                          "$ref": "%iteration.confirm_on_deny"
+                        }
+                      }
+                    },
+                    {
+                      "id": "post_review_gate",
+                      "kind": "builtin.if_else",
+                      "config": {
+                        "branches": [
+                          {
+                            "id": "execute",
+                            "condition": {
+                              "source": {
+                                "output": "review_decision.action",
+                                "path": ""
+                              },
+                              "operator": "eq",
+                              "value": "execute"
+                            }
+                          },
+                          {
+                            "id": "confirm",
+                            "condition": {
+                              "source": {
+                                "output": "review_decision.action",
+                                "path": ""
+                              },
+                              "operator": "eq",
+                              "value": "confirm"
+                            }
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "id": "review_approved",
+                      "kind": "builtin.constant",
+                      "config": {
+                        "value": true
+                      }
+                    },
+                    {
+                      "id": "confirm_call",
+                      "kind": "workflow.call",
+                      "config": {
+                        "flow": "callback:tool_confirmation",
+                        "body": {
+                          "version": "2026-11-28",
+                          "nodes": [
+                            {
+                              "id": "params",
+                              "kind": "builtin.parameters",
+                              "config": {
+                                "parameters": {
+                                  "tool_call_id": {
+                                    "type": "string",
+                                    "secret": false
+                                  },
+                                  "tool_name": {
+                                    "type": "string",
+                                    "secret": false
+                                  },
+                                  "arguments": {
+                                    "type": "object",
+                                    "secret": false
+                                  },
+                                  "decision": {
+                                    "type": "string",
+                                    "secret": false
+                                  },
+                                  "risk_level": {
+                                    "type": "string",
+                                    "secret": false
+                                  },
+                                  "user_authorization": {
+                                    "type": "string",
+                                    "secret": false
+                                  },
+                                  "rationale": {
+                                    "type": "string",
+                                    "secret": false
+                                  }
+                                }
+                              }
+                            },
+                            {
+                              "id": "fallback",
+                              "kind": "builtin.code",
+                              "config": {
+                                "language": "cel",
+                                "inputs": {
+                                  "tool_name": "string"
+                                },
+                                "code": {
+                                  "approved": "false",
+                                  "reason": "'Interactive user confirmation is unavailable for tool `' + tool_name + '` in this environment.'"
+                                }
+                              },
+                              "inputs": {
+                                "tool_name": {
+                                  "$ref": "params.tool_name"
+                                }
+                              }
+                            }
+                          ],
+                          "outputs": [
+                            {
+                              "name": "approved",
+                              "node": "fallback",
+                              "port": "approved"
+                            },
+                            {
+                              "name": "reason",
+                              "node": "fallback",
+                              "port": "reason"
+                            }
+                          ]
+                        }
+                      },
+                      "inputs": {
+                        "params.tool_call_id": {
+                          "$ref": "classify.call_id"
+                        },
+                        "params.tool_name": {
+                          "$ref": "classify.name"
+                        },
+                        "params.arguments": {
+                          "$ref": "classify.arguments"
+                        },
+                        "params.decision": {
+                          "$ref": "review_verdict.decision"
+                        },
+                        "params.risk_level": {
+                          "$ref": "review_verdict.risk_level"
+                        },
+                        "params.user_authorization": {
+                          "$ref": "review_verdict.user_authorization"
+                        },
+                        "params.rationale": {
+                          "$ref": "review_verdict.rationale"
+                        }
+                      }
+                    },
+                    {
+                      "id": "review_denied",
+                      "kind": "builtin.constant",
+                      "config": {
+                        "value": false
+                      }
+                    },
+                    {
+                      "id": "hard_deny_note",
+                      "kind": "builtin.constant",
+                      "config": {
+                        "value": ""
+                      }
+                    },
+                    {
+                      "id": "denial_note",
+                      "kind": "builtin.parameters",
+                      "config": {
+                        "parameters": {
+                          "reason": {
+                            "type": "string",
+                            "secret": false
+                          }
+                        }
+                      },
+                      "inputs": {
+                        "reason": {
+                          "exclusive": [
+                            {
+                              "$ref": "confirm_call.reason"
+                            },
+                            {
+                              "$ref": "hard_deny_note.value"
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "id": "review_outcome",
+                      "kind": "builtin.parameters",
+                      "config": {
+                        "parameters": {
+                          "approved": {
+                            "type": "bool",
+                            "secret": false
+                          }
+                        }
+                      },
+                      "inputs": {
+                        "approved": {
+                          "exclusive": [
+                            {
+                              "$ref": "review_approved.value"
+                            },
+                            {
+                              "$ref": "confirm_call.approved"
+                            },
+                            {
+                              "$ref": "review_denied.value"
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "id": "approval_gate",
+                      "kind": "builtin.if_else",
+                      "config": {
+                        "branches": [
+                          {
+                            "id": "approved",
+                            "condition": {
+                              "source": {
+                                "output": "review_outcome.approved",
+                                "path": ""
+                              },
+                              "operator": "eq",
+                              "value": true
+                            }
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "id": "format_denial",
+                      "kind": "builtin.code",
+                      "config": {
+                        "language": "cel",
+                        "inputs": {
+                          "approved": "bool",
+                          "decision": "string",
+                          "risk_level": "string",
+                          "user_authorization": "string",
+                          "rationale": "string",
+                          "user_reason": "string"
+                        },
+                        "code": {
+                          "value": "{'outputs': {'error': user_reason.trim() != '' ? 'Tool call denied (' + decision + ', risk_level=' + risk_level + '): ' + user_reason.trim() + ' [Reviewer: ' + rationale + ']' : 'Tool call denied by auto-review (risk_level=' + risk_level + '): ' + rationale, 'auto_review': {'approved': approved, 'decision': decision, 'risk_level': risk_level, 'user_authorization': user_authorization, 'rationale': rationale, 'user_confirmation_reason': user_reason.trim()}}}"
+                        }
+                      },
+                      "inputs": {
+                        "approved": {
+                          "$ref": "review_verdict.approved"
+                        },
+                        "decision": {
+                          "$ref": "review_verdict.decision"
+                        },
+                        "risk_level": {
+                          "$ref": "review_verdict.risk_level"
+                        },
+                        "user_authorization": {
+                          "$ref": "review_verdict.user_authorization"
+                        },
+                        "rationale": {
+                          "$ref": "review_verdict.rationale"
+                        },
+                        "user_reason": {
+                          "$ref": "denial_note.reason"
+                        }
+                      }
+                    },
+                    {
+                      "id": "encode_denial",
+                      "kind": "llm.tool_result",
+                      "inputs": {
+                        "call": {
+                          "$ref": "%iteration.item"
+                        },
+                        "plain_content": {
+                          "$ref": "classify.plain"
+                        },
+                        "result": {
+                          "$ref": "format_denial.value"
+                        }
+                      }
+                    },
+                    {
+                      "id": "denied_entry",
+                      "kind": "builtin.code",
+                      "config": {
+                        "language": "cel",
+                        "inputs": {
+                          "call": "object",
+                          "denied": "object"
+                        },
+                        "code": {
+                          "entry": "{'approved': false, 'call': call, 'denied': denied}"
+                        }
+                      },
+                      "inputs": {
+                        "call": {
+                          "$ref": "%iteration.item"
+                        },
+                        "denied": {
+                          "$ref": "encode_denial.result"
+                        }
+                      }
+                    },
+                    {
+                      "id": "approved_entry",
+                      "kind": "builtin.code",
+                      "config": {
+                        "language": "cel",
+                        "inputs": {
+                          "call": "object"
+                        },
+                        "code": {
+                          "entry": "{'approved': true, 'call': call, 'denied': {}}"
+                        }
+                      },
+                      "inputs": {
+                        "call": {
+                          "$ref": "%iteration.item"
+                        }
+                      }
+                    },
+                    {
+                      "id": "skip_review_entry",
+                      "kind": "builtin.code",
+                      "config": {
+                        "language": "cel",
+                        "inputs": {
+                          "call": "object"
+                        },
+                        "code": {
+                          "entry": "{'approved': true, 'call': call, 'denied': {}}"
+                        }
+                      },
+                      "inputs": {
+                        "call": {
+                          "$ref": "%iteration.item"
+                        }
+                      }
+                    },
+                    {
+                      "id": "entry",
+                      "kind": "builtin.parameters",
+                      "config": {
+                        "parameters": {
+                          "value": {
+                            "type": "object",
+                            "secret": false
+                          }
+                        }
+                      },
+                      "inputs": {
+                        "value": {
+                          "exclusive": [
+                            {
+                              "$ref": "approved_entry.entry"
+                            },
+                            {
+                              "$ref": "denied_entry.entry"
+                            },
+                            {
+                              "$ref": "skip_review_entry.entry"
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  ],
+                  "edges": [
+                    {
+                      "from_node": "needs_review_check",
+                      "to_node": "review_gate"
+                    },
+                    {
+                      "from_node": "review_gate",
+                      "from_output": "review",
+                      "to_node": "review_source_gate"
+                    },
+                    {
+                      "from_node": "review_gate",
+                      "from_output": "else",
+                      "to_node": "skip_review_entry"
+                    },
+                    {
+                      "from_node": "review_source_gate",
+                      "from_output": "custom",
+                      "to_node": "custom_review_call"
+                    },
+                    {
+                      "from_node": "review_source_gate",
+                      "from_output": "else",
+                      "to_node": "review_call"
+                    },
+                    {
+                      "from_node": "review_decision",
+                      "to_node": "post_review_gate"
+                    },
+                    {
+                      "from_node": "post_review_gate",
+                      "from_output": "execute",
+                      "to_node": "review_approved"
+                    },
+                    {
+                      "from_node": "post_review_gate",
+                      "from_output": "confirm",
+                      "to_node": "confirm_call"
+                    },
+                    {
+                      "from_node": "post_review_gate",
+                      "from_output": "else",
+                      "to_node": "review_denied"
+                    },
+                    {
+                      "from_node": "post_review_gate",
+                      "from_output": "else",
+                      "to_node": "hard_deny_note"
+                    },
+                    {
+                      "from_node": "review_outcome",
+                      "to_node": "approval_gate"
+                    },
+                    {
+                      "from_node": "approval_gate",
+                      "from_output": "approved",
+                      "to_node": "approved_entry"
+                    },
+                    {
+                      "from_node": "approval_gate",
+                      "from_output": "else",
+                      "to_node": "format_denial"
+                    }
+                  ],
+                  "clusters": [
+                    {
+                      "label": "Review tool call",
+                      "annotation": "Classify the call, run the default or custom review Flow, and request optional user confirmation.",
+                      "collapsed": true,
+                      "nodes": [
+                        "classify",
+                        "needs_review_check",
+                        "review_gate",
+                        "review_source_gate",
+                        "custom_review_call",
+                        "empty_inspect_tools",
+                        "review_call",
+                        "review_verdict",
+                        "review_decision",
+                        "post_review_gate",
+                        "review_approved",
+                        "confirm_call",
+                        "review_denied",
+                        "hard_deny_note",
+                        "denial_note",
+                        "review_outcome",
+                        "approval_gate",
+                        "format_denial",
+                        "encode_denial",
+                        "denied_entry",
+                        "approved_entry",
+                        "skip_review_entry",
+                        "entry"
+                      ]
+                    }
+                  ],
+                  "outputs": [
+                    {
+                      "name": "result",
+                      "node": "entry",
+                      "port": "value"
+                    }
+                  ]
+                }
+              },
+              "inputs": {
+                "items": {
+                  "$ref": "turn.tool_calls"
+                },
+                "model_call_id": {
+                  "$ref": "reply.model_call_id"
+                },
+                "tools": {
+                  "$ref": "%loop.tool_properties"
+                },
+                "messages": {
+                  "$ref": "reply.review_messages"
+                },
+                "auto_review": {
+                  "$ref": "%loop.auto_review"
+                },
+                "has_custom_review": {
+                  "$ref": "%loop.has_custom_review"
+                },
+                "review_flow": {
+                  "$ref": "%loop.review_flow"
+                },
+                "review_tools": {
+                  "$ref": "%loop.review_tools"
+                },
+                "inspect_tool_properties": {
+                  "$ref": "%loop.review_inspect_tool_properties"
+                },
+                "workspace_root": {
+                  "$ref": "%loop.review_workspace_root"
+                },
+                "policy": {
+                  "$ref": "%loop.review_policy"
+                },
+                "extra_policy": {
+                  "$ref": "%loop.review_extra_policy"
+                },
+                "deny_risk_levels": {
+                  "$ref": "%loop.review_deny_risk_levels"
+                },
+                "confirm_risk_levels": {
+                  "$ref": "%loop.review_confirm_risk_levels"
+                },
+                "confirm_on_deny": {
+                  "$ref": "%loop.review_confirm_on_deny"
+                },
+                "max_transcript_messages": {
+                  "$ref": "%loop.review_max_transcript_messages"
+                },
+                "max_message_chars": {
+                  "$ref": "%loop.review_max_message_chars"
+                },
+                "review_model": {
+                  "$ref": "%loop.review_model"
+                },
+                "review_base_url": {
+                  "$ref": "%loop.review_base_url"
+                },
+                "review_api_key": {
+                  "$ref": "%loop.review_api_key"
+                },
+                "review_timeout_ms": {
+                  "$ref": "%loop.review_timeout_ms"
+                },
+                "review_max_iterations": {
+                  "$ref": "%loop.review_max_iterations"
+                },
+                "review_max_retries": {
+                  "$ref": "%loop.review_max_retries"
+                }
+              }
+            },
+            {
+              "id": "partition_calls",
+              "kind": "builtin.code",
+              "config": {
+                "language": "cel",
+                "inputs": {
+                  "entries": {
+                    "list": "object"
+                  }
+                },
+                "code": {
+                  "approved_calls": "entries.filter(e, bool(e.approved)).map(e, e.call)",
+                  "denied_results": "entries.filter(e, !bool(e.approved)).map(e, e.denied)"
+                }
+              },
+              "inputs": {
+                "entries": {
+                  "$ref": "review_batch.results"
+                }
+              }
+            },
+            {
+              "id": "bypass_review",
+              "kind": "builtin.code",
+              "config": {
+                "language": "cel",
+                "inputs": {
+                  "calls": {
+                    "list": "object"
+                  }
+                },
+                "code": {
+                  "approved_calls": "calls",
+                  "denied_results": "[]"
+                }
+              },
+              "inputs": {
+                "calls": {
+                  "$ref": "turn.tool_calls"
+                }
+              }
+            },
+            {
+              "id": "dispatch_inputs",
+              "kind": "builtin.parameters",
+              "config": {
+                "parameters": {
+                  "approved_calls": {
+                    "type": {
+                      "list": "object"
+                    },
+                    "secret": false
+                  },
+                  "denied_results": {
+                    "type": {
+                      "list": "object"
+                    },
+                    "secret": false
+                  }
+                }
+              },
+              "inputs": {
+                "approved_calls": {
+                  "exclusive": [
+                    {
+                      "$ref": "partition_calls.approved_calls"
+                    },
+                    {
+                      "$ref": "bypass_review.approved_calls"
+                    }
+                  ]
+                },
+                "denied_results": {
+                  "exclusive": [
+                    {
+                      "$ref": "partition_calls.denied_results"
+                    },
+                    {
+                      "$ref": "bypass_review.denied_results"
+                    }
+                  ]
+                }
+              }
+            },
+            {
               "id": "dispatch",
               "kind": "workflow.call",
               "config": {
@@ -260,13 +1517,45 @@
                   "$ref": "reply.model_call_id"
                 },
                 "params.calls": {
-                  "$ref": "turn.tool_calls"
+                  "$ref": "dispatch_inputs.approved_calls"
                 },
                 "params.tools": {
                   "$ref": "%loop.tools"
                 },
                 "params.tool_properties": {
                   "$ref": "%loop.tool_properties"
+                }
+              }
+            },
+            {
+              "id": "merge_tool_results",
+              "kind": "builtin.code",
+              "config": {
+                "language": "cel",
+                "inputs": {
+                  "calls": {
+                    "list": "object"
+                  },
+                  "executed": {
+                    "list": "object"
+                  },
+                  "denied": {
+                    "list": "object"
+                  }
+                },
+                "code": {
+                  "results": "cel.bind(all_results, executed + denied, calls.map(c, all_results.filter(r, r.tool_call_id == c.id)[0]))"
+                }
+              },
+              "inputs": {
+                "calls": {
+                  "$ref": "turn.tool_calls"
+                },
+                "executed": {
+                  "$ref": "dispatch.results"
+                },
+                "denied": {
+                  "$ref": "dispatch_inputs.denied_results"
                 }
               }
             },
@@ -292,7 +1581,7 @@
                   "$ref": "turn.messages"
                 },
                 "results": {
-                  "$ref": "dispatch.results"
+                  "$ref": "merge_tool_results.results"
                 }
               }
             },
@@ -825,7 +2114,17 @@
             {
               "from_node": "route",
               "from_output": "tool_calls",
-              "to_node": "dispatch"
+              "to_node": "auto_review_gate"
+            },
+            {
+              "from_node": "auto_review_gate",
+              "from_output": "enabled",
+              "to_node": "review_batch"
+            },
+            {
+              "from_node": "auto_review_gate",
+              "from_output": "else",
+              "to_node": "bypass_review"
             },
             {
               "from_node": "tool_exchange",
@@ -865,11 +2164,16 @@
           "clusters": [
             {
               "label": "Handle reply",
-              "annotation": "Route tool-call replies to tool dispatch and prepare fallback outputs for direct replies or errors.",
+              "annotation": "Route tool-call replies to optional auto-review and prepare fallback outputs for direct replies or errors.",
               "collapsed": true,
               "nodes": [
                 "reply",
                 "route",
+                "auto_review_gate",
+                "review_batch",
+                "partition_calls",
+                "bypass_review",
+                "dispatch_inputs",
                 "no_summary_usages",
                 "without_tools",
                 "model_error",
@@ -879,9 +2183,10 @@
             },
             {
               "label": "Prepare compaction",
-              "annotation": "Bundle the assistant and tool messages and resolve the optional compaction policy portal.",
+              "annotation": "Merge executed and denied tool results, bundle assistant and tool messages, and resolve the optional compaction policy portal.",
               "collapsed": true,
               "nodes": [
+                "merge_tool_results",
                 "tool_exchange",
                 "compaction_policy"
               ]
@@ -985,6 +2290,66 @@
         },
         "tool_properties": {
           "$ref": "params.tool_properties"
+        },
+        "auto_review": {
+          "$ref": "params.auto_review"
+        },
+        "has_custom_review": {
+          "$ref": "has_custom_review.value"
+        },
+        "review_flow": {
+          "$ref": "review_flow_portal.flow"
+        },
+        "review_enabled": {
+          "$ref": "resolve_review.enabled"
+        },
+        "review_tools": {
+          "$ref": "resolve_review.review_tools"
+        },
+        "review_inspect_tool_properties": {
+          "$ref": "resolve_review.inspect_tool_properties"
+        },
+        "review_policy": {
+          "$ref": "resolve_review.policy"
+        },
+        "review_extra_policy": {
+          "$ref": "resolve_review.extra_policy"
+        },
+        "review_deny_risk_levels": {
+          "$ref": "resolve_review.deny_risk_levels"
+        },
+        "review_confirm_risk_levels": {
+          "$ref": "resolve_review.confirm_risk_levels"
+        },
+        "review_confirm_on_deny": {
+          "$ref": "resolve_review.confirm_on_deny"
+        },
+        "review_max_transcript_messages": {
+          "$ref": "resolve_review.max_transcript_messages"
+        },
+        "review_max_message_chars": {
+          "$ref": "resolve_review.max_message_chars"
+        },
+        "review_model": {
+          "$ref": "resolve_review.model"
+        },
+        "review_base_url": {
+          "$ref": "resolve_review.base_url"
+        },
+        "review_api_key": {
+          "$ref": "params.review_api_key"
+        },
+        "review_workspace_root": {
+          "$ref": "resolve_review_workspace.value"
+        },
+        "review_timeout_ms": {
+          "$ref": "resolve_review.timeout_ms"
+        },
+        "review_max_iterations": {
+          "$ref": "resolve_review.max_iterations"
+        },
+        "review_max_retries": {
+          "$ref": "resolve_review.max_retries"
         }
       }
     },
@@ -1112,6 +2477,28 @@
   ],
   "edges": [
     {
+      "from_node": "review_flow_portal",
+      "to_node": "review_flow_present"
+    },
+    {
+      "from_node": "review_flow_present",
+      "from_output": "custom",
+      "to_node": "has_custom_review_true"
+    },
+    {
+      "from_node": "review_flow_present",
+      "from_output": "else",
+      "to_node": "has_custom_review_false"
+    },
+    {
+      "from_node": "validate_review",
+      "to_node": "require_review_config"
+    },
+    {
+      "from_node": "require_review_config",
+      "to_node": "resolve_review"
+    },
+    {
       "from_node": "result",
       "to_node": "result_route"
     },
@@ -1129,10 +2516,19 @@
   "clusters": [
     {
       "label": "Prepare agent",
-      "annotation": "Read the request and build the tool catalog once.",
+      "annotation": "Read the request, validate optional auto-review configuration, and build the tool catalog once.",
       "collapsed": true,
       "nodes": [
         "params",
+        "review_flow_portal",
+        "review_flow_present",
+        "has_custom_review_true",
+        "has_custom_review_false",
+        "has_custom_review",
+        "validate_review",
+        "require_review_config",
+        "resolve_review",
+        "resolve_review_workspace",
         "catalog"
       ]
     },

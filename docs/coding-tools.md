@@ -210,9 +210,10 @@ intend to share. More specific subdirectory rules are not globally injected.
 
 ### Automated tool-call review (auto-review)
 
-The coding chat Flow uses `mf-chat.reviewed-agent` (backed by `mf-chat.reviewed-tool-uses` and
-`mf-chat.tool-auto-review`) to support optional pre-execution tool-call review without per-tool
-wrapper Flows or any external CLI binary. It is disabled by default (`--params.auto_review false`):
+`mf-chat.agent` natively supports optional pre-execution tool-call review (backed by
+`mf-chat.tool-auto-review` by default, or explicitly replaceable with a caller-supplied
+`review_flow` portal Flow value) without per-tool wrapper Flows or any external CLI binary. It is
+disabled by default (`--params.auto_review false`):
 
 ```sh
 nix develop --command cargo run -p mf-cli --features development-support -- \
@@ -225,25 +226,36 @@ nix develop --command cargo run -p mf-cli --features development-support -- \
   --params.review_api_key "$REVIEW_API_KEY"
 ```
 
-When enabled, `mf-chat.reviewed-tool-uses` validates the `auto_review` configuration strictly
-(invalid keys, types, unknown tool names, or missing explicit reviewer endpoint/model fail closed
-immediately rather than silently disabling review) and intercepts matching tool calls
+When enabled, `mf-chat.agent` validates the `auto_review` configuration strictly (invalid keys,
+types, unknown tool names, or missing explicit reviewer endpoint/model for the default reviewer fail
+closed immediately rather than silently disabling review) and intercepts matching tool calls
 (`--params.review_tools`, default `["bash", "edit", "write"]`, skipping read-only `read`; `"*"`
-reviews all tools) before dispatching to the underlying tool Flow:
+reviews all tools) before dispatching approved calls to `mf-chat.tool-uses`:
 
 - **Zero per-tool wrappers:** Workspace tools (`read`, `edit`, `write`, `bash`) stay plain Flows in
   [tools.json](../examples/agent-coding/tools.json). Adding new tools requires no review wrappers.
-- **Explicit reviewer configuration (no inheritance):** The reviewer never inherits the primary
-  agent's `model`, `base_url`, or `api_key`. Always pass `--params.review_model` and
+- **Explicit reviewer configuration (no inheritance):** The default reviewer never inherits the
+  primary agent's `model`, `base_url`, or `api_key`. Always pass `--params.review_model` and
   `--params.review_base_url` explicitly when `--params.auto_review true` is enabled, along with
   `--params.review_api_key` if the reviewer endpoint requires credentials.
-- **Live transcript & trusted/untrusted separation:** `mf-chat.reviewed-agent` passes the live
-  conversation transcript to `mf-chat.tool-auto-review`, which separates trusted messages (`system`,
-  `user`) from untrusted content (`assistant`, `tool`) and applies message/character budgets.
+- **Replaceable `review_flow` portal:** Flow authors calling `mf-chat.agent` can bind the optional
+  `review_flow` portal (`type: {"nullable": "flow"}`, default `null`, via `config.portals` on the
+  `workflow.call` node plus an ordering edge from the producer node) to replace the default
+  `mf-chat.tool-auto-review` with any custom Flow implementing the per-call review contract (inputs:
+  `params.tool_name`, `params.arguments`, `params.messages`; outputs: `approved`, `decision`,
+  `risk_level`, `user_authorization`, `rationale`; static settings such as `model`, `base_url`,
+  `api_key`, or read-only inspection tools are configured on the producing `builtin.constant`'s
+  `config.inputs`). When a custom `review_flow` is supplied, LLM `model`/`base_url` fields in
+  `auto_review` are optional.
+- **Live transcript & trusted/untrusted separation:** `mf-chat.agent` passes the live conversation
+  transcript to `mf-chat.tool-auto-review`, which separates trusted messages (`system`, genuine
+  `user`) from untrusted content (`assistant`, `tool`, compaction summaries) and applies
+  message/character budgets.
 - **Read-only workspace inspection:** With `--params.review_read_only_inspect true` (default),
-  `mf-chat.reviewed-tool-uses` exposes only the `read` tool from the tool catalog to the reviewer so
-  it can inspect referenced local scripts or files before deciding. Inspected file contents remain
-  untrusted evidence.
+  [chat-coding-flow.json](../examples/chat-coding-flow.json) binds a `coding_reviewer` via
+  `portals.review_flow` that exposes only `coding-read.json` to `mf-chat.tool-auto-review` (never
+  `bash`, `edit`, or `write`), so the reviewer can inspect referenced local scripts or files before
+  deciding. Inspected file contents remain untrusted evidence.
 - **Structured three-state verdicts & fail-closed discipline:** The reviewer uses a bounded
   structured-output loop with the schema-validated `submit_review` terminal tool (`decision`:
   `approve` | `ask_user` | `deny`, `risk_level`, `user_authorization`, `rationale`).

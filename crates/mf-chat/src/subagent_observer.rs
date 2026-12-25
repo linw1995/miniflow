@@ -123,6 +123,12 @@ impl SubAgentObserver {
                         &snapshot.outputs,
                         &mut emitted,
                     );
+                    observe_review_approval_completion(
+                        &mut state,
+                        scope,
+                        &snapshot.outputs,
+                        &mut emitted,
+                    );
                 }
                 SnapshotOutcome::Failed => {
                     if let Some(binding) = state.bindings.get(scope)
@@ -692,6 +698,34 @@ fn router_result_outcome(result: &ValueRef) -> (&'static str, Option<String>) {
         return ("failed", err);
     }
     ("succeeded", None)
+}
+
+fn observe_review_approval_completion(
+    state: &mut ObserverState,
+    scope: &[LoopPathEntry],
+    outputs: &ValueRef,
+    emitted: &mut Vec<SubAgentEventEnvelope>,
+) {
+    let Some(entry) = outputs.get("entry").and_then(ValueRef::as_object) else {
+        return;
+    };
+    if entry.get("approved").and_then(ValueRef::as_bool) != Some(true) {
+        return;
+    }
+    let Some(tool_call_id) = entry
+        .get("call")
+        .and_then(|c| c.get("id"))
+        .and_then(ValueRef::as_str)
+    else {
+        return;
+    };
+    if let Some(binding) = state.bindings.get(scope)
+        && binding.frame.tool_call_id == tool_call_id
+        && binding.promoted
+        && !binding.finished
+    {
+        finish_binding(&mut state.bindings, scope, "succeeded", None, emitted);
+    }
 }
 
 fn observe_tool_result_completion(
