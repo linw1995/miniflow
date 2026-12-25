@@ -58,15 +58,12 @@ workflows, and test execution on macOS.
 Nix prepares separate dependency artifacts for the release CLI build, workspace
 Clippy checks, and full nextest suite. Each preparation runs only the Cargo phase
 its consumer needs, with matching package, target, feature, and profile settings.
-Lint, coverage, and Chat Web share a Nix development-environment cache keyed by the
-toolchain, flake, and setup action, independent of repository sources. Build checks key
-their Nix store cache by toolchain, flake, and Cargo manifests/lockfile, and pin the
-precompiled dependency artifacts with an explicit GC root so store garbage collection drops
-disposable source builds rather than dependency artifacts. Nightly Linux reuses the check
-store directly because its Rust tests run in the coverage job. Pull request runs restore
-shared Nix and dependency caches from `main` without uploading branch-scoped copies,
-keeping repository cache usage within budget while `main` and nightly maintain the shared
-seeds.
+Lint, build checks, coverage, Nightly, and Chat Web all share a single Nix
+development-environment cache keyed by the toolchain, flake, and setup action,
+independent of repository sources. Pull request runs restore shared Nix, planner, and
+dependency caches from `main` without uploading branch-scoped copies, keeping total
+repository cache usage well within budget while `main` and nightly maintain the shared
+seeds for the critical-path coverage and Chat Web caches.
 
 Coverage dependencies and generated-project builds use persistent caches.
 Coverage preparation defaults dev/test debug information to zero and uses

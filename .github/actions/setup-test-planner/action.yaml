@@ -1,44 +1,27 @@
 name: Setup test planner
-description: Restore or build the planning CLI and Flow with reusable Cargo dependencies.
+description: Restore or build the planning CLI and Flow.
 runs:
   using: composite
   steps:
     - name: Cache planning executables
       id: planner-cache
+      if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
       uses: actions/cache@v6
       with:
         path: target/test-affected-ci/bin
         # Scope executable cache invalidation to crates consumed by the planning Flow and CLI.
         key: planning-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', 'flake.lock', 'crates/mf-runtime/Cargo.toml', 'crates/mf-runtime/src/**', 'crates/mf-runtime-derive/Cargo.toml', 'crates/mf-runtime-derive/src/**', 'crates/mf-telemetry/Cargo.toml', 'crates/mf-telemetry/src/**', 'crates/mf-compiler/Cargo.toml', 'crates/mf-compiler/src/**', 'crates/builtin-nodes/core/Cargo.toml', 'crates/builtin-nodes/core/src/**', 'crates/builtin-nodes/code/Cargo.toml', 'crates/builtin-nodes/code/src/**', 'crates/mf-cli/Cargo.toml', 'crates/mf-cli/src/**', 'crates/mf-cli/migrations/**', 'tools/test-affected/**', '.github/actions/setup-test-planner/action.yaml') }}
-    - name: Cache planning dependencies
-      if: steps.planner-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-      uses: actions/cache@v6
-      with:
-        path: |
-          target/test-affected-ci/cargo
-          target/test-affected-ci/project/target
-          target/test-affected-ci/project/.mf-owner.json
-        # The owner binds the CLI version and generated-project layout.
-        key: planning-build-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'crates/mf-compiler/src/cache.rs', 'rust-toolchain.toml', 'flake.lock', '.github/actions/setup-test-planner/action.yaml', 'scripts/prune-test-cache.py', 'scripts/cargo_cache.py') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
-        restore-keys: |
-          planning-build-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'crates/mf-compiler/src/cache.rs', 'rust-toolchain.toml', 'flake.lock', '.github/actions/setup-test-planner/action.yaml', 'scripts/prune-test-cache.py', 'scripts/cargo_cache.py') }}-
-          planning-build-v3-${{ runner.os }}-${{ runner.arch }}-
-    - name: Restore planning dependencies
-      if: steps.planner-cache.outputs.cache-hit != 'true' && (github.ref != 'refs/heads/main' || github.event_name == 'pull_request')
+    - name: Restore planning executables
+      id: planner-restore
+      if: github.ref != 'refs/heads/main' || github.event_name == 'pull_request'
       uses: actions/cache/restore@v6
       with:
-        path: |
-          target/test-affected-ci/cargo
-          target/test-affected-ci/project/target
-          target/test-affected-ci/project/.mf-owner.json
-        key: planning-build-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'crates/mf-compiler/src/cache.rs', 'rust-toolchain.toml', 'flake.lock', '.github/actions/setup-test-planner/action.yaml', 'scripts/prune-test-cache.py', 'scripts/cargo_cache.py') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
-        restore-keys: |
-          planning-build-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'crates/mf-compiler/src/cache.rs', 'rust-toolchain.toml', 'flake.lock', '.github/actions/setup-test-planner/action.yaml', 'scripts/prune-test-cache.py', 'scripts/cargo_cache.py') }}-
-          planning-build-v3-${{ runner.os }}-${{ runner.arch }}-
+        path: target/test-affected-ci/bin
+        key: planning-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', 'flake.lock', 'crates/mf-runtime/Cargo.toml', 'crates/mf-runtime/src/**', 'crates/mf-runtime-derive/Cargo.toml', 'crates/mf-runtime-derive/src/**', 'crates/mf-telemetry/Cargo.toml', 'crates/mf-telemetry/src/**', 'crates/mf-compiler/Cargo.toml', 'crates/mf-compiler/src/**', 'crates/builtin-nodes/core/Cargo.toml', 'crates/builtin-nodes/core/src/**', 'crates/builtin-nodes/code/Cargo.toml', 'crates/builtin-nodes/code/src/**', 'crates/mf-cli/Cargo.toml', 'crates/mf-cli/src/**', 'crates/mf-cli/migrations/**', 'tools/test-affected/**', '.github/actions/setup-test-planner/action.yaml') }}
     - name: Build planning Flow
       shell: bash
       env:
-        PLANNER_CACHE_HIT: ${{ steps.planner-cache.outputs.cache-hit }}
+        PLANNER_CACHE_HIT: ${{ steps.planner-cache.outputs.cache-hit == 'true' || steps.planner-restore.outputs.cache-hit == 'true' }}
       run: |
         if [[ "$PLANNER_CACHE_HIT" == true && -x target/test-affected-ci/bin/mf && -x target/test-affected-ci/bin/runner ]]; then
           exit 0
@@ -53,13 +36,9 @@ runs:
           export MF_DEV_SUPPORT_ROOT="$PWD/crates"
           mkdir -p target/test-affected-ci/bin
           cargo fetch --locked
-          # Restored checkout artifacts must never outrun source mtimes.
-          python3 scripts/prune-test-cache.py "$CARGO_TARGET_DIR" target/test-affected-ci/project/target
           cargo build --locked -p mf-cli --features development-support
           cp Cargo.lock tools/test-affected/flows/test-affected.lock
           CARGO_NET_OFFLINE=true "$CARGO_TARGET_DIR/debug/mf" compile tools/test-affected/flows/test-affected.json \
             --output target/test-affected-ci/bin/runner --build-dir target/test-affected-ci/project --no-telemetry
           cp "$CARGO_TARGET_DIR/debug/mf" target/test-affected-ci/bin/mf
-          # Retain dependency libraries without transferring disposable runners.
-          python3 scripts/prune-test-cache.py "$CARGO_TARGET_DIR" target/test-affected-ci/project/target
         SCRIPT
