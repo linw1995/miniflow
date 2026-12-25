@@ -30,11 +30,12 @@ use mf_protocol::{
     ErrorCode, ErrorReply, HealthReply, ObservationStream, ObservationTarget, PROTOCOL_VERSION,
     ServerMode, WsClientMessage, WsServerMessage, WsTicketReply,
     chat::{
-        AgentRunPageReply, CreateSessionRequest, DisplayPageReply, ModelsListReply,
-        QueueInputReply, QueueInputRequest, RecoveryRequest, RespondToolConfirmationReply,
-        RespondToolConfirmationRequest, RetryTurnRequest, SelectModelReply, SelectModelRequest,
-        SessionInfo, SessionListReply, SessionSnapshot, SteerInputReply, SteerInputRequest,
-        SubmitTurnReply, SubmitTurnRequest, UpdateSessionRequest, WithdrawReply, WithdrawRequest,
+        AgentRunPageReply, CreateSessionRequest, DeleteSessionReply, DisplayPageReply,
+        ModelsListReply, QueueInputReply, QueueInputRequest, RecoveryRequest,
+        RespondToolConfirmationReply, RespondToolConfirmationRequest, RetryTurnRequest,
+        SelectModelReply, SelectModelRequest, SessionInfo, SessionListReply, SessionSnapshot,
+        SteerInputReply, SteerInputRequest, SubmitTurnReply, SubmitTurnRequest,
+        UpdateSessionRequest, WithdrawReply, WithdrawRequest,
     },
     encode_observation_frame,
     flows::{
@@ -258,7 +259,7 @@ pub fn build_router(state: Arc<AppState>, extra: Option<Router>) -> Router {
         )
         .route(
             "/api/v1/flows/{flow}/sessions/{id}",
-            axum::routing::patch(update_flow_session),
+            axum::routing::patch(update_flow_session).delete(delete_flow_session),
         )
         .route(
             "/api/v1/flows/{flow}/sessions/{id}/state",
@@ -338,7 +339,7 @@ pub fn build_router(state: Arc<AppState>, extra: Option<Router>) -> Router {
         .route("/api/v1/sessions", get(list_sessions).post(create_session))
         .route(
             "/api/v1/sessions/{id}",
-            axum::routing::patch(update_session),
+            axum::routing::patch(update_session).delete(delete_session),
         )
         .route("/api/v1/sessions/{id}/state", get(session_state))
         .route("/api/v1/sessions/{id}/messages", get(display_page))
@@ -1232,6 +1233,17 @@ async fn update_flow_session(
     Ok(Json(session))
 }
 
+async fn delete_flow_session(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((flow, id)): Path<(String, String)>,
+) -> Result<Json<DeleteSessionReply>, ApiError> {
+    require_auth(&state, &headers)?;
+    let hub = require_flow_chat(&state, &flow)?;
+    let reply = run_blocking(move || hub.delete_session(&id), map_chat_error).await?;
+    Ok(Json(reply))
+}
+
 async fn flow_session_state(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1471,6 +1483,17 @@ async fn update_session(
     let hub = require_chat_for_session(&state, &id)?;
     let session = run_blocking(move || hub.update_session(&id, req), map_chat_error).await?;
     Ok(Json(session))
+}
+
+async fn delete_session(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<DeleteSessionReply>, ApiError> {
+    require_auth(&state, &headers)?;
+    let hub = require_chat_for_session(&state, &id)?;
+    let reply = run_blocking(move || hub.delete_session(&id), map_chat_error).await?;
+    Ok(Json(reply))
 }
 
 async fn session_state(
@@ -2752,6 +2775,27 @@ mod tests {
             .unwrap();
         assert!(agent_resp.status().as_u16() >= 400);
 
+        // Delete session succeeds, then returns 404 on repeat.
+        let del_resp: DeleteSessionReply = client
+            .delete(format!("{base}/api/v1/sessions/{}", created.id))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(del_resp.id, created.id);
+        assert!(del_resp.removed);
+        assert_eq!(del_resp.title.as_deref(), Some("Renamed"));
+        let del_missing = client
+            .delete(format!("{base}/api/v1/sessions/{}", created.id))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_missing.status().as_u16(), 404);
+
         // List and select models hit chat handlers (fixture has no model selection ports -> 400).
         let models_resp = client
             .get(format!("{base}/api/v1/models"))
@@ -3580,7 +3624,9 @@ mod tests {
         ws_send_json(
             &mut ws,
             &WsClientMessage::SubscribeObservation {
-                target: ObservationTarget::Session { session_id: sid },
+                target: ObservationTarget::Session {
+                    session_id: sid.clone(),
+                },
                 enabled: true,
                 after_seq: None,
             },
@@ -3591,6 +3637,36 @@ mod tests {
             ws_read_json(&mut ws).await,
             WsServerMessage::Pong { nonce: 7 }
         ));
+
+        // Delete flow session and verify GlobalEvent::SessionDeleted broadcast + 404 on repeat.
+        let flow_del: DeleteSessionReply = client
+            .delete(format!("{base}/api/v1/flows/chat/sessions/{sid}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(flow_del.id, sid);
+        assert!(flow_del.removed);
+        assert_eq!(flow_del.title.as_deref(), Some("Renamed"));
+        assert!(matches!(
+            ws_read_json(&mut ws).await,
+            WsServerMessage::GlobalEvent {
+                event: mf_protocol::GlobalEvent::SessionDeleted { id, flow }
+            } if id == sid && flow.as_deref() == Some("chat")
+        ));
+        assert_eq!(
+            client
+                .delete(format!("{base}/api/v1/flows/chat/sessions/{sid}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
 
         drop(ws);
         let _ = shutdown.send(());

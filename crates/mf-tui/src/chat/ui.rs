@@ -2035,6 +2035,7 @@ struct ChatView {
     selected: usize,
     sessions: Option<SessionPage>,
     sessions_after: Option<String>,
+    confirm_delete_session: Option<String>,
     supports_model_selection: bool,
     supports_steering: bool,
     active_model: Option<String>,
@@ -2156,6 +2157,7 @@ impl ChatView {
             selected: 0,
             sessions: None,
             sessions_after: None,
+            confirm_delete_session: None,
             supports_model_selection: false,
             supports_steering: false,
             active_model: None,
@@ -2266,7 +2268,44 @@ impl ChatView {
         self.scroll.set(0);
         self.outcome.clear();
         self.notice.clear();
+        self.confirm_delete_session = None;
         self.mode = Mode::Input;
+    }
+    fn clear_active_session_for_delete(&mut self) {
+        self.editor = self.drafts.remove("").unwrap_or_default();
+        self.session_prompts.clear();
+        self.history_nav = None;
+        self.session = None;
+        self.pending_initial_session = None;
+        self.context_tokens = Some(0);
+        self.transcript.get_mut().clear();
+        self.subagent_transcript.get_mut().clear();
+        self.mouse_layout.set(MouseLayout::default());
+        self.history.clear();
+        self.subagent_cache.clear();
+        self.subagent_stack.clear();
+        self.pending_confirmations.clear();
+        self.subagent_expanded.clear();
+        self.subagent_focused = None;
+        self.subagent_focused_message = None;
+        self.subagent_scroll.set(0);
+        self.pending = None;
+        self.active = None;
+        self.running = false;
+        self.compacting = false;
+        self.preview = LivePreview::default();
+        self.expanded_tools.clear();
+        self.focused_tool = None;
+        self.focused_message = None;
+        self.reply = None;
+        self.retained = false;
+        self.latest_invocation = None;
+        self.observation = None;
+        self.scroll.set(0);
+        self.outcome.clear();
+        if matches!(self.mode, Mode::SubAgent | Mode::Inspect | Mode::Browse) {
+            self.mode = Mode::Input;
+        }
     }
     fn event(&mut self, event: ChatEvent, controller: &ChatController) {
         let selected_action = (self.mode == Mode::Commands)
@@ -2275,7 +2314,63 @@ impl ChatView {
         match event {
             ChatEvent::Sessions(page) => {
                 self.sessions = Some(page);
+                self.confirm_delete_session = None;
                 self.selected = 0;
+            }
+            ChatEvent::SessionDeleted { id, notice } => {
+                if self.confirm_delete_session.as_deref() == Some(id.as_str()) {
+                    self.confirm_delete_session = None;
+                }
+                self.drafts.remove(&id);
+                if self.pending_initial_session.as_deref() == Some(id.as_str()) {
+                    self.pending_initial_session = None;
+                }
+                let deleted_active = self.session.as_ref().is_some_and(|s| s.id == id);
+                let active_title = deleted_active
+                    .then(|| self.session.as_ref().map(|s| s.title.clone()))
+                    .flatten();
+                if deleted_active {
+                    self.clear_active_session_for_delete();
+                }
+                let mut removed_title = None;
+                let mut removed_from_page = false;
+                let mut need_refresh = false;
+                if let Some(page) = &mut self.sessions {
+                    if let Some(pos) = page.sessions.iter().position(|s| s.id == id) {
+                        removed_title = Some(page.sessions.remove(pos).title);
+                        removed_from_page = true;
+                    }
+                    if page.next_after.as_deref() == Some(id.as_str()) {
+                        if let Some(last) = page.sessions.last() {
+                            page.next_after = Some(last.id.clone());
+                        } else {
+                            page.next_after = None;
+                            need_refresh = true;
+                        }
+                    }
+                }
+                if self.sessions_after.as_deref() == Some(id.as_str()) {
+                    self.sessions_after = None;
+                }
+                if removed_from_page && self.mode == Mode::Sessions {
+                    let count = self.session_rows().len();
+                    self.selected = self.selected.min(count.saturating_sub(1));
+                }
+                if need_refresh && self.mode == Mode::Sessions {
+                    let after = self.sessions_after.clone();
+                    self.sessions = None;
+                    self.send(controller, ChatCommand::ListSessions { after });
+                }
+                if let Some(msg) = notice {
+                    if let Some(title) = removed_title.or(active_title) {
+                        self.notice =
+                            format!("Deleted chat \"{}\"", safe(&title).replace('\n', " "));
+                    } else {
+                        self.notice = msg;
+                    }
+                } else if deleted_active {
+                    self.notice = "Current chat was deleted".into();
+                }
             }
             ChatEvent::Models(result) => match result {
                 Ok(models) => {
@@ -2881,6 +2976,7 @@ impl ChatView {
         }
     }
     fn act(&mut self, action: Action, controller: &ChatController) -> bool {
+        self.confirm_delete_session = None;
         self.mode = Mode::Input;
         match action {
             Action::New | Action::Switch
@@ -4209,12 +4305,15 @@ impl ChatView {
         };
         match kind {
             MouseEventKind::ScrollUp if popup.area.contains(position) => {
+                self.confirm_delete_session = None;
                 self.selected = self.selected.saturating_sub(1);
             }
             MouseEventKind::ScrollDown if popup.area.contains(position) => {
+                self.confirm_delete_session = None;
                 self.selected = self.selected.saturating_add(1).min(count.saturating_sub(1));
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                self.confirm_delete_session = None;
                 if !popup.area.contains(position) {
                     if self.mode == Mode::Models {
                         self.model_filter.clear();
@@ -4296,6 +4395,7 @@ impl ChatView {
                     return false;
                 }
                 KeyCode::Char('p') => {
+                    self.confirm_delete_session = None;
                     self.mode = Mode::Commands;
                     self.selected = 0;
                     return false;
@@ -4377,27 +4477,78 @@ impl ChatView {
                     self.inspector.handle_key(key.code, &run.reader);
                 }
             }
-            Mode::Commands | Mode::Sessions => {
-                let count = if self.mode == Mode::Commands {
-                    self.actions().len()
-                } else {
-                    self.session_rows().len()
-                };
+            Mode::Commands => {
+                let count = self.actions().len();
                 match key.code {
                     KeyCode::Esc => self.mode = Mode::Input,
                     KeyCode::Up | KeyCode::Char('k') => {
-                        self.selected = self.selected.saturating_sub(1)
+                        self.selected = self.selected.saturating_sub(1);
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
-                        self.selected = (self.selected + 1).min(count.saturating_sub(1))
+                        self.selected = (self.selected + 1).min(count.saturating_sub(1));
                     }
-                    KeyCode::Enter if self.mode == Mode::Commands => {
+                    KeyCode::Enter => {
                         if let Some((action, _)) = self.actions().get(self.selected) {
                             return self.act(*action, controller);
                         }
                     }
-                    KeyCode::Enter => self.choose_session(controller),
                     _ => {}
+                }
+            }
+            Mode::Sessions => {
+                let count = self.session_rows().len();
+                if let Some(pending_id) = self.confirm_delete_session.clone() {
+                    match key.code {
+                        KeyCode::Char('d')
+                        | KeyCode::Delete
+                        | KeyCode::Char('y')
+                        | KeyCode::Char('Y') => {
+                            self.confirm_delete_session = None;
+                            if self.selected_session().is_some_and(|s| s.id == pending_id) {
+                                self.send(
+                                    controller,
+                                    ChatCommand::DeleteSession {
+                                        session_id: pending_id,
+                                    },
+                                );
+                            }
+                        }
+                        KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                            self.confirm_delete_session = None;
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            self.confirm_delete_session = None;
+                            self.selected = self.selected.saturating_sub(1);
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            self.confirm_delete_session = None;
+                            self.selected = (self.selected + 1).min(count.saturating_sub(1));
+                        }
+                        KeyCode::Enter => {
+                            self.confirm_delete_session = None;
+                            self.choose_session(controller);
+                        }
+                        _ => {
+                            self.confirm_delete_session = None;
+                        }
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Esc => self.mode = Mode::Input,
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            self.selected = self.selected.saturating_sub(1);
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            self.selected = (self.selected + 1).min(count.saturating_sub(1));
+                        }
+                        KeyCode::Char('d') | KeyCode::Delete => {
+                            if let Some(session) = self.selected_session() {
+                                self.confirm_delete_session = Some(session.id.clone());
+                            }
+                        }
+                        KeyCode::Enter => self.choose_session(controller),
+                        _ => {}
+                    }
                 }
             }
             Mode::Models => {
@@ -4684,6 +4835,9 @@ impl ChatView {
             return;
         }
         self.send(controller, ChatCommand::SelectModel { model });
+    }
+    fn selected_session(&self) -> Option<&Session> {
+        self.sessions.as_ref()?.sessions.get(self.selected)
     }
     fn session_rows(&self) -> Vec<String> {
         let Some(page) = &self.sessions else {
@@ -5222,6 +5376,13 @@ impl ChatView {
             footer,
         );
         let popup = if matches!(self.mode, Mode::Commands | Mode::Sessions | Mode::Models) {
+            let confirm_delete_title = (self.mode == Mode::Sessions)
+                .then(|| {
+                    let pending_id = self.confirm_delete_session.as_deref()?;
+                    let session = self.selected_session()?;
+                    (session.id == pending_id).then(|| session.title.clone())
+                })
+                .flatten();
             let (title, rows, bottom_hint) = match self.mode {
                 Mode::Commands => (
                     "Commands".to_string(),
@@ -5234,7 +5395,11 @@ impl ChatView {
                 Mode::Sessions => (
                     "Switch chat".to_string(),
                     self.session_rows(),
-                    " Up/Down select | Enter open | Esc close ",
+                    if confirm_delete_title.is_some() {
+                        " d/y confirm delete | Esc/n cancel "
+                    } else {
+                        " Up/Down select | Enter open | d delete | Esc close "
+                    },
                 ),
                 Mode::Models => (
                     if self.model_filter.is_empty() {
@@ -5251,9 +5416,11 @@ impl ChatView {
                 _ => unreachable!(),
             };
             let row_count = rows.len();
+            let confirm_extra_rows = if confirm_delete_title.is_some() { 2 } else { 0 };
             let width = area.width.saturating_sub(4).min(64);
             let height = (row_count as u16)
                 .saturating_add(3)
+                .saturating_add(confirm_extra_rows)
                 .min(area.height.saturating_sub(2));
             let popup = Rect::new(
                 area.x + area.width.saturating_sub(width) / 2,
@@ -5265,16 +5432,26 @@ impl ChatView {
                 .borders(Borders::ALL)
                 .title(title)
                 .title_bottom(bottom_hint);
-            let list_area = block.inner(popup);
+            let inner = block.inner(popup);
             frame.render_widget(Clear, popup);
+            frame.render_widget(block, popup);
+            let (list_area, confirm_area) = if confirm_delete_title.is_some() && inner.height >= 3 {
+                let [list_rect, confirm_rect] =
+                    Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).areas(inner);
+                (list_rect, Some(confirm_rect))
+            } else {
+                (inner, None)
+            };
+            let highlight_style = if confirm_delete_title.is_some() {
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            };
             let list = List::new(rows)
-                .block(block)
                 .highlight_symbol("› ")
-                .highlight_style(
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                );
+                .highlight_style(highlight_style);
             let previous_offset = self
                 .mouse_layout
                 .get()
@@ -5284,7 +5461,22 @@ impl ChatView {
             let mut state = ListState::default()
                 .with_offset(previous_offset)
                 .with_selected(Some(self.selected));
-            frame.render_stateful_widget(list, popup, &mut state);
+            frame.render_stateful_widget(list, list_area, &mut state);
+            if let (Some(confirm_rect), Some(confirm_title)) = (confirm_area, confirm_delete_title)
+            {
+                let max_title = usize::from(confirm_rect.width).saturating_sub(27).max(8);
+                let label = truncate_inline(&confirm_title, max_title);
+                let prompt = Paragraph::new(Line::styled(
+                    format!("Delete \"{label}\"? Press d/y or Esc"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                ))
+                .block(
+                    Block::default()
+                        .borders(Borders::TOP)
+                        .border_style(Style::default().fg(Color::Red)),
+                );
+                frame.render_widget(prompt, confirm_rect);
+            }
             Some(PopupLayout {
                 mode: self.mode,
                 area: popup,
@@ -13165,6 +13357,254 @@ mod tests {
         // Clearing pending confirmations removes the docked bar cleanly.
         let cleared = render(&view, 100, 28);
         assert!(!cleared.contains("Tool confirmation"), "{cleared}");
+
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn session_list_supports_two_step_delete_confirmation_and_handles_active_and_pagination() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = super::super::tests::launch(root.path());
+        let mut view = ChatView::new(launch.runner.description()).unwrap();
+        let controller = ChatController::open(launch).unwrap();
+
+        // Pressing 'd' on "No saved chats yet" does not arm confirmation.
+        view.act(Action::Switch, &controller);
+        pump(&mut view, &controller, |v| v.sessions.is_some());
+        let empty_screen = render(&view, 80, 24);
+        assert!(empty_screen.contains("d delete"));
+        view.key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert!(view.confirm_delete_session.is_none());
+        view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
+        assert_eq!(view.mode, Mode::Input);
+
+        // Seed 3 sessions and open the first one with a saved turn and draft.
+        let db = controller.test_db();
+        let first = db
+            .create_session("default", None, Some("Alpha chat".into()))
+            .unwrap();
+        let second = db
+            .create_session("default", None, Some("Beta chat".into()))
+            .unwrap();
+        let third = db
+            .create_session("default", None, Some("Gamma chat".into()))
+            .unwrap();
+        let started = db
+            .begin_turn(
+                &first.id,
+                "hello alpha",
+                mf_chat::ModelIdentity {
+                    profile: "default".into(),
+                    model: None,
+                },
+                None,
+            )
+            .unwrap();
+        db.complete_turn(
+            started.invocation,
+            mf_chat::ConversationResult::assistant("alpha reply"),
+        )
+        .unwrap();
+
+        // Keep a draft on the fresh new-chat slot ("") and on `first`.
+        view.editor.insert("fresh draft");
+        view.switch(Some(first.clone()));
+        view.load_latest(&controller);
+        pump(&mut view, &controller, |v| !v.history.pages().is_empty());
+        view.editor.insert("alpha draft");
+
+        // Open session picker (`Switch chat`).
+        view.act(Action::Switch, &controller);
+        pump(&mut view, &controller, |v| v.sessions.is_some());
+        assert_eq!(view.mode, Mode::Sessions);
+        assert_eq!(view.sessions.as_ref().unwrap().sessions.len(), 3);
+
+        // Move to `second` ("Beta chat") and press 'd' -> arms confirmation, renders warning.
+        view.selected = view
+            .sessions
+            .as_ref()
+            .unwrap()
+            .sessions
+            .iter()
+            .position(|s| s.id == second.id)
+            .unwrap();
+        view.key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(
+            view.confirm_delete_session.as_deref(),
+            Some(second.id.as_str())
+        );
+        let confirm_screen = render(&view, 80, 24);
+        assert!(confirm_screen.contains("Delete \"Beta chat\"?"));
+        assert!(confirm_screen.contains("d/y confirm delete"));
+
+        // Pressing Esc cancels confirmation while staying in Mode::Sessions.
+        view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
+        assert!(view.confirm_delete_session.is_none());
+        assert_eq!(view.mode, Mode::Sessions);
+        assert!(db.session(&second.id).is_ok());
+
+        // Arm again and cancel with 'n', then arm again and cancel via Down movement.
+        view.key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(
+            view.confirm_delete_session.as_deref(),
+            Some(second.id.as_str())
+        );
+        view.key(
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert!(view.confirm_delete_session.is_none());
+        assert_eq!(view.mode, Mode::Sessions);
+
+        view.key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &controller,
+        );
+        view.key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &controller,
+        );
+        assert!(view.confirm_delete_session.is_none());
+
+        // Delete `third` using Delete -> 'y'.
+        view.selected = view
+            .sessions
+            .as_ref()
+            .unwrap()
+            .sessions
+            .iter()
+            .position(|s| s.id == third.id)
+            .unwrap();
+        view.key(
+            KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(
+            view.confirm_delete_session.as_deref(),
+            Some(third.id.as_str())
+        );
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert!(view.confirm_delete_session.is_none());
+        pump(&mut view, &controller, |v| {
+            v.sessions
+                .as_ref()
+                .is_some_and(|p| p.sessions.iter().all(|s| s.id != third.id))
+        });
+        assert_eq!(view.mode, Mode::Sessions);
+        assert!(db.session(&third.id).is_err());
+        assert!(view.notice.contains("Deleted chat \"Gamma chat\""));
+        assert!(view.selected < view.session_rows().len());
+
+        // Now delete the currently active session (`first`) using 'd' -> 'd'.
+        view.selected = view
+            .sessions
+            .as_ref()
+            .unwrap()
+            .sessions
+            .iter()
+            .position(|s| s.id == first.id)
+            .unwrap();
+        view.key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &controller,
+        );
+        view.key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &controller,
+        );
+        pump(&mut view, &controller, |v| v.session.is_none());
+        assert_eq!(view.mode, Mode::Sessions);
+        assert!(db.session(&first.id).is_err());
+        assert!(view.history.pages().is_empty());
+        assert!(!view.drafts.contains_key(&first.id));
+        assert_eq!(view.editor.text, "fresh draft");
+        assert!(view.notice.contains("Deleted chat \"Alpha chat\""));
+
+        // Close popup and verify clean welcome state.
+        view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
+        assert_eq!(view.mode, Mode::Input);
+        assert!(render(&view, 80, 24).contains("What would you like to work on?"));
+
+        // Verify deleting the last session on a paginated page updates `next_after` safely.
+        for index in 0..52 {
+            db.create_session("default", None, Some(format!("page-{index}")))
+                .unwrap();
+        }
+        view.act(Action::Switch, &controller);
+        pump(&mut view, &controller, |v| v.sessions.is_some());
+        let last_on_page = view
+            .sessions
+            .as_ref()
+            .unwrap()
+            .sessions
+            .last()
+            .unwrap()
+            .id
+            .clone();
+        assert_eq!(
+            view.sessions.as_ref().unwrap().next_after.as_deref(),
+            Some(last_on_page.as_str())
+        );
+        // Pressing 'd' on "More chats..." does not arm confirmation.
+        view.selected = view.sessions.as_ref().unwrap().sessions.len();
+        view.key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert!(view.confirm_delete_session.is_none());
+
+        // Delete the last session on page 1 and confirm "More chats..." still paginates cleanly.
+        view.selected = view.sessions.as_ref().unwrap().sessions.len() - 1;
+        view.key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &controller,
+        );
+        view.key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &controller,
+        );
+        pump(&mut view, &controller, |v| {
+            v.sessions
+                .as_ref()
+                .is_some_and(|p| p.sessions.iter().all(|s| s.id != last_on_page))
+        });
+        assert_ne!(
+            view.sessions.as_ref().unwrap().next_after.as_deref(),
+            Some(last_on_page.as_str())
+        );
+        view.selected = view.sessions.as_ref().unwrap().sessions.len();
+        view.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &controller,
+        );
+        pump(&mut view, &controller, |v| v.sessions.is_some());
+        assert!(!view.sessions.as_ref().unwrap().sessions.is_empty());
+
+        // Remote deletion event for active session while in Mode::Browse resets to Mode::Input.
+        view.switch(Some(second.clone()));
+        view.mode = Mode::Browse;
+        view.event(
+            ChatEvent::SessionDeleted {
+                id: second.id.clone(),
+                notice: None,
+            },
+            &controller,
+        );
+        assert!(view.session.is_none());
+        assert_eq!(view.mode, Mode::Input);
+        assert_eq!(view.notice, "Current chat was deleted");
 
         controller.close().unwrap();
     }

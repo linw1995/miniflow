@@ -1,7 +1,7 @@
 use crate::{
     ChatDatabase, ChatError, Message, Session,
     error::*,
-    schema::{messages, model_calls, sessions, turns},
+    schema::{context_revisions, messages, model_calls, sessions, turns},
     storage,
 };
 use diesel::prelude::*;
@@ -213,6 +213,102 @@ fn rename(input: RenameSessionInputs) -> Result<SessionOutputs, ChatError> {
         Ok(SessionOutputs {
             session: load(connection, &input.session_id)?,
         })
+    })
+}
+
+fn delete(input: SessionInputs) -> Result<SessionOutputs, ChatError> {
+    let mut connection = storage::connect(Path::new(&input.database_path))?;
+    connection.immediate_transaction(|connection| {
+        let session = load(connection, &input.session_id)?;
+        let parent: Option<String> = sessions::table
+            .find(&input.session_id)
+            .select(sessions::parent_session_id)
+            .first(connection)
+            .context(DatabaseSnafu {
+                operation: "check chat session parent",
+            })?;
+        ensure!(
+            parent.is_none(),
+            InvalidSnafu {
+                field: "session_id",
+                reason: "cannot delete a sub-agent session directly",
+            }
+        );
+
+        let all_session_ids = sessions::table
+            .filter(
+                sessions::id
+                    .eq(&input.session_id)
+                    .or(sessions::root_session_id.eq(&input.session_id)),
+            )
+            .select(sessions::id);
+        let has_running = diesel::select(diesel::dsl::exists(
+            turns::table
+                .filter(turns::session_id.eq_any(all_session_ids))
+                .filter(turns::state.eq("running")),
+        ))
+        .get_result::<bool>(connection)
+        .context(DatabaseSnafu {
+            operation: "check active turns before deleting session",
+        })?;
+        ensure!(
+            !has_running,
+            SessionBusySnafu {
+                id: &input.session_id
+            }
+        );
+
+        diesel::delete(messages::table.filter(messages::session_id.eq_any(all_session_ids)))
+            .execute(connection)
+            .context(DatabaseSnafu {
+                operation: "delete session messages",
+            })?;
+        diesel::delete(model_calls::table.filter(model_calls::session_id.eq_any(all_session_ids)))
+            .execute(connection)
+            .context(DatabaseSnafu {
+                operation: "delete session model calls",
+            })?;
+        diesel::delete(
+            context_revisions::table.filter(context_revisions::session_id.eq_any(all_session_ids)),
+        )
+        .execute(connection)
+        .context(DatabaseSnafu {
+            operation: "delete session context revisions",
+        })?;
+        diesel::update(turns::table.filter(turns::session_id.eq_any(all_session_ids)))
+            .set(turns::retry_of.eq(None::<String>))
+            .execute(connection)
+            .context(DatabaseSnafu {
+                operation: "clear retry links before deleting session",
+            })?;
+
+        // Delete sub-agent turns and sessions before root turns so SQLite's
+        // `sessions.root_turn_id ON DELETE CASCADE` never fires while sub-agent turns still exist.
+        let subagent_session_ids = sessions::table
+            .filter(sessions::root_session_id.eq(&input.session_id))
+            .select(sessions::id);
+        diesel::delete(turns::table.filter(turns::session_id.eq_any(subagent_session_ids)))
+            .execute(connection)
+            .context(DatabaseSnafu {
+                operation: "delete sub-agent turns",
+            })?;
+        diesel::delete(sessions::table.filter(sessions::root_session_id.eq(&input.session_id)))
+            .execute(connection)
+            .context(DatabaseSnafu {
+                operation: "delete sub-agent sessions",
+            })?;
+        diesel::delete(turns::table.filter(turns::session_id.eq(&input.session_id)))
+            .execute(connection)
+            .context(DatabaseSnafu {
+                operation: "delete session turns",
+            })?;
+        diesel::delete(sessions::table.find(&input.session_id))
+            .execute(connection)
+            .context(DatabaseSnafu {
+                operation: "delete chat session",
+            })?;
+
+        Ok(SessionOutputs { session })
     })
 }
 
@@ -429,6 +525,18 @@ impl ChatDatabase {
     }
     pub fn restore_session(&self, id: &str) -> Result<Session, ChatError> {
         self.change_archive(id, false)
+    }
+
+    pub fn delete_session(&self, id: &str) -> Result<Session, ChatError> {
+        let result = delete(SessionInputs {
+            database_path: self
+                .path()
+                .to_str()
+                .context(PathSnafu { path: self.path() })?
+                .into(),
+            session_id: id.into(),
+        })?;
+        Ok(result.session)
     }
 
     fn change_archive(&self, id: &str, archived: bool) -> Result<Session, ChatError> {
@@ -665,6 +773,132 @@ mod tests {
                 .unwrap()
                 .messages
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn delete_session_removes_turns_retries_previews_and_subagents_and_rejects_busy() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = ChatDatabase::open(directory.path().join("chat.sqlite")).unwrap();
+        let target = database
+            .create_session("default", Some("sys".into()), Some("To delete".into()))
+            .unwrap();
+        let sibling = database
+            .create_session("default", None, Some("Keep me".into()))
+            .unwrap();
+        let identity = crate::ModelIdentity {
+            profile: "default".into(),
+            model: None,
+        };
+
+        // Turn 1: failed turn with a preview segment and chunk.
+        let failed = database
+            .begin_turn(&target.id, "first", identity.clone(), None)
+            .unwrap();
+        {
+            let mut conn = storage::connect(database.path()).unwrap();
+            diesel::sql_query(
+                "INSERT INTO preview_segments (turn_id, model_call_id, part, bytes) VALUES (?, 'mc-1', 'text', 5)",
+            )
+            .bind::<diesel::sql_types::Text, _>(&failed.invocation.turn_id)
+            .execute(&mut conn)
+            .unwrap();
+            diesel::sql_query(
+                "INSERT INTO preview_chunks (segment_id, end_byte, value) VALUES (last_insert_rowid(), 5, 'hello')",
+            )
+            .execute(&mut conn)
+            .unwrap();
+        }
+        // Reject deleting while a turn is running.
+        assert!(matches!(
+            database.delete_session(&target.id),
+            Err(ChatError::SessionBusy { .. })
+        ));
+        database
+            .fail_turn(failed.invocation.clone(), "failed", "boom")
+            .unwrap();
+
+        // Turn 2: retry of Turn 1 with nested sub-agent sessions.
+        let retried = database
+            .begin_turn(
+                &target.id,
+                "first",
+                identity.clone(),
+                Some(failed.invocation.turn_id.clone()),
+            )
+            .unwrap();
+        let mut conn = storage::connect(database.path()).unwrap();
+        conn.batch_execute(&format!(
+            "INSERT INTO sessions (id, title, title_source, title_revision, profile, system, archived, next_sequence, created_at, updated_at, context_revision, root_session_id, root_turn_id, parent_session_id, call_path_key) \
+             VALUES ('sub-1', 'researcher', 'manual', 0, 'default', NULL, 0, 1, 1, 1, 0, '{root}', '{turn}', '{root}', 'p1'), \
+                    ('sub-2', 'nested', 'manual', 0, 'default', NULL, 0, 0, 2, 2, 0, '{root}', '{turn}', 'sub-1', 'p1/p2'); \
+             INSERT INTO turns (id, session_id, retry_of, sequence, state, created_at, finished_at, error, context_revision, result_alternatives) \
+             VALUES ('sub-1', 'sub-1', NULL, 0, 'succeeded', 1, 2, NULL, 0, NULL), \
+                    ('sub-2', 'sub-2', NULL, 0, 'succeeded', 2, 3, NULL, 0, NULL); \
+             INSERT INTO messages (id, session_id, turn_id, sequence, payload, created_at) \
+             VALUES ('sub-msg-1', 'sub-1', 'sub-1', 0, '{{\"role\":\"assistant\",\"content\":\"found\"}}', 1); \
+             INSERT INTO model_calls (id, session_id, turn_id, purpose, profile, model, state, started_at, usages) \
+             VALUES ('sub-1', 'sub-1', 'sub-1', 'conversation', 'default', NULL, 'succeeded', 1, '[]'), \
+                    ('sub-2', 'sub-2', 'sub-2', 'conversation', 'default', NULL, 'succeeded', 2, '[]');",
+            root = target.id,
+            turn = retried.invocation.turn_id,
+        ))
+        .unwrap();
+        drop(conn);
+        database
+            .complete_turn(
+                retried.invocation,
+                crate::ConversationResult::assistant("recovered"),
+            )
+            .unwrap();
+
+        // Direct deletion of a sub-agent session is rejected.
+        assert!(matches!(
+            database.delete_session("sub-1"),
+            Err(ChatError::Invalid {
+                field: "session_id",
+                ..
+            })
+        ));
+
+        // Sibling gets a committed turn that must survive deletion of `target`.
+        let sib_turn = database
+            .begin_turn(&sibling.id, "hi", identity, None)
+            .unwrap();
+        database
+            .complete_turn(
+                sib_turn.invocation,
+                crate::ConversationResult::assistant("there"),
+            )
+            .unwrap();
+
+        let deleted = database.delete_session(&target.id).unwrap();
+        assert_eq!(deleted.id, target.id);
+        assert_eq!(deleted.title, "To delete");
+        assert!(matches!(
+            database.session(&target.id),
+            Err(ChatError::SessionMissing { .. })
+        ));
+        assert!(matches!(
+            database.session("sub-1"),
+            Err(ChatError::SessionMissing { .. })
+        ));
+        assert!(matches!(
+            database.delete_session(&target.id),
+            Err(ChatError::SessionMissing { .. })
+        ));
+
+        // Sibling remains intact and listed.
+        let remaining = database.list_sessions(false, 10, None).unwrap();
+        assert_eq!(remaining.sessions.len(), 1);
+        assert_eq!(remaining.sessions[0].id, sibling.id);
+        assert_eq!(
+            database
+                .messages(&sibling.id, 10, None)
+                .unwrap()
+                .messages
+                .len(),
+            2
         );
     }
 }
