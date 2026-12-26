@@ -50,6 +50,8 @@ SQLite database with a second owning CLI process.
 | Steer a supporting active Flow | Alt+S |
 | Return the last unclaimed follow-up / steering input to the editor | Alt+Up / Alt+Down |
 | Browse / resume editing | Esc / i |
+| Select conversation text | Left-drag across messages, Markdown blocks, code blocks, or tool outputs (double-click word, triple-click block, Shift+click extend, Esc clear) |
+| Copy selected conversation text | Right-click selection, or Cmd+C / Ctrl+C |
 | Commands / new chat / saved sessions | Ctrl+P / Ctrl+N / Ctrl+S, or toolbar buttons |
 | Browse a long transcript | Scroll up; Ctrl+P offers **Jump to the latest messages** |
 | Cancel the active turn | Ctrl+C or the stop button |

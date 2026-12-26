@@ -12,6 +12,7 @@ use mf_runtime::{
 use pips::{PipGrid, PipScene, PipSurface};
 
 use crate::{
+    clipboard::{Clipboard, SystemClipboard},
     duration::format_duration_ns,
     graph::{
         BodyDisplay, ConnectionView, GraphCluster, GraphError, GraphLayout, GraphRect, GraphView,
@@ -19,6 +20,7 @@ use crate::{
     logs::LogSnapshot,
     manifest::{ManifestReadError, read_manifest},
     receiver::{LoopbackReceiver, ObservationReader, ReceiverError},
+    selection::{SelectionMouseOutcome, ViewportSelection},
     state::{
         IterationItemObservation, IterationNodeObservation, LoopPassObservation, NodeObservation,
         NodeStatus, StateSnapshot,
@@ -48,7 +50,7 @@ use ratatui::{
     Frame, Terminal, TerminalOptions, Viewport,
     backend::{Backend, CrosstermBackend},
     layout::{Constraint, Layout, Position, Rect},
-    style::{Color, Style},
+    style::{Color, Modifier, Style},
     widgets::{Block, Borders, Clear, Paragraph},
 };
 use signal_hook::{SigId, consts::SIGINT, flag, low_level::unregister};
@@ -307,6 +309,9 @@ impl PreviewSession {
     ) -> Result<Option<u8>, B::Error> {
         match event {
             Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                if self.view.handle_copy_key(&key) {
+                    return Ok(None);
+                }
                 if quit_requested(&self.view, &key) {
                     return Ok(Some(0));
                 }
@@ -1369,6 +1374,7 @@ struct ViewState {
     pass_offsets: BTreeMap<Vec<String>, usize>,
     details_offset: usize,
     details_height: usize,
+    copy_notice: Option<String>,
 }
 
 impl ViewState {
@@ -1687,6 +1693,9 @@ fn handle_supervise_events<B: Backend>(
     for event in events.drain(..) {
         match event {
             Event::Key(key) => {
+                if view.handle_copy_key(&key) {
+                    continue;
+                }
                 if quit_requested(view, &key) && finished {
                     return Ok(SuperviseControl::Exit);
                 }
@@ -2211,6 +2220,7 @@ fn execution_pips<'a>(
     views
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn draw<B: Backend>(
     terminal: &mut Terminal<B>,
@@ -2273,6 +2283,23 @@ fn render_frame(
                 finished: status.is_some(),
             },
         );
+        if let Some(notice) = &view_state.copy_notice
+            && area.height > 0
+            && area.width > 0
+        {
+            let badge = format!(" {notice} ");
+            let width = (badge.chars().count() as u16).min(area.width);
+            let rect = Rect::new(area.right().saturating_sub(width), area.y, width, 1);
+            frame.render_widget(
+                Paragraph::new(badge).style(
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                rect,
+            );
+        }
         draw_help(frame, view_state);
         return;
     }
@@ -2499,9 +2526,17 @@ fn render_frame(
         // present unobserved state as fact.
         Presentation::Preview => "Description: static | no execution observed".to_owned(),
     };
-    frame.render_widget(Paragraph::new(format!(
-            "{observation_line}\nArrows/wheel pan | Tab/click select | m minimap | d details | ? help | {controls}",
-        )), footer);
+    let footer_hint = if let Some(notice) = &view_state.copy_notice {
+        format!(
+            "{notice} | Arrows/wheel pan | Tab/click select | m minimap | d details | ? help | {controls}"
+        )
+    } else {
+        format!("Arrows/wheel pan | Tab/click select | m minimap | d details | ? help | {controls}")
+    };
+    frame.render_widget(
+        Paragraph::new(format!("{observation_line}\n{footer_hint}")),
+        footer,
+    );
     draw_help(frame, view_state);
 }
 
@@ -3449,6 +3484,8 @@ pub struct ObservationView {
     collapsed: BTreeMap<Vec<String>, BTreeSet<usize>>,
     cluster_focus: BTreeMap<(Vec<String>, usize), String>,
     state: ViewState,
+    selection: ViewportSelection,
+    clipboard: Box<dyn Clipboard>,
 }
 impl ObservationView {
     pub fn new(description: &WorkflowDescription) -> Result<Self, RunError> {
@@ -3508,6 +3545,8 @@ impl ObservationView {
             collapsed,
             cluster_focus: BTreeMap::new(),
             state: ViewState::default(),
+            selection: ViewportSelection::default(),
+            clipboard: Box::new(SystemClipboard),
         })
     }
 
@@ -3786,7 +3825,55 @@ impl ObservationView {
     }
     /// Route mouse input using the last rendered inspector canvas bounds.
     pub fn handle_mouse(&mut self, event: MouseEvent) {
+        match self.selection.handle_mouse(event) {
+            SelectionMouseOutcome::CopyRequested => {
+                self.copy_selection();
+            }
+            SelectionMouseOutcome::Updated => {}
+            SelectionMouseOutcome::Started => {
+                self.state.copy_notice = None;
+                self.state.handle_mouse(event, &self.root);
+            }
+            SelectionMouseOutcome::Pass => {
+                self.state.handle_mouse(event, &self.root);
+            }
+        }
+    }
+
+    pub fn handle_mouse_without_selection(&mut self, event: MouseEvent) {
         self.state.handle_mouse(event, &self.root);
+    }
+
+    pub fn copy_selection(&mut self) -> bool {
+        let Some(notice) = self.selection.copy_to(self.clipboard.as_mut()) else {
+            return false;
+        };
+        self.state.copy_notice = Some(notice);
+        true
+    }
+
+    pub fn handle_copy_key(&mut self, key: &crossterm::event::KeyEvent) -> bool {
+        if self.selection.has_selection() {
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('y') | KeyCode::Char('c'))
+            {
+                return self.copy_selection();
+            }
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                && key.code == KeyCode::Char('y')
+            {
+                return self.copy_selection();
+            }
+            if key.code == KeyCode::Esc {
+                self.selection.clear();
+                self.state.copy_notice = None;
+                return true;
+            }
+        }
+        self.state.copy_notice = None;
+        false
     }
     pub fn dismiss_overlay(&mut self) -> bool {
         if self.state.help_visible {
@@ -3995,19 +4082,25 @@ impl ObservationView {
         status: Option<ExitStatus>,
         presentation: Presentation,
     ) -> Result<(), B::Error> {
-        draw(
-            terminal,
-            &self.root,
-            &self.pip_layout,
-            &self.description,
-            &reader.snapshot_shared(),
-            capture,
-            elapsed,
-            &mut self.state,
-            reader,
-            status,
-            presentation,
-        )
+        let snapshot = reader.snapshot_shared();
+        terminal.draw(|frame| {
+            render_frame(
+                frame,
+                frame.area(),
+                &self.root,
+                &self.pip_layout,
+                &self.description,
+                &snapshot,
+                capture,
+                elapsed,
+                &mut self.state,
+                reader,
+                status,
+                presentation,
+            );
+            self.selection.capture_and_highlight(frame);
+        })?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -8966,5 +9059,145 @@ assert not reply.readline()
             collapsed_screen.contains("Model Cluster"),
             "{collapsed_screen}"
         );
+    }
+
+    #[test]
+    fn observation_view_supports_viewport_selection_right_click_and_copy_keys() {
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingClip(Arc<Mutex<Vec<String>>>);
+        impl Clipboard for RecordingClip {
+            fn copy(&mut self, text: &str) -> Result<(), crate::clipboard::ClipboardError> {
+                self.0.lock().unwrap().push(text.to_owned());
+                Ok(())
+            }
+        }
+
+        let description = router_fixture();
+        let reader = ObservationReader::detached(description.clone(), RunId::new()).unwrap();
+        let mut view = ObservationView::new(&description).unwrap();
+        let copied = Arc::new(Mutex::new(Vec::new()));
+        view.clipboard = Box::new(RecordingClip(Arc::clone(&copied)));
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+
+        view.draw_observation(
+            &mut terminal,
+            &reader,
+            &CaptureView::default(),
+            Duration::ZERO,
+            None,
+            Presentation::Preview,
+        )
+        .unwrap();
+
+        // Footer row 22 starts with "Description: static".
+        let row = 22u16;
+        view.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, row));
+        view.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 10, row));
+        view.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 10, row));
+        assert!(view.selection.has_selection());
+
+        // Right-click copies selection and shows notice in footer.
+        view.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Right), 5, row));
+        assert_eq!(copied.lock().unwrap().as_slice(), ["Description"]);
+        assert_eq!(
+            view.state.copy_notice.as_deref(),
+            Some("Copied selection (11 chars)")
+        );
+
+        view.draw_observation(
+            &mut terminal,
+            &reader,
+            &CaptureView::default(),
+            Duration::ZERO,
+            None,
+            Presentation::Preview,
+        )
+        .unwrap();
+        let screen = buffer_text(terminal.backend().buffer());
+        assert!(screen.contains("Copied selection (11 chars)"), "{screen}");
+
+        // Ctrl+Y, plain 'y', and Esc handle copy and clear without exiting.
+        assert!(view.handle_copy_key(&crossterm::event::KeyEvent::new(
+            KeyCode::Char('y'),
+            KeyModifiers::CONTROL,
+        )));
+        assert_eq!(copied.lock().unwrap().len(), 2);
+        assert!(view.handle_copy_key(&crossterm::event::KeyEvent::new(
+            KeyCode::Char('y'),
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(copied.lock().unwrap().len(), 3);
+
+        // Traces view renders the copy_notice badge on the top-right row.
+        view.state.traces.visible = true;
+        view.draw_observation(
+            &mut terminal,
+            &reader,
+            &CaptureView::default(),
+            Duration::ZERO,
+            None,
+            Presentation::Preview,
+        )
+        .unwrap();
+        let traces_screen = buffer_text(terminal.backend().buffer());
+        assert!(
+            traces_screen.contains("Copied selection (11 chars)"),
+            "{traces_screen}"
+        );
+
+        // PreviewSession::handle and handle_supervise_events honor active copy keys.
+        let mut preview = PreviewSession::new(description.clone()).unwrap();
+        preview.view.clipboard = Box::new(RecordingClip(Arc::clone(&copied)));
+        preview.draw(&mut terminal).unwrap();
+        preview
+            .handle(
+                Event::Mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, row)),
+                &mut terminal,
+            )
+            .unwrap();
+        preview
+            .handle(
+                Event::Mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 5, row)),
+                &mut terminal,
+            )
+            .unwrap();
+        preview
+            .handle(
+                Event::Mouse(mouse(MouseEventKind::Up(MouseButton::Left), 5, row)),
+                &mut terminal,
+            )
+            .unwrap();
+        assert_eq!(
+            preview
+                .handle(
+                    Event::Key(crossterm::event::KeyEvent::new(
+                        KeyCode::Char('c'),
+                        KeyModifiers::CONTROL,
+                    )),
+                    &mut terminal,
+                )
+                .unwrap(),
+            None
+        );
+        assert_eq!(copied.lock().unwrap().len(), 4);
+
+        let mut events = vec![Event::Key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('y'),
+            KeyModifiers::CONTROL,
+        ))];
+        assert_eq!(
+            handle_supervise_events(&mut events, &mut preview.view, &reader, true, &mut terminal)
+                .unwrap(),
+            SuperviseControl::Continue
+        );
+        assert_eq!(copied.lock().unwrap().len(), 5);
+
+        assert!(view.handle_copy_key(&crossterm::event::KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        )));
+        assert!(!view.selection.has_selection());
+        assert!(!view.copy_selection());
     }
 }

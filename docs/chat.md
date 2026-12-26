@@ -863,7 +863,8 @@ resources on session change, eviction, or exit.
 | Toggle execution panel | Ctrl+E |
 | Select next / previous tool group while browsing | j / k, or Tab / Shift+Tab |
 | Select previous / next message while browsing | `[` / `]` |
-| Copy focused message / tool, or latest reply | Ctrl+Y, `y` while browsing, Ctrl+P **Copy last reply**, or left-click a message header |
+| Copy selection, focused message / tool, or latest reply | Right-click selection, Ctrl+Y, `y` while browsing, Ctrl+C when idle with selection, Ctrl+P **Copy last reply**, or left-click a message header |
+| Select text across transcript lines | Left-drag across transcript or sub-agent text (Esc clears selection) |
 | Manually expand / collapse selected tool group | Space while browsing, Ctrl+T, or left-click a tool header |
 | New chat / switch saved chat | Ctrl+N / Ctrl+S |
 | Cancel current execution | Ctrl+C |
@@ -874,16 +875,21 @@ Pickers use arrows and Enter; Esc closes them. In the Switch chat picker (`Ctrl+
 confirm or `Esc` / `n` to cancel. Mouse wheel scrolls the transcript viewport,
 left-click on a visible tool header focuses and expands or collapses that tool group in place
 without jumping the viewport, left-click on a message role header (`You`, `Assistant`, `System`)
-copies that message's verbatim text to the clipboard without changing scroll or mode, and
-left-click inside the editor while browsing returns to input
+copies that message's verbatim text to the clipboard without changing scroll or mode, left-drag
+over transcript or sub-agent body text creates a logical-line text selection (preserving
+selection across scrolling and copying soft-wrapped lines without synthetic line breaks),
+right-click while a selection is active copies that selection with a status notice (`Ctrl+Y`,
+`y` in browse/sub-agent mode, and `Ctrl+C` while idle also prioritize the active selection;
+`Esc` clears it), and left-click inside the editor while browsing returns to input
 mode. Clipboard copying uses the native OS clipboard locally (`pbcopy`, `wl-copy`, `xclip`, or
 `xsel`) with an OSC 52 fallback (and prefers OSC 52 over SSH, wrapping tmux/screen passthrough
 automatically). In the Commands, Switch chat, and Select model popups, mouse wheel moves the selection,
 left-click on an item row activates it, and left-click outside the popup dismisses it without
 affecting the transcript or editor behind it; popup borders, blank rows, placeholder status rows,
-headers, footers, pending queue strips, the compact read-only Flow execution overview, and
-dragging or text selection are inert. In Inspect mode, mouse input routes to the workflow graph
-inspector.
+headers, footers, pending queue strips, and the compact read-only Flow execution overview remain
+inert to plain clicks. In Inspect mode and the Schedules modal, mouse dragging creates a viewport
+text selection that copies on right-click (`Ctrl+Y`, `y`, or `Ctrl+C` while selected), while graph
+clicks and wheel panning still route to the workflow graph inspector.
 
 For chatflows exposing unambiguous provider startup
 parameters (`model`/`base_url` or `llm_model`/`llm_base_url`, plus optional `api_key`/`llm_api_key`),

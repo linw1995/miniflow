@@ -81,6 +81,52 @@ async function guideVisible(page, url) {
   return false;
 }
 
+async function testSimulatedSelection(page, expectedSnippets) {
+  await page.evaluate(() => {
+    window.copied = [];
+    navigator.clipboard.writeText = async value => { window.copied.push(value); };
+  });
+  const { width, height } = page.viewportSize();
+  const x0 = Math.round(width / 2 - 260);
+  const y0 = 300;
+  const x1 = Math.round(width / 2 + 260);
+  const y1 = height - 180;
+  await page.mouse.move(x0, y0);
+  await page.mouse.down();
+  await frames(page);
+  await page.mouse.move(x1, y1, { steps: 8 });
+  await frames(page);
+  await page.mouse.up();
+  await frames(page);
+
+  // Right-click copies the simulated selection across messages and Markdown blocks.
+  await page.mouse.click(Math.round(width / 2), Math.round((y0 + y1) / 2), { button: "right" });
+  await frames(page);
+  const afterRightClick = await page.evaluate(() => window.copied);
+  assert.ok(afterRightClick.length >= 1, `right-click did not copy selection: ${JSON.stringify(afterRightClick)}`);
+  for (const snippet of expectedSnippets) {
+    assert.ok(
+      afterRightClick.at(-1).includes(snippet),
+      `right-click selection missing ${JSON.stringify(snippet)}: ${JSON.stringify(afterRightClick.at(-1))}`,
+    );
+  }
+
+  // Keyboard copy (Ctrl+C / Cmd+C) copies the same selection.
+  const copyShortcut = process.platform === "darwin" ? "Meta+c" : "Control+c";
+  await page.keyboard.press(copyShortcut);
+  await frames(page);
+  const afterShortcut = await page.evaluate(() => window.copied);
+  assert.equal(afterShortcut.length, afterRightClick.length + 1, "keyboard copy shortcut did not copy selection");
+  assert.equal(afterShortcut.at(-1), afterRightClick.at(-1));
+
+  // Escape clears selection so a subsequent right-click is a no-op.
+  await page.keyboard.press("Escape");
+  await frames(page);
+  await page.mouse.click(Math.round(width / 2), Math.round((y0 + y1) / 2), { button: "right" });
+  await frames(page);
+  assert.equal((await page.evaluate(() => window.copied)).length, afterShortcut.length, "Escape must clear selection");
+}
+
 async function copyBlocks(page, expected, top = 150, rightOffset = 325) {
   // Read the actual Ely Copy buttons without touching the user's system clipboard.
   await page.evaluate(() => {
@@ -667,6 +713,8 @@ async function smoke() {
     ]);
     const shortSessionId = shortTurn.sessionId;
     assert.equal(shortPage.messages.length, 2);
+    await frames(page);
+    await testSimulatedSelection(page, ["A shorter conversation", "Open the short conversation guide"]);
     // Reload the short session so both it and the session we switch to have loaded one block.
     const [restored] = await Promise.all([
       wait("messages", m => m.sessionId === shortSessionId && m.messages.length === 2),

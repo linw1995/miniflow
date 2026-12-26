@@ -24,7 +24,6 @@ use std::{
     time::Duration,
 };
 
-mod clipboard;
 mod history;
 mod preview;
 use preview::Capture;

@@ -1,10 +1,13 @@
-use crate::history::{HISTORY_BLOCK, HistoryPage, Transcript};
+use crate::{
+    history::{HISTORY_BLOCK, HistoryPage, Transcript},
+    selection::TranscriptSelection,
+};
 use ely_gpui_component::forms::{InputEvent, TextInput};
 use gloo_net::http::{Method, RequestBuilder};
 use gloo_timers::future::TimeoutFuture;
 use gpui::{
-    AppContext, Context, Entity, FocusHandle, Focusable, FollowMode, ListAlignment, ListOffset,
-    ListState, Subscription, Task, Window, px,
+    AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, FollowMode, ListAlignment,
+    ListOffset, ListState, Subscription, Task, Window, px,
 };
 use mf_protocol::{
     ErrorReply, PROTOCOL_VERSION, ServerInfo, WsClientMessage, WsServerMessage, WsTicketReply,
@@ -331,6 +334,9 @@ pub struct Workbench {
     pub picker: Option<Picker>,
     pub sessions: Vec<SessionInfo>,
     pub next: Option<String>,
+    pub selection: TranscriptSelection,
+    pub copy_notice: Option<String>,
+    copy_notice_gen: u64,
     token: Option<String>,
     client_id: String,
     subscribed_session: Option<String>,
@@ -510,6 +516,9 @@ impl Workbench {
             picker: None,
             sessions: vec![],
             next: None,
+            selection: TranscriptSelection::default(),
+            copy_notice: None,
+            copy_notice_gen: 0,
             token: read_bearer_token(),
             client_id,
             subscribed_session: None,
@@ -1072,6 +1081,30 @@ impl Workbench {
         }
     }
 
+    pub fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.selection.extract_text() else {
+            return false;
+        };
+        let chars = text.chars().count();
+        let unit = if chars == 1 { "char" } else { "chars" };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copy_notice = Some(format!("Copied selection ({chars} {unit})"));
+        self.copy_notice_gen = self.copy_notice_gen.wrapping_add(1);
+        let generation = self.copy_notice_gen;
+        cx.spawn(async move |this, cx| {
+            TimeoutFuture::new(3000).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.copy_notice_gen == generation {
+                    view.copy_notice = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+        true
+    }
+
     fn update_history(
         &mut self,
         page: Option<HistoryPage>,
@@ -1081,6 +1114,8 @@ impl Workbench {
         if switched {
             self.loading.clear();
             self.transcript = Rc::default();
+            self.selection.clear_session();
+            self.copy_notice = None;
             self.error = None;
         }
         if let Some(page) = page {

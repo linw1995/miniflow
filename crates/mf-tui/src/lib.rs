@@ -6,6 +6,8 @@
 
 #[cfg(unix)]
 pub mod chat;
+#[cfg(unix)]
+mod clipboard;
 mod duration;
 pub mod graph;
 #[cfg(unix)]
@@ -27,6 +29,8 @@ pub mod run;
 pub mod runner;
 #[cfg(unix)]
 pub mod runner_flow;
+#[cfg(unix)]
+mod selection;
 pub mod state;
 pub mod traces;
 
