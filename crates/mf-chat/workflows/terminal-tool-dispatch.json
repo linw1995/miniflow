@@ -218,7 +218,7 @@
           "error": "string"
         },
         "code": {
-          "results": "[dyn({'tool_call_id': call.id, 'content': json.encode({'error': error})})]",
+          "results": "[dyn({'tool_call_id': call.id, 'content': json.encode({'error': 'Invalid arguments for terminal tool `' + call.name + '`: ' + error + '. Fix the arguments and call `' + call.name + '` again.'})})]",
           "accepted": "false",
           "is_retry": "true",
           "retry_reason": "error",

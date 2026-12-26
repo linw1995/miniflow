@@ -1906,6 +1906,11 @@ fn agent_accepts_explicit_custom_review_flow_without_llm_reviewer_settings() {
                     "bash",
                     json!({"command": "echo contradicted"})
                 ),
+                call(
+                    "call_bypass_invalid_auth",
+                    "bash",
+                    json!({"command": "echo invalid-auth"})
+                ),
                 call("call_allow", "bash", json!({"command": "echo safe"}))
             ]),
             true,
@@ -1969,8 +1974,8 @@ fn agent_accepts_explicit_custom_review_flow_without_llm_reviewer_settings() {
                         "approved": "!(tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('rm -rf'))",
                         "decision": "tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('rm -rf') ? 'deny' : 'approve'",
                         "risk_level": "tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('rm -rf') ? 'critical' : (tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('curl') ? 'high' : (tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('git reset') ? 'medium' : 'low'))",
-                        "user_authorization": "tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('rm -rf') ? 'none' : (tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('contradicted') ? 'contradicted' : 'explicit')",
-                        "rationale": "tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('rm -rf') ? 'Blocked by custom rule-based review_flow.' : (tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('curl') ? 'Custom flow tried to approve high-risk curl.' : (tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('git reset') ? 'Custom flow tried to approve medium-risk reset.' : (tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('contradicted') ? 'Custom flow tried to approve contradicted action.' : 'Allowed by custom rule-based review_flow.')))"
+                        "user_authorization": "tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('rm -rf') ? 'none' : (tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('contradicted') ? 'contradicted' : (tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('invalid-auth') ? 'partial' : 'explicit'))",
+                        "rationale": "tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('rm -rf') ? 'Blocked by custom rule-based review_flow.' : (tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('curl') ? 'Custom flow tried to approve high-risk curl.' : (tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('git reset') ? 'Custom flow tried to approve medium-risk reset.' : (tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('contradicted') ? 'Custom flow tried to approve contradicted action.' : (tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('invalid-auth') ? 'Custom flow returned invalid user_authorization.' : 'Allowed by custom rule-based review_flow.'))))"
                     }
                 },
                 "inputs": {
@@ -2100,7 +2105,7 @@ fn agent_accepts_explicit_custom_review_flow_without_llm_reviewer_settings() {
     assert_eq!(requests.len(), 2);
     let msgs = requests[1].body["messages"].as_array().unwrap();
     let tool_msgs: Vec<&Value> = msgs.iter().filter(|m| m["role"] == "tool").collect();
-    assert_eq!(tool_msgs.len(), 5);
+    assert_eq!(tool_msgs.len(), 6);
     assert_eq!(tool_msgs[0]["tool_call_id"], json!("call_block"));
     assert!(
         tool_msgs[0]["content"]
@@ -2136,10 +2141,25 @@ fn agent_accepts_explicit_custom_review_flow_without_llm_reviewer_settings() {
         "bypass_contra={bypass_contra}"
     );
     assert!(!bypass_contra.contains("RAN:"));
-    // Low-risk approved call executes normally.
-    assert_eq!(tool_msgs[4]["tool_call_id"], json!("call_allow"));
+    // Invalid user_authorization from a custom review_flow must fail closed instead of coercing to `none` and approving!
+    assert_eq!(
+        tool_msgs[4]["tool_call_id"],
+        json!("call_bypass_invalid_auth")
+    );
+    let bypass_invalid_auth = tool_msgs[4]["content"].as_str().unwrap();
     assert!(
-        tool_msgs[4]["content"]
+        bypass_invalid_auth.contains("Auto-review failed closed: invalid verdict"),
+        "bypass_invalid_auth={bypass_invalid_auth}"
+    );
+    assert!(
+        bypass_invalid_auth.contains("user_authorization=partial"),
+        "bypass_invalid_auth={bypass_invalid_auth}"
+    );
+    assert!(!bypass_invalid_auth.contains("RAN:"));
+    // Low-risk approved call executes normally.
+    assert_eq!(tool_msgs[5]["tool_call_id"], json!("call_allow"));
+    assert!(
+        tool_msgs[5]["content"]
             .as_str()
             .unwrap()
             .contains("RAN:echo safe")
@@ -2376,4 +2396,119 @@ fn reviewer_service_500_escalates_to_interactive_confirmation_and_fails_closed_h
         "{headless_tool}"
     );
     assert!(!headless_tool.contains("RAN:"));
+}
+
+#[test]
+fn invalid_user_authorization_forces_reviewer_retry_and_exhausts_fail_closed() {
+    let server = Server::start(vec![
+        // Run 1, turn 1: reviewer sends an invalid `user_authorization` value -> rejected by schema.
+        tool_reply(
+            json!([call(
+                "rev_bad_1",
+                "submit_review",
+                json!({
+                    "decision": "approve",
+                    "risk_level": "low",
+                    "user_authorization": "partial",
+                    "rationale": "Looks safe."
+                })
+            )]),
+            false,
+        ),
+        // Run 1, turn 2: reviewer fixes `user_authorization` and re-calls `submit_review`.
+        tool_reply(
+            json!([call(
+                "rev_ok_2",
+                "submit_review",
+                json!({
+                    "decision": "approve",
+                    "risk_level": "low",
+                    "user_authorization": "explicit",
+                    "rationale": "Explicitly requested safe command."
+                })
+            )]),
+            false,
+        ),
+        // Run 2, turn 1: missing `user_authorization`.
+        tool_reply(
+            json!([call(
+                "rev_missing_1",
+                "submit_review",
+                json!({
+                    "decision": "approve",
+                    "risk_level": "low",
+                    "rationale": "Missing user_authorization."
+                })
+            )]),
+            false,
+        ),
+        // Run 2, turn 2 (exhausts max_retries=1): blank `user_authorization`.
+        tool_reply(
+            json!([call(
+                "rev_blank_2",
+                "submit_review",
+                json!({
+                    "decision": "approve",
+                    "risk_level": "low",
+                    "user_authorization": "",
+                    "rationale": "Still invalid user_authorization."
+                })
+            )]),
+            false,
+        ),
+    ]);
+
+    let definition = build_auto_review_caller(BTreeMap::new());
+
+    // Run 1: invalid user_authorization causes terminal-tool-dispatch rejection and reviewer retry.
+    let out_retry_ok = execute_sync(
+        &definition,
+        json!({
+            "params.tool_name": "shell",
+            "params.arguments": {"command": "cargo test"},
+            "params.messages": [{"role": "user", "content": "Run cargo test"}],
+            "params.base_url": server.base_url,
+            "params.max_retries": 2
+        }),
+    );
+    assert_eq!(out_retry_ok["approved"], json!(true));
+    assert_eq!(out_retry_ok["decision"], json!("approve"));
+    assert_eq!(out_retry_ok["user_authorization"], json!("explicit"));
+    assert_eq!(out_retry_ok["status"], json!("succeeded"));
+
+    // Run 2: repeated invalid user_authorization exhausts max_retries and fails closed.
+    let out_exhausted = execute_sync(
+        &definition,
+        json!({
+            "params.tool_name": "shell",
+            "params.arguments": {"command": "cargo test"},
+            "params.messages": [{"role": "user", "content": "Run cargo test"}],
+            "params.base_url": server.base_url,
+            "params.max_retries": 1
+        }),
+    );
+    assert_eq!(out_exhausted["approved"], json!(false));
+    assert_eq!(out_exhausted["decision"], json!("review_error"));
+    assert_eq!(out_exhausted["status"], json!("failed"));
+    let err = out_exhausted["error"].as_str().unwrap();
+    assert!(
+        err.contains("Terminal tool retries exhausted") && err.contains("user_authorization"),
+        "err={err}"
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4);
+    // Verify turn 2 of Run 1 received the schema rejection instructing the reviewer to re-call `submit_review`.
+    let retry_tool_msg = requests[1].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert_eq!(retry_tool_msg["role"], json!("tool"));
+    assert_eq!(retry_tool_msg["tool_call_id"], json!("rev_bad_1"));
+    let retry_err = retry_tool_msg["content"].as_str().unwrap();
+    assert!(retry_err.contains("/user_authorization"), "{retry_err}");
+    assert!(retry_err.contains("submit_review"), "{retry_err}");
+    assert!(retry_err.contains("explicit"), "{retry_err}");
+    assert!(retry_err.contains("implied"), "{retry_err}");
 }
