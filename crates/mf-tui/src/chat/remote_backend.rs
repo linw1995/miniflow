@@ -25,9 +25,10 @@ use mf_protocol::{
         AgentRunMessageDto, AgentRunPageReply, AgentRunSummaryDto, CompactionStatusDto,
         CreateSessionRequest, DisplayMessageDto, DisplayPageReply, DisplayRecordDto,
         InvocationInfo, LivePreviewSnapshot, LiveSubAgentRunDto, PendingEntry, PreviewSegmentDto,
-        QueueInputRequest, RecoveryAction, RecoveryRequest, RetryTurnRequest, ReturnedInput,
-        ReturnedInputKind, SelectModelRequest, SessionEvent, SessionInfo, SessionSnapshot,
-        SteerInputRequest, SubmitTurnReply, SubmitTurnRequest, UserPlacementDto, WithdrawRequest,
+        QueueInputRequest, RecoveryAction, RecoveryRequest, RespondToolConfirmationRequest,
+        RetryTurnRequest, ReturnedInput, ReturnedInputKind, SelectModelRequest, SessionEvent,
+        SessionInfo, SessionSnapshot, SteerInputRequest, SubmitTurnReply, SubmitTurnRequest,
+        ToolConfirmationDto, UserPlacementDto, WithdrawRequest,
     },
     schedules::UpdateScheduleRequest,
 };
@@ -61,6 +62,7 @@ struct RemoteShared {
     connection: Mutex<ConnectionState>,
     followups: Mutex<Vec<PendingEntry>>,
     steering: Mutex<Vec<PendingEntry>>,
+    pending_confirmations: Mutex<Vec<ToolConfirmationDto>>,
     description: Mutex<WorkflowDescription>,
     preview: Mutex<ClientPreview>,
     observation: Mutex<Option<(String, LocalObservation)>>,
@@ -315,6 +317,7 @@ impl RemoteChatController {
             connection: Mutex::new(ConnectionState::Connecting),
             followups: Mutex::new(Vec::new()),
             steering: Mutex::new(Vec::new()),
+            pending_confirmations: Mutex::new(Vec::new()),
             description: Mutex::new(description),
             preview: Mutex::new(ClientPreview::default()),
             observation: Mutex::new(None),
@@ -517,6 +520,41 @@ impl RemoteChatController {
         *shared.followups.lock().unwrap() = reply.snapshot.followups;
         *shared.steering.lock().unwrap() = reply.snapshot.steering;
         reply.text
+    }
+
+    pub fn respond_tool_confirmation(
+        &self,
+        session_id: &str,
+        confirmation_id: &str,
+        approved: bool,
+        reason: String,
+    ) -> Result<(), ChatRunError> {
+        let shared = Arc::clone(&self.shared);
+        let reply = shared
+            .runtime
+            .block_on(shared.http.respond_tool_confirmation(
+                session_id,
+                confirmation_id,
+                &RespondToolConfirmationRequest {
+                    approved,
+                    reason,
+                    expected_revision: None,
+                    client_id: Some(shared.client_id.clone()),
+                },
+            ));
+        match reply {
+            Ok(reply) => {
+                let confirmations = reply.snapshot.pending_confirmations;
+                *shared.pending_confirmations.lock().unwrap() = confirmations.clone();
+                let _ = shared
+                    .events_tx
+                    .send(ChatEvent::ToolConfirmations(confirmations));
+                Ok(())
+            }
+            Err(error) => Err(ChatRunError::Remote {
+                message: error.to_string(),
+            }),
+        }
     }
 
     pub fn reload(&self) -> Result<ReloadDisposition, ChatRunError> {
@@ -1211,6 +1249,12 @@ fn handle_ws_message(shared: &Arc<RemoteShared>, msg: WsServerMessage) {
                     }
                 }
                 SessionEvent::ToolExecutionUpdated { .. } => {}
+                SessionEvent::ToolConfirmationsUpdated { confirmations } => {
+                    *shared.pending_confirmations.lock().unwrap() = confirmations.clone();
+                    let _ = shared
+                        .events_tx
+                        .send(ChatEvent::ToolConfirmations(confirmations));
+                }
             }
         }
         WsServerMessage::ObservationStarted {
@@ -1342,6 +1386,20 @@ fn apply_session_snapshot(shared: &Arc<RemoteShared>, snap: SessionSnapshot) {
         .store(running || snap.retained.is_some(), Ordering::Release);
     *shared.followups.lock().unwrap() = snap.followups;
     *shared.steering.lock().unwrap() = snap.steering;
+    let confirmations_changed = {
+        let mut pending = shared.pending_confirmations.lock().unwrap();
+        if *pending != snap.pending_confirmations {
+            *pending = snap.pending_confirmations.clone();
+            true
+        } else {
+            false
+        }
+    };
+    if confirmations_changed {
+        let _ = shared
+            .events_tx
+            .send(ChatEvent::ToolConfirmations(snap.pending_confirmations));
+    }
 
     if let Some(inv_dto) = &snap.active_invocation {
         let inv = from_invocation_dto(inv_dto);
@@ -1742,6 +1800,7 @@ mod tests {
             chat: Some(ChatServerInfo {
                 profile: "default".into(),
                 supports_steering,
+                supports_tool_confirmation: false,
                 supports_model_selection,
                 active_model: Some("gpt-test".into()),
                 active_context_window: Some(128_000),
@@ -1798,6 +1857,7 @@ mod tests {
             returned: Vec::new(),
             observation: None,
             tool_executions: BTreeMap::new(),
+            pending_confirmations: Vec::new(),
         }
     }
 
@@ -2567,6 +2627,15 @@ mod tests {
                     .unwrap(),
                 );
             }
+            if method == "POST" && uri == "/api/v1/sessions/s1/confirmations/confirm-1" {
+                return (
+                    StatusCode::OK,
+                    serde_json::to_string(&mf_protocol::chat::RespondToolConfirmationReply {
+                        snapshot: Box::new(sample_snapshot("s1", SessionPhase::Running)),
+                    })
+                    .unwrap(),
+                );
+            }
             if method == "POST" && uri.starts_with("/api/v1/reload") {
                 let disposition = if reload_flag.load(Ordering::Acquire) {
                     WireReloadDisposition::Queued { id: Some(7) }
@@ -2646,6 +2715,11 @@ mod tests {
             Some("steer msg")
         );
 
+        // Tool confirmation response RPC (success path).
+        controller
+            .respond_tool_confirmation("s1", "confirm-1", true, "approved".into())
+            .unwrap();
+
         // Reload completed & queued.
         assert_eq!(controller.reload().unwrap(), ReloadDisposition::Started);
         queue_reload.store(true, Ordering::Release);
@@ -2683,6 +2757,10 @@ mod tests {
         ));
         assert!(matches!(
             controller.steer(&inv, "fail".into()),
+            Err(ChatRunError::Remote { .. })
+        ));
+        assert!(matches!(
+            controller.respond_tool_confirmation("s1", "confirm-1", false, "deny".into()),
             Err(ChatRunError::Remote { .. })
         ));
         assert!(matches!(
@@ -3340,6 +3418,30 @@ mod tests {
             ChatEvent::UnsentNextTurns { ref prompts, .. } if prompts.as_slice() == ["returned-next"]
         ));
 
+        // SessionSnapshot with changed pending_confirmations emits ChatEvent::ToolConfirmations.
+        let mut confirm_snap = sample_snapshot("s1", SessionPhase::Running);
+        confirm_snap.pending_confirmations = vec![ToolConfirmationDto {
+            id: "confirm-snap".into(),
+            invocation: inv_dto.clone(),
+            tool_call_id: "call_snap".into(),
+            tool_name: "bash".into(),
+            arguments: serde_json::json!({"command": "git status"}),
+            decision: "ask_user".into(),
+            risk_level: "medium".into(),
+            user_authorization: "implied".into(),
+            rationale: "Snapshot confirmation".into(),
+        }];
+        handle_ws_message(
+            shared,
+            WsServerMessage::SessionSnapshot {
+                snapshot: Box::new(confirm_snap),
+            },
+        );
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::ToolConfirmations(ref items) if items.len() == 1 && items[0].id == "confirm-snap"
+        ));
+
         // SessionEvent ignored when active_session doesn't match.
         handle_ws_message(
             shared,
@@ -3358,6 +3460,33 @@ mod tests {
 
         // Now activate s1 and exercise SessionEvent variants.
         *shared.active_session.lock().unwrap() = Some("s1".into());
+        handle_ws_message(
+            shared,
+            WsServerMessage::SessionEvent {
+                envelope: Box::new(SessionEventEnvelope {
+                    session_id: "s1".into(),
+                    seq: 20,
+                    revision: 20,
+                    event: SessionEvent::ToolConfirmationsUpdated {
+                        confirmations: vec![ToolConfirmationDto {
+                            id: "confirm-ws".into(),
+                            invocation: inv_dto.clone(),
+                            tool_call_id: "call_1".into(),
+                            tool_name: "bash".into(),
+                            arguments: serde_json::json!({"command": "echo hi"}),
+                            decision: "ask_user".into(),
+                            risk_level: "medium".into(),
+                            user_authorization: "implied".into(),
+                            rationale: "Check command.".into(),
+                        }],
+                    },
+                }),
+            },
+        );
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::ToolConfirmations(ref items) if items.len() == 1 && items[0].id == "confirm-ws"
+        ));
         handle_ws_message(
             shared,
             WsServerMessage::SessionEvent {

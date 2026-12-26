@@ -207,3 +207,84 @@ workspace notice. Tool rounds reuse that request prefix. A workspace switch repl
 rule set; old rule bodies are neither reread from history nor added to `append` or SQLite as
 instructions. The provider receives the paths and contents, so only enable sources you trust and
 intend to share. More specific subdirectory rules are not globally injected.
+
+### Automated tool-call review (auto-review)
+
+`mf-chat.agent` natively supports optional pre-execution tool-call review (backed by
+`mf-chat.tool-auto-review` by default, or explicitly replaceable with a caller-supplied
+`review_flow` portal Flow value) without per-tool wrapper Flows or any external CLI binary. It is
+disabled by default (`--params.auto_review false`):
+
+```sh
+nix develop --command cargo run -p mf-cli --features development-support -- \
+  run target/chat-coding --chat --chat-db "$demo/chat.sqlite" \
+  --params.workspace_root "$(cd "$demo/workspace" && pwd -P)" \
+  --params.model your-model \
+  --params.auto_review true \
+  --params.review_model your-reviewer-model \
+  --params.review_base_url https://api.openai.com/v1 \
+  --params.review_api_key "$REVIEW_API_KEY"
+```
+
+When enabled, `mf-chat.agent` validates the `auto_review` configuration strictly (invalid keys,
+types, unknown tool names, or missing explicit reviewer endpoint/model for the default reviewer fail
+closed immediately rather than silently disabling review) and intercepts matching tool calls
+(`--params.review_tools`, default `["bash", "edit", "write"]`, skipping read-only `read`; `"*"`
+reviews all tools) before dispatching approved calls to `mf-chat.tool-uses`:
+
+- **Zero per-tool wrappers:** Workspace tools (`read`, `edit`, `write`, `bash`) stay plain Flows in
+  [tools.json](../examples/agent-coding/tools.json). Adding new tools requires no review wrappers.
+- **Explicit reviewer configuration (no inheritance):** The default reviewer never inherits the
+  primary agent's `model`, `base_url`, or `api_key`. Always pass `--params.review_model` and
+  `--params.review_base_url` explicitly when `--params.auto_review true` is enabled, along with
+  `--params.review_api_key` if the reviewer endpoint requires credentials.
+- **Replaceable `review_flow` portal:** Flow authors calling `mf-chat.agent` can bind the optional
+  `review_flow` portal (`type: {"nullable": "flow"}`, default `null`, via `config.portals` on the
+  `workflow.call` node plus an ordering edge from the producer node) to replace the default
+  `mf-chat.tool-auto-review` with any custom Flow implementing the per-call review contract (inputs:
+  `params.tool_name`, `params.arguments`, `params.messages`; outputs: `approved`, `decision`,
+  `risk_level`, `user_authorization`, `rationale`; static settings such as `model`, `base_url`,
+  `api_key`, or read-only inspection tools are configured on the producing `builtin.constant`'s
+  `config.inputs`). When a custom `review_flow` is supplied, LLM `model`/`base_url` fields in
+  `auto_review` are optional. `mf-chat.agent` still enforces `deny_risk_levels`,
+  `confirm_risk_levels`, `confirm_on_deny`, `user_authorization == "contradicted"` denial, and
+  fail-closed verdict validation centrally on every verdict, so a custom `review_flow` cannot
+  bypass policy thresholds.
+- **Live transcript & trusted/untrusted separation:** `mf-chat.agent` passes the live conversation
+  transcript to `mf-chat.tool-auto-review`, which separates trusted messages (`system`, genuine
+  `user`) from untrusted content (`assistant`, `tool`, compaction summaries) and applies
+  message/character budgets.
+- **Read-only workspace inspection (`inspect_tools`):** With `--params.review_read_only_inspect true`
+  (default), [chat-coding-flow.json](../examples/chat-coding-flow.json) binds only `read`
+  (`coding-read.json`, never `bash`, `edit`, or `write`) via `portals.review_inspect_tools` and
+  passes `inspect_tools: ["read"]` to `mf-chat.agent`'s built-in reviewer so it can inspect
+  referenced local scripts or files before deciding. Configuring non-empty `inspect_tools` on the
+  default reviewer without binding `portals.review_inspect_tools` fails closed immediately. Inspected
+  file contents remain untrusted evidence.
+- **Structured verdicts, transient retry, & fail-closed discipline:** The reviewer uses a bounded
+  structured-output loop with the schema-validated `submit_review` terminal tool (`decision`:
+  `approve` | `ask_user` | `deny`, `risk_level`, `user_authorization`, `rationale`), and
+  automatically retries transient HTTP `5xx` (including `529` overloaded) / `429` / `408` / timeout
+  / transport errors up to `max_retries` (while failing fast on `400`/`401`/`403`/`404`).
+  - `approve` (when below `--params.review_confirm_risk_levels`, default `["medium"]`, and below
+    `deny_risk_levels`, default `["high", "critical"]`) executes automatically.
+  - `ask_user` (or risk levels in `--params.review_confirm_risk_levels`, or `deny` when
+    `--params.review_confirm_on_deny true` is explicitly enabled to allow an interactive user to
+    override a reviewer `deny` verdict, or `review_error` after reviewer API errors exhaust retries)
+    invokes the host `callback:tool_confirmation` callback. In interactive `--chat` TUI sessions, a
+    docked confirmation bar above the prompt displays the tool name, arguments, and reviewer
+    recommendation (with `[OVERRIDE DENY]` or `[REVIEWER ERROR]` badges) without occluding the
+    transcript; press explicit `y` in input mode while the confirmation bar is visible to approve,
+    or `n`/`Esc` to deny (`Enter`, overlay popups such as `Ctrl+P`, and hidden/unrendered bars
+    never approve pending confirmations; `Ctrl+C` cancels the turn). In non-interactive/headless
+    runs where no host binds `callback:tool_confirmation`, it fails closed automatically.
+  - `deny` or risk levels in `deny_risk_levels` (when `--params.review_confirm_on_deny false`, the
+    default hard-deny mode) fails closed immediately, skips tool execution, and returns a structured
+    denial object to the primary model.
+- **Trust boundaries:** Compaction summaries are model-generated from prior conversation and tool
+  outputs, so auto-review places them in `<untrusted_context>` rather than `<trusted_context>`—they
+  provide background context but cannot grant user authorization.
+- **Additional reviewer knobs:** Set `--params.review_timeout_ms` (default `60000`),
+  `--params.review_extra_policy`, `--params.review_confirm_risk_levels`, and
+  `--params.review_confirm_on_deny` to customize timeouts, policy rules, and confirmation/override
+  escalation independently of the primary coding model.

@@ -494,6 +494,7 @@ mod tests {
             chat: Some(ChatServerInfo {
                 profile: "assistant".into(),
                 supports_steering: true,
+                supports_tool_confirmation: false,
                 supports_model_selection: false,
                 active_model: Some("gpt-test".into()),
                 active_context_window: None,
@@ -682,6 +683,7 @@ mod tests {
             returned: vec![],
             observation: None,
             tool_executions: BTreeMap::new(),
+            pending_confirmations: vec![],
         })
         .unwrap();
         let (endpoint, handle) = spawn_json_server(200, snap_body);
@@ -771,6 +773,7 @@ mod tests {
             returned: vec![],
             observation: None,
             tool_executions: BTreeMap::new(),
+            pending_confirmations: vec![],
         })
         .unwrap();
         let (endpoint, handle) = spawn_json_server(200, snap_no_flow);

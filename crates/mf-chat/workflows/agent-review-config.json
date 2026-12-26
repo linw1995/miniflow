@@ -1,0 +1,354 @@
+{
+  "version": "2026-12-02",
+  "dependencies": {
+    "core": {
+      "package": "mfn-core"
+    },
+    "code": {
+      "package": "mfn-code"
+    }
+  },
+  "nodes": [
+    {
+      "id": "params",
+      "kind": "builtin.parameters",
+      "config": {
+        "parameters": {
+          "auto_review": {
+            "type": "object",
+            "default": {
+              "enabled": false
+            },
+            "secret": false
+          },
+          "tool_properties": {
+            "type": {
+              "map": "object"
+            },
+            "secret": false
+          },
+          "workspace_root": {
+            "type": "string",
+            "default": ""
+          }
+        }
+      }
+    },
+    {
+      "id": "review_flow_portal",
+      "kind": "workflow.call",
+      "config": {
+        "flow": "review-flow-portal",
+        "body": {
+          "version": "2026-12-02",
+          "portals": [
+            {
+              "name": "review_flow",
+              "type": {
+                "nullable": "flow"
+              },
+              "default": null
+            },
+            {
+              "name": "review_inspect_tools",
+              "type": {
+                "nullable": {
+                  "map": "flow"
+                }
+              },
+              "default": null
+            }
+          ],
+          "nodes": [],
+          "outputs": [
+            {
+              "name": "flow",
+              "node": "%portal",
+              "port": "review_flow"
+            },
+            {
+              "name": "inspect_tools",
+              "node": "%portal",
+              "port": "review_inspect_tools"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "review_flow_present",
+      "kind": "builtin.if_else",
+      "config": {
+        "branches": [
+          {
+            "id": "custom",
+            "condition": {
+              "source": {
+                "output": "review_flow_portal.flow",
+                "path": ""
+              },
+              "operator": "ne",
+              "value": null
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "has_custom_review_true",
+      "kind": "builtin.constant",
+      "config": {
+        "value": true
+      }
+    },
+    {
+      "id": "has_custom_review_false",
+      "kind": "builtin.constant",
+      "config": {
+        "value": false
+      }
+    },
+    {
+      "id": "has_custom_review",
+      "kind": "builtin.identity",
+      "inputs": {
+        "input": {
+          "exclusive": [
+            {
+              "$ref": "has_custom_review_true.value"
+            },
+            {
+              "$ref": "has_custom_review_false.value"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "review_inspect_present",
+      "kind": "builtin.if_else",
+      "config": {
+        "branches": [
+          {
+            "id": "present",
+            "condition": {
+              "source": {
+                "output": "review_flow_portal.inspect_tools",
+                "path": ""
+              },
+              "operator": "ne",
+              "value": null
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "has_inspect_tools_true",
+      "kind": "builtin.constant",
+      "config": {
+        "value": true
+      }
+    },
+    {
+      "id": "has_inspect_tools_false",
+      "kind": "builtin.constant",
+      "config": {
+        "value": false
+      }
+    },
+    {
+      "id": "has_review_inspect_tools",
+      "kind": "builtin.identity",
+      "inputs": {
+        "input": {
+          "exclusive": [
+            {
+              "$ref": "has_inspect_tools_true.value"
+            },
+            {
+              "$ref": "has_inspect_tools_false.value"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "validate_review",
+      "kind": "builtin.code",
+      "config": {
+        "language": "cel",
+        "inputs": {
+          "auto_review": "object",
+          "tool_properties": {
+            "map": "object"
+          },
+          "has_custom_review": "bool",
+          "has_review_inspect_tools": "bool"
+        },
+        "code": {
+          "valid": "cel.bind(allowed, ['enabled', 'tools', 'inspect_tools', 'workspace_root', 'policy', 'extra_policy', 'deny_risk_levels', 'confirm_risk_levels', 'confirm_on_deny', 'max_transcript_messages', 'max_message_chars', 'model', 'base_url', 'timeout_ms', 'max_iterations', 'max_retries'], cel.bind(levels, ['low', 'medium', 'high', 'critical'], cel.bind(is_enabled, 'enabled' in auto_review && type(auto_review.enabled) == bool && bool(auto_review.enabled), auto_review.all(k, k in allowed) && (!('enabled' in auto_review) || type(auto_review.enabled) == bool) && (!('tools' in auto_review) || (type(auto_review.tools) == list && auto_review.tools.all(t, type(t) == string && string(t).trim() != ''))) && (!('inspect_tools' in auto_review) || (type(auto_review.inspect_tools) == list && auto_review.inspect_tools.all(t, type(t) == string && string(t).trim() != ''))) && (!('workspace_root' in auto_review) || type(auto_review.workspace_root) == string) && (!('policy' in auto_review) || type(auto_review.policy) == string) && (!('extra_policy' in auto_review) || type(auto_review.extra_policy) == string) && (!('deny_risk_levels' in auto_review) || (type(auto_review.deny_risk_levels) == list && size(auto_review.deny_risk_levels) > 0 && auto_review.deny_risk_levels.all(r, type(r) == string && string(r) in levels))) && (!('confirm_risk_levels' in auto_review) || (type(auto_review.confirm_risk_levels) == list && auto_review.confirm_risk_levels.all(r, type(r) == string && string(r) in levels))) && (!('confirm_on_deny' in auto_review) || type(auto_review.confirm_on_deny) == bool) && (!('max_transcript_messages' in auto_review) || ((type(auto_review.max_transcript_messages) == int || type(auto_review.max_transcript_messages) == uint) && int(auto_review.max_transcript_messages) >= 0)) && (!('max_message_chars' in auto_review) || ((type(auto_review.max_message_chars) == int || type(auto_review.max_message_chars) == uint) && int(auto_review.max_message_chars) >= 0)) && (!('model' in auto_review) || type(auto_review.model) == string) && (!('base_url' in auto_review) || type(auto_review.base_url) == string) && (!('timeout_ms' in auto_review) || ((type(auto_review.timeout_ms) == int || type(auto_review.timeout_ms) == uint) && int(auto_review.timeout_ms) > 0)) && (!('max_iterations' in auto_review) || ((type(auto_review.max_iterations) == int || type(auto_review.max_iterations) == uint) && int(auto_review.max_iterations) > 0)) && (!('max_retries' in auto_review) || ((type(auto_review.max_retries) == int || type(auto_review.max_retries) == uint) && int(auto_review.max_retries) >= 0)) && (!is_enabled || ('tools' in auto_review && size(auto_review.tools) > 0 && auto_review.tools.all(t, string(t) == '*' || string(t) in tool_properties) && (!('inspect_tools' in auto_review) || (auto_review.inspect_tools.all(t, string(t) in tool_properties) && (size(auto_review.inspect_tools) == 0 || has_custom_review || has_review_inspect_tools))) && (has_custom_review || ('model' in auto_review && string(auto_review.model).trim() != '' && 'base_url' in auto_review && string(auto_review.base_url).trim() != '')))))))"
+        }
+      },
+      "inputs": {
+        "auto_review": {
+          "$ref": "params.auto_review"
+        },
+        "tool_properties": {
+          "$ref": "params.tool_properties"
+        },
+        "has_custom_review": {
+          "$ref": "has_custom_review.value"
+        },
+        "has_review_inspect_tools": {
+          "$ref": "has_review_inspect_tools.value"
+        }
+      }
+    },
+    {
+      "id": "require_review_config",
+      "kind": "builtin.assert",
+      "config": {
+        "message": "Invalid auto_review configuration: check field names/types, bind portals.review_inspect_tools when using inspect_tools with the default reviewer, and provide non-empty known tools, model, and base_url when enabled",
+        "condition": {
+          "source": {
+            "output": "validate_review.valid",
+            "path": ""
+          },
+          "operator": "eq",
+          "value": true
+        }
+      }
+    },
+    {
+      "id": "resolve_review",
+      "kind": "builtin.code",
+      "config": {
+        "language": "cel",
+        "inputs": {
+          "auto_review": "object",
+          "has_custom_review": "bool",
+          "has_review_inspect_tools": "bool"
+        },
+        "code": {
+          "enabled": "'enabled' in auto_review && bool(auto_review.enabled)",
+          "config": "dyn({'has_custom_review': has_custom_review, 'has_review_inspect_tools': has_review_inspect_tools, 'review_tools': 'tools' in auto_review ? auto_review.tools.map(t, string(t)) : [], 'inspect_tools': 'inspect_tools' in auto_review ? auto_review.inspect_tools.map(t, string(t)) : [], 'policy': 'policy' in auto_review ? string(auto_review.policy) : '', 'extra_policy': 'extra_policy' in auto_review ? string(auto_review.extra_policy) : '', 'deny_risk_levels': 'deny_risk_levels' in auto_review ? auto_review.deny_risk_levels.map(r, string(r)) : ['high', 'critical'], 'confirm_risk_levels': 'confirm_risk_levels' in auto_review ? auto_review.confirm_risk_levels.map(r, string(r)) : ['medium'], 'confirm_on_deny': 'confirm_on_deny' in auto_review ? bool(auto_review.confirm_on_deny) : false, 'max_transcript_messages': 'max_transcript_messages' in auto_review ? uint(auto_review.max_transcript_messages) : 40u, 'max_message_chars': 'max_message_chars' in auto_review ? uint(auto_review.max_message_chars) : 4000u, 'model': 'model' in auto_review ? string(auto_review.model).trim() : '', 'base_url': 'base_url' in auto_review ? string(auto_review.base_url).trim() : '', 'timeout_ms': 'timeout_ms' in auto_review ? uint(auto_review.timeout_ms) : 60000u, 'max_iterations': 'max_iterations' in auto_review ? uint(auto_review.max_iterations) : 4u, 'max_retries': 'max_retries' in auto_review ? uint(auto_review.max_retries) : 2u})"
+        }
+      },
+      "inputs": {
+        "auto_review": {
+          "$ref": "params.auto_review"
+        },
+        "has_custom_review": {
+          "$ref": "has_custom_review.value"
+        },
+        "has_review_inspect_tools": {
+          "$ref": "has_review_inspect_tools.value"
+        }
+      }
+    },
+    {
+      "id": "resolve_workspace",
+      "kind": "builtin.code",
+      "config": {
+        "language": "cel",
+        "inputs": {
+          "workspace_root": "string",
+          "auto_review": "object"
+        },
+        "code": {
+          "value": "workspace_root != '' ? workspace_root : ('workspace_root' in auto_review && type(auto_review.workspace_root) == string ? string(auto_review.workspace_root) : '')"
+        }
+      },
+      "inputs": {
+        "workspace_root": {
+          "$ref": "params.workspace_root"
+        },
+        "auto_review": {
+          "$ref": "params.auto_review"
+        }
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from_node": "review_flow_portal",
+      "to_node": "review_flow_present"
+    },
+    {
+      "from_node": "review_flow_present",
+      "from_output": "custom",
+      "to_node": "has_custom_review_true"
+    },
+    {
+      "from_node": "review_flow_present",
+      "from_output": "else",
+      "to_node": "has_custom_review_false"
+    },
+    {
+      "from_node": "review_flow_portal",
+      "to_node": "review_inspect_present"
+    },
+    {
+      "from_node": "review_inspect_present",
+      "from_output": "present",
+      "to_node": "has_inspect_tools_true"
+    },
+    {
+      "from_node": "review_inspect_present",
+      "from_output": "else",
+      "to_node": "has_inspect_tools_false"
+    },
+    {
+      "from_node": "validate_review",
+      "to_node": "require_review_config"
+    },
+    {
+      "from_node": "require_review_config",
+      "to_node": "resolve_review"
+    },
+    {
+      "from_node": "require_review_config",
+      "to_node": "resolve_workspace"
+    }
+  ],
+  "clusters": [
+    {
+      "label": "Resolve auto-review config",
+      "annotation": "Detect optional custom review_flow and review_inspect_tools portals, validate auto_review strictly, and resolve defaults.",
+      "collapsed": true,
+      "nodes": [
+        "review_flow_portal",
+        "review_flow_present",
+        "has_custom_review_true",
+        "has_custom_review_false",
+        "has_custom_review",
+        "review_inspect_present",
+        "has_inspect_tools_true",
+        "has_inspect_tools_false",
+        "has_review_inspect_tools",
+        "validate_review",
+        "require_review_config",
+        "resolve_review",
+        "resolve_workspace"
+      ]
+    }
+  ],
+  "outputs": [
+    {
+      "name": "enabled",
+      "node": "resolve_review",
+      "port": "enabled"
+    },
+    {
+      "name": "config",
+      "node": "resolve_review",
+      "port": "config"
+    },
+    {
+      "name": "workspace_root",
+      "node": "resolve_workspace",
+      "port": "value"
+    }
+  ]
+}

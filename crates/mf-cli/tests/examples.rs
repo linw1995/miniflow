@@ -693,7 +693,7 @@ fn verify_documented_example(name: &str, input: Option<&str>, expected: Value) {
             } else if name == "chat-subagent-flow.json" {
                 assert_agent_layouts(&executable, &["researcher"], true);
             } else if name == CODING_AGENT {
-                assert_agent_layouts(&executable, &["bash", "edit", "read", "write"], false);
+                assert_agent_layouts(&executable, &["bash", "edit", "read", "write"], true);
             } else {
                 assert_agent_layouts(&executable, &["calculator"], false);
             }

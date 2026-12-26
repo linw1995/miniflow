@@ -17,6 +17,9 @@
   "flows": {
     "tool-catalog": {
       "builtin": "mf-chat.tool-catalog"
+    },
+    "agent-review-config": {
+      "builtin": "mf-chat.agent-review-config"
     }
   },
   "nodes": [
@@ -60,7 +63,40 @@
               "map": "object"
             },
             "secret": false
+          },
+          "auto_review": {
+            "type": "object",
+            "default": {
+              "enabled": false
+            },
+            "secret": false
+          },
+          "review_api_key": {
+            "type": "string",
+            "default": ""
+          },
+          "review_workspace_root": {
+            "type": "string",
+            "default": ""
           }
+        }
+      }
+    },
+    {
+      "id": "review_config",
+      "kind": "workflow.call",
+      "config": {
+        "flow": "agent-review-config"
+      },
+      "inputs": {
+        "params.auto_review": {
+          "$ref": "params.auto_review"
+        },
+        "params.tool_properties": {
+          "$ref": "params.tool_properties"
+        },
+        "params.workspace_root": {
+          "$ref": "params.review_workspace_root"
         }
       }
     },
@@ -93,7 +129,11 @@
           },
           "tool_properties": {
             "map": "object"
-          }
+          },
+          "review_enabled": "bool",
+          "review_config": "object",
+          "review_workspace_root": "string",
+          "review_api_key": "string"
         },
         "variables": [
           {
@@ -149,6 +189,9 @@
             "agent-request": {
               "builtin": "mf-chat.agent-request"
             },
+            "agent-review": {
+              "builtin": "mf-chat.agent-review"
+            },
             "agent-turn": {
               "builtin": "mf-chat.agent-turn"
             },
@@ -196,11 +239,18 @@
                   "outcome": "string",
                   "usages": {
                     "list": "object"
+                  },
+                  "working_messages": {
+                    "list": "object"
+                  },
+                  "turn_messages": {
+                    "list": "object"
                   }
                 },
                 "code": {
                   "model_call_id": "size(usages) > 0 ? string(usages[0].call_id) : ''",
-                  "can_steer": "outcome == 'completed'"
+                  "can_steer": "outcome == 'completed'",
+                  "review_messages": "outcome == 'tool_calls' ? working_messages + turn_messages : []"
                 }
               },
               "inputs": {
@@ -209,6 +259,12 @@
                 },
                 "usages": {
                   "$ref": "turn.usages"
+                },
+                "working_messages": {
+                  "$ref": "%loop.working_messages"
+                },
+                "turn_messages": {
+                  "$ref": "turn.messages"
                 }
               }
             },
@@ -232,10 +288,29 @@
               }
             },
             {
-              "id": "dispatch",
+              "id": "auto_review_gate",
+              "kind": "builtin.if_else",
+              "config": {
+                "branches": [
+                  {
+                    "id": "enabled",
+                    "condition": {
+                      "source": {
+                        "output": "%loop.review_enabled",
+                        "path": ""
+                      },
+                      "operator": "eq",
+                      "value": true
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "review_batch",
               "kind": "workflow.call",
               "config": {
-                "flow": "tool-uses"
+                "flow": "agent-review"
               },
               "inputs": {
                 "params.model_call_id": {
@@ -244,11 +319,141 @@
                 "params.calls": {
                   "$ref": "turn.tool_calls"
                 },
+                "params.tool_properties": {
+                  "$ref": "%loop.tool_properties"
+                },
+                "params.messages": {
+                  "$ref": "reply.review_messages"
+                },
+                "params.review_config": {
+                  "$ref": "%loop.review_config"
+                },
+                "params.review_workspace_root": {
+                  "$ref": "%loop.review_workspace_root"
+                },
+                "params.review_api_key": {
+                  "$ref": "%loop.review_api_key"
+                }
+              }
+            },
+            {
+              "id": "bypass_review",
+              "kind": "builtin.code",
+              "config": {
+                "language": "cel",
+                "inputs": {
+                  "calls": {
+                    "list": "object"
+                  }
+                },
+                "code": {
+                  "approved_calls": "calls",
+                  "denied_results": "[]"
+                }
+              },
+              "inputs": {
+                "calls": {
+                  "$ref": "turn.tool_calls"
+                }
+              }
+            },
+            {
+              "id": "dispatch_inputs",
+              "kind": "builtin.parameters",
+              "config": {
+                "parameters": {
+                  "approved_calls": {
+                    "type": {
+                      "list": "object"
+                    },
+                    "secret": false
+                  },
+                  "denied_results": {
+                    "type": {
+                      "list": "object"
+                    },
+                    "secret": false
+                  }
+                }
+              },
+              "inputs": {
+                "approved_calls": {
+                  "exclusive": [
+                    {
+                      "$ref": "review_batch.approved_calls"
+                    },
+                    {
+                      "$ref": "bypass_review.approved_calls"
+                    }
+                  ]
+                },
+                "denied_results": {
+                  "exclusive": [
+                    {
+                      "$ref": "review_batch.denied_results"
+                    },
+                    {
+                      "$ref": "bypass_review.denied_results"
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "id": "dispatch",
+              "kind": "workflow.call",
+              "config": {
+                "flow": "tool-uses",
+                "portals": {
+                  "agent_messages": {
+                    "$ref": "reply.review_messages"
+                  }
+                }
+              },
+              "inputs": {
+                "params.model_call_id": {
+                  "$ref": "reply.model_call_id"
+                },
+                "params.calls": {
+                  "$ref": "dispatch_inputs.approved_calls"
+                },
                 "params.tools": {
                   "$ref": "%loop.tools"
                 },
                 "params.tool_properties": {
                   "$ref": "%loop.tool_properties"
+                }
+              }
+            },
+            {
+              "id": "merge_tool_results",
+              "kind": "builtin.code",
+              "config": {
+                "language": "cel",
+                "inputs": {
+                  "calls": {
+                    "list": "object"
+                  },
+                  "executed": {
+                    "list": "object"
+                  },
+                  "denied": {
+                    "list": "object"
+                  }
+                },
+                "code": {
+                  "results": "cel.bind(all_results, executed + denied, calls.map(c, all_results.filter(r, r.tool_call_id == c.id)[0]))"
+                }
+              },
+              "inputs": {
+                "calls": {
+                  "$ref": "turn.tool_calls"
+                },
+                "executed": {
+                  "$ref": "dispatch.results"
+                },
+                "denied": {
+                  "$ref": "dispatch_inputs.denied_results"
                 }
               }
             },
@@ -274,7 +479,7 @@
                   "$ref": "turn.messages"
                 },
                 "results": {
-                  "$ref": "dispatch.results"
+                  "$ref": "merge_tool_results.results"
                 }
               }
             },
@@ -807,7 +1012,17 @@
             {
               "from_node": "route",
               "from_output": "tool_calls",
-              "to_node": "dispatch"
+              "to_node": "auto_review_gate"
+            },
+            {
+              "from_node": "auto_review_gate",
+              "from_output": "enabled",
+              "to_node": "review_batch"
+            },
+            {
+              "from_node": "auto_review_gate",
+              "from_output": "else",
+              "to_node": "bypass_review"
             },
             {
               "from_node": "tool_exchange",
@@ -847,11 +1062,15 @@
           "clusters": [
             {
               "label": "Handle reply",
-              "annotation": "Route tool-call replies to tool dispatch and prepare fallback outputs for direct replies or errors.",
+              "annotation": "Route tool-call replies to optional auto-review and prepare fallback outputs for direct replies or errors.",
               "collapsed": true,
               "nodes": [
                 "reply",
                 "route",
+                "auto_review_gate",
+                "review_batch",
+                "bypass_review",
+                "dispatch_inputs",
                 "no_summary_usages",
                 "without_tools",
                 "model_error",
@@ -861,9 +1080,10 @@
             },
             {
               "label": "Prepare compaction",
-              "annotation": "Bundle the assistant and tool messages and resolve the optional compaction policy portal.",
+              "annotation": "Merge executed and denied tool results, bundle assistant and tool messages, and resolve the optional compaction policy portal.",
               "collapsed": true,
               "nodes": [
+                "merge_tool_results",
                 "tool_exchange",
                 "compaction_policy"
               ]
@@ -967,6 +1187,18 @@
         },
         "tool_properties": {
           "$ref": "params.tool_properties"
+        },
+        "review_enabled": {
+          "$ref": "review_config.enabled"
+        },
+        "review_config": {
+          "$ref": "review_config.config"
+        },
+        "review_workspace_root": {
+          "$ref": "review_config.workspace_root"
+        },
+        "review_api_key": {
+          "$ref": "params.review_api_key"
         }
       }
     },
@@ -1111,10 +1343,11 @@
   "clusters": [
     {
       "label": "Prepare agent",
-      "annotation": "Read the request and build the tool catalog once.",
+      "annotation": "Read the request, validate optional auto-review configuration, and build the tool catalog once.",
       "collapsed": true,
       "nodes": [
         "params",
+        "review_config",
         "catalog"
       ]
     },

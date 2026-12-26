@@ -81,6 +81,65 @@
             "type": "uint",
             "default": 300000,
             "secret": false
+          },
+          "auto_review": {
+            "type": "bool",
+            "default": false,
+            "secret": false
+          },
+          "review_tools": {
+            "type": {
+              "list": "string"
+            },
+            "default": [
+              "bash",
+              "edit",
+              "write"
+            ],
+            "secret": false
+          },
+          "review_model": {
+            "type": "string",
+            "default": "",
+            "secret": false
+          },
+          "review_base_url": {
+            "type": "string",
+            "default": "",
+            "secret": false
+          },
+          "review_api_key": {
+            "type": "string",
+            "default": ""
+          },
+          "review_timeout_ms": {
+            "type": "uint",
+            "default": 60000,
+            "secret": false
+          },
+          "review_extra_policy": {
+            "type": "string",
+            "default": "",
+            "secret": false
+          },
+          "review_read_only_inspect": {
+            "type": "bool",
+            "default": true,
+            "secret": false
+          },
+          "review_confirm_risk_levels": {
+            "type": {
+              "list": "string"
+            },
+            "default": [
+              "medium"
+            ],
+            "secret": false
+          },
+          "review_confirm_on_deny": {
+            "type": "bool",
+            "default": false,
+            "secret": false
           }
         }
       }
@@ -125,6 +184,60 @@
       }
     },
     {
+      "id": "review_policy",
+      "kind": "builtin.code",
+      "config": {
+        "language": "cel",
+        "inputs": {
+          "enabled": "bool",
+          "tools": {
+            "list": "string"
+          },
+          "read_only_inspect": "bool",
+          "model": "string",
+          "base_url": "string",
+          "timeout_ms": "uint",
+          "extra_policy": "string",
+          "confirm_risk_levels": {
+            "list": "string"
+          },
+          "confirm_on_deny": "bool"
+        },
+        "code": {
+          "value": "dyn({'enabled': enabled, 'tools': tools, 'inspect_tools': read_only_inspect ? ['read'] : [], 'model': model, 'base_url': base_url, 'timeout_ms': timeout_ms, 'extra_policy': extra_policy, 'confirm_risk_levels': confirm_risk_levels, 'confirm_on_deny': confirm_on_deny})"
+        }
+      },
+      "inputs": {
+        "enabled": {
+          "$ref": "params.auto_review"
+        },
+        "tools": {
+          "$ref": "params.review_tools"
+        },
+        "read_only_inspect": {
+          "$ref": "params.review_read_only_inspect"
+        },
+        "model": {
+          "$ref": "params.review_model"
+        },
+        "base_url": {
+          "$ref": "params.review_base_url"
+        },
+        "timeout_ms": {
+          "$ref": "params.review_timeout_ms"
+        },
+        "extra_policy": {
+          "$ref": "params.review_extra_policy"
+        },
+        "confirm_risk_levels": {
+          "$ref": "params.review_confirm_risk_levels"
+        },
+        "confirm_on_deny": {
+          "$ref": "params.review_confirm_on_deny"
+        }
+      }
+    },
+    {
       "id": "workspace_tools",
       "kind": "workflow.call",
       "config": {
@@ -140,7 +253,12 @@
       "id": "agent",
       "kind": "workflow.call",
       "config": {
-        "flow": "agent"
+        "flow": "agent",
+        "portals": {
+          "review_inspect_tools": {
+            "$ref": "workspace_tools.review_inspect_tools"
+          }
+        }
       },
       "inputs": {
         "params.tools": {
@@ -163,6 +281,15 @@
         },
         "params.timeout_ms": {
           "$ref": "params.timeout_ms"
+        },
+        "params.auto_review": {
+          "$ref": "review_policy.value"
+        },
+        "params.review_api_key": {
+          "$ref": "params.review_api_key"
+        },
+        "params.review_workspace_root": {
+          "$ref": "params.workspace_root"
         }
       }
     },
@@ -219,6 +346,12 @@
           "$ref": "agent.error"
         }
       }
+    }
+  ],
+  "edges": [
+    {
+      "from_node": "workspace_tools",
+      "to_node": "agent"
     }
   ],
   "outputs": [

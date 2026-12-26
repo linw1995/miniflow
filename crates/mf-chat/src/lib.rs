@@ -1,6 +1,7 @@
 //! Persistent chat operations shared by direct APIs and the application Flow.
 
 mod call_events;
+mod confirmation;
 mod context;
 pub mod contract;
 pub mod display;
@@ -26,6 +27,7 @@ mod usage;
 pub use call_events::{CallEventCollector, CallEventError, CompactionActivity};
 pub mod workflow;
 
+pub use confirmation::{ToolConfirmationDecision, ToolConfirmationInbox, ToolConfirmationRequest};
 pub use context::{ModelContext, context_tokens};
 pub use contract::{
     CallUsage, CompactionConfig, CompactionContext, Completion, ConversationContext,

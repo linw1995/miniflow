@@ -1263,6 +1263,7 @@ mod tests {
             chat: Some(ChatServerInfo {
                 profile: name.into(),
                 supports_steering: true,
+                supports_tool_confirmation: false,
                 supports_model_selection: true,
                 active_model: model.map(str::to_owned),
                 active_context_window: Some(128_000),

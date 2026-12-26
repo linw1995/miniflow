@@ -93,13 +93,52 @@ fn prefixed(field: &str, facts: Facts) -> Result<Facts, WorkflowCompileError> {
         .collect()
 }
 
+fn portal_ref(value: &Value) -> Option<(&str, &str)> {
+    value
+        .as_object()
+        .filter(|object| object.len() == 1)?
+        .get("$ref")?
+        .as_str()?
+        .split_once('.')
+}
+
+fn portal_overrides(
+    node: &NodeDefinition,
+    path: &[String],
+    active_portals: &BTreeMap<String, Facts>,
+    state: &State,
+) -> BTreeMap<String, Facts> {
+    let mut next = active_portals.clone();
+    if let Some(portals) = node.config.get("portals").and_then(Value::as_object) {
+        for (name, template) in portals {
+            let facts = portal_ref(template)
+                .map(|(from_node, from_output)| read(state, output(path, from_node, from_output)))
+                .unwrap_or_default();
+            next.insert(name.clone(), facts);
+        }
+    }
+    next
+}
+
 fn propagate(
     scope: &ResolvedWorkflow,
     path: &mut Path,
     extractors: &BindingExtractors,
+    active_portals: &BTreeMap<String, Facts>,
     state: &mut State,
 ) -> Result<bool, WorkflowCompileError> {
     let mut changed = false;
+    if let Some(portals) = &scope.relations.portals {
+        for name in portals.values.keys() {
+            if let Some(facts) = active_portals.get(name) {
+                changed |= merge(
+                    state,
+                    output(path, portals.input.as_str(), name),
+                    facts.clone(),
+                );
+            }
+        }
+    }
     if let Some(root) = &scope.relations.root {
         for (writer, variable) in &root.writes {
             let facts = incoming(scope, path, writer.as_str(), state)
@@ -211,7 +250,8 @@ fn propagate(
                     );
                 }
             }
-            changed |= propagate(child, &mut child_path, extractors, state)?;
+            let child_portals = portal_overrides(node, path, active_portals, state);
+            changed |= propagate(child, &mut child_path, extractors, &child_portals, state)?;
             for selection in &child.definition.outputs {
                 let facts = read(
                     state,
@@ -405,7 +445,14 @@ pub fn freeze(
     extractors: &BindingExtractors,
 ) -> Result<(), WorkflowCompileError> {
     let mut state = State::new();
-    while propagate(scope, &mut Vec::new(), extractors, &mut state)? {}
+    let active_portals = BTreeMap::new();
+    while propagate(
+        scope,
+        &mut Vec::new(),
+        extractors,
+        &active_portals,
+        &mut state,
+    )? {}
     let root = scope.clone();
     Freezing {
         root: &root,

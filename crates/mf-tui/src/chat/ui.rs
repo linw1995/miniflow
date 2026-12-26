@@ -1886,6 +1886,136 @@ fn load_prompt_entry(entry: &mut PromptHistoryEntry, notice: &mut String) -> Opt
     }
 }
 
+fn tool_confirmation_bar_content(
+    req: &mf_protocol::chat::ToolConfirmationDto,
+    total_pending: usize,
+) -> (String, Color, Vec<Line<'static>>) {
+    let is_high = matches!(req.decision.as_str(), "deny" | "review_error")
+        || matches!(req.risk_level.as_str(), "high" | "critical");
+    let border_color = if is_high { Color::Red } else { Color::Yellow };
+    let risk_color = match req.risk_level.as_str() {
+        "critical" | "high" => Color::Red,
+        "medium" => Color::Yellow,
+        _ => Color::Green,
+    };
+    let decision_color = match req.decision.as_str() {
+        "deny" | "review_error" => Color::Red,
+        "ask_user" => Color::Yellow,
+        _ => Color::Green,
+    };
+    let override_tag = match req.decision.as_str() {
+        "deny" => " [OVERRIDE DENY]",
+        "review_error" => " [REVIEWER ERROR]",
+        _ => "",
+    };
+    let title = if total_pending > 1 {
+        format!(" Tool confirmation (1/{total_pending}){override_tag} ")
+    } else {
+        format!(" Tool confirmation{override_tag} ")
+    };
+
+    let args_compact = serde_json::to_string(&req.arguments).unwrap_or_else(|_| "{}".into());
+    let max_args_chars = 160usize;
+    let args_preview = if args_compact.chars().count() > max_args_chars {
+        let prefix: String = args_compact.chars().take(max_args_chars).collect();
+        let remaining = args_compact.chars().count() - max_args_chars;
+        format!("{prefix}... (+{remaining} chars)")
+    } else {
+        args_compact
+    };
+
+    let lines: Vec<Line<'static>> = vec![
+        Line::from(vec![
+            Span::styled("Tool: ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                safe(&req.tool_name).replace('\n', " "),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" ({})", safe(&req.tool_call_id).replace('\n', " ")),
+                Style::default().add_modifier(Modifier::DIM),
+            ),
+            Span::raw("  |  "),
+            Span::styled("Reviewer: ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                safe(&req.decision).replace('\n', " "),
+                Style::default()
+                    .fg(decision_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  |  "),
+            Span::styled("Risk: ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                safe(&req.risk_level).replace('\n', " "),
+                Style::default().fg(risk_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  |  "),
+            Span::styled("Auth: ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(safe(&req.user_authorization).replace('\n', " ")),
+        ]),
+        Line::from(vec![
+            Span::styled("Rationale: ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(safe(&req.rationale).replace('\n', " ")),
+        ]),
+        Line::from(vec![
+            Span::styled("Args: ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                safe(&args_preview).replace('\n', " "),
+                Style::default().fg(Color::Gray),
+            ),
+        ]),
+    ];
+
+    (title, border_color, lines)
+}
+
+fn tool_confirmation_bar_height(
+    req: &mf_protocol::chat::ToolConfirmationDto,
+    total_pending: usize,
+    width: u16,
+    max_height: u16,
+) -> u16 {
+    if width < 20 || max_height < 3 {
+        return 0;
+    }
+    let (_, _, lines) = tool_confirmation_bar_content(req, total_pending);
+    let content_rows = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .line_count(width)
+        .min(u16::MAX as usize) as u16;
+    content_rows.saturating_add(1).min(max_height).min(7)
+}
+
+fn render_tool_confirmation_bar(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    req: &mf_protocol::chat::ToolConfirmationDto,
+    total_pending: usize,
+) -> bool {
+    if area.width < 20 || area.height < 3 {
+        return false;
+    }
+    let (title, border_color, lines) = tool_confirmation_bar_content(req, total_pending);
+    let block = Block::default()
+        .borders(Borders::TOP)
+        .border_style(Style::default().fg(border_color))
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(border_color)
+                .add_modifier(Modifier::BOLD),
+        ));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+    true
+}
+
 struct ChatView {
     session: Option<Session>,
     history: history::History,
@@ -1944,6 +2074,8 @@ struct ChatView {
     schedules: Vec<mf_protocol::schedules::ScheduleInfo>,
     schedules_notice: Option<String>,
     confirm_delete_schedule: Option<String>,
+    pending_confirmations: Vec<mf_protocol::chat::ToolConfirmationDto>,
+    visible_confirmation_id: RefCell<Option<String>>,
 }
 fn format_token_count(tokens: u64) -> String {
     if tokens >= 10_000 {
@@ -2061,6 +2193,8 @@ impl ChatView {
             schedules: Vec::new(),
             schedules_notice: None,
             confirm_delete_schedule: None,
+            pending_confirmations: Vec::new(),
+            visible_confirmation_id: RefCell::new(None),
         })
     }
     fn apply_controller_state(&mut self, controller: &ChatController) {
@@ -2113,6 +2247,7 @@ impl ChatView {
         self.history.clear();
         self.subagent_cache.clear();
         self.subagent_stack.clear();
+        self.pending_confirmations.clear();
         self.subagent_expanded.clear();
         self.subagent_focused = None;
         self.subagent_focused_message = None;
@@ -2333,6 +2468,17 @@ impl ChatView {
                     self.compacting = active;
                 }
             }
+            ChatEvent::ToolConfirmations(confirmations) => {
+                if let Some(first) = confirmations.first() {
+                    self.notice = format!(
+                        "Confirmation required for `{}` ({}, risk={}): y/Enter approve, n/Esc deny",
+                        safe(&first.tool_name),
+                        safe(&first.decision),
+                        safe(&first.risk_level),
+                    );
+                }
+                self.pending_confirmations = confirmations;
+            }
             ChatEvent::NextTurnClaimed { invocation, .. }
             | ChatEvent::RemoteTurnClaimed { invocation } => {
                 self.pending = Some(Admission::Queued(invocation))
@@ -2383,6 +2529,7 @@ impl ChatView {
                 }
                 self.transcript.get_mut().clear_images();
                 self.preview.incomplete = true;
+                self.pending_confirmations.clear();
                 if self.running {
                     let canonical = format!("tool:{}:", invocation.turn_id);
                     let anonymous = format!("tool-preview:{}:", invocation.turn_id);
@@ -2500,6 +2647,7 @@ impl ChatView {
                 }
                 self.transcript.get_mut().clear_images();
                 self.preview.incomplete = true;
+                self.pending_confirmations.clear();
                 if self.running {
                     let canonical = format!("tool:{}:", invocation.turn_id);
                     let anonymous = format!("tool-preview:{}:", invocation.turn_id);
@@ -3956,6 +4104,17 @@ impl ChatView {
 
     fn mouse(&mut self, mouse: MouseEvent, controller: &ChatController) -> bool {
         let position = Position::new(mouse.column, mouse.row);
+        if !self.pending_confirmations.is_empty() && self.mode == Mode::Input {
+            let transcript_viewport = self.transcript.get_mut().viewport;
+            if transcript_viewport.contains(position) {
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => self.scroll_by(true, 3),
+                    MouseEventKind::ScrollDown => self.scroll_by(false, 3),
+                    _ => {}
+                }
+            }
+            return false;
+        }
         match self.mode {
             Mode::Inspect => {
                 self.inspector.handle_mouse(mouse);
@@ -4178,6 +4337,34 @@ impl ChatView {
                     return false;
                 }
                 _ => {}
+            }
+        }
+        if !self.pending_confirmations.is_empty() && self.mode == Mode::Input {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    let can_approve = self.pending_confirmations.first().is_some_and(|req| {
+                        self.visible_confirmation_id.borrow().as_deref() == Some(req.id.as_str())
+                    });
+                    if can_approve {
+                        self.respond_tool_confirmation(true, controller);
+                    } else {
+                        self.notice = "Tool confirmation is not visible; enlarge terminal to view before approving".into();
+                    }
+                    return false;
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    self.respond_tool_confirmation(false, controller);
+                    return false;
+                }
+                KeyCode::PageUp => {
+                    self.scroll_by(true, 5);
+                    return false;
+                }
+                KeyCode::PageDown => {
+                    self.scroll_by(false, 5);
+                    return false;
+                }
+                _ => return false,
             }
         }
         match self.mode {
@@ -4559,6 +4746,7 @@ impl ChatView {
                 operation: "release retired terminal images",
             })?;
         if self.mode == Mode::Inspect {
+            self.visible_confirmation_id.borrow_mut().take();
             if let Some(observation) = &self.observation {
                 return self
                     .inspector
@@ -4599,6 +4787,7 @@ impl ChatView {
         }
     }
     fn render(&self, frame: &mut ratatui::Frame, pending: &PendingInputs) {
+        self.visible_confirmation_id.borrow_mut().take();
         if self.mode == Mode::SubAgent {
             self.render_subagent_view(frame);
             return;
@@ -4612,10 +4801,20 @@ impl ChatView {
             .saturating_add(2)
             .clamp(3, (area.height / 3).max(3));
         let queue_height = pending.height(area.height.saturating_sub(input_height + 3));
-        let [header, body, queue, input_area, footer] = Layout::vertical([
+        let confirm_max_height = area.height.saturating_sub(input_height + queue_height + 5);
+        let confirm_height = self.pending_confirmations.first().map_or(0, |req| {
+            tool_confirmation_bar_height(
+                req,
+                self.pending_confirmations.len(),
+                area.width,
+                confirm_max_height,
+            )
+        });
+        let [header, body, queue, confirm_area, input_area, footer] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(0),
             Constraint::Length(queue_height),
+            Constraint::Length(confirm_height),
             Constraint::Length(input_height),
             Constraint::Length(2),
         ])
@@ -4953,16 +5152,39 @@ impl ChatView {
         ));
         drop(transcript);
         pending.render(frame, queue);
-        let hint = match self.mode {
-            Mode::Input if self.running && self.supports_steering => {
-                " Alt+Enter queue | Alt+S steer | Enter newline "
+        let mut confirm_visible = false;
+        if let Some(req) = self.pending_confirmations.first()
+            && render_tool_confirmation_bar(
+                frame,
+                confirm_area,
+                req,
+                self.pending_confirmations.len(),
+            )
+            && self.mode == Mode::Input
+        {
+            confirm_visible = true;
+            *self.visible_confirmation_id.borrow_mut() = Some(req.id.clone());
+        }
+        let hint = if !self.pending_confirmations.is_empty() && self.mode == Mode::Input {
+            if confirm_visible {
+                " [y] Approve | [n / Esc] Deny | PgUp/PgDn scroll | Ctrl+C cancel "
+            } else {
+                " Confirmation hidden (enlarge window) | [n / Esc] Deny | Ctrl+C cancel "
             }
-            Mode::Input if self.running || matches!(self.pending, Some(Admission::Queued(_))) => {
-                " Alt+Enter queue | Enter newline "
+        } else {
+            match self.mode {
+                Mode::Input if self.running && self.supports_steering => {
+                    " Alt+Enter queue | Alt+S steer | Enter newline "
+                }
+                Mode::Input
+                    if self.running || matches!(self.pending, Some(Admission::Queued(_))) =>
+                {
+                    " Alt+Enter queue | Enter newline "
+                }
+                Mode::Input => " Alt+Enter send | Enter newline | Up/Down history | Esc browse ",
+                Mode::Browse => " Enter send | i edit | j/k tool | [/] msg | y copy | Space fold ",
+                _ => "",
             }
-            Mode::Input => " Alt+Enter send | Enter newline | Up/Down history | Esc browse ",
-            Mode::Browse => " Enter send | i edit | j/k tool | [/] msg | y copy | Space fold ",
-            _ => "",
         };
         let editor = Paragraph::new(input).wrap(Wrap { trim: false });
         let offset = input_lines
@@ -5090,6 +5312,37 @@ impl ChatView {
             editor: input_area,
             popup,
         });
+    }
+
+    fn respond_tool_confirmation(&mut self, approved: bool, controller: &ChatController) {
+        let Some(req) = self.pending_confirmations.first().cloned() else {
+            return;
+        };
+        let session_id = self
+            .session
+            .as_ref()
+            .map(|s| s.id.as_str())
+            .unwrap_or(req.invocation.session_id.as_str());
+        let reason = if approved {
+            "Approved by user in TUI.".to_owned()
+        } else {
+            "Denied by user in TUI.".to_owned()
+        };
+        match controller.respond_tool_confirmation(session_id, &req.id, approved, reason) {
+            Ok(()) => {
+                self.pending_confirmations
+                    .retain(|pending| pending.id != req.id);
+                self.visible_confirmation_id.borrow_mut().take();
+                self.notice = if approved {
+                    format!("Approved tool `{}`", safe(&req.tool_name))
+                } else {
+                    format!("Denied tool `{}`", safe(&req.tool_name))
+                };
+            }
+            Err(error) => {
+                self.notice = error.to_string();
+            }
+        }
     }
 
     fn render_subagent_view(&self, frame: &mut ratatui::Frame) {
@@ -11804,6 +12057,7 @@ mod tests {
             chat: Some(mf_protocol::chat::ChatServerInfo {
                 profile: "default".into(),
                 supports_steering: true,
+                supports_tool_confirmation: false,
                 supports_model_selection: true,
                 active_model: Some("gpt-test".into()),
                 active_context_window: Some(64_000),
@@ -12623,6 +12877,294 @@ mod tests {
 
         view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
         assert_eq!(view.mode, Mode::Input);
+
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn tool_confirmation_bar_renders_above_prompt_and_handles_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let launch = super::super::tests::launch(dir.path());
+        let mut view = ChatView::new(launch.runner.description()).unwrap();
+        let controller = ChatController::open(launch).unwrap();
+
+        // Calling respond_tool_confirmation when no confirmations are pending is a no-op.
+        view.respond_tool_confirmation(true, &controller);
+
+        let long_command = "echo ".to_owned() + &"a".repeat(200);
+        let req = mf_protocol::chat::ToolConfirmationDto {
+            id: "t1:c1:confirm-1".into(),
+            invocation: mf_protocol::chat::InvocationInfo {
+                session_id: "s-1".into(),
+                turn_id: "t-1".into(),
+                call_id: "c-1".into(),
+            },
+            tool_call_id: "call_bash_1".into(),
+            tool_name: "bash".into(),
+            arguments: serde_json::json!({"command": long_command}),
+            decision: "ask_user".into(),
+            risk_level: "medium".into(),
+            user_authorization: "implied".into(),
+            rationale: "Modifies local git HEAD; please confirm.".into(),
+        };
+        let req2 = mf_protocol::chat::ToolConfirmationDto {
+            id: "t1:c1:confirm-2".into(),
+            decision: "deny".into(),
+            risk_level: "high".into(),
+            arguments: serde_json::json!({"command": "git reset --hard"}),
+            ..req.clone()
+        };
+        let req3 = mf_protocol::chat::ToolConfirmationDto {
+            id: "t1:c1:confirm-3".into(),
+            decision: "review_error".into(),
+            risk_level: "high".into(),
+            arguments: serde_json::json!({"command": "echo ok"}),
+            rationale: "Auto-review service error (fail-closed): HTTP 500".into(),
+            ..req.clone()
+        };
+        let (err_title, err_color, _) = tool_confirmation_bar_content(&req3, 1);
+        assert!(err_title.contains("[REVIEWER ERROR]"), "{err_title}");
+        assert_eq!(err_color, Color::Red);
+        view.event(
+            ChatEvent::ToolConfirmations(vec![req, req2, req3]),
+            &controller,
+        );
+        assert_eq!(view.pending_confirmations.len(), 3);
+        assert!(view.notice.contains("Confirmation required for `bash`"));
+
+        // Very small viewport skips confirmation bar cleanly and blocks blind 'y' approval.
+        let tiny = render(&view, 18, 6);
+        assert!(!tiny.contains("Tool confirmation"), "{tiny}");
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.pending_confirmations.len(), 3);
+        assert!(view.notice.contains("not visible"), "{}", view.notice);
+
+        // Normal viewport docks confirmation bar above prompt with verdict, queue counter, truncation, and key hints.
+        let screen = render(&view, 100, 28);
+        assert!(screen.contains("Tool confirmation (1/3)"), "{screen}");
+        assert!(screen.contains("bash"), "{screen}");
+        assert!(screen.contains("ask_user"), "{screen}");
+        assert!(screen.contains("medium"), "{screen}");
+        assert!(screen.contains("Modifies local git HEAD"), "{screen}");
+        assert!(screen.contains("chars)"), "{screen}");
+        assert!(
+            screen.contains("[y] Approve | [n / Esc] Deny | PgUp/PgDn scroll"),
+            "{screen}"
+        );
+
+        // Plain Enter in Input mode must NOT approve a risky tool confirmation.
+        view.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.pending_confirmations.len(), 3);
+
+        // Ctrl+P opens Commands palette; Esc closes it without approving/denying pending confirmations.
+        view.key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            &controller,
+        );
+        assert_eq!(view.mode, Mode::Commands);
+        let cmd_screen = render(&view, 100, 28);
+        assert!(cmd_screen.contains("Commands"), "{cmd_screen}");
+        assert!(
+            !cmd_screen.contains("[y] Approve | [n / Esc] Deny"),
+            "{cmd_screen}"
+        );
+        view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
+        assert_eq!(view.mode, Mode::Input);
+        assert_eq!(view.pending_confirmations.len(), 3);
+
+        // Mouse scrolling on transcript and PageUp/PageDown work while confirmation bar is open; clicks do not leak.
+        assert!(!view.mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 5,
+                row: 3,
+                modifiers: KeyModifiers::NONE,
+            },
+            &controller,
+        ));
+        assert!(!view.mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 5,
+                row: 3,
+                modifiers: KeyModifiers::NONE,
+            },
+            &controller,
+        ));
+        assert!(!view.mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 5,
+                row: 3,
+                modifiers: KeyModifiers::NONE,
+            },
+            &controller,
+        ));
+        view.key(
+            KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+            &controller,
+        );
+        view.key(
+            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            &controller,
+        );
+
+        // Pressing an unrelated key while confirmation bar is open does not dismiss it or leak to editor.
+        view.key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.pending_confirmations.len(), 3);
+        assert!(view.editor.text.is_empty());
+
+        // Pressing 'n' attempts to respond to the controller (reports error cleanly when no turn is active).
+        view.key(
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert!(view.notice.contains("no pending tool confirmation"));
+
+        // Wire a live ToolConfirmationInbox on the local controller and resolve items via 'y' and 'n'.
+        let inbox = mf_chat::ToolConfirmationInbox::new(mf_chat::Invocation::new("s-1"));
+        {
+            let super::ChatControllerInner::Local(ref local) = controller.inner else {
+                panic!("expected local controller");
+            };
+            *local.confirmation.lock().unwrap() = Some(inbox.clone());
+        }
+        let make_args = |decision: &str, risk: &str| {
+            mf_runtime::WorkflowArguments::try_from(serde_json::json!({
+                "params.tool_call_id": "call_bash_1",
+                "params.tool_name": "bash",
+                "params.arguments": {"command": "echo ok"},
+                "params.decision": decision,
+                "params.risk_level": risk,
+                "params.user_authorization": "explicit",
+                "params.rationale": "Check."
+            }))
+            .unwrap()
+        };
+        let cb1 = inbox.callback();
+        let args1 = make_args("deny", "high");
+        let h1 = std::thread::spawn(move || {
+            cb1.call(&args1, &mf_runtime::StreamCancellation::default())
+                .unwrap()
+                .delivered()
+        });
+        while inbox.pending().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let cb2 = inbox.callback();
+        let args2 = make_args("approve", "low");
+        let h2 = std::thread::spawn(move || {
+            cb2.call(&args2, &mf_runtime::StreamCancellation::default())
+                .unwrap()
+                .delivered()
+        });
+        while inbox.pending().len() < 2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let live_dtos: Vec<mf_protocol::chat::ToolConfirmationDto> = inbox
+            .pending()
+            .into_iter()
+            .map(|r| mf_protocol::chat::ToolConfirmationDto {
+                id: r.id,
+                invocation: mf_protocol::chat::InvocationInfo {
+                    session_id: r.invocation.session_id,
+                    turn_id: r.invocation.turn_id,
+                    call_id: r.invocation.call_id,
+                },
+                tool_call_id: r.tool_call_id,
+                tool_name: r.tool_name,
+                arguments: r.arguments,
+                decision: r.decision,
+                risk_level: r.risk_level,
+                user_authorization: r.user_authorization,
+                rationale: r.rationale,
+            })
+            .collect();
+        view.event(ChatEvent::ToolConfirmations(live_dtos), &controller);
+
+        // Ctrl+P then Enter executes the command palette action and NEVER approves the live inbox.
+        view.key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            &controller,
+        );
+        assert_eq!(view.mode, Mode::Commands);
+        let switch_idx = view
+            .actions()
+            .iter()
+            .position(|(action, _)| *action == Action::Switch)
+            .expect("Switch action in palette");
+        view.selected = switch_idx;
+        view.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.mode, Mode::Sessions);
+        assert_eq!(inbox.pending().len(), 2);
+        assert_eq!(view.pending_confirmations.len(), 2);
+        view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
+        assert_eq!(view.mode, Mode::Input);
+
+        // Before rendering the new live confirmation (or when hidden in a tiny viewport), 'y' must NOT approve it.
+        let tiny_live = render(&view, 18, 6);
+        assert!(!tiny_live.contains("Tool confirmation"), "{tiny_live}");
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(inbox.pending().len(), 2);
+        assert!(view.notice.contains("not visible"), "{}", view.notice);
+
+        // First item shows [OVERRIDE DENY] banner and is approved via explicit 'y' (not Enter).
+        let deny_screen = render(&view, 100, 28);
+        assert!(deny_screen.contains("[OVERRIDE DENY]"), "{deny_screen}");
+        view.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(inbox.pending().len(), 2);
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.pending_confirmations.len(), 1);
+        assert!(view.notice.contains("Approved tool `bash`"));
+        assert_eq!(h1.join().unwrap()["approved"], serde_json::json!(true));
+
+        // Pressing 'y' immediately before the second confirmation is visibly rendered must NOT approve it.
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(inbox.pending().len(), 1);
+        assert_eq!(view.pending_confirmations.len(), 1);
+        assert!(view.notice.contains("not visible"), "{}", view.notice);
+
+        // Second item renders single-item title + green low/approve styling and is denied via 'n'.
+        let screen2 = render(&view, 100, 28);
+        assert!(screen2.contains("Tool confirmation "), "{screen2}");
+        assert!(screen2.contains("approve"), "{screen2}");
+        assert!(screen2.contains("low"), "{screen2}");
+        view.key(
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert!(view.pending_confirmations.is_empty());
+        assert!(view.notice.contains("Denied tool `bash`"));
+        assert_eq!(h2.join().unwrap()["approved"], serde_json::json!(false));
+
+        // Clearing pending confirmations removes the docked bar cleanly.
+        let cleared = render(&view, 100, 28);
+        assert!(!cleared.contains("Tool confirmation"), "{cleared}");
 
         controller.close().unwrap();
     }

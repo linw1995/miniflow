@@ -165,6 +165,14 @@ fn registered_flow_dependencies_match_the_chat_cargo_manifest() {
             include_str!("../workflows/agent-request.json"),
         ),
         (
+            "mf-chat.agent-review-config",
+            include_str!("../workflows/agent-review-config.json"),
+        ),
+        (
+            "mf-chat.agent-review",
+            include_str!("../workflows/agent-review.json"),
+        ),
+        (
             "mf-chat.agent-turn",
             include_str!("../workflows/agent-turn.json"),
         ),
@@ -218,4 +226,18 @@ fn registered_flow_dependencies_match_the_chat_cargo_manifest() {
             "{flow_name}"
         );
     }
+    // `mf-chat.tool-auto-review` derives its non-steering loop body from `terminal-agent.json`
+    // and inherits bound dependencies from `tool-auto-review.json`.
+    let registered_review = (registry
+        .get("mf-chat.tool-auto-review")
+        .expect("missing builtin flow mf-chat.tool-auto-review")
+        .definition)()
+    .unwrap();
+    let mut expected_review_source: Value =
+        serde_json::from_str(include_str!("../workflows/tool-auto-review.json")).unwrap();
+    title::bind_dependencies(&mut expected_review_source, &package).unwrap();
+    let expected_review =
+        mf_runtime::WorkflowDefinition::from_json(&expected_review_source.to_string()).unwrap();
+    assert_eq!(registered_review.dependencies, expected_review.dependencies);
+    assert_eq!(registered_review.outputs, expected_review.outputs);
 }

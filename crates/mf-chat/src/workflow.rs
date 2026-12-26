@@ -266,6 +266,10 @@ pub trait ConversationBackend: Send + Sync {
         false
     }
 
+    fn supports_tool_confirmation(&self) -> bool {
+        false
+    }
+
     fn invoke_with_callbacks(
         &self,
         invocation: &Invocation,
@@ -513,6 +517,10 @@ impl mf_runtime::EmissionSink for ConversationSink<'_> {
 impl ConversationBackend for EmbeddedBackend {
     fn supports_steering(&self) -> bool {
         self.contract.supports_steering
+    }
+
+    fn supports_tool_confirmation(&self) -> bool {
+        self.contract.supports_tool_confirmation
     }
     fn embedded_workflow(&self) -> Option<(&CompiledWorkflow, &WorkflowArguments)> {
         self.call.as_ref().map(|_| (&self.plan, &self.parameters))
@@ -1314,6 +1322,7 @@ pub fn run_conversation_with_context_windows(
             preview,
             tools: None,
             steering: None,
+            confirmation: None,
             compaction: Default::default(),
             context_windows,
         },
@@ -1327,6 +1336,7 @@ pub struct ConversationPresentation {
     /// Called once, after the original user message and turn have been durably admitted.
     pub on_admitted: Option<Box<dyn FnOnce() + Send>>,
     pub steering: Option<crate::SteeringInbox>,
+    pub confirmation: Option<crate::ToolConfirmationInbox>,
     pub preview: Option<PreviewConsumer>,
     pub tools: Option<crate::ToolExecutionMetrics>,
     /// A fresh per-invocation handle for in-flight summary requests, independent of preview delivery.
@@ -1351,6 +1361,7 @@ pub fn run_observed_conversation(
         on_admitted,
         mut preview,
         steering,
+        confirmation,
         tools,
         compaction,
         context_windows,
@@ -1437,10 +1448,13 @@ pub fn run_observed_conversation(
     let observer = observer.cloned().unwrap_or_else(|| Observer::stderr(0));
     let mut registry = NodeRegistry::from_inventory()?;
     let steering = steering.map(crate::steering::DeliveryLog::new);
-    let callbacks: mf_runtime::callback::HostCallbacks = steering
+    let mut callbacks: mf_runtime::callback::HostCallbacks = steering
         .iter()
         .map(|log| (crate::steering::CALLBACK_NAME.into(), log.callback()))
         .collect();
+    if let Some(inbox) = confirmation {
+        callbacks.insert(crate::confirmation::CALLBACK_NAME.into(), inbox.callback());
+    }
     let plan = conversation_plan(&registry, embedded.map(|(plan, _)| plan))?;
     let target = if let Some((manifest, parameters)) = registered {
         InvocationTarget::Runner {
@@ -1932,6 +1946,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let profile =
             WorkflowProfile::with_backend("custom", Arc::new(Backend(Arc::clone(&calls)))).unwrap();
+        assert!(!profile.backend().supports_tool_confirmation());
         let host = crate::ChatHost::open(
             directory.path().join("chat.sqlite"),
             crate::HostConfig::new(profile),

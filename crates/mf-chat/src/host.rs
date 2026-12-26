@@ -684,6 +684,7 @@ impl Inner {
                     .then(|| Box::new(move || flag.store(true, Ordering::Release)) as _),
                 preview: preview.take(),
                 steering: control.steering.clone(),
+                confirmation: None,
                 tools: Some(control.tool_metrics.clone()),
                 compaction: control.compaction.clone(),
                 context_windows: self.context_windows.clone(),

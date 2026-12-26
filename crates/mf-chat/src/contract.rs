@@ -198,6 +198,8 @@ pub struct ChatContract {
     pub parameters: WorkflowInputSchema,
     /// The user workflow declares an unambiguous Agent reply callback.
     pub supports_steering: bool,
+    /// The user workflow declares an unambiguous interactive tool confirmation callback.
+    pub supports_tool_confirmation: bool,
     pub answer_stream: bool,
     pub tool_call_delta_stream: bool,
     pub tool_output_stream: bool,
@@ -339,6 +341,10 @@ impl ChatContract {
                 .descriptor
                 .callbacks
                 .contains_key(crate::steering::CALLBACK_NAME),
+            supports_tool_confirmation: manifest
+                .descriptor
+                .callbacks
+                .contains_key(crate::confirmation::CALLBACK_NAME),
             inputs,
             alternatives,
         })
@@ -654,6 +660,7 @@ mod output_tests {
             tool_output_stream: false,
             streaming: true,
             supports_steering: false,
+            supports_tool_confirmation: false,
             inputs: Default::default(),
         })
     }
@@ -832,6 +839,7 @@ mod output_tests {
             tool_output_stream: false,
             streaming: false,
             supports_steering: false,
+            supports_tool_confirmation: false,
             inputs: BTreeMap::new(),
             alternatives: ResultAlternatives::Append,
         };
