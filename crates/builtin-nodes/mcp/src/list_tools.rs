@@ -1,8 +1,8 @@
 use crate::{
     DeadlineRangeSnafu, DuplicateToolNameSnafu, EncodePayloadSnafu, ExportedNameCollisionSnafu,
     InvalidInputSnafu, InvalidResponseSnafu, LIST_TOOLS_FINISHED_EVENT, LIST_TOOLS_STARTED_EVENT,
-    McpExecutionError, PreparedConfig, RequestTimeoutSnafu,
-    client::{McpClient, close_service, map_service_error},
+    McpExecutionError, PreparedConfig, RequestTimeoutSnafu, ServiceCallSnafu,
+    client::{McpClient, close_service},
     sanitize_endpoint_for_telemetry, transport,
 };
 use mf_runtime::{
@@ -166,7 +166,9 @@ impl TypedTaskNode for ListToolsNode {
                 .peer()
                 .list_all_tools()
                 .await
-                .map_err(|err| map_service_error("list_tools", err));
+                .context(ServiceCallSnafu {
+                    operation: "list_tools",
+                });
             close_service(service).await;
             result
         })?;
@@ -228,7 +230,7 @@ impl TypedTaskNode for ListToolsNode {
     }
 }
 
-pub(crate) fn project_tools(
+pub fn project_tools(
     raw_tools: Vec<rmcp::model::Tool>,
     inputs: &ListToolsInputs,
 ) -> Result<ListToolsOutputs, McpExecutionError> {
@@ -333,10 +335,7 @@ pub(crate) fn project_tools(
     })
 }
 
-pub(crate) fn normalize_exported_name(
-    prefix: &str,
-    original: &str,
-) -> Result<String, McpExecutionError> {
+fn normalize_exported_name(prefix: &str, original: &str) -> Result<String, McpExecutionError> {
     let mut sanitized = String::with_capacity(prefix.len() + original.len());
     sanitized.push_str(prefix);
     for ch in original.chars() {

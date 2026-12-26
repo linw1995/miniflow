@@ -1,7 +1,8 @@
 use crate::{
     CALL_TOOL_FINISHED_EVENT, CALL_TOOL_STARTED_EVENT, DeadlineRangeSnafu, EncodePayloadSnafu,
     InvalidInputSnafu, McpExecutionError, PreparedConfig, PublicationSnafu, RequestTimeoutSnafu,
-    client::{McpClient, close_service, map_service_error},
+    ServiceCallSnafu,
+    client::{McpClient, close_service},
     sanitize_endpoint_for_telemetry, transport,
 };
 use mf_runtime::{
@@ -154,7 +155,9 @@ impl CallToolNode {
                 .peer()
                 .call_tool(params)
                 .await
-                .map_err(|err| map_service_error("call_tool", err));
+                .context(ServiceCallSnafu {
+                    operation: "call_tool",
+                });
             close_service(service).await;
             result
         })?;
@@ -351,7 +354,7 @@ fn publish_progress(
         .context(PublicationSnafu)
 }
 
-pub(crate) fn convert_call_tool_result(
+pub fn convert_call_tool_result(
     result: CallToolResult,
 ) -> Result<CallToolOutputs, McpExecutionError> {
     let is_error = result.is_error.unwrap_or(false);

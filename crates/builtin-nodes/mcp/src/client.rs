@@ -1,6 +1,4 @@
-use crate::{
-    ClientInitializationSnafu, InitializeSnafu, McpExecutionError, ResolvedConfig, ServiceCallSnafu,
-};
+use crate::{ClientInitializationSnafu, InitializeSnafu, McpExecutionError, ResolvedConfig};
 use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::{
     ClientHandler, RoleClient,
@@ -21,7 +19,7 @@ use tokio::sync::mpsc;
 
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 
-pub(crate) struct McpClientHandler {
+pub struct McpClientHandler {
     progress_tx: Option<mpsc::Sender<String>>,
 }
 
@@ -52,7 +50,7 @@ impl ClientHandler for McpClientHandler {
     }
 }
 
-pub(crate) fn format_progress(params: &ProgressNotificationParam) -> String {
+pub fn format_progress(params: &ProgressNotificationParam) -> String {
     let ratio = match params.total {
         Some(total) if total.is_finite() && total > 0.0 => {
             format!(
@@ -83,7 +81,7 @@ fn format_progress_number(value: f64) -> String {
 }
 
 #[derive(Default)]
-pub(crate) struct McpClient {
+pub struct McpClient {
     http: OnceLock<Result<reqwest::Client, Arc<reqwest::Error>>>,
 }
 
@@ -105,7 +103,7 @@ impl McpClient {
             .context(ClientInitializationSnafu)
     }
 
-    pub(crate) async fn connect(
+    pub async fn connect(
         &self,
         resolved: &ResolvedConfig,
         operation: &'static str,
@@ -135,24 +133,14 @@ impl McpClient {
             TransportAdapterIdentity,
         >(McpClientHandler::new(progress_tx), transport)
         .await
-        .map_err(Box::new)
         .context(InitializeSnafu { operation })
     }
 }
 
-pub(crate) async fn close_service(service: RunningService<RoleClient, McpClientHandler>) {
+pub async fn close_service(service: RunningService<RoleClient, McpClientHandler>) {
     // Best-effort bounded session cleanup so slow DELETE responses never stall workflow completion.
     let _ = tokio::time::timeout(CLOSE_TIMEOUT, service.cancel()).await;
 }
-
-pub(crate) fn map_service_error(
-    operation: &'static str,
-    source: rmcp::ServiceError,
-) -> McpExecutionError {
-    ServiceCallSnafu { operation }.into_error(Box::new(source))
-}
-
-use snafu::IntoError;
 
 #[cfg(test)]
 mod tests {

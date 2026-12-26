@@ -71,6 +71,16 @@ pub enum McpConfigError {
         field: String,
         source: mf_runtime::ConfigTemplateError,
     },
+    #[snafu(display("configuration `{field}` is not a valid HTTP header name: {source}"))]
+    InvalidHeaderName {
+        field: String,
+        source: reqwest::header::InvalidHeaderName,
+    },
+    #[snafu(display("configuration `{field}` is not a valid HTTP header value: {source}"))]
+    InvalidHeaderValue {
+        field: String,
+        source: reqwest::header::InvalidHeaderValue,
+    },
     #[snafu(display("configuration `{field}` has an incompatible type: {source}"))]
     ConfigType {
         field: String,
@@ -89,13 +99,13 @@ enum HeaderTemplates {
     Entries(BTreeMap<String, ConfigTemplate>),
 }
 
-pub(crate) struct PreparedConfig {
+struct PreparedConfig {
     fields: BTreeMap<String, ConfigTemplate>,
     headers: Option<HeaderTemplates>,
 }
 
 impl PreparedConfig {
-    pub(crate) fn parse(value: Value) -> Result<Self, NodeBuildError> {
+    fn parse(value: Value) -> Result<Self, NodeBuildError> {
         let mut fields: BTreeMap<String, Value> = deserialize_config(value)?;
         ensure!(
             fields.contains_key("endpoint"),
@@ -168,7 +178,7 @@ impl PreparedConfig {
         })
     }
 
-    pub(crate) fn references(&self) -> Vec<ContextReference> {
+    fn references(&self) -> Vec<ContextReference> {
         let mut refs: Vec<ContextReference> = self
             .fields
             .iter()
@@ -186,10 +196,7 @@ impl PreparedConfig {
         refs
     }
 
-    pub(crate) fn resolve(
-        &self,
-        context: &ExecutionContext,
-    ) -> Result<ResolvedConfig, McpConfigError> {
+    fn resolve(&self, context: &ExecutionContext) -> Result<ResolvedConfig, McpConfigError> {
         let mut fields = Inputs::new();
         for (field, template) in &self.fields {
             let value = template.resolve(context).context(TemplateSnafu { field })?;
@@ -248,17 +255,17 @@ impl PreparedConfig {
     }
 }
 
-pub(crate) struct ResolvedConfig {
-    pub(crate) endpoint: String,
-    pub(crate) token: Option<Shared<String>>,
-    pub(crate) token_env: Option<String>,
-    pub(crate) headers: Vec<(HeaderName, HeaderValue)>,
-    pub(crate) timeout_ms: u64,
-    pub(crate) capture_errors: bool,
+struct ResolvedConfig {
+    endpoint: String,
+    token: Option<Shared<String>>,
+    token_env: Option<String>,
+    headers: Vec<(HeaderName, HeaderValue)>,
+    timeout_ms: u64,
+    capture_errors: bool,
 }
 
 impl ResolvedConfig {
-    pub(crate) fn resolve_token(&self) -> Result<Option<String>, McpExecutionError> {
+    fn resolve_token(&self) -> Result<Option<String>, McpExecutionError> {
         if let Some(token) = &self.token {
             let value = token
                 .value()
@@ -349,13 +356,10 @@ fn validate_endpoint(raw: &str) -> Result<String, McpConfigError> {
 }
 
 fn validate_header_name(name: &str) -> Result<HeaderName, McpConfigError> {
-    let parsed = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
-        InvalidConfigSnafu {
+    let parsed =
+        HeaderName::from_bytes(name.as_bytes()).with_context(|_| InvalidHeaderNameSnafu {
             field: format!("headers.{name}"),
-            requirement: "a valid HTTP header name",
-        }
-        .build()
-    })?;
+        })?;
     ensure!(
         !RESERVED_HEADERS
             .iter()
@@ -369,12 +373,8 @@ fn validate_header_name(name: &str) -> Result<HeaderName, McpConfigError> {
 }
 
 fn validate_header_value(name: &str, value: &str) -> Result<HeaderValue, McpConfigError> {
-    HeaderValue::from_str(value).map_err(|_| {
-        InvalidConfigSnafu {
-            field: format!("headers.{name}"),
-            requirement: "a valid HTTP header value",
-        }
-        .build()
+    HeaderValue::from_str(value).with_context(|_| InvalidHeaderValueSnafu {
+        field: format!("headers.{name}"),
     })
 }
 
@@ -399,7 +399,7 @@ fn validate_field(field: &str, value: &ValueRef) -> Result<(), McpConfigError> {
     Ok(())
 }
 
-pub(crate) fn sanitize_endpoint_for_telemetry(endpoint: &str) -> String {
+fn sanitize_endpoint_for_telemetry(endpoint: &str) -> String {
     match url::Url::parse(endpoint) {
         Ok(mut parsed) => {
             parsed.set_query(None);
@@ -438,11 +438,13 @@ pub enum McpExecutionError {
     #[snafu(display("MCP {operation} initialization failed: {source}"))]
     Initialize {
         operation: &'static str,
+        #[snafu(source(from(rmcp::service::ClientInitializeError, Box::new)))]
         source: Box<rmcp::service::ClientInitializeError>,
     },
     #[snafu(display("MCP {operation} failed: {source}"))]
     ServiceCall {
         operation: &'static str,
+        #[snafu(source(from(rmcp::ServiceError, Box::new)))]
         source: Box<rmcp::ServiceError>,
     },
     #[snafu(display("MCP {operation} response requires {requirement}"))]
@@ -580,11 +582,15 @@ mod tests {
                 "headers": {"X-Bad": "line1\nline2"}
             }),
         ] {
-            assert!(
-                PreparedConfig::parse(invalid.clone()).is_err(),
-                "expected config rejection for {invalid}"
-            );
+            let err = PreparedConfig::parse(invalid.clone())
+                .err()
+                .unwrap_or_else(|| panic!("expected config rejection for {invalid}"));
+            assert!(!err.to_string().is_empty(), "empty error for {invalid}");
         }
+        let bad_name = validate_header_name("Bad Header").unwrap_err();
+        assert!(bad_name.source().is_some());
+        let bad_value = validate_header_value("X-Bad", "line1\nline2").unwrap_err();
+        assert!(bad_value.source().is_some());
     }
 
     #[test]
