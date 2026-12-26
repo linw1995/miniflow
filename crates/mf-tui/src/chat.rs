@@ -1028,7 +1028,8 @@ impl LocalChatController {
         }
         self.preview_revision
             .store(preview.revision, Ordering::Release);
-        if preview.segments.is_empty() && preview.warning.is_none() {
+        if preview.segments.is_empty() && preview.subagents.is_empty() && preview.warning.is_none()
+        {
             return None;
         }
         preview
@@ -1352,7 +1353,10 @@ impl Controller {
     }
     fn flush_final_preview(&self, invocation: &Invocation) {
         let preview = self.preview.lock().unwrap().frame.clone();
-        if !preview.segments.is_empty() || preview.warning.is_some() {
+        if !preview.segments.is_empty()
+            || !preview.subagents.is_empty()
+            || preview.warning.is_some()
+        {
             let _ = self.output.try_send(ChatEvent::Preview {
                 invocation: invocation.clone(),
                 preview,

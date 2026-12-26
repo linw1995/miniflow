@@ -164,6 +164,7 @@ fn render_message_group(
             let tools = tools.iter().map(|call| {
                 let subagent = subagents
                     .iter()
+                    .rev()
                     .find(|run| run.parent_run_id.is_none() && run.parent_tool_call_id == call.id)
                     .map(|summary| ToolSubAgent::Persisted {
                         summary,
@@ -320,6 +321,14 @@ enum ToolSubAgent<'a> {
 }
 
 impl<'a> ToolSubAgent<'a> {
+    fn is_terminal(&self) -> bool {
+        let state = match self {
+            Self::Live { run, .. } => run.state.as_str(),
+            Self::Persisted { summary, .. } => summary.state.as_str(),
+        };
+        state != "running"
+    }
+
     fn status_badge(&self) -> String {
         match self {
             Self::Live { run, .. } => match run.duration_ms {
@@ -539,7 +548,7 @@ fn push_live_subagent_lines(
         for call in *tool_calls {
             let child = (depth < MAX_INLINE_SUBAGENT_DEPTH)
                 .then(|| {
-                    order.iter().find_map(|child_key| {
+                    order.iter().rev().find_map(|child_key| {
                         let candidate = all_runs.get(child_key)?;
                         (candidate.parent_call_path_key.as_deref() == Some(&run.call_path_key)
                             && candidate.parent_tool_call_id == call.id)
@@ -716,7 +725,7 @@ fn push_persisted_subagent_lines(
             for call in *tools {
                 let child = (depth < MAX_INLINE_SUBAGENT_DEPTH)
                     .then(|| {
-                        turn_runs.iter().find(|c| {
+                        turn_runs.iter().rev().find(|c| {
                             c.parent_run_id.as_deref() == Some(&summary.id)
                                 && c.parent_tool_call_id == call.id
                         })
@@ -877,10 +886,23 @@ impl<'a> ToolGroup<'a> {
         } = self;
         let open = expanded.contains(&key);
         let marker = if open { "[-]" } else { "[+]" };
-        let status = if let Some(sub) = &subagent {
-            Some(sub.status_badge())
-        } else {
-            execution.map(tool_status_with_duration)
+        let status = match (&subagent, execution) {
+            (Some(sub), Some(exec))
+                if sub.is_terminal()
+                    && matches!(
+                        exec.phase,
+                        Some(
+                            mf_chat::ToolExecutionPhase::Running
+                                | mf_chat::ToolExecutionPhase::Failed
+                                | mf_chat::ToolExecutionPhase::Interrupted
+                        )
+                    ) =>
+            {
+                Some(tool_status_with_duration(exec))
+            }
+            (Some(sub), _) => Some(sub.status_badge()),
+            (None, Some(exec)) => Some(tool_status_with_duration(exec)),
+            (None, None) => None,
         };
         let suffix = subagent
             .as_ref()
@@ -1000,7 +1022,7 @@ fn live_messages<'a>(
     let output_ids: BTreeSet<_> = outputs.keys().map(|(_, id)| *id).collect();
     let find_subagent = |tool_id: Option<&str>| -> Option<ToolSubAgent<'a>> {
         let id = tool_id?;
-        if let Some(run) = live_subagent_order.iter().find_map(|key| {
+        if let Some(run) = live_subagent_order.iter().rev().find_map(|key| {
             live_subagents
                 .get(key)
                 .filter(|run| run.parent_call_path_key.is_none() && run.parent_tool_call_id == id)
@@ -1013,6 +1035,7 @@ fn live_messages<'a>(
         }
         persisted_subagents
             .iter()
+            .rev()
             .find(|run| run.parent_run_id.is_none() && run.parent_tool_call_id == id)
             .map(|summary| ToolSubAgent::Persisted {
                 summary,
@@ -1092,7 +1115,8 @@ fn live_messages<'a>(
         })
         .collect();
     // Surface any top-level live sub-agent whose parent tool call had no argument/output delta.
-    for key in live_subagent_order {
+    let mut unmatched_subagent_ids = BTreeSet::new();
+    for key in live_subagent_order.iter().rev() {
         let Some(run) = live_subagents.get(key) else {
             continue;
         };
@@ -1100,7 +1124,11 @@ fn live_messages<'a>(
             continue;
         }
         let id = run.parent_tool_call_id.as_str();
-        if unique.contains(id) || output_ids.contains(id) || executions.contains_key(id) {
+        if unique.contains(id)
+            || output_ids.contains(id)
+            || executions.contains_key(id)
+            || !unmatched_subagent_ids.insert(id)
+        {
             continue;
         }
         unmatched.push(ToolGroup {
@@ -2562,7 +2590,7 @@ impl ChatView {
             ChatEvent::ToolConfirmations(confirmations) => {
                 if let Some(first) = confirmations.first() {
                     self.notice = format!(
-                        "Confirmation required for `{}` ({}, risk={}): y/Enter approve, n/Esc deny",
+                        "Confirmation required for `{}` ({}, risk={}): y approve, n/Esc deny",
                         safe(&first.tool_name),
                         safe(&first.decision),
                         safe(&first.risk_level),
@@ -3553,7 +3581,7 @@ impl ChatView {
             .latest_invocation
             .as_ref()
             .map_or("", |i| i.turn_id.as_str());
-        for path_key in &self.preview.subagent_order {
+        for path_key in self.preview.subagent_order.iter().rev() {
             if let Some(run) = self.preview.subagents.get(path_key)
                 && run.parent_call_path_key.is_none()
                 && tool_key(current_turn, &run.parent_tool_call_id) == key
@@ -3565,7 +3593,7 @@ impl ChatView {
             }
         }
         for turn in self.history.pages().iter().flat_map(display::Page::turns) {
-            for run in turn.subagents {
+            for run in turn.subagents.iter().rev() {
                 if run.parent_run_id.is_none() && tool_key(turn.id, &run.parent_tool_call_id) == key
                 {
                     return Some(SubAgentFocus::Persisted {
@@ -3679,8 +3707,12 @@ impl ChatView {
             return false;
         };
         let next = match current {
-            SubAgentFocus::Live { call_path_key, .. } => {
-                self.preview.subagent_order.iter().find_map(|child_key| {
+            SubAgentFocus::Live { call_path_key, .. } => self
+                .preview
+                .subagent_order
+                .iter()
+                .rev()
+                .find_map(|child_key| {
                     let child = self.preview.subagents.get(child_key)?;
                     (child.parent_call_path_key.as_deref() == Some(call_path_key.as_str())
                         && tool_key(call_path_key, &child.parent_tool_call_id) == focused)
@@ -3688,13 +3720,13 @@ impl ChatView {
                             call_path_key: child_key.clone(),
                             label: child.agent_name.clone(),
                         })
-                })
-            }
+                }),
             SubAgentFocus::Persisted {
                 run_id, turn_id, ..
             } => self.subagent_cache.get(run_id).and_then(|page| {
                 page.children
                     .iter()
+                    .rev()
                     .find(|child| tool_key(run_id, &child.parent_tool_call_id) == focused)
                     .map(|child| SubAgentFocus::Persisted {
                         run_id: child.id.clone(),
@@ -4903,6 +4935,23 @@ impl ChatView {
                 _ => {}
             },
             Mode::SubAgent => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y')
+                    if !self.pending_confirmations.is_empty() =>
+                {
+                    let can_approve = self.pending_confirmations.first().is_some_and(|req| {
+                        self.visible_confirmation_id.borrow().as_deref() == Some(req.id.as_str())
+                    });
+                    if can_approve {
+                        self.respond_tool_confirmation(true, controller);
+                    } else {
+                        self.notice = "Tool confirmation is not visible; enlarge terminal to view before approving".into();
+                    }
+                }
+                KeyCode::Char('n') | KeyCode::Char('N')
+                    if !self.pending_confirmations.is_empty() =>
+                {
+                    self.respond_tool_confirmation(false, controller);
+                }
                 KeyCode::Esc => {
                     if self.subagent_transcript.get_mut().has_selection() {
                         self.subagent_transcript.get_mut().clear_selection();
@@ -5717,9 +5766,19 @@ impl ChatView {
     fn render_subagent_view(&self, frame: &mut ratatui::Frame) {
         self.inspector.hide_pips();
         let area = frame.area();
-        let [header, body, footer] = Layout::vertical([
+        let confirm_max_height = area.height.saturating_sub(4);
+        let confirm_height = self.pending_confirmations.first().map_or(0, |req| {
+            tool_confirmation_bar_height(
+                req,
+                self.pending_confirmations.len(),
+                area.width,
+                confirm_max_height,
+            )
+        });
+        let [header, body, confirm_area, footer] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(0),
+            Constraint::Length(confirm_height),
             Constraint::Length(1),
         ])
         .areas(area);
@@ -5769,17 +5828,20 @@ impl ChatView {
                             DisplayMessage::Assistant { content, tools } => {
                                 let tool_groups = tools.iter().map(|call| {
                                     let child_sub =
-                                        self.preview.subagent_order.iter().find_map(|child_key| {
-                                            let child = self.preview.subagents.get(child_key)?;
-                                            (child.parent_call_path_key.as_deref()
-                                                == Some(call_path_key.as_str())
-                                                && child.parent_tool_call_id == call.id)
-                                                .then(|| ToolSubAgent::Live {
-                                                    run: child,
-                                                    all_runs: &self.preview.subagents,
-                                                    order: &self.preview.subagent_order,
-                                                })
-                                        });
+                                        self.preview.subagent_order.iter().rev().find_map(
+                                            |child_key| {
+                                                let child =
+                                                    self.preview.subagents.get(child_key)?;
+                                                (child.parent_call_path_key.as_deref()
+                                                    == Some(call_path_key.as_str())
+                                                    && child.parent_tool_call_id == call.id)
+                                                    .then(|| ToolSubAgent::Live {
+                                                        run: child,
+                                                        all_runs: &self.preview.subagents,
+                                                        order: &self.preview.subagent_order,
+                                                    })
+                                            },
+                                        );
                                     ToolGroup {
                                         key: tool_key(call_path_key, &call.id),
                                         title: tool_call_label(Some(&call.name), &call.id),
@@ -5890,6 +5952,7 @@ impl ChatView {
                                     let child_sub = page
                                         .children
                                         .iter()
+                                        .rev()
                                         .find(|child| child.parent_tool_call_id == call.id)
                                         .map(|summary| ToolSubAgent::Persisted {
                                             summary,
@@ -5994,7 +6057,26 @@ impl ChatView {
             true,
         ));
         drop(transcript);
-        let subagent_footer = if self.notice.is_empty() {
+        let mut confirm_visible = false;
+        if let Some(req) = self.pending_confirmations.first()
+            && render_tool_confirmation_bar(
+                frame,
+                confirm_area,
+                req,
+                self.pending_confirmations.len(),
+            )
+        {
+            confirm_visible = true;
+            *self.visible_confirmation_id.borrow_mut() = Some(req.id.clone());
+        }
+        let subagent_footer = if !self.pending_confirmations.is_empty() {
+            if confirm_visible {
+                "[y] Approve | [n] Deny | Esc/Backspace back | j/k tool | PgUp/PgDn scroll"
+                    .to_owned()
+            } else {
+                "Confirmation hidden (enlarge window) | [n] Deny | Esc/Backspace back".to_owned()
+            }
+        } else if self.notice.is_empty() {
             "Esc/Backspace back | j/k tool | [/] msg | y copy | Space fold | Enter/o open child"
                 .to_owned()
         } else {
@@ -14117,6 +14199,315 @@ mod tests {
             &controller,
         );
         assert_eq!(view.notice, "Deleted chat \"Gone\"");
+
+        controller.close().unwrap();
+    }
+
+    #[test]
+    fn subagent_view_handles_tool_confirmation_in_place_and_prefers_latest_run_after_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let launch = super::super::tests::launch(dir.path());
+        let mut view = ChatView::new(launch.runner.description()).unwrap();
+        view.show_execution = false;
+        let controller = ChatController::open(launch).unwrap();
+        let session = controller
+            .test_db()
+            .create_session("default", None, Some("Reviewed sub-agent".into()))
+            .unwrap();
+        let started = controller
+            .test_db()
+            .begin_turn(
+                &session.id,
+                "Investigate with researcher",
+                mf_chat::ModelIdentity {
+                    profile: "default".into(),
+                    model: Some("chat-model".into()),
+                },
+                None,
+            )
+            .unwrap();
+        view.switch(Some(session));
+        view.latest_invocation = Some(started.invocation.clone());
+        view.running = true;
+
+        let mut cap = capture(controller.test_db(), &started.invocation);
+        cap.apply(mf_chat::PreviewEvent {
+            invocation: started.invocation.clone(),
+            delta: mf_chat::PreviewDelta::ToolCall {
+                delta: mf_chat::ToolCallDelta {
+                    model_call_id: "root-m1".into(),
+                    index: 0,
+                    arguments: "{\"task\":\"audit\"}".into(),
+                    id: Some("call-sub".into()),
+                    name: Some("researcher".into()),
+                },
+            },
+        })
+        .unwrap();
+        let review_frame = mf_chat::AgentCallFrame {
+            model_call_id: "root-m1".into(),
+            tool_call_id: "call-sub".into(),
+            name: "researcher (review)".into(),
+        };
+        let dispatch_frame = mf_chat::AgentCallFrame {
+            model_call_id: "root-m1".into(),
+            tool_call_id: "call-sub".into(),
+            name: "researcher".into(),
+        };
+        for env in [
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![review_frame.clone()],
+                event: mf_chat::SubAgentEvent::RunStarted {
+                    data: mf_chat::SubAgentRunStarted {
+                        agent_name: "researcher (review)".into(),
+                        model: Some("reviewer-model".into()),
+                        started_at: Some(1_000),
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![review_frame.clone()],
+                event: mf_chat::SubAgentEvent::RunFinished {
+                    data: mf_chat::SubAgentRunFinished {
+                        status: "succeeded".into(),
+                        error: None,
+                        finished_at: Some(1_500),
+                        duration_ms: Some(500),
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![dispatch_frame.clone()],
+                event: mf_chat::SubAgentEvent::RunStarted {
+                    data: mf_chat::SubAgentRunStarted {
+                        agent_name: "researcher".into(),
+                        model: Some("worker-model".into()),
+                        started_at: Some(1_600),
+                    },
+                },
+            },
+            mf_chat::SubAgentEventEnvelope {
+                call_path: vec![dispatch_frame.clone()],
+                event: mf_chat::SubAgentEvent::Text {
+                    delta: mf_chat::TextDelta {
+                        model_call_id: "sub-m1".into(),
+                        text: "Auditing files".into(),
+                    },
+                },
+            },
+        ] {
+            cap.apply(mf_chat::PreviewEvent {
+                invocation: started.invocation.clone(),
+                delta: mf_chat::PreviewDelta::SubAgent { delta: env },
+            })
+            .unwrap();
+        }
+        view.replace_preview(cap.frame.clone());
+
+        // Main chat attaches the latest (real dispatched) sub-agent run, never Observed tools.
+        let main_screen = render(&view, 120, 28);
+        assert!(
+            main_screen.contains("Sub-agent researcher [Running]"),
+            "{main_screen}"
+        );
+        assert!(main_screen.contains("Auditing files"), "{main_screen}");
+        assert!(!main_screen.contains("Observed tools"), "{main_screen}");
+
+        // Open Mode::SubAgent -> opens the active `researcher` run, not the finished review run.
+        let root_key = tool_key(&started.invocation.turn_id, "call-sub");
+        view.mode = Mode::Browse;
+        view.focused_tool = Some(root_key);
+        view.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.mode, Mode::SubAgent);
+        assert_eq!(
+            view.subagent_stack.last().map(SubAgentFocus::label),
+            Some("researcher")
+        );
+
+        // Wire a live confirmation request while viewing Mode::SubAgent.
+        let inbox = mf_chat::ToolConfirmationInbox::new(started.invocation.clone());
+        {
+            let super::ChatControllerInner::Local(ref local) = controller.inner else {
+                panic!("expected local controller");
+            };
+            *local.confirmation.lock().unwrap() = Some(inbox.clone());
+        }
+        let cb = inbox.callback();
+        let args = mf_runtime::WorkflowArguments::try_from(serde_json::json!({
+            "params.tool_call_id": "call-inner-bash",
+            "params.tool_name": "bash",
+            "params.arguments": {"command": "cargo test"},
+            "params.decision": "ask_user",
+            "params.risk_level": "medium",
+            "params.user_authorization": "implied",
+            "params.rationale": "Runs test command inside sub-agent."
+        }))
+        .unwrap();
+        let handle = std::thread::spawn(move || {
+            cb.call(&args, &mf_runtime::StreamCancellation::default())
+                .unwrap()
+                .delivered()
+        });
+        while inbox.pending().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let dtos: Vec<mf_protocol::chat::ToolConfirmationDto> = inbox
+            .pending()
+            .into_iter()
+            .map(|r| mf_protocol::chat::ToolConfirmationDto {
+                id: r.id,
+                invocation: mf_protocol::chat::InvocationInfo {
+                    session_id: r.invocation.session_id,
+                    turn_id: r.invocation.turn_id,
+                    call_id: r.invocation.call_id,
+                },
+                tool_call_id: r.tool_call_id,
+                tool_name: r.tool_name,
+                arguments: r.arguments,
+                decision: r.decision,
+                risk_level: r.risk_level,
+                user_authorization: r.user_authorization,
+                rationale: r.rationale,
+            })
+            .collect();
+        view.event(ChatEvent::ToolConfirmations(dtos), &controller);
+
+        // Confirmation bar docks inside Mode::SubAgent without kicking the user out.
+        let sub_screen = render(&view, 120, 28);
+        assert!(
+            sub_screen.contains("Sub-agent  /  researcher  ·  Running · worker-model"),
+            "{sub_screen}"
+        );
+        assert!(sub_screen.contains("Tool confirmation"), "{sub_screen}");
+        assert!(
+            sub_screen.contains("[y] Approve | [n] Deny"),
+            "{sub_screen}"
+        );
+
+        // Pressing 'y' approves in-place while remaining in Mode::SubAgent.
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.mode, Mode::SubAgent);
+        assert!(view.pending_confirmations.is_empty());
+        let decision = handle.join().unwrap();
+        assert_eq!(
+            decision.get("approved"),
+            Some(&mf_runtime::ValueRef::from(true))
+        );
+
+        // When a reviewed leaf tool's review run is finished but execution is still Running,
+        // the tool header reflects [Running] rather than stale [Succeeded].
+        let executions = [(
+            "call-leaf".to_owned(),
+            mf_chat::ToolExecution {
+                name: "bash".into(),
+                phase: Some(mf_chat::ToolExecutionPhase::Running),
+                duration_ns: None,
+            },
+        )]
+        .into_iter()
+        .collect();
+        let leaf_review_frame = mf_chat::AgentCallFrame {
+            model_call_id: "root-m1".into(),
+            tool_call_id: "call-leaf".into(),
+            name: "bash (review)".into(),
+        };
+        let mut leaf_cap = capture(controller.test_db(), &started.invocation);
+        leaf_cap
+            .apply(mf_chat::PreviewEvent {
+                invocation: started.invocation.clone(),
+                delta: mf_chat::PreviewDelta::ToolCall {
+                    delta: mf_chat::ToolCallDelta {
+                        model_call_id: "root-m1".into(),
+                        index: 0,
+                        arguments: "{\"command\":\"sleep 1\"}".into(),
+                        id: Some("call-leaf".into()),
+                        name: Some("bash".into()),
+                    },
+                },
+            })
+            .unwrap();
+        leaf_cap
+            .apply(mf_chat::PreviewEvent {
+                invocation: started.invocation.clone(),
+                delta: mf_chat::PreviewDelta::SubAgent {
+                    delta: mf_chat::SubAgentEventEnvelope {
+                        call_path: vec![leaf_review_frame.clone()],
+                        event: mf_chat::SubAgentEvent::RunStarted {
+                            data: mf_chat::SubAgentRunStarted {
+                                agent_name: "bash (review)".into(),
+                                model: Some("reviewer-model".into()),
+                                started_at: Some(1_000),
+                            },
+                        },
+                    },
+                },
+            })
+            .unwrap();
+        leaf_cap
+            .apply(mf_chat::PreviewEvent {
+                invocation: started.invocation.clone(),
+                delta: mf_chat::PreviewDelta::SubAgent {
+                    delta: mf_chat::SubAgentEventEnvelope {
+                        call_path: vec![leaf_review_frame],
+                        event: mf_chat::SubAgentEvent::RunFinished {
+                            data: mf_chat::SubAgentRunFinished {
+                                status: "succeeded".into(),
+                                error: None,
+                                finished_at: Some(1_200),
+                                duration_ms: Some(200),
+                            },
+                        },
+                    },
+                },
+            })
+            .unwrap();
+        let mut transcript = super::super::transcript::Transcript::default();
+        transcript.begin(100);
+        let LiveMessages {
+            messages,
+            unmatched,
+        } = live_messages(
+            &started.invocation.turn_id,
+            &leaf_cap.frame.segments,
+            &executions,
+            &leaf_cap.frame.subagents,
+            &leaf_cap.frame.subagent_order,
+            &[],
+            &view.subagent_cache,
+        );
+        assert!(unmatched.is_empty());
+        render_tools(
+            &mut transcript,
+            "leaf-test",
+            messages.into_iter().flat_map(|m| m.tools),
+            &BTreeSet::new(),
+            None,
+        );
+        let mut leaf_terminal = Terminal::new(TestBackend::new(100, 10)).unwrap();
+        leaf_terminal
+            .draw(|frame| {
+                transcript.render_images(frame, frame.area(), 0, false);
+            })
+            .unwrap();
+        let buffer = leaf_terminal.backend().buffer();
+        let rendered_leaf = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered_leaf.contains("[+] [Running] Tool call bash [call-leaf]"),
+            "{rendered_leaf}"
+        );
 
         controller.close().unwrap();
     }

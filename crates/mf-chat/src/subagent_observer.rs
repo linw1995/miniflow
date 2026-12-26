@@ -306,7 +306,7 @@ fn deepest_enclosing_scope_for_usage(
         .cloned()
 }
 
-fn extract_tool_binding(inputs: &ValueRef) -> Option<(String, String, Option<String>)> {
+fn extract_tool_binding(inputs: &ValueRef) -> Option<(String, String, Option<String>, bool)> {
     if let Some(call) = inputs.get("call").and_then(ValueRef::as_object)
         && call.len() == 3
         && call.contains_key("arguments")
@@ -324,10 +324,12 @@ fn extract_tool_binding(inputs: &ValueRef) -> Option<(String, String, Option<Str
             .and_then(ValueRef::as_str)
             .filter(|s| !s.trim().is_empty())
             .map(ToOwned::to_owned);
+        let is_review = inputs.get("review_tools").is_some();
         return Some((
             tool_call_id.to_owned(),
             name.to_owned(),
             explicit_model_call_id,
+            is_review,
         ));
     }
 
@@ -351,6 +353,7 @@ fn extract_tool_binding(inputs: &ValueRef) -> Option<(String, String, Option<Str
             tool_call_id.to_owned(),
             name.to_owned(),
             explicit_model_call_id,
+            false,
         ));
     }
 
@@ -358,8 +361,18 @@ fn extract_tool_binding(inputs: &ValueRef) -> Option<(String, String, Option<Str
 }
 
 fn observe_tool_binding(state: &mut ObserverState, scope: &[LoopPathEntry], inputs: &ValueRef) {
-    let Some((tool_call_id, name, explicit_model_call_id)) = extract_tool_binding(inputs) else {
+    let Some((tool_call_id, raw_name, explicit_model_call_id, is_review)) =
+        extract_tool_binding(inputs)
+    else {
         return;
+    };
+    // Keep pre-execution auto-review runs distinct from the dispatched tool/sub-agent run
+    // sharing the same `tool_call_id`, so approving a reviewed sub-agent never collides on
+    // `call_path_key` in live previews or SQLite storage.
+    let name = if is_review {
+        format!("{raw_name} (review)")
+    } else {
+        raw_name
     };
 
     let key = scope.to_vec();
@@ -808,4 +821,137 @@ fn truncate_bytes(value: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &value[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::subagent::call_path_key;
+    use serde_json::json;
+
+    #[test]
+    fn review_scope_uses_distinct_call_path_from_dispatched_subagent_scope() {
+        let emitted = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&emitted);
+        let observer = SubAgentObserver::new(move |env| sink.lock().unwrap().push(env));
+
+        let review_scope = vec![
+            LoopPathEntry::Call {
+                call_id: "review_batch".into(),
+            },
+            LoopPathEntry::Loop {
+                loop_id: "review_batch".into(),
+                index: 0.try_into().unwrap(),
+            },
+        ];
+        let dispatch_scope = vec![
+            LoopPathEntry::Call {
+                call_id: "dispatch".into(),
+            },
+            LoopPathEntry::Loop {
+                loop_id: "dispatch".into(),
+                index: 0.try_into().unwrap(),
+            },
+        ];
+
+        // 1. Bind & promote review scope, then approve it.
+        observer.observe_snapshot(
+            &review_scope,
+            &NodeSnapshot {
+                inputs: ValueRef::from(json!({
+                    "model_call_id": "m1",
+                    "call": {"id": "call-sub", "name": "researcher", "arguments": {}},
+                    "review_tools": ["researcher"]
+                })),
+                outputs: ValueRef::from(json!({})),
+                skipped: Arc::default(),
+                outcome: SnapshotOutcome::Started,
+                error: None,
+            },
+        );
+        let mut review_llm_scope = review_scope.clone();
+        review_llm_scope.push(LoopPathEntry::Call {
+            call_id: "review_call".into(),
+        });
+        observer.observe_snapshot(
+            &review_llm_scope,
+            &NodeSnapshot {
+                inputs: ValueRef::from(json!({})),
+                outputs: ValueRef::from(json!({
+                    "delta": {"model_call_id": "rev-m1", "text": "checking"}
+                })),
+                skipped: Arc::default(),
+                outcome: SnapshotOutcome::Emitted,
+                error: None,
+            },
+        );
+        observer.observe_snapshot(
+            &review_scope,
+            &NodeSnapshot {
+                inputs: ValueRef::from(json!({
+                    "call": {"id": "call-sub", "name": "researcher", "arguments": {}}
+                })),
+                outputs: ValueRef::from(json!({
+                    "entry": {
+                        "approved": true,
+                        "call": {"id": "call-sub", "name": "researcher", "arguments": {}},
+                        "denied": {}
+                    }
+                })),
+                skipped: Arc::default(),
+                outcome: SnapshotOutcome::Succeeded,
+                error: None,
+            },
+        );
+
+        // 2. Bind & promote the real dispatched sub-agent sharing `call-sub`.
+        observer.observe_snapshot(
+            &dispatch_scope,
+            &NodeSnapshot {
+                inputs: ValueRef::from(json!({
+                    "model_call_id": "m1",
+                    "call": {"id": "call-sub", "name": "researcher", "arguments": {}}
+                })),
+                outputs: ValueRef::from(json!({})),
+                skipped: Arc::default(),
+                outcome: SnapshotOutcome::Started,
+                error: None,
+            },
+        );
+        let mut dispatch_llm_scope = dispatch_scope.clone();
+        dispatch_llm_scope.push(LoopPathEntry::Call {
+            call_id: "execute".into(),
+        });
+        observer.observe_snapshot(
+            &dispatch_llm_scope,
+            &NodeSnapshot {
+                inputs: ValueRef::from(json!({})),
+                outputs: ValueRef::from(json!({
+                    "delta": {"model_call_id": "sub-m1", "text": "investigating"}
+                })),
+                skipped: Arc::default(),
+                outcome: SnapshotOutcome::Emitted,
+                error: None,
+            },
+        );
+
+        let events = emitted.lock().unwrap();
+        let started: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.event {
+                SubAgentEvent::RunStarted { data } => Some((
+                    data.agent_name.clone(),
+                    call_path_key(&e.call_path).unwrap(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started.len(), 2, "events={events:?}");
+        assert_eq!(started[0].0, "researcher (review)");
+        assert_eq!(started[1].0, "researcher");
+        assert_ne!(
+            started[0].1, started[1].1,
+            "review and dispatched sub-agent runs must not collide on call_path_key"
+        );
+    }
 }
