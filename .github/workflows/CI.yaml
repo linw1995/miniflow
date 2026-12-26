@@ -32,6 +32,9 @@ concurrency:
 jobs:
   lint:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -55,8 +58,18 @@ jobs:
           nix develop --command python3 -m unittest discover -s scripts -p 'test_*.py'
           nix develop --command python3 -m unittest discover -s tools/test-affected -p test_runner.py
       - name: Warm planning cache
+        id: planner-warm
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: ./.github/actions/setup-test-planner
+      - name: Prune superseded remote planner and Nix caches
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLANNER_CACHE_KEY: ${{ steps.planner-warm.outputs.cache_key }}
+        run: |
+          python3 scripts/prune_remote_caches.py \
+            --rule "planning-v3-${{ runner.os }}-${{ runner.arch }}-=$PLANNER_CACHE_KEY" \
+            --keep-latest "nix-store-${{ runner.os }}-${{ runner.arch }}-environment-=1"
 
   check:
     # Keep the ruleset-required status name after dropping the platform matrix.
@@ -83,6 +96,10 @@ jobs:
 
   coverage:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+      checks: read
     env:
       NEXTEST_PROFILE: ci
       MF_COVERAGE_REPORT_FORMAT: ${{ (github.event_name == 'pull_request' || inputs.pr != '') && 'lcov' || 'full' }}
@@ -135,6 +152,7 @@ jobs:
               --directory "$RUNNER_TEMP/pr-validation" --coverage-target "$PR_COVERAGE_TARGET"
           SCRIPT
       - name: Cache coverage dependencies
+        id: coverage-cache
         if: steps.selection.outputs.scoped != 'true' || steps.selection.outputs.run == 'true'
         uses: ./.github/actions/cache-coverage
         with:
@@ -175,7 +193,17 @@ jobs:
           if-no-files-found: error
       - name: Prune coverage build cache
         if: (steps.selection.outputs.scoped != 'true' || steps.selection.outputs.run == 'true') && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-        run: nix develop --command bash scripts/run-cov.sh --prune-cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPS_KEY: ${{ steps.coverage-cache.outputs.deps_key }}
+          FIXTURE_KEY: ${{ steps.coverage-cache.outputs.fixture_key }}
+          PACKAGED_KEY: ${{ steps.coverage-cache.outputs.packaged_key }}
+        run: |
+          nix develop --command bash scripts/run-cov.sh --prune-cache
+          python3 scripts/prune_remote_caches.py \
+            --rule "coverage-deps-v4-${{ runner.os }}-${{ runner.arch }}-=$DEPS_KEY" \
+            --rule "coverage-fixture-deps-v5-${{ runner.os }}-${{ runner.arch }}-=$FIXTURE_KEY" \
+            --rule "coverage-packaged-v6-${{ runner.os }}-${{ runner.arch }}-=$PACKAGED_KEY"
       - name: Upload coverage artifact
         if: always() && steps.report.outcome == 'success'
         uses: actions/upload-artifact@v7

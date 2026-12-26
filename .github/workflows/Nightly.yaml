@@ -64,6 +64,9 @@ jobs:
     needs: plan
     if: needs.plan.outputs.run == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
     env:
       NEXTEST_PROFILE: ci
       MF_TEST_BUILD_CACHE_DIR: ${{ github.workspace }}/target/coverage-fixtures
@@ -90,6 +93,7 @@ jobs:
           cache-key-name: environment
           cache-source: "false"
       - name: Cache coverage dependencies
+        id: coverage-cache
         uses: ./.github/actions/cache-coverage
       - name: Prepare and build coverage tests
         run: nix develop --command bash scripts/run-cov.sh --prepare
@@ -99,7 +103,17 @@ jobs:
         id: report
         run: nix develop --command bash scripts/run-cov.sh --report
       - name: Prune coverage build cache
-        run: nix develop --command bash scripts/run-cov.sh --prune-cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPS_KEY: ${{ steps.coverage-cache.outputs.deps_key }}
+          FIXTURE_KEY: ${{ steps.coverage-cache.outputs.fixture_key }}
+          PACKAGED_KEY: ${{ steps.coverage-cache.outputs.packaged_key }}
+        run: |
+          nix develop --command bash scripts/run-cov.sh --prune-cache
+          python3 scripts/prune_remote_caches.py \
+            --rule "coverage-deps-v4-${{ runner.os }}-${{ runner.arch }}-=$DEPS_KEY" \
+            --rule "coverage-fixture-deps-v5-${{ runner.os }}-${{ runner.arch }}-=$FIXTURE_KEY" \
+            --rule "coverage-packaged-v6-${{ runner.os }}-${{ runner.arch }}-=$PACKAGED_KEY"
       - name: Upload coverage artifact
         uses: actions/upload-artifact@v7
         with:

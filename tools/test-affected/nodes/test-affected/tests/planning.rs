@@ -1217,6 +1217,8 @@ mf-compiler = { path = "../core" }
         ("scripts/coverage-rustc.sh", vec![]),
         ("scripts/coverage_graph.py", vec![]),
         ("scripts/test_coverage_graph.py", vec![]),
+        ("scripts/prune_remote_caches.py", vec![]),
+        ("scripts/test_prune_remote_caches.py", vec![]),
         ("scripts/build-chat-web.sh", vec![]),
         ("web/src/view.rs", vec![]),
         ("web/tests/smoke.cjs", vec![]),
