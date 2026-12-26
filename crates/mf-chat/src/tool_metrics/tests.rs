@@ -402,3 +402,134 @@ fn malformed_labels_and_bounds_keep_the_projection_fail_closed() {
     assert_eq!(fixture.metrics.0.lock().unwrap().node_count, MAX_NODES);
     assert!(fixture.metrics.0.lock().unwrap().saturated);
 }
+
+#[test]
+fn review_scopes_do_not_conflict_dispatched_tools_or_leak_nested_subagent_tools() {
+    let metrics = ToolExecutionMetrics::default();
+    let run = RunId::new();
+
+    // 1. `review_batch` classifies both a reviewed sub-agent call and a denied call.
+    let review_approved = vec![call("review_batch"), item(0)];
+    let review_denied = vec![call("review_batch"), item(1)];
+    let review_inputs = |id: &str, name: &str| {
+        ValueRef::from(serde_json::json!({
+            "call": {"id": id, "name": name, "arguments": {}},
+            "review_tools": ["researcher", "bash"]
+        }))
+    };
+    metrics.observe_snapshot(
+        run,
+        &review_approved,
+        &review_inputs("call-sub", "researcher"),
+    );
+    metrics.observe_snapshot(run, &review_denied, &review_inputs("call-denied", "bash"));
+
+    // Reviewer calls an inspect tool and confirmation callback inside `review_approved`:
+    // neither should leak into top-level metrics or conflict with later dispatch.
+    let reviewer_inspect = vec![
+        call("review_batch"),
+        item(0),
+        call("review_call"),
+        call("dispatch"),
+        item(0),
+    ];
+    metrics.observe_snapshot(run, &reviewer_inspect, &inputs("rev-read-1", "read"));
+    observe_call(
+        &metrics,
+        run,
+        child(&reviewer_inspect, call("execute")),
+        1,
+        10,
+        None,
+    );
+    observe_call(
+        &metrics,
+        run,
+        child(&review_approved, call("review_call")),
+        2,
+        20,
+        Some(LoopPassOutcome::Completed),
+    );
+    observe_call(
+        &metrics,
+        run,
+        child(&review_approved, call("confirm_call")),
+        3,
+        30,
+        Some(LoopPassOutcome::Completed),
+    );
+    // Downstream review-scope nodes (`approved_entry` / `encode_denial`) omit `review_tools`.
+    metrics.observe_snapshot(run, &review_approved, &inputs("call-sub", "researcher"));
+    metrics.observe_snapshot(run, &review_denied, &inputs("call-denied", "bash"));
+    assert!(metrics.snapshot().is_empty());
+
+    // 2. Approved call now dispatches in sibling `dispatch` scope and spawns inner tools.
+    let dispatch_scope = vec![call("dispatch"), item(0)];
+    metrics.observe_snapshot(run, &dispatch_scope, &inputs("call-sub", "researcher"));
+    observe_call(
+        &metrics,
+        run,
+        child(&dispatch_scope, call("execute")),
+        4,
+        40,
+        None,
+    );
+
+    let inner_tool_scope = vec![
+        call("dispatch"),
+        item(0),
+        call("execute"),
+        call("dispatch"),
+        item(0),
+    ];
+    metrics.observe_snapshot(run, &inner_tool_scope, &inputs("inner-bash-1", "bash"));
+    observe_call(
+        &metrics,
+        run,
+        child(&inner_tool_scope, call("execute")),
+        5,
+        50,
+        None,
+    );
+
+    let during = metrics.snapshot();
+    assert_eq!(during.len(), 1, "unexpected leaked tools: {during:?}");
+    assert_eq!(during["call-sub"].name, "researcher");
+    assert_eq!(during["call-sub"].phase, Some(Running));
+    assert!(!during.contains_key("rev-read-1"));
+    assert!(!during.contains_key("inner-bash-1"));
+    assert!(!during.contains_key("call-denied"));
+
+    observe_call(
+        &metrics,
+        run,
+        child(&dispatch_scope, call("execute")),
+        6,
+        90,
+        Some(LoopPassOutcome::Completed),
+    );
+    let after = metrics.snapshot();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after["call-sub"].phase, Some(Succeeded));
+    assert_eq!(after["call-sub"].duration_ns, Some(50));
+
+    // Closing ignores subsequent review snapshots, and review scope tracking is bounded by MAX_SCOPES.
+    metrics.close(false);
+    metrics.observe_snapshot(
+        run,
+        &[call("review_batch"), item(99)],
+        &review_inputs("call-after-close", "bash"),
+    );
+    assert_eq!(metrics.snapshot().len(), 1);
+
+    let bounded = ToolExecutionMetrics::default();
+    for index in 0..=MAX_SCOPES {
+        bounded.observe_snapshot(
+            run,
+            &[call("review_batch"), item(index as i64)],
+            &review_inputs(&format!("rev-{index}"), "bash"),
+        );
+    }
+    assert_eq!(bounded.0.lock().unwrap().review_scopes.len(), MAX_SCOPES);
+    assert!(bounded.0.lock().unwrap().saturated);
+}

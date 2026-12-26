@@ -10,7 +10,7 @@ use mf_telemetry::{
     stream::StreamPayload,
 };
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     sync::{Arc, Mutex},
 };
 
@@ -151,6 +151,8 @@ struct ScopeEvidence {
 #[derive(Debug, Default)]
 struct Executions {
     bindings: BTreeMap<String, Binding>,
+    bound_scopes: BTreeSet<Scope>,
+    review_scopes: BTreeSet<Scope>,
     scopes: BTreeMap<Scope, ScopeEvidence>,
     node_count: usize,
     saturated: bool,
@@ -158,6 +160,24 @@ struct Executions {
 }
 
 impl Executions {
+    fn is_nested_in_tool_or_review(&self, run: RunId, path: &[LoopPathEntry]) -> bool {
+        self.bound_scopes
+            .iter()
+            .chain(self.review_scopes.iter())
+            .any(|parent| {
+                parent.0 == run
+                    && !parent.1.is_empty()
+                    && path.len() > parent.1.len()
+                    && path.starts_with(&parent.1)
+            })
+    }
+
+    fn is_within_review(&self, run: RunId, path: &[LoopPathEntry]) -> bool {
+        self.review_scopes
+            .iter()
+            .any(|review| review.0 == run && !review.1.is_empty() && path.starts_with(&review.1))
+    }
+
     fn scope(&mut self, key: Scope) -> Option<&mut ScopeEvidence> {
         if self.closed.is_some() || self.saturated {
             return None;
@@ -313,16 +333,28 @@ impl ToolExecutionMetrics {
         }
         let key = (run, scope.to_vec());
         let mut state = self.0.lock().expect("tool metrics were not poisoned");
-        // Ignore tool calls executing inside a nested sub-agent call scope so inner
-        // sub-agent tools do not leak into the parent turn's top-level observed list
-        // or exhaust the parent turn's binding budget.
-        let is_nested = state.bindings.values().any(|parent| {
-            parent.scope.0 == key.0
-                && !parent.scope.1.is_empty()
-                && key.1.len() > parent.scope.1.len()
-                && key.1.starts_with(&parent.scope.1)
-        });
-        if is_nested {
+        // Ignore tool calls executing inside a nested sub-agent or pre-execution review
+        // scope so inner sub-agent/reviewer tools do not leak into the parent turn's
+        // top-level observed list or exhaust the parent turn's binding budget.
+        if state.is_nested_in_tool_or_review(run, scope) {
+            return;
+        }
+        // Pre-execution review scopes (`agent-review.json`'s `review_batch`) evaluate the
+        // same tool call before `tool-uses.json` dispatches it. Track them only to suppress
+        // nested reviewer tools without claiming or conflicting the tool's dispatch binding.
+        let is_review_scope =
+            inputs.get("review_tools").is_some() || state.review_scopes.contains(&key);
+        if is_review_scope {
+            if state.closed.is_some() || state.saturated {
+                return;
+            }
+            if !state.review_scopes.contains(&key) {
+                if state.review_scopes.len() == MAX_SCOPES {
+                    state.saturated = true;
+                    return;
+                }
+                state.review_scopes.insert(key);
+            }
             return;
         }
         let Some(scope) = state.scope(key.clone()) else {
@@ -333,6 +365,9 @@ impl ToolExecutionMetrics {
             state.saturated = true;
             return;
         }
+        // Record every top-level bound dispatch scope so descendants stay suppressed even if
+        // the wire tool-call ID conflicts across scopes.
+        state.bound_scopes.insert(key.clone());
         let binding = state
             .bindings
             .entry(id.to_owned())
@@ -399,12 +434,7 @@ impl ToolExecutionMetrics {
             return;
         };
         let mut state = self.0.lock().expect("tool metrics were not poisoned");
-        if state.bindings.values().any(|binding| {
-            binding.scope.0 == run
-                && !binding.scope.1.is_empty()
-                && parent.len() > binding.scope.1.len()
-                && parent.starts_with(&binding.scope.1)
-        }) {
+        if state.is_nested_in_tool_or_review(run, parent) || state.is_within_review(run, parent) {
             return;
         }
         let Some(scope) = state.scope((run, parent.to_vec())) else {
@@ -448,13 +478,16 @@ impl ToolExecutionMetrics {
         path.extend(relative.iter().cloned());
         let mut state = self.0.lock().expect("tool metrics were not poisoned");
         // Only the bound tool scope and its direct runtime child contribute to parent
-        // tool metrics; deeper sub-agent nodes must not exhaust the parent node budget.
-        if state.bindings.values().any(|binding| {
-            binding.scope.0 == run
-                && !binding.scope.1.is_empty()
-                && path.len() > binding.scope.1.len() + 1
-                && path.starts_with(&binding.scope.1)
-        }) {
+        // tool metrics; deeper sub-agent nodes and review-batch nodes must not exhaust
+        // the parent node budget.
+        if state.is_within_review(run, &path)
+            || state.bound_scopes.iter().any(|binding| {
+                binding.0 == run
+                    && !binding.1.is_empty()
+                    && path.len() > binding.1.len() + 1
+                    && path.starts_with(&binding.1)
+            })
+        {
             return;
         }
         let full = state.node_count == MAX_NODES;
