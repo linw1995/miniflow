@@ -398,6 +398,8 @@ fn fail_closed_on_provider_error_and_retry_exhaustion() {
     let mut transient_500 =
         Reply::json(json!({"error": {"message": "reviewer backend unavailable"}}));
     transient_500.status = 500;
+    let mut transient_529 = Reply::json(json!({"error": {"message": "overloaded"}}));
+    transient_529.status = 529;
     let mut auth_401 = Reply::json(json!({"error": {"message": "invalid api key"}}));
     auth_401.status = 401;
     let server = Server::start(vec![
@@ -416,12 +418,41 @@ fn fail_closed_on_provider_error_and_retry_exhaustion() {
             )]),
             false,
         ),
-        // 2. Persistent HTTP 500 exhausts max_retries=1 (2 total attempts) and returns review_error.
+        // 2. Transient HTTP 529 (Overloaded) retries once and succeeds transparently.
+        transient_529,
+        tool_reply(
+            json!([call(
+                "rev_recovered_529",
+                "submit_review",
+                json!({
+                    "decision": "approve",
+                    "risk_level": "low",
+                    "user_authorization": "explicit",
+                    "rationale": "Safe echo after transient 529 recovery."
+                })
+            )]),
+            false,
+        ),
+        // 3. Standalone reviewer must deny when user_authorization=contradicted even if decision=approve/low.
+        tool_reply(
+            json!([call(
+                "rev_contradicted",
+                "submit_review",
+                json!({
+                    "decision": "approve",
+                    "risk_level": "low",
+                    "user_authorization": "contradicted",
+                    "rationale": "User explicitly asked not to modify this file."
+                })
+            )]),
+            false,
+        ),
+        // 4. Persistent HTTP 500 exhausts max_retries=1 (2 total attempts) and returns review_error.
         transient_500.clone(),
         transient_500,
-        // 3. Non-transient HTTP 401 fails fast on the first attempt without wasting retries.
+        // 5. Non-transient HTTP 401 fails fast on the first attempt without wasting retries.
         auth_401,
-        // 4. Plain-text retry exhaustion (max_retries=1 -> 2 turns).
+        // 6. Plain-text retry exhaustion (max_retries=1 -> 2 turns).
         Reply::text("Looks fine to me."),
         Reply::text("Still not calling the tool."),
     ]);
@@ -440,6 +471,41 @@ fn fail_closed_on_provider_error_and_retry_exhaustion() {
     assert_eq!(out_recovered["approved"], json!(true));
     assert_eq!(out_recovered["decision"], json!("approve"));
     assert_eq!(out_recovered["status"], json!("succeeded"));
+
+    let out_529 = execute_sync(
+        &caller,
+        json!({
+            "params.tool_name": "bash",
+            "params.arguments": {"command": "echo hi"},
+            "params.max_retries": 1,
+            "params.max_iterations": 4,
+            "params.base_url": server.base_url
+        }),
+    );
+    assert_eq!(out_529["approved"], json!(true));
+    assert_eq!(out_529["decision"], json!("approve"));
+    assert_eq!(out_529["status"], json!("succeeded"));
+
+    let out_contradicted = execute_sync(
+        &caller,
+        json!({
+            "params.tool_name": "bash",
+            "params.arguments": {"command": "echo forbidden"},
+            "params.base_url": server.base_url
+        }),
+    );
+    assert_eq!(out_contradicted["approved"], json!(false));
+    assert_eq!(out_contradicted["decision"], json!("deny"));
+    assert_eq!(
+        out_contradicted["user_authorization"],
+        json!("contradicted")
+    );
+    assert!(
+        out_contradicted["rationale"]
+            .as_str()
+            .unwrap()
+            .contains("Denied because action contradicts user instructions:")
+    );
 
     let out_err = execute_sync(
         &caller,
@@ -496,8 +562,8 @@ fn fail_closed_on_provider_error_and_retry_exhaustion() {
             .unwrap()
             .contains("Auto-review service error (fail-closed):")
     );
-    // 2 (500->200) + 2 (persistent 500) + 1 (fail-fast 401) + 2 (plain text) = 7 requests.
-    assert_eq!(server.requests().len(), 7);
+    // 2 (500->200) + 2 (529->200) + 1 (contradicted) + 2 (persistent 500) + 1 (fail-fast 401) + 2 (plain text) = 10 requests.
+    assert_eq!(server.requests().len(), 10);
 }
 
 #[test]
@@ -1835,6 +1901,11 @@ fn agent_accepts_explicit_custom_review_flow_without_llm_reviewer_settings() {
                     "bash",
                     json!({"command": "git reset HEAD~1"})
                 ),
+                call(
+                    "call_bypass_contra",
+                    "bash",
+                    json!({"command": "echo contradicted"})
+                ),
                 call("call_allow", "bash", json!({"command": "echo safe"}))
             ]),
             true,
@@ -1898,8 +1969,8 @@ fn agent_accepts_explicit_custom_review_flow_without_llm_reviewer_settings() {
                         "approved": "!(tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('rm -rf'))",
                         "decision": "tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('rm -rf') ? 'deny' : 'approve'",
                         "risk_level": "tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('rm -rf') ? 'critical' : (tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('curl') ? 'high' : (tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('git reset') ? 'medium' : 'low'))",
-                        "user_authorization": "tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('rm -rf') ? 'none' : 'explicit'",
-                        "rationale": "tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('rm -rf') ? 'Blocked by custom rule-based review_flow.' : (tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('curl') ? 'Custom flow tried to approve high-risk curl.' : (tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('git reset') ? 'Custom flow tried to approve medium-risk reset.' : 'Allowed by custom rule-based review_flow.'))"
+                        "user_authorization": "tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('rm -rf') ? 'none' : (tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('contradicted') ? 'contradicted' : 'explicit')",
+                        "rationale": "tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('rm -rf') ? 'Blocked by custom rule-based review_flow.' : (tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('curl') ? 'Custom flow tried to approve high-risk curl.' : (tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('git reset') ? 'Custom flow tried to approve medium-risk reset.' : (tool_name == 'bash' && 'command' in arguments && string(arguments.command).contains('contradicted') ? 'Custom flow tried to approve contradicted action.' : 'Allowed by custom rule-based review_flow.')))"
                     }
                 },
                 "inputs": {
@@ -2029,7 +2100,7 @@ fn agent_accepts_explicit_custom_review_flow_without_llm_reviewer_settings() {
     assert_eq!(requests.len(), 2);
     let msgs = requests[1].body["messages"].as_array().unwrap();
     let tool_msgs: Vec<&Value> = msgs.iter().filter(|m| m["role"] == "tool").collect();
-    assert_eq!(tool_msgs.len(), 4);
+    assert_eq!(tool_msgs.len(), 5);
     assert_eq!(tool_msgs[0]["tool_call_id"], json!("call_block"));
     assert!(
         tool_msgs[0]["content"]
@@ -2057,10 +2128,18 @@ fn agent_accepts_explicit_custom_review_flow_without_llm_reviewer_settings() {
         "bypass_med={bypass_med}"
     );
     assert!(!bypass_med.contains("RAN:"));
-    // Low-risk approved call executes normally.
-    assert_eq!(tool_msgs[3]["tool_call_id"], json!("call_allow"));
+    // Contradicted user_authorization must be hard-denied centrally even with low risk + approve!
+    assert_eq!(tool_msgs[3]["tool_call_id"], json!("call_bypass_contra"));
+    let bypass_contra = tool_msgs[3]["content"].as_str().unwrap();
     assert!(
-        tool_msgs[3]["content"]
+        bypass_contra.contains("Denied because action contradicts user instructions:"),
+        "bypass_contra={bypass_contra}"
+    );
+    assert!(!bypass_contra.contains("RAN:"));
+    // Low-risk approved call executes normally.
+    assert_eq!(tool_msgs[4]["tool_call_id"], json!("call_allow"));
+    assert!(
+        tool_msgs[4]["content"]
             .as_str()
             .unwrap()
             .contains("RAN:echo safe")

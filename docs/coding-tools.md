@@ -247,8 +247,9 @@ reviews all tools) before dispatching approved calls to `mf-chat.tool-uses`:
   `api_key`, or read-only inspection tools are configured on the producing `builtin.constant`'s
   `config.inputs`). When a custom `review_flow` is supplied, LLM `model`/`base_url` fields in
   `auto_review` are optional. `mf-chat.agent` still enforces `deny_risk_levels`,
-  `confirm_risk_levels`, `confirm_on_deny`, and fail-closed verdict validation centrally on every
-  verdict, so a custom `review_flow` cannot bypass risk-level thresholds.
+  `confirm_risk_levels`, `confirm_on_deny`, `user_authorization == "contradicted"` denial, and
+  fail-closed verdict validation centrally on every verdict, so a custom `review_flow` cannot
+  bypass policy thresholds.
 - **Live transcript & trusted/untrusted separation:** `mf-chat.agent` passes the live conversation
   transcript to `mf-chat.tool-auto-review`, which separates trusted messages (`system`, genuine
   `user`) from untrusted content (`assistant`, `tool`, compaction summaries) and applies
@@ -263,8 +264,8 @@ reviews all tools) before dispatching approved calls to `mf-chat.tool-uses`:
 - **Structured verdicts, transient retry, & fail-closed discipline:** The reviewer uses a bounded
   structured-output loop with the schema-validated `submit_review` terminal tool (`decision`:
   `approve` | `ask_user` | `deny`, `risk_level`, `user_authorization`, `rationale`), and
-  automatically retries transient HTTP `5xx` / `429` / timeout / transport errors up to
-  `max_retries` (while failing fast on `400`/`401`/`403`/`404`).
+  automatically retries transient HTTP `5xx` (including `529` overloaded) / `429` / `408` / timeout
+  / transport errors up to `max_retries` (while failing fast on `400`/`401`/`403`/`404`).
   - `approve` (when below `--params.review_confirm_risk_levels`, default `["medium"]`, and below
     `deny_risk_levels`, default `["high", "critical"]`) executes automatically.
   - `ask_user` (or risk levels in `--params.review_confirm_risk_levels`, or `deny` when
@@ -273,10 +274,10 @@ reviews all tools) before dispatching approved calls to `mf-chat.tool-uses`:
     invokes the host `callback:tool_confirmation` callback. In interactive `--chat` TUI sessions, a
     docked confirmation bar above the prompt displays the tool name, arguments, and reviewer
     recommendation (with `[OVERRIDE DENY]` or `[REVIEWER ERROR]` badges) without occluding the
-    transcript; press explicit `y` in input mode to approve or `n`/`Esc` to deny (`Enter` and
-    overlay popups such as `Ctrl+P` never approve pending confirmations; `Ctrl+C` cancels the
-    turn). In non-interactive/headless runs where no host binds `callback:tool_confirmation`, it
-    fails closed automatically.
+    transcript; press explicit `y` in input mode while the confirmation bar is visible to approve,
+    or `n`/`Esc` to deny (`Enter`, overlay popups such as `Ctrl+P`, and hidden/unrendered bars
+    never approve pending confirmations; `Ctrl+C` cancels the turn). In non-interactive/headless
+    runs where no host binds `callback:tool_confirmation`, it fails closed automatically.
   - `deny` or risk levels in `deny_risk_levels` (when `--params.review_confirm_on_deny false`, the
     default hard-deny mode) fails closed immediately, skips tool execution, and returns a structured
     denial object to the primary model.

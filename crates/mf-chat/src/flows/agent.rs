@@ -171,7 +171,7 @@ pub fn tool_auto_review_definition() -> Result<WorkflowDefinition, DefinitionPar
             "turn_usages".into(),
             serde_json::json!({"$ref": "turn.usages"}),
         );
-    let transient_expr = "cel.bind(err, size(turn_usages) > 0 && 'error' in turn_usages[0] && type(turn_usages[0].error) == string ? string(turn_usages[0].error) : '', turn_outcome == 'failed' && retries < max_retries && (max_iterations == 0u || iterations < max_iterations) && (err.contains('HTTP 500') || err.contains('HTTP 502') || err.contains('HTTP 503') || err.contains('HTTP 504') || err.contains('HTTP 429') || err.contains('(timeout)') || err.contains('(transport)') || err.contains('(stream)')))";
+    let transient_expr = "cel.bind(err, size(turn_usages) > 0 && 'error' in turn_usages[0] && type(turn_usages[0].error) == string ? string(turn_usages[0].error) : '', turn_outcome == 'failed' && retries < max_retries && (max_iterations == 0u || iterations < max_iterations) && (err.contains('HTTP 408') || err.contains('HTTP 429') || err.contains('HTTP 500') || err.contains('HTTP 502') || err.contains('HTTP 503') || err.contains('HTTP 504') || err.contains('HTTP 520') || err.contains('HTTP 522') || err.contains('HTTP 524') || err.contains('HTTP 529') || err.contains('(timeout)') || err.contains('(transport)') || err.contains('(stream)')))";
     let wt_code = without_tools["config"]["code"]
         .as_object_mut()
         .expect("without_tools code");

@@ -1993,9 +1993,9 @@ fn render_tool_confirmation_bar(
     area: Rect,
     req: &mf_protocol::chat::ToolConfirmationDto,
     total_pending: usize,
-) {
+) -> bool {
     if area.width < 20 || area.height < 3 {
-        return;
+        return false;
     }
     let (title, border_color, lines) = tool_confirmation_bar_content(req, total_pending);
     let block = Block::default()
@@ -2013,6 +2013,7 @@ fn render_tool_confirmation_bar(
             .wrap(Wrap { trim: false }),
         area,
     );
+    true
 }
 
 struct ChatView {
@@ -2074,6 +2075,7 @@ struct ChatView {
     schedules_notice: Option<String>,
     confirm_delete_schedule: Option<String>,
     pending_confirmations: Vec<mf_protocol::chat::ToolConfirmationDto>,
+    visible_confirmation_id: RefCell<Option<String>>,
 }
 fn format_token_count(tokens: u64) -> String {
     if tokens >= 10_000 {
@@ -2192,6 +2194,7 @@ impl ChatView {
             schedules_notice: None,
             confirm_delete_schedule: None,
             pending_confirmations: Vec::new(),
+            visible_confirmation_id: RefCell::new(None),
         })
     }
     fn apply_controller_state(&mut self, controller: &ChatController) {
@@ -4339,7 +4342,14 @@ impl ChatView {
         if !self.pending_confirmations.is_empty() && self.mode == Mode::Input {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    self.respond_tool_confirmation(true, controller);
+                    let can_approve = self.pending_confirmations.first().is_some_and(|req| {
+                        self.visible_confirmation_id.borrow().as_deref() == Some(req.id.as_str())
+                    });
+                    if can_approve {
+                        self.respond_tool_confirmation(true, controller);
+                    } else {
+                        self.notice = "Tool confirmation is not visible; enlarge terminal to view before approving".into();
+                    }
                     return false;
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
@@ -4736,6 +4746,7 @@ impl ChatView {
                 operation: "release retired terminal images",
             })?;
         if self.mode == Mode::Inspect {
+            self.visible_confirmation_id.borrow_mut().take();
             if let Some(observation) = &self.observation {
                 return self
                     .inspector
@@ -4776,6 +4787,7 @@ impl ChatView {
         }
     }
     fn render(&self, frame: &mut ratatui::Frame, pending: &PendingInputs) {
+        self.visible_confirmation_id.borrow_mut().take();
         if self.mode == Mode::SubAgent {
             self.render_subagent_view(frame);
             return;
@@ -5140,16 +5152,25 @@ impl ChatView {
         ));
         drop(transcript);
         pending.render(frame, queue);
-        if let Some(req) = self.pending_confirmations.first() {
-            render_tool_confirmation_bar(
+        let mut confirm_visible = false;
+        if let Some(req) = self.pending_confirmations.first()
+            && render_tool_confirmation_bar(
                 frame,
                 confirm_area,
                 req,
                 self.pending_confirmations.len(),
-            );
+            )
+            && self.mode == Mode::Input
+        {
+            confirm_visible = true;
+            *self.visible_confirmation_id.borrow_mut() = Some(req.id.clone());
         }
         let hint = if !self.pending_confirmations.is_empty() && self.mode == Mode::Input {
-            " [y] Approve | [n / Esc] Deny | PgUp/PgDn scroll | Ctrl+C cancel "
+            if confirm_visible {
+                " [y] Approve | [n / Esc] Deny | PgUp/PgDn scroll | Ctrl+C cancel "
+            } else {
+                " Confirmation hidden (enlarge window) | [n / Esc] Deny | Ctrl+C cancel "
+            }
         } else {
             match self.mode {
                 Mode::Input if self.running && self.supports_steering => {
@@ -5311,6 +5332,7 @@ impl ChatView {
             Ok(()) => {
                 self.pending_confirmations
                     .retain(|pending| pending.id != req.id);
+                self.visible_confirmation_id.borrow_mut().take();
                 self.notice = if approved {
                     format!("Approved tool `{}`", safe(&req.tool_name))
                 } else {
@@ -12910,9 +12932,15 @@ mod tests {
         assert_eq!(view.pending_confirmations.len(), 3);
         assert!(view.notice.contains("Confirmation required for `bash`"));
 
-        // Very small viewport skips confirmation bar cleanly.
+        // Very small viewport skips confirmation bar cleanly and blocks blind 'y' approval.
         let tiny = render(&view, 18, 6);
         assert!(!tiny.contains("Tool confirmation"), "{tiny}");
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.pending_confirmations.len(), 3);
+        assert!(view.notice.contains("not visible"), "{}", view.notice);
 
         // Normal viewport docks confirmation bar above prompt with verdict, queue counter, truncation, and key hints.
         let screen = render(&view, 100, 28);
@@ -13086,6 +13114,16 @@ mod tests {
         view.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &controller);
         assert_eq!(view.mode, Mode::Input);
 
+        // Before rendering the new live confirmation (or when hidden in a tiny viewport), 'y' must NOT approve it.
+        let tiny_live = render(&view, 18, 6);
+        assert!(!tiny_live.contains("Tool confirmation"), "{tiny_live}");
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(inbox.pending().len(), 2);
+        assert!(view.notice.contains("not visible"), "{}", view.notice);
+
         // First item shows [OVERRIDE DENY] banner and is approved via explicit 'y' (not Enter).
         let deny_screen = render(&view, 100, 28);
         assert!(deny_screen.contains("[OVERRIDE DENY]"), "{deny_screen}");
@@ -13101,6 +13139,15 @@ mod tests {
         assert_eq!(view.pending_confirmations.len(), 1);
         assert!(view.notice.contains("Approved tool `bash`"));
         assert_eq!(h1.join().unwrap()["approved"], serde_json::json!(true));
+
+        // Pressing 'y' immediately before the second confirmation is visibly rendered must NOT approve it.
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(inbox.pending().len(), 1);
+        assert_eq!(view.pending_confirmations.len(), 1);
+        assert!(view.notice.contains("not visible"), "{}", view.notice);
 
         // Second item renders single-item title + green low/approve styling and is denied via 'n'.
         let screen2 = render(&view, 100, 28);
