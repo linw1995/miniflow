@@ -1216,6 +1216,7 @@ documented_example_tests! {
     example_chat_coding_flow => CODING_AGENT,
     example_chat_context_flow => "chat-context-flow.json",
     example_chat_deepseek_flow => "chat-deepseek-flow.json",
+    example_chat_mcp_flow => "chat-mcp-flow.json",
     example_chat_subagent_flow => "chat-subagent-flow.json",
     example_chat_flow => "chat-flow.json",
     example_chat_loop_flow => "chat-loop-flow.json",
@@ -1233,6 +1234,7 @@ documented_example_tests! {
     example_llm_parameters => "llm-parameters.json",
     example_llm_loop => "llm-loop.json",
     example_llm_tools => "llm-tools.json",
+    example_mcp_call => "mcp-call.json",
     example_stream_batch => "stream-batch.json",
     example_terminal_agent_structured => "terminal-agent-structured.json",
 }
