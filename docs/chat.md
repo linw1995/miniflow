@@ -869,7 +869,9 @@ resources on session change, eviction, or exit.
 | Cancel current execution | Ctrl+C |
 | Quit after cleanup | Ctrl+Q |
 
-Pickers use arrows and Enter; Esc closes them. Mouse wheel scrolls the transcript viewport,
+Pickers use arrows and Enter; Esc closes them. In the Switch chat picker (`Ctrl+S`), press `d` or
+`Delete` on a saved chat to request permanent deletion, then press `d` / `y` / `Delete` again to
+confirm or `Esc` / `n` to cancel. Mouse wheel scrolls the transcript viewport,
 left-click on a visible tool header focuses and expands or collapses that tool group in place
 without jumping the viewport, left-click on a message role header (`You`, `Assistant`, `System`)
 copies that message's verbatim text to the clipboard without changing scroll or mode, and

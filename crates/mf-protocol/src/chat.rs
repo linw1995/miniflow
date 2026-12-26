@@ -65,6 +65,15 @@ pub struct UpdateSessionRequest {
     pub archived: Option<bool>,
 }
 
+/// Response body for `DELETE /api/v1/sessions/{id}` and `DELETE /api/v1/flows/{flow}/sessions/{id}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteSessionReply {
+    pub id: String,
+    pub removed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionPhase {

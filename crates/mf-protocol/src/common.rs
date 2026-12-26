@@ -267,6 +267,11 @@ pub enum GlobalEvent {
         id: String,
         flow: String,
     },
+    SessionDeleted {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        flow: Option<String>,
+    },
 }
 
 /// Decoded binary WebSocket frame carrying a raw OTLP protobuf export request.

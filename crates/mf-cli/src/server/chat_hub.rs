@@ -18,10 +18,10 @@ use mf_protocol::{
     PROTOCOL_VERSION, ReloadDisposition, ReloadReply, ServerInfo, ServerMode, WsServerMessage,
     chat::{
         AgentCallFrameDto, AgentRunMessageDto, AgentRunPageReply, AgentRunSummaryDto,
-        ChatServerInfo, CompactionStatusDto, CreateSessionRequest, DisplayMessageDto,
-        DisplayPageReply, DisplayRecordDto, DisplayToolDto, InvocationInfo, LivePreviewSnapshot,
-        LiveSubAgentRunDto, ModelInfoDto, ModelsListReply, PendingEntry, PreviewSegmentDto,
-        QueueInputReply, QueueInputRequest, RecoveryAction, RecoveryRequest,
+        ChatServerInfo, CompactionStatusDto, CreateSessionRequest, DeleteSessionReply,
+        DisplayMessageDto, DisplayPageReply, DisplayRecordDto, DisplayToolDto, InvocationInfo,
+        LivePreviewSnapshot, LiveSubAgentRunDto, ModelInfoDto, ModelsListReply, PendingEntry,
+        PreviewSegmentDto, QueueInputReply, QueueInputRequest, RecoveryAction, RecoveryRequest,
         RespondToolConfirmationReply, RespondToolConfirmationRequest, RetainedSummary,
         RetryTurnRequest, ReturnedInput, ReturnedInputKind, SelectModelReply, SelectModelRequest,
         SessionEvent, SessionEventEnvelope, SessionInfo, SessionListReply, SessionPhase,
@@ -91,7 +91,10 @@ impl ChatHubError {
         use axum::http::StatusCode;
         let (status, code) = match self {
             Self::Stale => (StatusCode::CONFLICT, ErrorCode::Stale),
-            Self::Busy => (StatusCode::CONFLICT, ErrorCode::Busy),
+            Self::Busy
+            | Self::Domain {
+                source: ChatError::SessionBusy { .. },
+            } => (StatusCode::CONFLICT, ErrorCode::Busy),
             Self::Capacity { .. } => (StatusCode::TOO_MANY_REQUESTS, ErrorCode::CapacityExceeded),
             Self::Closed => (StatusCode::SERVICE_UNAVAILABLE, ErrorCode::Closed),
             Self::Domain {
@@ -755,6 +758,39 @@ impl ChatHub {
             &slot.tx,
         );
         Ok(dto)
+    }
+
+    pub fn delete_session(&self, session_id: &str) -> Result<DeleteSessionReply, ChatHubError> {
+        ensure!(!self.closed.load(Ordering::Acquire), ClosedSnafu);
+        let slot = self.slot_for(session_id);
+        let deleted = {
+            let state = slot.state.lock().unwrap();
+            ensure!(!state.running && state.retained.is_none(), BusySnafu);
+            self.database.delete_session(session_id)?
+        };
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            if let Some(existing) = sessions.get(session_id)
+                && Arc::ptr_eq(existing, &slot)
+            {
+                let state = slot.state.lock().unwrap();
+                if !state.running && state.retained.is_none() {
+                    drop(state);
+                    sessions.remove(session_id);
+                }
+            }
+        }
+        self.emit_global(WsServerMessage::GlobalEvent {
+            event: GlobalEvent::SessionDeleted {
+                id: session_id.to_owned(),
+                flow: self.config.flow_name.clone(),
+            },
+        });
+        Ok(DeleteSessionReply {
+            id: session_id.to_owned(),
+            removed: true,
+            title: Some(deleted.title),
+        })
     }
 
     pub fn session_state(&self, session_id: &str) -> Result<SessionSnapshot, ChatHubError> {
@@ -5616,6 +5652,68 @@ fn main() {{
         assert_eq!(outputs["approved"], json!(true));
         fs::write(&gate, "go").unwrap();
         wait_for_event(&mut rx, |e| matches!(e, SessionEvent::TurnFinished { .. }));
+        hub.shutdown();
+    }
+
+    #[test]
+    fn delete_session_rejects_busy_and_broadcasts_global_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = open_elf_hub(dir.path(), &chat_manifest(), Vec::new());
+        let mut global_rx = hub.subscribe_global();
+
+        let created = hub
+            .create_session(CreateSessionRequest {
+                title: Some("Disposable".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Mark slot running -> delete_session rejects with Busy (409 Conflict).
+        let slot = hub.slot_for(&created.id);
+        slot.state.lock().unwrap().running = true;
+        let busy_err = hub.delete_session(&created.id).unwrap_err();
+        let (status, reply) = busy_err.to_reply();
+        assert_eq!(status, axum::http::StatusCode::CONFLICT);
+        assert_eq!(reply.code, ErrorCode::Busy);
+        slot.state.lock().unwrap().running = false;
+
+        // Also check ChatError::SessionBusy maps to 409 Conflict / ErrorCode::Busy.
+        let (db_busy_status, db_busy_reply) = ChatHubError::Domain {
+            source: ChatError::SessionBusy {
+                id: created.id.clone(),
+            },
+        }
+        .to_reply();
+        assert_eq!(db_busy_status, axum::http::StatusCode::CONFLICT);
+        assert_eq!(db_busy_reply.code, ErrorCode::Busy);
+
+        // Idle delete succeeds, cleans slot, and emits GlobalEvent::SessionDeleted.
+        let deleted = hub.delete_session(&created.id).unwrap();
+        assert_eq!(deleted.id, created.id);
+        assert!(deleted.removed);
+        assert_eq!(deleted.title.as_deref(), Some("Disposable"));
+        assert!(!hub.sessions.lock().unwrap().contains_key(&created.id));
+
+        let mut saw_deleted = false;
+        while let Ok(msg) = global_rx.try_recv() {
+            if matches!(
+                msg,
+                WsServerMessage::GlobalEvent {
+                    event: GlobalEvent::SessionDeleted { id, flow: None }
+                } if id == created.id
+            ) {
+                saw_deleted = true;
+                break;
+            }
+        }
+        assert!(saw_deleted, "expected GlobalEvent::SessionDeleted");
+        assert!(matches!(
+            hub.delete_session(&created.id),
+            Err(ChatHubError::Domain {
+                source: ChatError::SessionMissing { .. }
+            })
+        ));
+
         hub.shutdown();
     }
 }

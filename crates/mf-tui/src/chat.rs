@@ -191,6 +191,9 @@ pub enum ChatCommand {
     ListSessions {
         after: Option<String>,
     },
+    DeleteSession {
+        session_id: String,
+    },
     Load {
         session_id: String,
         before: Option<i64>,
@@ -267,6 +270,10 @@ fn queued_prompts(items: Vec<QueuedItem>) -> Vec<String> {
 
 pub enum ChatEvent {
     Sessions(SessionPage),
+    SessionDeleted {
+        id: String,
+        notice: Option<String>,
+    },
     Loaded {
         session: Session,
         page: display::Page,
@@ -1191,6 +1198,19 @@ impl Controller {
                 self.emit(ChatEvent::Sessions(
                     self.database.list_sessions(false, PAGE_SIZE, after)?,
                 ));
+            }
+            ChatCommand::DeleteSession { session_id } => {
+                ensure!(
+                    self.retained
+                        .as_ref()
+                        .is_none_or(|retained| retained.invocation.session_id != session_id),
+                    BusySnafu
+                );
+                let deleted = self.database.delete_session(&session_id)?;
+                self.emit(ChatEvent::SessionDeleted {
+                    id: deleted.id,
+                    notice: Some(format!("Deleted chat \"{}\"", deleted.title)),
+                });
             }
             ChatCommand::Load { session_id, before } => {
                 let session = self.database.session(&session_id)?;

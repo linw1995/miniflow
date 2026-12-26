@@ -362,7 +362,8 @@ impl MultiFlowDashboard {
                             schedules_ui::short_schedule_id(&id)
                         ));
                     }
-                    GlobalEvent::ModelSelected { flow: None, .. }
+                    GlobalEvent::SessionDeleted { .. }
+                    | GlobalEvent::ModelSelected { flow: None, .. }
                     | GlobalEvent::ContextWindowUpdated { flow: None, .. }
                     | GlobalEvent::WorkflowReloaded { flow: None, .. } => {}
                 },

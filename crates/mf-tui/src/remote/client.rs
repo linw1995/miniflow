@@ -14,11 +14,12 @@ use mf_protocol::{
     PROTOCOL_VERSION, ReloadReply, ServerInfo, ServerMode, WsClientMessage, WsServerMessage,
     WsTicketReply,
     chat::{
-        AgentRunPageReply, CreateSessionRequest, DisplayPageReply, ModelsListReply,
-        QueueInputReply, QueueInputRequest, RecoveryRequest, RespondToolConfirmationReply,
-        RespondToolConfirmationRequest, RetryTurnRequest, SelectModelReply, SelectModelRequest,
-        SessionInfo, SessionListReply, SessionSnapshot, SteerInputReply, SteerInputRequest,
-        SubmitTurnReply, SubmitTurnRequest, UpdateSessionRequest, WithdrawReply, WithdrawRequest,
+        AgentRunPageReply, CreateSessionRequest, DeleteSessionReply, DisplayPageReply,
+        ModelsListReply, QueueInputReply, QueueInputRequest, RecoveryRequest,
+        RespondToolConfirmationReply, RespondToolConfirmationRequest, RetryTurnRequest,
+        SelectModelReply, SelectModelRequest, SessionInfo, SessionListReply, SessionSnapshot,
+        SteerInputReply, SteerInputRequest, SubmitTurnReply, SubmitTurnRequest,
+        UpdateSessionRequest, WithdrawReply, WithdrawRequest,
     },
     decode_observation_frame,
     flows::{FlowInfo, FlowKind, FlowReloadReply, FlowsListReply, UnregisterFlowReply},
@@ -579,6 +580,19 @@ impl HttpClient {
             Method::PATCH,
             &format!("{prefix}/sessions/{session_id}"),
             Some(request),
+        )
+        .await
+    }
+
+    pub async fn delete_session(
+        &self,
+        session_id: &str,
+    ) -> Result<DeleteSessionReply, RemoteError> {
+        let prefix = self.api_prefix();
+        self.request_json::<(), _>(
+            Method::DELETE,
+            &format!("{prefix}/sessions/{session_id}"),
+            None,
         )
         .await
     }
@@ -1421,6 +1435,14 @@ mod tests {
             ("PATCH", "/api/v1/sessions/sess-1") => {
                 json_response(StatusCode::OK, &sample_session())
             }
+            ("DELETE", "/api/v1/sessions/sess-1") => json_response(
+                StatusCode::OK,
+                &DeleteSessionReply {
+                    id: "sess-1".into(),
+                    removed: true,
+                    title: Some("Sample".into()),
+                },
+            ),
             ("GET", "/api/v1/sessions/sess-1/state") => {
                 json_response(StatusCode::OK, &sample_snapshot())
             }
@@ -1715,6 +1737,10 @@ mod tests {
                 .id,
             "sess-1"
         );
+        let deleted = client.delete_session("sess-1").await.unwrap();
+        assert_eq!(deleted.id, "sess-1");
+        assert!(deleted.removed);
+        assert_eq!(deleted.title.as_deref(), Some("Sample"));
         assert_eq!(client.session_state("sess-1").await.unwrap().event_seq, 7);
         assert_eq!(
             client

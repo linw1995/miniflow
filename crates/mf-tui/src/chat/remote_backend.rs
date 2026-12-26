@@ -675,6 +675,33 @@ fn switch_ws_subscription(shared: &RemoteShared, session_id: &str) {
     }
 }
 
+fn clear_ws_subscription(shared: &RemoteShared, session_id: &str) {
+    let cleared = {
+        let mut active = shared.active_session.lock().unwrap();
+        if active.as_deref() == Some(session_id) {
+            active.take()
+        } else {
+            None
+        }
+    };
+    if let Some(old) = cleared {
+        shared.ws.unsubscribe_session(&old);
+        if shared.observe {
+            shared.ws.subscribe_observation(
+                ObservationTarget::Session { session_id: old },
+                false,
+                None,
+            );
+        }
+        shared.busy.store(false, Ordering::Release);
+        *shared.active_invocation.lock().unwrap() = None;
+        shared.followups.lock().unwrap().clear();
+        shared.steering.lock().unwrap().clear();
+        shared.preview.lock().unwrap().reset(None);
+        *shared.observation.lock().unwrap() = None;
+    }
+}
+
 async fn handle_command(shared: Arc<RemoteShared>, command: ChatCommand) {
     match command {
         ChatCommand::ListSessions { after } => {
@@ -685,6 +712,29 @@ async fn handle_command(shared: Arc<RemoteShared>, command: ChatCommand) {
                         next_after: reply.next_after,
                     };
                     let _ = shared.events_tx.send(ChatEvent::Sessions(page));
+                }
+                Err(error) => {
+                    let _ = shared.events_tx.send(ChatEvent::Error {
+                        admission: false,
+                        source: ChatRunError::Remote {
+                            message: error.to_string(),
+                        },
+                    });
+                }
+            }
+        }
+        ChatCommand::DeleteSession { session_id } => {
+            match shared.http.delete_session(&session_id).await {
+                Ok(reply) => {
+                    clear_ws_subscription(&shared, &session_id);
+                    let notice = match reply.title {
+                        Some(title) => format!("Deleted chat \"{title}\""),
+                        None => "Deleted chat".into(),
+                    };
+                    let _ = shared.events_tx.send(ChatEvent::SessionDeleted {
+                        id: session_id,
+                        notice: Some(notice),
+                    });
                 }
                 Err(error) => {
                     let _ = shared.events_tx.send(ChatEvent::Error {
@@ -1135,6 +1185,15 @@ fn handle_ws_message(shared: &Arc<RemoteShared>, msg: WsServerMessage) {
                         .events_tx
                         .send(ChatEvent::ScheduleDeleted { id, notice: None });
                 }
+            }
+            GlobalEvent::SessionDeleted { id, flow } => {
+                if shared.flow_name.is_some() && flow != shared.flow_name {
+                    return;
+                }
+                clear_ws_subscription(shared, &id);
+                let _ = shared
+                    .events_tx
+                    .send(ChatEvent::SessionDeleted { id, notice: None });
             }
         },
         WsServerMessage::SessionSnapshot { snapshot } => {
@@ -2975,6 +3034,28 @@ mod tests {
                     .unwrap(),
                 );
             }
+            if method == "DELETE" && uri == "/api/v1/sessions/s1" {
+                return (
+                    StatusCode::OK,
+                    serde_json::to_string(&mf_protocol::chat::DeleteSessionReply {
+                        id: "s1".into(),
+                        removed: true,
+                        title: Some("First session".into()),
+                    })
+                    .unwrap(),
+                );
+            }
+            if method == "DELETE" && uri == "/api/v1/sessions/s2" {
+                return (
+                    StatusCode::OK,
+                    serde_json::to_string(&mf_protocol::chat::DeleteSessionReply {
+                        id: "s2".into(),
+                        removed: true,
+                        title: None,
+                    })
+                    .unwrap(),
+                );
+            }
             err_json("unmatched")
         });
 
@@ -2999,7 +3080,36 @@ mod tests {
             next_non_connection_event(&controller),
             ChatEvent::Sessions(page) if page.sessions.len() == 1
         ));
+        // DeleteSession success (active with title, non-active without title) & error.
+        *controller.shared.active_session.lock().unwrap() = Some("s1".into());
+        run_cmd(ChatCommand::DeleteSession {
+            session_id: "s1".into(),
+        });
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::SessionDeleted { id, notice: Some(msg) }
+                if id == "s1" && msg.contains("First session")
+        ));
+        assert!(controller.shared.active_session.lock().unwrap().is_none());
+        run_cmd(ChatCommand::DeleteSession {
+            session_id: "s2".into(),
+        });
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::SessionDeleted { id, notice: Some(msg) }
+                if id == "s2" && msg == "Deleted chat"
+        ));
         state.lock().unwrap().fail_all = true;
+        run_cmd(ChatCommand::DeleteSession {
+            session_id: "s1".into(),
+        });
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::Error {
+                admission: false,
+                ..
+            }
+        ));
         run_cmd(ChatCommand::ListSessions { after: None });
         assert!(matches!(
             next_non_connection_event(&controller),
@@ -3873,6 +3983,36 @@ mod tests {
             next_non_connection_event(&controller),
             ChatEvent::ScheduleDeleted { id, notice: None } if id == "sched-own"
         ));
+
+        // SessionDeleted for another flow is ignored; own flow clears active session and emits event.
+        *shared.active_session.lock().unwrap() = Some("sess-own".into());
+        handle_ws_message(
+            shared,
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::SessionDeleted {
+                    id: "sess-own".into(),
+                    flow: Some("other-chat".into()),
+                },
+            },
+        );
+        assert_eq!(
+            shared.active_session.lock().unwrap().as_deref(),
+            Some("sess-own")
+        );
+        handle_ws_message(
+            shared,
+            WsServerMessage::GlobalEvent {
+                event: GlobalEvent::SessionDeleted {
+                    id: "sess-own".into(),
+                    flow: Some("assistant".into()),
+                },
+            },
+        );
+        assert!(matches!(
+            next_non_connection_event(&controller),
+            ChatEvent::SessionDeleted { id, notice: None } if id == "sess-own"
+        ));
+        assert!(shared.active_session.lock().unwrap().is_none());
 
         // Also cover ChatController::connect_flow and remote_badge formatting.
         let wrapped = crate::chat::ChatController::connect_flow(
