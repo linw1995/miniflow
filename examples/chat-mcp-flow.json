@@ -1,0 +1,222 @@
+{
+  "version": "2026-11-28",
+  "dependencies": {
+    "core": {
+      "package": "mfn-core",
+      "path": "../crates/builtin-nodes/core"
+    },
+    "code": {
+      "package": "mfn-code",
+      "path": "../crates/builtin-nodes/code"
+    },
+    "llm": {
+      "package": "mfn-llm",
+      "path": "../crates/builtin-nodes/llm"
+    },
+    "mcp": {
+      "package": "mfn-mcp",
+      "path": "../crates/builtin-nodes/mcp"
+    },
+    "chat": {
+      "package": "mf-chat",
+      "path": "../crates/mf-chat"
+    }
+  },
+  "flows": {
+    "agent": {
+      "builtin": "mf-chat.agent"
+    }
+  },
+  "nodes": [
+    {
+      "id": "params",
+      "kind": "builtin.parameters",
+      "config": {
+        "parameters": {
+          "messages": {
+            "type": {
+              "list": "object"
+            }
+          },
+          "mcp_endpoint": {
+            "type": "string",
+            "secret": false
+          },
+          "mcp_token": {
+            "type": "string",
+            "env": "MCP_TOKEN",
+            "default": ""
+          },
+          "mcp_prefix": {
+            "type": "string",
+            "default": "mcp_",
+            "secret": false
+          },
+          "model": {
+            "type": "string",
+            "default": "your-model",
+            "secret": false
+          },
+          "base_url": {
+            "type": "string",
+            "default": "https://api.openai.com/v1",
+            "secret": false
+          },
+          "api_key": {
+            "type": "string",
+            "env": "OPENAI_API_KEY"
+          },
+          "timeout_ms": {
+            "type": "uint",
+            "default": 300000,
+            "secret": false
+          }
+        }
+      }
+    },
+    {
+      "id": "dispatcher_name",
+      "kind": "builtin.constant",
+      "config": {
+        "value": "mcp"
+      }
+    },
+    {
+      "id": "discover",
+      "kind": "builtin.mcp.list_tools",
+      "config": {
+        "endpoint": {
+          "$ref": "params.mcp_endpoint"
+        },
+        "token": {
+          "$ref": "params.mcp_token"
+        }
+      },
+      "inputs": {
+        "name_prefix": {
+          "$ref": "params.mcp_prefix"
+        },
+        "dispatcher": {
+          "$ref": "dispatcher_name.value"
+        }
+      }
+    },
+    {
+      "id": "mcp_dispatcher",
+      "kind": "builtin.constant",
+      "config": {
+        "type": "flow",
+        "value": {
+          "path": "agent-mcp/call.json"
+        },
+        "inputs": {
+          "endpoint": {
+            "$ref": "params.mcp_endpoint"
+          },
+          "token": {
+            "$ref": "params.mcp_token"
+          }
+        }
+      }
+    },
+    {
+      "id": "tools",
+      "kind": "builtin.object",
+      "config": {
+        "fields": {
+          "mcp": "flow"
+        }
+      },
+      "inputs": {
+        "mcp": {
+          "$ref": "mcp_dispatcher.value"
+        }
+      }
+    },
+    {
+      "id": "empty_properties",
+      "kind": "builtin.constant",
+      "config": {
+        "value": {}
+      }
+    },
+    {
+      "id": "agent",
+      "kind": "workflow.call",
+      "config": {
+        "flow": "agent"
+      },
+      "inputs": {
+        "params.messages": {
+          "$ref": "params.messages"
+        },
+        "params.tools": {
+          "$ref": "tools.value"
+        },
+        "params.tool_properties": {
+          "$ref": "empty_properties.value"
+        },
+        "params.dynamic_tools": {
+          "$ref": "discover.definitions"
+        },
+        "params.dynamic_tool_routes": {
+          "$ref": "discover.routes"
+        },
+        "params.model": {
+          "$ref": "params.model"
+        },
+        "params.base_url": {
+          "$ref": "params.base_url"
+        },
+        "params.api_key": {
+          "$ref": "params.api_key"
+        },
+        "params.timeout_ms": {
+          "$ref": "params.timeout_ms"
+        }
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from_node": "params",
+      "to_node": "discover"
+    },
+    {
+      "from_node": "params",
+      "to_node": "mcp_dispatcher"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "tool_output",
+      "node": "agent",
+      "port": "tool_output",
+      "optional": true
+    },
+    {
+      "name": "tool_call_delta",
+      "node": "agent",
+      "port": "tool_call_delta",
+      "optional": true
+    },
+    {
+      "name": "answer",
+      "node": "agent",
+      "port": "answer",
+      "optional": true
+    },
+    {
+      "name": "append",
+      "node": "agent",
+      "port": "append",
+      "optional": true
+    },
+    {
+      "name": "replace_context",
+      "node": "agent",
+      "port": "replace_context",
+      "optional": true
+    }
+  ]
+}

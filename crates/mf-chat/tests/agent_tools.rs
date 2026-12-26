@@ -315,8 +315,10 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
             .unwrap()
     };
     let parameters = node("params")["config"]["parameters"].as_object().unwrap();
-    assert_eq!(parameters.len(), 10);
+    assert_eq!(parameters.len(), 12);
     assert_eq!(parameters["timeout_ms"]["default"], json!(300000));
+    assert_eq!(parameters["dynamic_tools"]["default"], json!([]));
+    assert_eq!(parameters["dynamic_tool_routes"]["default"], json!({}));
     assert!(!parameters.contains_key("context"));
     assert_eq!(parameters["tools"]["type"], json!({"map":"flow"}));
     assert_eq!(
@@ -334,8 +336,12 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
     );
     let repeat = node("repeat");
     let shared_inputs = repeat["config"]["inputs"].as_object().unwrap();
-    assert_eq!(shared_inputs.len(), 11);
+    assert_eq!(shared_inputs.len(), 12);
     assert_eq!(shared_inputs["timeout_ms"], json!("uint"));
+    assert_eq!(
+        shared_inputs["dynamic_tool_routes"],
+        json!({"map":"object"})
+    );
     assert!(!shared_inputs.contains_key("context"));
     assert_eq!(
         repeat["inputs"]["working_messages"],
@@ -418,6 +424,7 @@ fn zero_one_and_three_tool_supersets_keep_the_same_agent_source_and_ports() {
             .collect::<Vec<_>>(),
         [
             "params.calls",
+            "params.dynamic_tool_routes",
             "params.model_call_id",
             "params.tool_properties",
             "params.tools"

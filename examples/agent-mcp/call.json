@@ -1,0 +1,78 @@
+{
+  "version": "2026-11-28",
+  "dependencies": {
+    "core": {
+      "package": "mfn-core",
+      "path": "../../crates/builtin-nodes/core"
+    },
+    "mcp": {
+      "package": "mfn-mcp",
+      "path": "../../crates/builtin-nodes/mcp"
+    }
+  },
+  "nodes": [
+    {
+      "id": "params",
+      "kind": "builtin.parameters",
+      "config": {
+        "parameters": {
+          "endpoint": {
+            "type": "string"
+          },
+          "token": {
+            "type": "string",
+            "default": ""
+          },
+          "name": {
+            "type": "string",
+            "secret": false
+          },
+          "arguments": {
+            "type": "object",
+            "default": {},
+            "secret": false
+          }
+        }
+      }
+    },
+    {
+      "id": "call",
+      "kind": "builtin.mcp.call_tool",
+      "config": {
+        "endpoint": {
+          "$ref": "params.endpoint"
+        },
+        "token": {
+          "$ref": "params.token"
+        },
+        "capture_errors": true
+      },
+      "inputs": {
+        "name": {
+          "$ref": "params.name"
+        },
+        "arguments": {
+          "$ref": "params.arguments"
+        }
+      }
+    }
+  ],
+  "outputs": [
+    {
+      "name": "progress",
+      "node": "call",
+      "port": "progress",
+      "optional": true
+    },
+    {
+      "name": "content",
+      "node": "call",
+      "port": "content"
+    },
+    {
+      "name": "is_error",
+      "node": "call",
+      "port": "is_error"
+    }
+  ]
+}

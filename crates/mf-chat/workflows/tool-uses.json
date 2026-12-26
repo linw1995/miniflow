@@ -39,6 +39,13 @@
               "map": "object"
             },
             "secret": false
+          },
+          "dynamic_tool_routes": {
+            "type": {
+              "map": "object"
+            },
+            "default": {},
+            "secret": false
           }
         }
       }
@@ -104,6 +111,9 @@
           "tools": {
             "map": "object"
           },
+          "dynamic_tool_routes": {
+            "map": "object"
+          },
           "flows": {
             "map": "flow"
           }
@@ -119,15 +129,16 @@
                 "inputs": {
                   "model_call_id": "string",
                   "call": "object",
-                  "tools": "object"
+                  "tools": "object",
+                  "dynamic_routes": "object"
                 },
                 "code": {
                   "stream_context": "{'model_call_id': model_call_id, 'tool_call_id': call.id, 'name': call.name}",
-                  "name": "call.name",
-                  "ok": "call.name in tools && type(call.arguments) == map && size(call.arguments) == size(call.arguments.transformMap(k, v, k in tools[call.name].interface.allowed, v)) && tools[call.name].interface.required.all(r, r in call.arguments) && cel.bind(item, tools[call.name], cel.bind(docs, ('parameters' in item ? item.parameters : {}), json.validate(call.arguments, {'type': 'object', 'properties': item.interface.allowed.transformMap(k, v, true, k in docs ? v + docs[k] : v), 'required': item.interface.required, 'additionalProperties': false}) == ''))",
-                  "arguments": "call.name in tools && type(call.arguments) == map ? call.arguments.transformMap(k, v, k in tools[call.name].interface.allowed, v) : {}",
-                  "error": "cel.bind(missing, (call.name in tools ? tools[call.name].interface.required.filter(r, !(r in (type(call.arguments) == map ? call.arguments : {}))) : []), {'error': !(call.name in tools) ? 'unknown tool' : type(call.arguments) != map ? 'arguments must be a JSON object' : size(call.arguments) != size(call.arguments.transformMap(k, v, k in tools[call.name].interface.allowed, v)) ? 'unknown, secret, or configured argument' : size(missing) > 0 ? 'missing required argument `' + missing[0] + '`' : cel.bind(item, tools[call.name], cel.bind(docs, ('parameters' in item ? item.parameters : {}), json.validate(call.arguments, {'type': 'object', 'properties': item.interface.allowed.transformMap(k, v, true, k in docs ? v + docs[k] : v), 'required': item.interface.required, 'additionalProperties': false})))})",
-                  "plain": "call.name in tools && tools[call.name].interface.plain"
+                  "name": "call.name in tools ? call.name : call.name in dynamic_routes ? string(dynamic_routes[call.name].dispatcher) : call.name",
+                  "ok": "call.name in tools ? (type(call.arguments) == map && size(call.arguments) == size(call.arguments.transformMap(k, v, k in tools[call.name].interface.allowed, v)) && tools[call.name].interface.required.all(r, r in call.arguments) && cel.bind(item, tools[call.name], cel.bind(docs, ('parameters' in item ? item.parameters : {}), json.validate(call.arguments, {'type': 'object', 'properties': item.interface.allowed.transformMap(k, v, true, k in docs ? v + docs[k] : v), 'required': item.interface.required, 'additionalProperties': false}) == ''))) : call.name in dynamic_routes ? (type(call.arguments) == map && json.validate(call.arguments, dynamic_routes[call.name].input_schema) == '') : false",
+                  "arguments": "call.name in tools ? (type(call.arguments) == map ? call.arguments.transformMap(k, v, k in tools[call.name].interface.allowed, v) : {}) : call.name in dynamic_routes ? (type(call.arguments) == map ? dyn({'name': string(dynamic_routes[call.name].tool_name), 'arguments': call.arguments}) : dyn({})) : {}",
+                  "error": "call.name in tools ? cel.bind(missing, tools[call.name].interface.required.filter(r, !(r in (type(call.arguments) == map ? call.arguments : {}))), {'error': type(call.arguments) != map ? 'arguments must be a JSON object' : size(call.arguments) != size(call.arguments.transformMap(k, v, k in tools[call.name].interface.allowed, v)) ? 'unknown, secret, or configured argument' : size(missing) > 0 ? 'missing required argument `' + missing[0] + '`' : cel.bind(item, tools[call.name], cel.bind(docs, ('parameters' in item ? item.parameters : {}), json.validate(call.arguments, {'type': 'object', 'properties': item.interface.allowed.transformMap(k, v, true, k in docs ? v + docs[k] : v), 'required': item.interface.required, 'additionalProperties': false})))}) : call.name in dynamic_routes ? {'error': type(call.arguments) != map ? 'arguments must be a JSON object' : json.validate(call.arguments, dynamic_routes[call.name].input_schema)} : {'error': 'unknown tool'}",
+                  "plain": "call.name in tools ? tools[call.name].interface.plain : call.name in dynamic_routes ? ('plain' in dynamic_routes[call.name] ? bool(dynamic_routes[call.name].plain) : false) : false"
                 }
               },
               "inputs": {
@@ -139,6 +150,9 @@
                 },
                 "tools": {
                   "$ref": "%iteration.tools"
+                },
+                "dynamic_routes": {
+                  "$ref": "%iteration.dynamic_tool_routes"
                 }
               }
             },
@@ -278,6 +292,9 @@
         },
         "tools": {
           "$ref": "params.tool_properties"
+        },
+        "dynamic_tool_routes": {
+          "$ref": "params.dynamic_tool_routes"
         },
         "flows": {
           "$ref": "params.tools"

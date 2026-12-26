@@ -13,7 +13,7 @@ use std::{
 };
 use tempfile::TempDir;
 
-const SUPPORT_PACKAGES: [(&str, &str); 9] = [
+const SUPPORT_PACKAGES: [(&str, &str); 10] = [
     ("mf-telemetry", "crates/mf-telemetry"),
     ("mf-runtime-derive", "crates/mf-runtime-derive"),
     ("mf-runtime", "crates/mf-runtime"),
@@ -22,6 +22,7 @@ const SUPPORT_PACKAGES: [(&str, &str); 9] = [
     ("mfn-deepseek", "crates/builtin-nodes/deepseek"),
     ("mfn-llm", "crates/builtin-nodes/llm"),
     ("mf-compiler", "crates/mf-compiler"),
+    ("mfn-mcp", "crates/builtin-nodes/mcp"),
     ("mf-chat", "crates/mf-chat"),
 ];
 

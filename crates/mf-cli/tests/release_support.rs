@@ -75,6 +75,7 @@ fn checks_owners_and_resolves_exact_workspace_versions() {
         "mfn-code",
         "mfn-deepseek",
         "mfn-llm",
+        "mfn-mcp",
         "mfn-coding",
         "mfn-server",
         "mf-chat",
