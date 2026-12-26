@@ -63,7 +63,9 @@ development-environment cache keyed by the toolchain, flake, and setup action,
 independent of repository sources. Pull request runs restore shared Nix, planner, and
 dependency caches from `main` without uploading branch-scoped copies, keeping total
 repository cache usage well within budget while `main` and nightly maintain the shared
-seeds for the critical-path coverage and Chat Web caches.
+seeds for the critical-path coverage and Chat Web caches and automatically prune
+superseded remote cache versions per prefix via `scripts/prune_remote_caches.py` before
+uploading refreshed caches.
 
 Coverage dependencies and generated-project builds use persistent caches.
 Coverage preparation defaults dev/test debug information to zero and uses

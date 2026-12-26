@@ -32,12 +32,25 @@ concurrency:
 jobs:
   browser:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-nix
         with:
           cache-key-name: environment
           cache-source: "false"
+      - name: Compute Cargo cache key
+        id: cargo-key
+        env:
+          CARGO_BASE: chat-web-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.nix', 'flake.lock', '.github/workflows/Chat-Web.yaml', 'scripts/build-chat-web.sh', 'scripts/nextest-cargo.sh', 'scripts/prune-test-cache.py', 'scripts/cargo_cache.py') }}
+          MANIFEST_HASH: ${{ hashFiles('Cargo.lock', '**/Cargo.toml', '!target/**') }}
+        run: |
+          {
+            printf 'base=%s\n' "$CARGO_BASE"
+            printf 'key=%s-%s\n' "$CARGO_BASE" "$MANIFEST_HASH"
+          } >> "$GITHUB_OUTPUT"
       - name: Cache Cargo builds
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: actions/cache@v6
@@ -47,9 +60,9 @@ jobs:
             target/debug
             target/release
             target/CACHEDIR.TAG
-          key: chat-web-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.nix', 'flake.lock', '.github/workflows/Chat-Web.yaml', 'scripts/build-chat-web.sh', 'scripts/nextest-cargo.sh', 'scripts/prune-test-cache.py', 'scripts/cargo_cache.py') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          key: ${{ steps.cargo-key.outputs.key }}
           restore-keys: |
-            chat-web-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.nix', 'flake.lock', '.github/workflows/Chat-Web.yaml', 'scripts/build-chat-web.sh', 'scripts/nextest-cargo.sh', 'scripts/prune-test-cache.py', 'scripts/cargo_cache.py') }}-
+            ${{ steps.cargo-key.outputs.base }}-
             chat-web-cargo-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: Restore Cargo builds
         if: github.ref != 'refs/heads/main' || github.event_name == 'pull_request'
@@ -60,9 +73,9 @@ jobs:
             target/debug
             target/release
             target/CACHEDIR.TAG
-          key: chat-web-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.nix', 'flake.lock', '.github/workflows/Chat-Web.yaml', 'scripts/build-chat-web.sh', 'scripts/nextest-cargo.sh', 'scripts/prune-test-cache.py', 'scripts/cargo_cache.py') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          key: ${{ steps.cargo-key.outputs.key }}
           restore-keys: |
-            chat-web-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'flake.nix', 'flake.lock', '.github/workflows/Chat-Web.yaml', 'scripts/build-chat-web.sh', 'scripts/nextest-cargo.sh', 'scripts/prune-test-cache.py', 'scripts/cargo_cache.py') }}-
+            ${{ steps.cargo-key.outputs.base }}-
             chat-web-cargo-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: Build the browser workbench
         run: |
@@ -97,6 +110,9 @@ jobs:
           CHROMIUM_PATH="$(command -v google-chrome)" npm test --prefix web/tests
       - name: Prune Cargo build caches
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CARGO_CACHE_KEY: ${{ steps.cargo-key.outputs.key }}
         run: |
           nix develop .#web --command bash -euo pipefail <<'SCRIPT'
             if [[ -d target/web-build ]]; then
@@ -107,3 +123,5 @@ jobs:
             fi
           SCRIPT
           nix develop --command python3 scripts/prune-test-cache.py "$PWD/target"
+          python3 scripts/prune_remote_caches.py \
+            --rule "chat-web-cargo-v1-${{ runner.os }}-${{ runner.arch }}-=$CARGO_CACHE_KEY"

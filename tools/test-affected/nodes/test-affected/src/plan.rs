@@ -584,6 +584,8 @@ fn deferred_input(path: &str) -> bool {
                 | "scripts/test_coverage_graph.py"
                 | "scripts/prune-test-cache.py"
                 | "scripts/test_prune_test_cache.py"
+                | "scripts/prune_remote_caches.py"
+                | "scripts/test_prune_remote_caches.py"
                 | "scripts/generate-third-party-notices.sh"
                 | "scripts/check-third-party-notices.sh"
                 | "scripts/test_tool_boundaries.py"
