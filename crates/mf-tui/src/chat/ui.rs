@@ -14327,7 +14327,8 @@ mod tests {
             Some("researcher")
         );
 
-        // Wire a live confirmation request while viewing Mode::SubAgent.
+        // Wire two live confirmation requests while viewing Mode::SubAgent to exercise
+        // hidden-bar rendering, approve-while-hidden guard, in-place deny, and in-place approve.
         let inbox = mf_chat::ToolConfirmationInbox::new(started.invocation.clone());
         {
             let super::ChatControllerInner::Local(ref local) = controller.inner else {
@@ -14335,8 +14336,28 @@ mod tests {
             };
             *local.confirmation.lock().unwrap() = Some(inbox.clone());
         }
-        let cb = inbox.callback();
-        let args = mf_runtime::WorkflowArguments::try_from(serde_json::json!({
+        let cb_deny = inbox.callback();
+        let deny_args = mf_runtime::WorkflowArguments::try_from(serde_json::json!({
+            "params.tool_call_id": "call-inner-deny",
+            "params.tool_name": "bash",
+            "params.arguments": {"command": "rm -rf /tmp/example"},
+            "params.decision": "ask_user",
+            "params.risk_level": "high",
+            "params.user_authorization": "none",
+            "params.rationale": "Destructive command inside sub-agent."
+        }))
+        .unwrap();
+        let deny_handle = std::thread::spawn(move || {
+            cb_deny
+                .call(&deny_args, &mf_runtime::StreamCancellation::default())
+                .unwrap()
+                .delivered()
+        });
+        while inbox.pending().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let cb_approve = inbox.callback();
+        let approve_args = mf_runtime::WorkflowArguments::try_from(serde_json::json!({
             "params.tool_call_id": "call-inner-bash",
             "params.tool_name": "bash",
             "params.arguments": {"command": "cargo test"},
@@ -14346,12 +14367,13 @@ mod tests {
             "params.rationale": "Runs test command inside sub-agent."
         }))
         .unwrap();
-        let handle = std::thread::spawn(move || {
-            cb.call(&args, &mf_runtime::StreamCancellation::default())
+        let approve_handle = std::thread::spawn(move || {
+            cb_approve
+                .call(&approve_args, &mf_runtime::StreamCancellation::default())
                 .unwrap()
                 .delivered()
         });
-        while inbox.pending().is_empty() {
+        while inbox.pending().len() < 2 {
             std::thread::sleep(Duration::from_millis(5));
         }
         let dtos: Vec<mf_protocol::chat::ToolConfirmationDto> = inbox
@@ -14375,6 +14397,32 @@ mod tests {
             .collect();
         view.event(ChatEvent::ToolConfirmations(dtos), &controller);
 
+        // When the viewport is too short to display the confirmation bar in Mode::SubAgent,
+        // the footer warns the user, 'y' refuses to approve blindly, and 'n' denies in-place.
+        let tiny_sub_screen = render(&view, 60, 5);
+        assert!(
+            tiny_sub_screen.contains("Confirmation hidden (enlarge window)"),
+            "{tiny_sub_screen}"
+        );
+        view.key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.pending_confirmations.len(), 2);
+        assert!(view.notice.contains("not visible"), "{}", view.notice);
+
+        view.key(
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+            &controller,
+        );
+        assert_eq!(view.mode, Mode::SubAgent);
+        assert_eq!(view.pending_confirmations.len(), 1);
+        let denied = deny_handle.join().unwrap();
+        assert_eq!(
+            denied.get("approved"),
+            Some(&mf_runtime::ValueRef::from(false))
+        );
+
         // Confirmation bar docks inside Mode::SubAgent without kicking the user out.
         let sub_screen = render(&view, 120, 28);
         assert!(
@@ -14387,31 +14435,133 @@ mod tests {
             "{sub_screen}"
         );
 
-        // Pressing 'y' approves in-place while remaining in Mode::SubAgent.
+        // Pressing 'y' approves the remaining request in-place while remaining in Mode::SubAgent.
         view.key(
             KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
             &controller,
         );
         assert_eq!(view.mode, Mode::SubAgent);
         assert!(view.pending_confirmations.is_empty());
-        let decision = handle.join().unwrap();
+        let decision = approve_handle.join().unwrap();
         assert_eq!(
             decision.get("approved"),
             Some(&mf_runtime::ValueRef::from(true))
         );
 
-        // When a reviewed leaf tool's review run is finished but execution is still Running,
-        // the tool header reflects [Running] rather than stale [Succeeded].
-        let executions = [(
-            "call-leaf".to_owned(),
+        // Unmatched live sub-agent deduplication and skipping when output or execution already
+        // claims the parent tool call id.
+        let empty_executions = BTreeMap::new();
+        let deduped = live_messages(
+            &started.invocation.turn_id,
+            &[],
+            &empty_executions,
+            &cap.frame.subagents,
+            &cap.frame.subagent_order,
+            &[],
+            &view.subagent_cache,
+        );
+        assert_eq!(deduped.unmatched.len(), 1);
+        assert!(
+            deduped.unmatched[0].title.contains("researcher")
+                && !deduped.unmatched[0].title.contains("(review)"),
+            "{}",
+            deduped.unmatched[0].title
+        );
+
+        let mut output_only_cap = capture(controller.test_db(), &started.invocation);
+        output_only_cap
+            .apply(mf_chat::PreviewEvent {
+                invocation: started.invocation.clone(),
+                delta: mf_chat::PreviewDelta::ToolOutput {
+                    delta: mf_chat::ToolOutputUpdate {
+                        context: mf_chat::ToolOutputContext {
+                            model_call_id: "root-m1".into(),
+                            tool_call_id: "call-sub".into(),
+                            name: "researcher".into(),
+                        },
+                        value: "streaming output".into(),
+                    },
+                },
+            })
+            .unwrap();
+        let with_output_only = live_messages(
+            &started.invocation.turn_id,
+            &output_only_cap.frame.segments,
+            &empty_executions,
+            &cap.frame.subagents,
+            &cap.frame.subagent_order,
+            &[],
+            &view.subagent_cache,
+        );
+        assert!(with_output_only.unmatched.is_empty());
+
+        let claimed_by_exec: BTreeMap<String, mf_chat::ToolExecution> = [(
+            "call-sub".to_owned(),
             mf_chat::ToolExecution {
-                name: "bash".into(),
+                name: "researcher".into(),
                 phase: Some(mf_chat::ToolExecutionPhase::Running),
                 duration_ns: None,
             },
         )]
         .into_iter()
         .collect();
+        let with_exec_only = live_messages(
+            &started.invocation.turn_id,
+            &[],
+            &claimed_by_exec,
+            &cap.frame.subagents,
+            &cap.frame.subagent_order,
+            &[],
+            &view.subagent_cache,
+        );
+        assert_eq!(with_exec_only.unmatched.len(), 1);
+
+        // When a reviewed leaf tool's review run is finished but execution is still Running,
+        // the tool header reflects [Running] rather than stale [Succeeded]. When both a
+        // persisted sub-agent run and its tool execution succeeded, the persisted badge wins.
+        let executions: BTreeMap<String, mf_chat::ToolExecution> = [
+            (
+                "call-leaf".to_owned(),
+                mf_chat::ToolExecution {
+                    name: "bash".into(),
+                    phase: Some(mf_chat::ToolExecutionPhase::Running),
+                    duration_ns: None,
+                },
+            ),
+            (
+                "call-persisted".to_owned(),
+                mf_chat::ToolExecution {
+                    name: "researcher".into(),
+                    phase: Some(mf_chat::ToolExecutionPhase::Succeeded),
+                    duration_ns: Some(250_000_000),
+                },
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let persisted_runs = vec![mf_chat::AgentRunSummary {
+            id: "persisted-run-1".into(),
+            turn_id: started.invocation.turn_id.clone(),
+            parent_run_id: None,
+            parent_model_call_id: "root-m1".into(),
+            parent_tool_call_id: "call-persisted".into(),
+            agent_name: "researcher".into(),
+            model: Some("worker-model".into()),
+            depth: 1,
+            state: "succeeded".into(),
+            started_at: 1_000,
+            finished_at: Some(1_200),
+            duration_ms: Some(200),
+            error: None,
+            message_count: 2,
+            assistant_rounds: 1,
+            tool_call_count: 0,
+            child_run_count: 0,
+            input_tokens: 10,
+            output_tokens: 5,
+            total_tokens: 15,
+            llm_calls: 1,
+        }];
         let leaf_review_frame = mf_chat::AgentCallFrame {
             model_call_id: "root-m1".into(),
             tool_call_id: "call-leaf".into(),
@@ -14478,18 +14628,18 @@ mod tests {
             &executions,
             &leaf_cap.frame.subagents,
             &leaf_cap.frame.subagent_order,
-            &[],
+            &persisted_runs,
             &view.subagent_cache,
         );
-        assert!(unmatched.is_empty());
+        assert_eq!(unmatched.len(), 1);
         render_tools(
             &mut transcript,
             "leaf-test",
-            messages.into_iter().flat_map(|m| m.tools),
+            messages.into_iter().flat_map(|m| m.tools).chain(unmatched),
             &BTreeSet::new(),
             None,
         );
-        let mut leaf_terminal = Terminal::new(TestBackend::new(100, 10)).unwrap();
+        let mut leaf_terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
         leaf_terminal
             .draw(|frame| {
                 transcript.render_images(frame, frame.area(), 0, false);
@@ -14506,6 +14656,10 @@ mod tests {
             .join("\n");
         assert!(
             rendered_leaf.contains("[+] [Running] Tool call bash [call-leaf]"),
+            "{rendered_leaf}"
+        );
+        assert!(
+            rendered_leaf.contains("Tool call researcher [call-persisted]"),
             "{rendered_leaf}"
         );
 

@@ -512,4 +512,24 @@ fn review_scopes_do_not_conflict_dispatched_tools_or_leak_nested_subagent_tools(
     assert_eq!(after.len(), 1);
     assert_eq!(after["call-sub"].phase, Some(Succeeded));
     assert_eq!(after["call-sub"].duration_ns, Some(50));
+
+    // Closing ignores subsequent review snapshots, and review scope tracking is bounded by MAX_SCOPES.
+    metrics.close(false);
+    metrics.observe_snapshot(
+        run,
+        &[call("review_batch"), item(99)],
+        &review_inputs("call-after-close", "bash"),
+    );
+    assert_eq!(metrics.snapshot().len(), 1);
+
+    let bounded = ToolExecutionMetrics::default();
+    for index in 0..=MAX_SCOPES {
+        bounded.observe_snapshot(
+            run,
+            &[call("review_batch"), item(index as i64)],
+            &review_inputs(&format!("rev-{index}"), "bash"),
+        );
+    }
+    assert_eq!(bounded.0.lock().unwrap().review_scopes.len(), MAX_SCOPES);
+    assert!(bounded.0.lock().unwrap().saturated);
 }
