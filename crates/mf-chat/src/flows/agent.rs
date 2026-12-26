@@ -98,9 +98,47 @@ pub fn tool_auto_review_definition() -> Result<WorkflowDefinition, DefinitionPar
         .as_object_mut()
         .expect("terminal-agent repeat config")
         .remove("stream_outputs");
+    // Auto-review bounds its own transcript via `max_transcript_messages`/`max_message_chars` and
+    // must never invoke the outer host's compaction pipeline (which also halves compiled graph size
+    // and instantiation time for every `mf-chat.agent` caller).
+    repeat_config["body"]["flows"]
+        .as_object_mut()
+        .expect("terminal-agent repeat body flows")
+        .remove("compact");
     let repeat_body_nodes = repeat_config["body"]["nodes"]
         .as_array_mut()
         .expect("terminal-agent repeat body nodes");
+    repeat_body_nodes.retain(|node| {
+        !matches!(
+            node["id"].as_str(),
+            Some("compaction_policy" | "effective_compaction")
+        )
+    });
+    let compact = repeat_body_nodes
+        .iter_mut()
+        .find(|node| node["id"].as_str() == Some("compact"))
+        .expect("terminal-agent compact node");
+    *compact = serde_json::json!({
+        "id": "compact",
+        "kind": "builtin.code",
+        "config": {
+            "language": "cel",
+            "inputs": {
+                "messages": {"list": "object"},
+                "append_messages": {"list": "object"}
+            },
+            "code": {
+                "messages": "messages + append_messages",
+                "compacted": "false",
+                "blocking_error": "''",
+                "usages": "[]"
+            }
+        },
+        "inputs": {
+            "messages": {"$ref": "%loop.working_messages"},
+            "append_messages": {"$ref": "tool_exchange.messages"}
+        }
+    });
     let steering = repeat_body_nodes
         .iter_mut()
         .find(|node| node["id"].as_str() == Some("steering"))
@@ -167,6 +205,28 @@ pub fn tool_auto_review_definition() -> Result<WorkflowDefinition, DefinitionPar
             "cel.bind(retry_transient, {transient_expr}, retry_transient ? '' : (turn_outcome != 'completed' ? '' : (retries + 1u) > max_retries ? 'Terminal tool retries exhausted (' + string(max_retries) + '): model replied with plain text without calling a terminal tool.' : max_iterations > 0u && iterations >= max_iterations ? 'Reached maximum iterations (' + string(max_iterations) + ') without calling a terminal tool.' : ''))"
         )),
     );
+    repeat_config["body"]["edges"]
+        .as_array_mut()
+        .expect("terminal-agent repeat body edges")
+        .retain(|edge| edge["to_node"].as_str() != Some("compaction_policy"));
+    if let Some(clusters) = repeat_config["body"]["clusters"].as_array_mut() {
+        for cluster in clusters {
+            if let Some(nodes) = cluster["nodes"].as_array_mut() {
+                let had_compaction = nodes
+                    .iter()
+                    .any(|n| n.as_str() == Some("compaction_policy"));
+                nodes.retain(|n| {
+                    !matches!(
+                        n.as_str(),
+                        Some("compaction_policy" | "effective_compaction")
+                    )
+                });
+                if had_compaction {
+                    nodes.push(serde_json::json!("compact"));
+                }
+            }
+        }
+    }
 
     let review_loop = review["nodes"]
         .as_array_mut()
