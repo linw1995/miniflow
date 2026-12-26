@@ -1066,12 +1066,8 @@ mod tests {
             );
         }
 
-        // Reject NaN in sort(), non-finite float in json.encode(), and deep values in json.encode().
-        for expression in [
-            "[0.0 / 0.0, 1.0].sort()",
-            "json.encode(1.0 / 0.0)",
-            "json.encode([[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]])",
-        ] {
+        // Reject NaN in sort() and non-finite float in json.encode().
+        for expression in ["[0.0 / 0.0, 1.0].sort()", "json.encode(1.0 / 0.0)"] {
             let node = factory(json!({
                 "language": "cel",
                 "inputs": {},
@@ -1087,6 +1083,30 @@ mod tests {
                 "{expression} should fail"
             );
         }
+
+        // Reject values exceeding MAX_VALUE_DEPTH in json.encode().
+        let mut max_depth_value = json!(1);
+        for _ in 1..value::MAX_VALUE_DEPTH {
+            max_depth_value = json!([max_depth_value]);
+        }
+        let deep_encode = factory(json!({
+            "language": "cel",
+            "inputs": {"item": "any"},
+            "code": {"result": "json.encode([item])"}
+        }))
+        .unwrap();
+        assert!(
+            deep_encode
+                .execution
+                .as_task_node()
+                .unwrap()
+                .execute(
+                    Inputs::from([("item".into(), max_depth_value.into())]),
+                    &mut mf_runtime::ExecutionContext::default(),
+                )
+                .is_err(),
+            "json.encode([item]) above MAX_VALUE_DEPTH should fail"
+        );
 
         // Dynamic distinct preserves first-seen order for heterogeneous/object lists.
         let node = factory(json!({

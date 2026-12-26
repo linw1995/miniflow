@@ -215,7 +215,41 @@ fn agent_combines_static_flow_tools_and_streamable_http_mcp_tools_with_progress_
                 "description": "Build docs with progress.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": {"section": {"type": "string"}},
+                    "properties": {
+                        "section": {"type": "string"},
+                        // Regression test: deeply nested JSON Schemas (>16 levels, e.g. SigNoz MCP)
+                        // must pass through `merge_tools` and `tool-uses` CEL validation.
+                        "groups": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "mappers": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "config": {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "sources": {
+                                                            "type": "array",
+                                                            "items": {
+                                                                "type": "object",
+                                                                "properties": {
+                                                                    "context": {"type": "string"}
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
                     "required": ["section"]
                 }
             }),

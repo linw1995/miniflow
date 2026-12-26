@@ -50,12 +50,16 @@ fn invalid(path: &Path<'_>, message: impl Into<String>) -> ConversionError {
     .build()
 }
 
+/// Recursion limit for runtime JSON/CEL value conversions (matches `serde_json`'s default 128),
+/// decoupled from `ValueType::MAX_DEPTH` so deeply nested payloads such as MCP JSON Schemas work.
+pub const MAX_VALUE_DEPTH: usize = 128;
+
 fn check_depth(depth: usize, path: &Path<'_>) -> Result<(), ConversionError> {
     ensure!(
-        depth <= ValueType::MAX_DEPTH,
+        depth <= MAX_VALUE_DEPTH,
         InvalidValueSnafu {
             path: path.to_string(),
-            message: format!("exceeds nesting depth {}", ValueType::MAX_DEPTH),
+            message: format!("exceeds nesting depth {MAX_VALUE_DEPTH}"),
         }
     );
     Ok(())
@@ -338,12 +342,12 @@ mod tests {
     fn dynamic_descendants_share_the_nesting_depth_limit() {
         let mut json = json!(null);
         let mut cel = CelValue::Null;
-        for depth in 1..=ValueType::MAX_DEPTH + 1 {
+        for depth in 1..=MAX_VALUE_DEPTH + 1 {
             let input = json_to_cel(&json.clone().into(), &ValueType::Any, "", 1);
             let output = cel_to_json(&cel, &ValueType::Any, "", 1);
-            if depth <= ValueType::MAX_DEPTH {
-                assert!(input.is_ok());
-                assert!(output.is_ok());
+            if depth <= MAX_VALUE_DEPTH {
+                assert!(input.is_ok(), "depth {depth} failed: {input:?}");
+                assert!(output.is_ok(), "depth {depth} failed: {output:?}");
             } else {
                 assert!(input.unwrap_err().to_string().contains("nesting depth"));
                 assert!(output.unwrap_err().to_string().contains("nesting depth"));
@@ -401,7 +405,7 @@ mod tests {
     fn bounds_typed_nesting_depth() {
         let mut nested_type = ValueType::Int64;
         let mut nested_value = json!(1);
-        for _ in 0..ValueType::MAX_DEPTH {
+        for _ in 0..MAX_VALUE_DEPTH {
             nested_type = ValueType::List(Box::new(nested_type));
             nested_value = json!([nested_value]);
         }
